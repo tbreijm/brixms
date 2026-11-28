@@ -227,6 +227,18 @@ impl Parser {
         }
     }
 
+    fn expect_contextual_ident(&mut self, expected: &str, context: &str) -> Result<(), ParseError> {
+        match self.peek() {
+            TokenKind::Ident(actual) if actual == expected => {
+                self.advance();
+                Ok(())
+            }
+            other => Err(self.error(format!(
+                "Expected '{expected}', found {other:?} in {context}"
+            ))),
+        }
+    }
+
     fn parse_qualified_name(&mut self, context: &str) -> Result<String, ParseError> {
         let mut name = self.expect_ident(context)?.0;
         while self.check(&TokenKind::ColonColon) {
@@ -547,6 +559,8 @@ impl Parser {
                     from,
                     where_clause: None,
                     not_exists: None,
+                    optional: None,
+                    otherwise: None,
                     group_by: Vec::new(),
                 },
             });
@@ -570,6 +584,26 @@ impl Parser {
                 break;
             }
         }
+        let optional = if matches!(self.peek(), TokenKind::Ident(word) if word == "optional") {
+            self.advance();
+            let var = self.expect_ident("optional relation binding")?.0;
+            self.consume(TokenKind::In, "optional relation 'in'")?;
+            let relation = self.parse_qualified_name("optional relation name")?;
+            self.expect_contextual_ident("on", "optional join 'on'")?;
+            let predicate = self.parse_expr()?;
+            Some(Box::new(RelOptionalJoin {
+                binding: RelBinding { var, relation },
+                predicate,
+            }))
+        } else {
+            None
+        };
+        let otherwise = if self.check(&TokenKind::Otherwise) {
+            self.advance();
+            Some(Box::new(self.parse_expr()?))
+        } else {
+            None
+        };
         let mut not_exists = None;
         let where_clause = if self.check(&TokenKind::Where) {
             self.advance();
@@ -631,6 +665,8 @@ impl Parser {
                 from,
                 where_clause,
                 not_exists,
+                optional,
+                otherwise,
                 group_by,
             },
         })
@@ -756,6 +792,8 @@ impl Parser {
                 from,
                 where_clause,
                 not_exists,
+                optional: None,
+                otherwise: None,
                 group_by,
             },
         })

@@ -69,7 +69,8 @@ pub fn execute_world(op: &WorldOp, json_out: bool) -> u8 {
             dir,
             batch_file,
             replay,
-        } => execute_batch(dir, batch_file, *replay, json_out),
+            profile,
+        } => execute_batch(dir, batch_file, *replay, *profile, json_out),
         WorldOp::Query {
             dir,
             relation,
@@ -314,7 +315,7 @@ fn execute_init(dir: &Path, program: &Path, package_paths: &[PathBuf], json_out:
     EXIT_SUCCESS
 }
 
-fn execute_batch(dir: &Path, batch_file: &Path, replay: bool, json_out: bool) -> u8 {
+fn execute_batch(dir: &Path, batch_file: &Path, replay: bool, profile: bool, json_out: bool) -> u8 {
     let mut session = match open_session(dir, replay) {
         Ok(s) => s,
         Err(e) => return print_world_error("world batch", &e, json_out),
@@ -368,6 +369,36 @@ fn execute_batch(dir: &Path, batch_file: &Path, replay: bool, json_out: bool) ->
             "objects_written": receipt.objects_written,
             "decision_root": decision_root,
         });
+        if profile {
+            res["cost_profile"] = if receipt.is_idempotent_replay {
+                serde_json::Value::Null
+            } else {
+                session
+                    .last_commit_profile
+                    .as_ref()
+                    .and_then(|p| p.cost_profile.as_ref())
+                    .map(|p| p.to_json())
+                    .unwrap_or(serde_json::Value::Null)
+            };
+            res["commit_metrics"] = if receipt.is_idempotent_replay {
+                serde_json::Value::Null
+            } else {
+                session
+                    .last_commit_profile
+                    .as_ref()
+                    .map(|p| {
+                        json!({
+                            "total_ms": p.total_ms,
+                            "phases_ms": p.phases,
+                            "state_node_reads": p.state_node_reads,
+                            "state_bytes_read": p.state_bytes_read,
+                            "state_bytes_written": p.state_bytes_written,
+                            "chunks": p.chunks,
+                        })
+                    })
+                    .unwrap_or(serde_json::Value::Null)
+            };
+        }
         add_open_info(&mut res, &session);
         crate::json::emit_result_json(&res);
     } else if receipt.is_idempotent_replay {
@@ -384,6 +415,15 @@ fn execute_batch(dir: &Path, batch_file: &Path, replay: bool, json_out: bool) ->
             receipt.changed_keys_count,
             receipt.objects_written
         );
+        if profile {
+            if let Some(cost) = session
+                .last_commit_profile
+                .as_ref()
+                .and_then(|p| p.cost_profile.as_ref())
+            {
+                println!("Cost profile: {}", cost.to_json());
+            }
+        }
     }
     EXIT_SUCCESS
 }

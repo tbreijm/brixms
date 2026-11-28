@@ -990,19 +990,34 @@ fn get_qualified<'a>(row: &'a Row, binding: &str, field: &str) -> Option<&'a Val
 }
 
 fn output_relation_for_operator(dag: &RelationDag, op_index: usize) -> Result<&str, WorldError> {
-    fn unary_ancestor(dag: &RelationDag, current: usize, target: usize) -> bool {
-        if current == target {
-            return true;
+    fn unary_ancestor(
+        dag: &RelationDag,
+        start: usize,
+        target: usize,
+        named_outputs: &BTreeSet<usize>,
+    ) -> bool {
+        let mut current = start;
+        for _ in 0..dag.nodes.len() {
+            if current == target {
+                return true;
+            }
+            // Crossing another relation's output follows a consumer, not a
+            // wrapper belonging to this producer. Otherwise an added unary
+            // view makes the original grouped producer appear ambiguous.
+            if current != start && named_outputs.contains(&current) {
+                return false;
+            }
+            match dag.nodes.get(current) {
+                Some(
+                    OperatorNode::Bind { input, .. }
+                    | OperatorNode::Filter { input, .. }
+                    | OperatorNode::Project { input, .. }
+                    | OperatorNode::Distinct { input },
+                ) => current = input.0,
+                _ => return false,
+            }
         }
-        match dag.nodes.get(current) {
-            Some(
-                OperatorNode::Bind { input, .. }
-                | OperatorNode::Filter { input, .. }
-                | OperatorNode::Project { input, .. }
-                | OperatorNode::Distinct { input },
-            ) => unary_ancestor(dag, input.0, target),
-            _ => false,
-        }
+        false
     }
 
     if let Some((relation, _)) = dag
@@ -1015,12 +1030,13 @@ fn output_relation_for_operator(dag: &RelationDag, op_index: usize) -> Result<&s
 
     // Internal nodes such as GroupedCount can contribute stable identity to
     // a relation after the lowering pass has added set semantics and unary
-    // binding/filter/project wrappers. Match the production identity resolver
-    // while keeping this oracle's typed comparison implementation independent.
+    // binding/filter/project wrappers. Resolve the declaration owning those
+    // wrappers without following downstream named consumer relations.
+    let named_outputs = dag.relation_outputs.values().map(|op| op.0).collect();
     let mut candidates = dag
         .relation_outputs
         .iter()
-        .filter(|(_, output)| unary_ancestor(dag, output.0, op_index))
+        .filter(|(_, output)| unary_ancestor(dag, output.0, op_index, &named_outputs))
         .map(|(relation, _)| relation.as_str());
     let relation = candidates.next().ok_or_else(|| {
         WorldError::NetworkError(format!(

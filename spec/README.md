@@ -37,6 +37,11 @@ below and ADR-0030 through ADR-0042).
 
 ## Foundation document
 
+[`Alpha10_Release_Contract.md`](./Alpha10_Release_Contract.md) defines the local
+alpha.10 candidate: optional joins, indexed absence/count extensions and
+observational commit costs. Its qualification and performance limits remain
+separate from publishing a release.
+
 [`Alpha9_Release_Contract.md`](./Alpha9_Release_Contract.md) records the proposed
 alpha.9 delivery order, acceptance gates and foundation integration ledger.
 

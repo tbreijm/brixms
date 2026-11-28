@@ -933,13 +933,19 @@ class BrixClient:
         batch: Union[str, os.PathLike, Dict[str, Any], List[Any]],
         replay: bool = False,
         timeout: Optional[float] = None,
+        *,
+        profile: bool = False,
     ) -> Dict[str, Any]:
-        """`brix world batch` via serve."""
+        """Apply a batch; optionally include observational operator/view costs."""
+        if not isinstance(profile, bool):
+            raise TypeError("profile must be a boolean")
         params: Dict[str, Any] = {
             "dir": str(world_dir),
             "batch": batch if isinstance(batch, (dict, list)) else str(batch),
             "replay": replay,
         }
+        if profile:
+            params["profile"] = True
         return self.result("world.batch", params, timeout=timeout)
 
     def world_query(

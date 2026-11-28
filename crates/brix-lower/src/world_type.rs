@@ -36,6 +36,438 @@ pub(crate) fn validate_string_ops(
     )
 }
 
+/// Validate payload types and arity for nominal sum constructors that appear
+/// in a relational projection. Projection inference intentionally returns a
+/// constructor's nominal type without checking its arguments, so optional
+/// branch schemas must call this stricter admission pass.
+pub(crate) fn validate_constructor_calls(
+    expr: &Expr,
+    fields: &BTreeMap<String, Ty>,
+    module: &str,
+    program: &LinkedProgram,
+) -> Result<(), String> {
+    let mut active = Vec::new();
+    let mut remaining = 100_000usize;
+    validate_optional_expr(
+        expr,
+        fields,
+        module,
+        program,
+        &mut active,
+        &mut remaining,
+        0,
+    )
+    .map(|_| ())
+}
+
+fn validate_optional_expr(
+    expr: &Expr,
+    fields: &BTreeMap<String, Ty>,
+    module: &str,
+    program: &LinkedProgram,
+    active: &mut Vec<String>,
+    remaining: &mut usize,
+    depth: usize,
+) -> Result<Ty, String> {
+    if *remaining == 0 || depth > 128 {
+        return Err("optional projection type analysis limit exceeded".into());
+    }
+    *remaining -= 1;
+    let unresolved = || "optional projection expression has an unresolved type".to_owned();
+    let checked = |expr: &Expr,
+                   fields: &BTreeMap<String, Ty>,
+                   active: &mut Vec<String>,
+                   remaining: &mut usize,
+                   depth: usize| {
+        validate_optional_expr(expr, fields, module, program, active, remaining, depth + 1)
+    };
+    match expr {
+        Expr::Str(_) => Ok(Ty::Named("Str".into())),
+        Expr::Num(value) => Ok(Ty::Named(
+            if value.contains('.') { "F64" } else { "Int" }.into(),
+        )),
+        Expr::Bool(_) => Ok(Ty::Named("Bool".into())),
+        Expr::Var(name) => {
+            if let Some(ty) = fields.get(name) {
+                let ty = qualify_ty(ty, module, program);
+                return if contains_any(&ty) {
+                    Err(unresolved())
+                } else {
+                    Ok(ty)
+                };
+            }
+            let Ty::Named(nominal) = constructor(name, module, program).ok_or_else(unresolved)?
+            else {
+                return Err(unresolved());
+            };
+            let (owner, config) =
+                lookup_config(&nominal, module, program).ok_or_else(unresolved)?;
+            let variant_name = name.rsplit("::").next().unwrap_or(name);
+            let ast::ConfigBody::Sum(variants) = &config.body else {
+                return Err(format!("'{name}' is not a sum constructor"));
+            };
+            let variant = variants
+                .iter()
+                .find(|variant| variant.name == variant_name)
+                .ok_or_else(unresolved)?;
+            if !variant.params.is_empty() {
+                return Err(format!(
+                    "sum constructor '{name}' requires payload arguments"
+                ));
+            }
+            Ok(Ty::Named(if nominal.contains("::") {
+                nominal
+            } else {
+                format!("{owner}::{nominal}")
+            }))
+        }
+        Expr::Field(base, field) => {
+            if let Expr::Var(alias) = base.as_ref() {
+                if let Some(ty) = fields.get(&format!("{alias}.{field}")) {
+                    let ty = qualify_ty(ty, module, program);
+                    return if contains_any(&ty) {
+                        Err(unresolved())
+                    } else {
+                        Ok(ty)
+                    };
+                }
+            }
+            let base_ty = checked(base, fields, active, remaining, depth)?;
+            let (owner, record_fields) = match &base_ty {
+                Ty::Record(record_fields) => (effective_module(module, program), record_fields),
+                Ty::Named(name) => {
+                    let (owner, config) =
+                        lookup_config(name, module, program).ok_or_else(unresolved)?;
+                    let ast::ConfigBody::Record(record_fields) = &config.body else {
+                        return Err(format!("field access on non-record type {base_ty:?}"));
+                    };
+                    (owner, record_fields)
+                }
+                _ => return Err(format!("field access on non-record type {base_ty:?}")),
+            };
+            let ty = record_fields
+                .iter()
+                .find(|decl| decl.name == *field)
+                .map(|decl| qualify_ty(&decl.ty, owner, program))
+                .ok_or_else(|| format!("record field '{field}' does not exist"))?;
+            if contains_any(&ty) {
+                Err(unresolved())
+            } else {
+                Ok(ty)
+            }
+        }
+        Expr::AnonRecord(items) => {
+            let mut names = std::collections::BTreeSet::new();
+            let mut result = Vec::with_capacity(items.len());
+            for (name, value) in items {
+                if !names.insert(name) {
+                    return Err(format!("optional projection repeats record field '{name}'"));
+                }
+                result.push(ast::FieldDecl {
+                    name: name.clone(),
+                    ty: checked(value, fields, active, remaining, depth)?,
+                });
+            }
+            if result.is_empty() {
+                return Err("optional projection cannot be an empty record".into());
+            }
+            Ok(Ty::Record(result))
+        }
+        Expr::Record {
+            config,
+            fields: values,
+        } => {
+            let (owner, declaration) = lookup_config(config, module, program)
+                .ok_or_else(|| format!("unknown record config '{config}'"))?;
+            let ast::ConfigBody::Record(expected_fields) = &declaration.body else {
+                return Err(format!("'{config}' is not a record config"));
+            };
+            let mut seen = std::collections::BTreeSet::new();
+            for (name, value) in values {
+                if !seen.insert(name) {
+                    return Err(format!("record literal '{config}' repeats field '{name}'"));
+                }
+                let expected = expected_fields
+                    .iter()
+                    .find(|field| field.name == *name)
+                    .ok_or_else(|| {
+                        format!("record literal '{config}' has unknown field '{name}'")
+                    })?;
+                let actual = checked(value, fields, active, remaining, depth)?;
+                let expected_ty = qualify_ty(&expected.ty, owner, program);
+                if actual != expected_ty {
+                    return Err(format!(
+                        "record literal '{config}' field '{name}' has type {actual:?}, expected {expected_ty:?}"
+                    ));
+                }
+            }
+            if seen.len() != expected_fields.len() {
+                return Err(format!("record literal '{config}' omits a declared field"));
+            }
+            Ok(Ty::Named(if declaration.name.contains("::") {
+                declaration.name.clone()
+            } else {
+                format!("{owner}::{}", declaration.name)
+            }))
+        }
+        Expr::Call { func, args } => {
+            if func == "len" {
+                if args.len() != 1 {
+                    return Err(
+                        "len() requires exactly one argument in optional projections".into(),
+                    );
+                }
+                let arg_ty = checked(&args[0], fields, active, remaining, depth)?;
+                if !matches!(&arg_ty, Ty::Named(name) if name == "Str")
+                    && !matches!(&arg_ty, Ty::App(name, _) if name == "List")
+                {
+                    return Err(format!("len() does not accept {arg_ty:?}"));
+                }
+                return Ok(Ty::Named("Int".into()));
+            }
+            if let Some(Ty::Named(nominal)) = constructor(func, module, program) {
+                let (config_module, config) = lookup_config(&nominal, module, program)
+                    .ok_or_else(|| format!("unresolved sum constructor '{func}'"))?;
+                let variant_name = func.rsplit("::").next().unwrap_or(func);
+                let ast::ConfigBody::Sum(variants) = &config.body else {
+                    return Err(format!("'{func}' is not a sum constructor"));
+                };
+                let variant = variants
+                    .iter()
+                    .find(|variant| variant.name == variant_name)
+                    .ok_or_else(|| format!("unknown sum constructor '{func}'"))?;
+                if variant.params.len() != args.len() {
+                    return Err(format!(
+                        "sum constructor '{func}' expects {} arguments, got {}",
+                        variant.params.len(),
+                        args.len()
+                    ));
+                }
+                for (index, (arg, expected)) in args.iter().zip(&variant.params).enumerate() {
+                    let actual = checked(arg, fields, active, remaining, depth)?;
+                    let expected = qualify_ty(expected, config_module, program);
+                    if actual != expected {
+                        return Err(format!(
+                            "sum constructor '{func}' argument {} has type {actual:?}, expected {expected:?}",
+                            index + 1
+                        ));
+                    }
+                }
+                Ok(Ty::Named(nominal))
+            } else {
+                let default_module = effective_module(module, program);
+                let (owner, local) = func.rsplit_once("::").unwrap_or((default_module, func));
+                let qname = QualifiedName::new(owner, local);
+                let helper = program.functions.get(&qname).ok_or_else(|| {
+                    format!("call to '{func}' is not admitted in optional projections")
+                })?;
+                if helper.params.len() != args.len() {
+                    return Err(format!(
+                        "function '{func}' expects {} arguments, got {}",
+                        helper.params.len(),
+                        args.len()
+                    ));
+                }
+                let helper_name = qname.to_string();
+                if active.contains(&helper_name) || active.len() >= 64 {
+                    return Err(format!(
+                        "recursive helper '{func}' is not admitted in optional projections"
+                    ));
+                }
+                let mut scope = BTreeMap::new();
+                for (param, arg) in helper.params.iter().zip(args) {
+                    let actual = checked(arg, fields, active, remaining, depth)?;
+                    let expected = param
+                        .ty
+                        .as_ref()
+                        .map(|ty| qualify_ty(ty, owner, program))
+                        .unwrap_or_else(|| actual.clone());
+                    if actual != expected {
+                        return Err(format!(
+                            "function '{func}' argument '{}' has type {actual:?}, expected {expected:?}",
+                            param.name
+                        ));
+                    }
+                    scope.insert(param.name.clone(), actual);
+                }
+                active.push(helper_name);
+                let body_ty = validate_optional_expr(
+                    &helper.body,
+                    &scope,
+                    owner,
+                    program,
+                    active,
+                    remaining,
+                    depth + 1,
+                )?;
+                active.pop();
+                let expected = helper
+                    .ret
+                    .as_ref()
+                    .map(|ty| qualify_ty(ty, owner, program))
+                    .unwrap_or_else(|| body_ty.clone());
+                if body_ty != expected {
+                    return Err(format!(
+                        "function '{func}' body has type {body_ty:?}, declared {expected:?}"
+                    ));
+                }
+                Ok(expected)
+            }
+        }
+        Expr::Bin { op, lhs, rhs } => {
+            use ast::BinOp;
+            let left = checked(lhs, fields, active, remaining, depth)?;
+            let right = checked(rhs, fields, active, remaining, depth)?;
+            let numeric = |ty: &Ty| matches!(ty, Ty::Named(name) if matches!(name.as_str(), "Int" | "Decimal" | "F64"));
+            match op {
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
+                    if left != right || !numeric(&left) {
+                        return Err(format!("arithmetic operands must have the same numeric type, got {left:?} and {right:?}"));
+                    }
+                    Ok(left)
+                }
+                BinOp::AndAnd | BinOp::OrOr => {
+                    if left != Ty::Named("Bool".into()) || right != left {
+                        return Err("boolean operators require Bool operands".into());
+                    }
+                    Ok(Ty::Named("Bool".into()))
+                }
+                BinOp::Eq | BinOp::Ne => {
+                    if left != right || contains_any(&left) {
+                        return Err(format!("equality operands must have the same resolved type, got {left:?} and {right:?}"));
+                    }
+                    Ok(Ty::Named("Bool".into()))
+                }
+                BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                    if left != right || !numeric(&left) {
+                        return Err(format!("ordered comparison requires the same numeric type, got {left:?} and {right:?}"));
+                    }
+                    Ok(Ty::Named("Bool".into()))
+                }
+                BinOp::In => match right {
+                    Ty::App(name, args) if name == "List" && args.as_slice() == [left] => {
+                        Ok(Ty::Named("Bool".into()))
+                    }
+                    other => Err(format!(
+                        "membership requires a list of the left operand type, got {other:?}"
+                    )),
+                },
+                BinOp::Then | BinOp::And => Err(
+                    "witness composition operators are not admitted in optional projections".into(),
+                ),
+            }
+        }
+        Expr::Not(inner) => {
+            let inner = checked(inner, fields, active, remaining, depth)?;
+            if inner == Ty::Named("Bool".into()) {
+                Ok(inner)
+            } else {
+                Err("logical negation requires Bool".into())
+            }
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            let scrutinee_ty = checked(scrutinee, fields, active, remaining, depth)?;
+            let mut result_ty = None;
+            for arm in arms {
+                let mut scope = fields.clone();
+                bind_optional_pattern(&arm.pattern, &scrutinee_ty, &mut scope, module, program)?;
+                let arm_ty = checked(&arm.body, &scope, active, remaining, depth)?;
+                if result_ty.as_ref().is_some_and(|ty| *ty != arm_ty) {
+                    return Err("match arms in optional projections must have the same type".into());
+                }
+                result_ty = Some(arm_ty);
+            }
+            result_ty.ok_or_else(|| "optional projection match has no arms".into())
+        }
+        Expr::Ascribe { expr, ty } => {
+            let actual = checked(expr, fields, active, remaining, depth)?;
+            let expected = qualify_ty(ty, module, program);
+            if actual == expected {
+                Ok(expected)
+            } else {
+                Err(format!(
+                    "ascribed expression has type {actual:?}, expected {expected:?}"
+                ))
+            }
+        }
+        Expr::ListLit(items) => {
+            let first = items.first().ok_or_else(unresolved)?;
+            let item_ty = checked(first, fields, active, remaining, depth)?;
+            for item in &items[1..] {
+                if checked(item, fields, active, remaining, depth)? != item_ty {
+                    return Err("list literal in optional projection has mixed item types".into());
+                }
+            }
+            Ok(Ty::App("List".into(), vec![item_ty]))
+        }
+        _ => Err("expression form is not admitted in an optional projection".into()),
+    }
+}
+
+fn bind_optional_pattern(
+    pattern: &ast::Pattern,
+    expected: &Ty,
+    scope: &mut BTreeMap<String, Ty>,
+    module: &str,
+    program: &LinkedProgram,
+) -> Result<(), String> {
+    match pattern {
+        ast::Pattern::Wildcard => Ok(()),
+        ast::Pattern::Var(name) => {
+            scope.insert(name.clone(), qualify_ty(expected, module, program));
+            Ok(())
+        }
+        ast::Pattern::Ctor { name, args } => {
+            if expected == &Ty::Named("Bool".into()) {
+                if matches!(name.as_str(), "true" | "false") && args.is_empty() {
+                    return Ok(());
+                }
+                return Err(format!("invalid boolean pattern '{name}'"));
+            }
+            let Ty::Named(nominal) = expected else {
+                return Err(format!(
+                    "constructor pattern '{name}' requires a nominal sum"
+                ));
+            };
+            let (owner, config) = lookup_config(nominal, module, program).ok_or_else(|| {
+                format!("constructor pattern '{name}' has unknown type {nominal}")
+            })?;
+            let ast::ConfigBody::Sum(variants) = &config.body else {
+                return Err(format!("constructor pattern '{name}' requires a sum type"));
+            };
+            let variant_name = name.rsplit("::").next().unwrap_or(name);
+            let variant = variants
+                .iter()
+                .find(|variant| variant.name == variant_name)
+                .ok_or_else(|| format!("unknown constructor pattern '{name}' for {nominal}"))?;
+            if variant.params.len() != args.len() {
+                return Err(format!(
+                    "constructor pattern '{name}' expects {} payload patterns, got {}",
+                    variant.params.len(),
+                    args.len()
+                ));
+            }
+            for (arg, ty) in args.iter().zip(&variant.params) {
+                bind_optional_pattern(arg, &qualify_ty(ty, owner, program), scope, owner, program)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn contains_any(ty: &Ty) -> bool {
+    match ty {
+        Ty::Named(name) => name == "Any",
+        Ty::Record(fields) => fields.iter().any(|field| contains_any(&field.ty)),
+        Ty::App(_, args) => args.iter().any(contains_any),
+        Ty::Graded(inner, _) | Ty::Given { inner, .. } => contains_any(inner),
+        Ty::Refine { base, .. } => contains_any(base),
+        Ty::Scalar(_) => false,
+    }
+}
+
 type StringCall = (String, Vec<Option<Ty>>);
 
 struct StringAnalysis {

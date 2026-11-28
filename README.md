@@ -11,7 +11,7 @@ small policies once from the command line, and it keeps large, long-lived
 decision worlds up to date as facts change, doing work proportional to the
 change rather than to the size of the world.
 
-This branch prepares `0.1.0-alpha.9`; the installation instructions below
+This branch prepares `0.1.0-alpha.10`; the installation instructions below
 refer to the published alpha.8 release. BrixMS is pre-release software for
 bounded policy and settlement workflows, with broader proof and production
 guarantees still in progress. See [Status and limits](#status-and-limits).
@@ -152,6 +152,14 @@ relations** for incoming facts, **derived relations** built from them with
 programs can be split into linked modules with `use`. The runtime compiles this
 into an **operator network** (joins, distinct sets, grouped counts, a
 candidate frontier) that it maintains incrementally.
+
+The alpha.10 candidate adds [optional equality joins](./spec/adr/ADR-0049_Optional_Equality_Joins.md),
+composite correlated absence, filtered zero counts, and opt-in operator/view
+cost diagnostics through `world batch --profile`. See the
+[candidate contract](./spec/Alpha10_Release_Contract.md) for the supported
+profiles and the [delivery plan](./docs/planning/alpha10-studio-plan.md) for
+acceptance points. Fewer helper views do not imply that a model meets its
+rebuild or storage budget; measured Studio results are reported separately.
 
 Facts arrive in **batches**: a `brix.world.batch@1` file of upserts and removes
 with an expected base revision and an idempotency key. A batch commits

@@ -114,6 +114,7 @@ pub enum WorldOp {
         dir: PathBuf,
         batch_file: PathBuf,
         replay: bool,
+        profile: bool,
     },
     Query {
         dir: PathBuf,
@@ -1629,6 +1630,7 @@ fn parse_world_batch_args(args: &[String], json: bool) -> Result<WorldOp, CliUsa
     let cmd_name = "world batch";
     let mut positionals = Vec::new();
     let mut replay = false;
+    let mut profile = false;
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
@@ -1636,6 +1638,8 @@ fn parse_world_batch_args(args: &[String], json: bool) -> Result<WorldOp, CliUsa
             // Handled
         } else if arg == "--replay" {
             replay = true;
+        } else if arg == "--profile" {
+            profile = true;
         } else if arg.starts_with('-') {
             return Err(CliUsageError::usage(
                 format!("unknown option: '{arg}'"),
@@ -1667,6 +1671,7 @@ fn parse_world_batch_args(args: &[String], json: bool) -> Result<WorldOp, CliUsa
         dir,
         batch_file,
         replay,
+        profile,
     })
 }
 
@@ -2992,6 +2997,10 @@ Commands:
       [--args <JSON-object>] [--rev <N>] [--limit <N>] [--cursor <token>] [--json]
       Run a declared read with typed parameters, a pinned revision and host-owned scope.
       Supports Str, Int and Bool parameters in the initial query profile.
+
+  world batch <dir> <batch.json> [--profile] [--json]
+      Apply one atomic batch. --profile includes bounded operator/view costs and
+      whole-commit I/O observations; cached replays report no fresh work.
 
   serve --stdio [--trusted-host]
       Run a long-running JSON-lines protocol (schema 'brix.serve@1') over

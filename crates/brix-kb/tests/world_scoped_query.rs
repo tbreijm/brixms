@@ -300,6 +300,21 @@ query catalogue_join(kind: Str) = select { id: c.id, label_id: l.id }
   from c in catalogue, l in labels where c.kind == kind && c.id == l.id
 "#;
 
+const OPTIONAL_SCOPE_PROGRAM: &str = r#"
+config Confirmation = ConfirmedRun(Str) | NoConfirmation
+fn has_confirmation(c: Confirmation): Bool = match c {
+  ConfirmedRun(_) => true
+  NoConfirmation => false
+}
+rel input subjects: { row: Str, id: Str, tenant: Str } key row
+rel input runs: { row: Str, subject: Str, run: Str, tenant: Str } key row
+rel derived status = select { id: s.id, tenant: s.tenant, confirmation: ConfirmedRun(r.run) }
+  from s in subjects optional r in runs on s.id == r.subject
+  otherwise { id: s.id, tenant: s.tenant, confirmation: NoConfirmation }
+query local_status() = select { id: s.id, has_run: has_confirmation(s.confirmation) }
+  from s in status
+"#;
+
 struct ArtifactStore(BTreeMap<brix_canon::Digest, Vec<u8>>);
 impl ContextResolverV2 for ArtifactStore {
     fn context_bytes(&self, _: &ContextId) -> Option<Vec<u8>> {
@@ -562,6 +577,72 @@ fn scoped_query_filters_bases_before_absence_and_pins_revision() {
         ..request
     };
     assert!(world.query_named_scoped_page(&over_budget, &scope).is_err());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn scoped_named_query_authorizes_optional_right_before_presence() {
+    let root =
+        std::env::temp_dir().join(format!("brix_scope_optional_query_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let sources = BTreeMap::from([("root".to_string(), OPTIONAL_SCOPE_PROGRAM.to_string())]);
+    let mut world = WorldSession::from_program_with_sources(&root, "root", &sources).unwrap();
+    let mut left = TupleRecord::new();
+    left.set_str("row", "left-a");
+    left.set_str("id", "shared");
+    left.set_str("tenant", "tenant-a");
+    let mut right = TupleRecord::new();
+    right.set_str("row", "right-b");
+    right.set_str("subject", "shared");
+    right.set_str("run", "outside-partition");
+    right.set_str("tenant", "tenant-b");
+    world
+        .apply_batch(WorldBatch::new(
+            0,
+            "cross-tenant-optional-match",
+            vec![
+                WorldBatchOp::Upsert {
+                    relation: "root::subjects".into(),
+                    key: WorldKey::from_str("left-a"),
+                    tuple: left.to_tuple(),
+                },
+                WorldBatchOp::Upsert {
+                    relation: "root::runs".into(),
+                    key: WorldKey::from_str("right-b"),
+                    tuple: right.to_tuple(),
+                },
+            ],
+        ))
+        .unwrap();
+    drop(world);
+    let world = WorldSession::open_read_only(&root).unwrap();
+    let mut scoped_profile = profile();
+    scoped_profile.partition_fields = BTreeMap::from([
+        ("root::subjects".into(), "tenant".into()),
+        ("root::runs".into(), "tenant".into()),
+    ]);
+    let scope = query_context(&world, scoped_profile.clone(), 1, "tenant-a");
+    let page = world
+        .query_named_scoped_page(
+            &ScopedQueryPageRequestV1 {
+                query_name: "local_status".into(),
+                arguments: NamedQueryArgsV1(BTreeMap::new()),
+                revision: None,
+                limit: 10,
+                max_input_rows: 100,
+                max_input_bytes: 1_000_000,
+                max_eval_work: 10_000,
+                max_eval_matches: 10_000,
+                max_output_rows: 100,
+                cursor: None,
+            },
+            &scope,
+        )
+        .unwrap();
+    assert_eq!(
+        page.typed_rows,
+        vec![serde_json::json!({"id":"shared", "has_run":false})]
+    );
     fs::remove_dir_all(root).unwrap();
 }
 

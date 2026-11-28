@@ -19,6 +19,7 @@ use super::chunk_policy::{
     PENDING_INDEX_BYTES_PER_NODE,
 };
 use super::codec::{encode_secondary_key, extract_indexed_field, TupleRecord};
+use super::cost_profile::CommitCostProfileV1;
 use super::decision_codec::compute_decision_root;
 use super::error::{CrashPoint, WorldError};
 use super::idempotency::{IdempotencyIndex, IdempotencySource};
@@ -443,6 +444,15 @@ fn scoped_query_input_relations(
             if let Some(anti) = &derived.query.not_exists {
                 visit(program, &anti.binding.relation, &qname.module, inputs, seen)?;
             }
+            if let Some(optional) = &derived.query.optional {
+                visit(
+                    program,
+                    &optional.binding.relation,
+                    &qname.module,
+                    inputs,
+                    seen,
+                )?;
+            }
             return Ok(());
         }
         Err(WorldError::InvalidSchema(format!(
@@ -464,6 +474,15 @@ fn scoped_query_input_relations(
         visit(
             program,
             &anti.binding.relation,
+            &program.root_module,
+            &mut inputs,
+            &mut seen,
+        )?;
+    }
+    if let Some(optional) = &query.query.optional {
+        visit(
+            program,
+            &optional.binding.relation,
             &program.root_module,
             &mut inputs,
             &mut seen,
@@ -524,6 +543,9 @@ pub struct CommitProfile {
     pub matches: u64,
     /// Actual predicate/projection expressions evaluated by the incremental network.
     pub expressions_evaluated: u64,
+    /// Bounded operator and maintained-relation attribution for this commit.
+    /// This is observation only and never enters revision receipts or digests.
+    pub cost_profile: Option<CommitCostProfileV1>,
 }
 
 /// Outcome receipt returned upon applying a batch.
@@ -1045,7 +1067,7 @@ impl ExecProfileV1 {
     pub fn is_supported_version(version: &str) -> bool {
         matches!(
             version,
-            "0.1.0-alpha.5" | "0.1.0-alpha.6" | "0.1.0-alpha.7" | "0.1.0-alpha.8"
+            "0.1.0-alpha.5" | "0.1.0-alpha.6" | "0.1.0-alpha.7" | "0.1.0-alpha.8" | "0.1.0-alpha.9"
         ) || version == env!("CARGO_PKG_VERSION")
     }
 
@@ -2233,6 +2255,7 @@ impl WorldSession {
         let mut operator_work = 0;
         let mut matches = 0;
         let mut expressions_evaluated = 0;
+        let mut cost_profile = None;
         // Stage operator network updates and deliberation if network is present
         let (staged_network, decision_root, decision_delta_digest, decision_delta_body) =
             if let Some(ref net) = self.network {
@@ -2267,6 +2290,10 @@ impl WorldSession {
                 operator_work = delta_report.diagnostics.work_units;
                 matches = delta_report.diagnostics.matches;
                 expressions_evaluated = delta_report.diagnostics.expressions_evaluated;
+                cost_profile = Some(CommitCostProfileV1::from_network_and_diagnostics(
+                    &sn,
+                    &delta_report.diagnostics,
+                ));
                 phase!("apply_ops");
                 if sn.decides.is_empty() {
                     (Some(sn), None, None, None)
@@ -2705,6 +2732,7 @@ impl WorldSession {
             operator_work,
             matches,
             expressions_evaluated,
+            cost_profile,
         });
         Ok(RevisionReceipt {
             revision_seq: new_seq,

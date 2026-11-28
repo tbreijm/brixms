@@ -951,6 +951,13 @@ fn dispatch_world(op_name: &str, params: &Value) -> Result<(u8, Value), Dispatch
                 dir,
                 batch_file,
                 replay,
+                profile: match params.get("profile") {
+                    None => false,
+                    Some(Value::Bool(value)) => *value,
+                    Some(_) => {
+                        return Err(("invalid-params", "'profile': expected boolean".into()))
+                    }
+                },
             }
         }
         "query" => {

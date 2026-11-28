@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""Validate and summarize complete five-repetition Studio captures."""
+
+import argparse
+from collections import defaultdict
+import json
+from pathlib import Path
+import re
+import statistics
+
+
+def load(path, rewritten):
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    if any(row.get("phase") == "build-failed" for row in records):
+        raise ValueError(f"build failure in {path}")
+    groups = defaultdict(list)
+    for row in records:
+        if row["phase"] != "run":
+            continue
+        if row["returncode"] != 0 or row["songs"] != 300 or row["facts"] != 38040:
+            raise ValueError(f"unsuccessful or unexpected full-model workload in {path}")
+        if row.get("optional_join_rewrite", False) != rewritten:
+            raise ValueError(f"unexpected rewrite mode in {path}")
+        groups[row["progressions"]].append(row)
+    if set(groups) != {40, 1000000}:
+        raise ValueError(f"incomplete progression matrix in {path}")
+    for pool, rows in groups.items():
+        if sorted(row["repetition"] for row in rows) != [1, 2, 3, 4, 5]:
+            raise ValueError(f"expected five unique repetitions for pool {pool} in {path}")
+        if len({row["binary_sha256"] for row in rows}) != 1:
+            raise ValueError(f"binary changed between repetitions in {path}")
+    return groups
+
+
+def visible_counts(row):
+    result = dict(re.findall(r"^(\S+::\S+): (\d+) rows$", row["stdout"], re.M))
+    goals = re.search(r"read (\d+) goal decisions", row["stdout"])
+    if not goals:
+        raise ValueError("missing goal count")
+    result["goal_decisions"] = goals.group(1)
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--baseline", required=True, type=Path)
+    parser.add_argument("--candidate", required=True, type=Path)
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--markdown", required=True, type=Path)
+    args = parser.parse_args()
+    baseline, candidate = load(args.baseline, False), load(args.candidate, True)
+    cells = []
+    for pool in [1000000, 40]:
+        expected = visible_counts(baseline[pool][0])
+        for row in baseline[pool] + candidate[pool]:
+            if visible_counts(row) != expected:
+                raise ValueError(f"visible result counts changed for pool {pool}")
+        for name, rows in [("alpha.9", baseline[pool]), ("alpha.10 optional rewrite", candidate[pool])]:
+            times = [row["load_seconds"] for row in rows]
+            disks = [row["disk_mb"] for row in rows]
+            cells.append({
+                "progressions": pool, "case": name, "repetitions": 5,
+                "load_median_seconds": statistics.median(times),
+                "load_range_seconds": [min(times), max(times)],
+                "disk_median_mb": statistics.median(disks),
+                "disk_range_mb": [min(disks), max(disks)],
+                "load_target_met": statistics.median(times) <= 15,
+                "disk_target_met": max(disks) <= 300,
+                "reported_result_counts": expected,
+            })
+    summary = {"schema": "brix.alpha10.studio-summary@1", "cells": cells}
+    args.output.write_text(json.dumps(summary, indent=2) + "\n")
+    lines = [
+        "# Alpha 10 Studio measurements", "",
+        "Five repetitions per cell of the full pinned public synthetic Studio model: 300 songs, 38,040 facts, twenty fixed edit commits. The candidate rewrites belief, harmony-plan and lift-goal helper views using optional joins. Song-pair maintenance remains enabled.", "",
+        "| Progressions | Program | Median rebuild s [range] | Median disk MB | Rebuild ≤15 s | Disk ≤300 MB |",
+        "| --- | --- | ---: | ---: | --- | --- |",
+    ]
+    for cell in cells:
+        low, high = cell["load_range_seconds"]
+        lines.append(f'| {cell["progressions"]:,} | {cell["case"]} | {cell["load_median_seconds"]:.1f} [{low:.1f}, {high:.1f}] | {cell["disk_median_mb"]:.0f} | {"pass" if cell["load_target_met"] else "miss"} | {"pass" if cell["disk_target_met"] else "miss"} |')
+    lines.extend([
+        "", "The common-progression workload still misses the Studio budget. Fewer authored helper views are an expressiveness improvement; they do not remove the quadratic pair dependency. No general performance qualification or controlled speedup is claimed.", "",
+        "The capture preserves the reported view row counts and 300 goal decisions across all cells. Separate tests compare candidate, value and supporting input facts through edits for three Studio-shaped patterns; all 16 positive downstream model tests also pass against the rewritten full fixture.", "",
+        "## Method and limits", "",
+        "Source fixture: Studio commit `3a9ff30f98a6f3512c748f290e8facbebc112695`. Baseline runtime: BrixMS `02e95637638cd93592810c30e80ae2a88f251c37`. Candidate runtime and source fingerprints, OS/architecture, build commands, binary/lockfile hashes, stdout and failures are recorded in the raw files. This branch contains the rewrite and capture scripts.", "",
+        "Disk uses recursive file lengths in decimal MB after the fixed edit history. The original example rounds disk to MB and rebuild time to tenths of a second. It includes world initialization in rebuild time. Host power, thermal state, cache state and competing builds/test processes were uncontrolled. Timing differences therefore are exploratory, not a causal speedup estimate. Peak process memory and per-view physical retained bytes were not measured.", "",
+        "Generated benchmark worlds are removed only after their successful measurements are saved. Source snapshots, patches, source fingerprints, build logs and raw records remain in scratch. External Studio sources were read only.", "",
+        "## Reproduction", "",
+        "Run `scripts/alpha10_studio_capture.py --help` with the pinned Studio checkout, a local `brix-kb` crate, a new scratch directory and a new JSONL output. Use five repetitions with pools `40 1000000`. Add `--optional-joins` only for the alpha.10 capture. Use `scripts/alpha10_studio_report.py` with both complete raw files to validate counts and regenerate this report.", "",
+        "Raw records: [baseline](raw/alpha10-studio-baseline.jsonl), [candidate](raw/alpha10-studio-candidate.jsonl), [validated summary](raw/alpha10-studio-summary.json).", "",
+    ])
+    probe_path = args.markdown.parent / "raw/alpha10-studio-cost-profile.json"
+    if probe_path.is_file():
+        probe = json.loads(probe_path.read_text())
+        if probe["attribution_unavailable_reason"] is None:
+            paragraph = (
+                f'The final profiler was also exercised on a separate {probe["songs"]}-song copy '
+                f'of the full original program: {probe["reported_relations"]} named outputs and '
+                f'{probe["reported_operators"]} operators were reported without hitting attribution '
+                f'bounds, including {probe["zero_delta_relations"]} outputs with zero deltas. '
+                'This is a diagnostic check, not the 300-song benchmark. Its '
+                '[record](raw/alpha10-studio-cost-profile.json) keeps the highest inclusive-work '
+                'entries and their shared-cost labels.'
+            )
+            where = lines.index("## Method and limits")
+            lines[where:where] = [paragraph, ""]
+    args.markdown.write_text("\n".join(lines))
+    print(json.dumps(summary, indent=2))
+
+
+if __name__ == "__main__":
+    main()

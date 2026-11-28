@@ -99,6 +99,30 @@ fn make_pair(src: &str) -> (WorldNetwork, reference::ReferenceProgram) {
 }
 
 #[test]
+fn grouped_producer_identity_does_not_include_unary_consumer_views() {
+    let source = r#"
+rel input children: { id: Str, parent: Str } key id
+rel derived counts = select { parent: c.parent, n: count() } from c in children group by c.parent
+rel derived copied = select { parent: c.parent, n: c.n } from c in counts
+rel derived copied_again = select { parent: c.parent, n: c.n } from c in copied
+decide counted for c in copied_again per parent {
+    propose count priority 1 when true = c.n
+}
+"#;
+    let (mut network, reference) = make_pair(source);
+    apply(
+        &mut network,
+        "one child",
+        vec![upsert_op(
+            "root::children",
+            1,
+            &[("id", "c1"), ("parent", "p1")],
+        )],
+    );
+    assert_agrees_with_reference(&network, &reference, "unary consumer views");
+}
+
+#[test]
 fn review_provenance_metadata_does_not_change_distinct_projection() {
     let source = r#"
 rel input children: { id: Str, parent: Str } key id

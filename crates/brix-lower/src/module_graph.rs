@@ -1123,6 +1123,16 @@ fn trace_rel_query_deps(
         }
         trace_expr_deps(&anti.predicate, current_module, reachable, all_configs);
     }
+    if let Some(optional) = &query.optional {
+        if let Some(q) = resolve_symbol_ref(&optional.binding.relation, current_module, all_configs)
+        {
+            reachable.insert(q);
+        }
+        trace_expr_deps(&optional.predicate, current_module, reachable, all_configs);
+    }
+    if let Some(otherwise) = &query.otherwise {
+        trace_expr_deps(otherwise, current_module, reachable, all_configs);
+    }
     for g in &query.group_by {
         trace_expr_deps(g, current_module, reachable, all_configs);
     }
@@ -1561,10 +1571,21 @@ impl NominalResolver<'_> {
             Item::RelInput(input) => self.ty(&mut input.ty)?,
             Item::Input(input) => self.ty(&mut input.ty)?,
             Item::RelDerived(derived) => {
-                let bound = derived.query.from.iter().map(|b| b.var.clone()).collect();
+                let mut bound: BTreeSet<String> =
+                    derived.query.from.iter().map(|b| b.var.clone()).collect();
+                if let Some(optional) = &derived.query.optional {
+                    bound.insert(optional.binding.var.clone());
+                }
                 self.expr(&mut derived.query.select, &bound)?;
                 if let Some(value) = &mut derived.query.where_clause {
                     self.expr(value, &bound)?;
+                }
+                if let Some(optional) = &mut derived.query.optional {
+                    self.expr(&mut optional.predicate, &bound)?;
+                }
+                if let Some(value) = &mut derived.query.otherwise {
+                    let left_bound = derived.query.from.iter().map(|b| b.var.clone()).collect();
+                    self.expr(value, &left_bound)?;
                 }
                 for value in &mut derived.query.group_by {
                     self.expr(value, &bound)?;
@@ -1577,6 +1598,9 @@ impl NominalResolver<'_> {
                 if let Some(anti) = &query.query.not_exists {
                     bound.insert(anti.binding.var.clone());
                 }
+                if let Some(optional) = &query.query.optional {
+                    bound.insert(optional.binding.var.clone());
+                }
                 for param in &mut query.params {
                     self.ty(&mut param.ty)?;
                 }
@@ -1586,6 +1610,12 @@ impl NominalResolver<'_> {
                 }
                 if let Some(anti) = &mut query.query.not_exists {
                     self.expr(&mut anti.predicate, &bound)?;
+                }
+                if let Some(optional) = &mut query.query.optional {
+                    self.expr(&mut optional.predicate, &bound)?;
+                }
+                if let Some(otherwise) = &mut query.query.otherwise {
+                    self.expr(otherwise, &bound)?;
                 }
                 for value in &mut query.query.group_by {
                     self.expr(value, &bound)?;
