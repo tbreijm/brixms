@@ -112,3 +112,53 @@ Cargo builds proving an earlier captured executable survives cache replacement.
 The full Rust qualification above predates this workflow change; it was not
 repeated. The saved candidate binary and source archive still identify the
 original checkpoint.
+
+## Adversarial review follow-up
+
+Review target: `f6da6ec`, compared with alpha.9 `02e9563`. Luna cross-reviewed
+join/count maintenance and profiling; Astra reviewed scoped input closures,
+independent audit ownership and projection type admission. No new scoped
+authorization bypass, support-maintenance error or false successful independent
+audit was demonstrated. Source review is not exhaustive proof.
+
+Five concrete findings were corrected:
+
+- Optional projections rejected valid record fields from sum-pattern payloads
+  as unknown relation aliases. Projection checks now use their lexical type
+  checker, and rebinding a row alias clears its stale flattened field types.
+  Regression cases assert the resulting schema and hand-calculated outputs
+  through missing, matched and missing states against the independent evaluator.
+- Qualified patterns from a different nominal sum could pass initialization
+  and fail later on valid input. Admission now checks the pattern's nominal
+  owner, including a positive control with identically named constructors.
+- Human `world batch --profile` omitted the advertised whole-commit I/O
+  metrics. Both output modes now use the same metrics serializer; cached
+  replays do not claim fresh observations.
+- The Studio summary omitted captured edit latency. It now reports the median
+  and range of the five per-run commit medians, without treating them as read
+  latency or controlled performance evidence. Existing raw captures are intact.
+- Python tests could choose a stale per-worktree binary or skip despite a
+  completed shared-cache build. Their default lookup now follows the shared
+  cache policy, explicit `BRIX_BIN` wins, and a missing explicit binary fails.
+
+The saved candidate binary reproduces both original projection admission
+defects. Historical qualification artifacts remain unchanged; the reviewed
+build is a separate candidate. Existing performance-budget misses and the
+previously listed unrun scale matrix remain open.
+
+After the projection fixes, the workspace gate passed 2,304 unit/integration
+tests and all 13 doctests, with the same 28 ignored tests and separately
+qualified `collect_size_5000` excluded. The subsequent CLI reporting fix passed
+both profiling integration tests. Final formatting, workspace Clippy with
+warnings denied, all 27 script checks and all 50 SDK tests pass; the SDK suite
+was repeated against the saved reviewed release binary. That binary also
+restores and independently verifies the pinned alpha.9 world, preserving its
+program, HEAD and genesis checksums.
+
+All 16 positive pinned Studio model tests and the 11 unchanged boundary probes
+pass in independent scratch. The initial complete boundary run failed only
+B6/B7, whose assertions require composite absence and filtered zero counts to
+remain unsupported. Those two obsolete assertions were explicitly excluded
+from the boundary rerun; their new functionality is covered by the workspace
+acceptance tests. The original Studio checkout was not modified. Neither the
+large scale matrix nor `collect_size_5000` was repeated during this review.

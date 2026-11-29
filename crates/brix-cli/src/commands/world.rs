@@ -386,16 +386,7 @@ fn execute_batch(dir: &Path, batch_file: &Path, replay: bool, profile: bool, jso
                 session
                     .last_commit_profile
                     .as_ref()
-                    .map(|p| {
-                        json!({
-                            "total_ms": p.total_ms,
-                            "phases_ms": p.phases,
-                            "state_node_reads": p.state_node_reads,
-                            "state_bytes_read": p.state_bytes_read,
-                            "state_bytes_written": p.state_bytes_written,
-                            "chunks": p.chunks,
-                        })
-                    })
+                    .map(commit_metrics_json)
                     .unwrap_or(serde_json::Value::Null)
             };
         }
@@ -416,6 +407,9 @@ fn execute_batch(dir: &Path, batch_file: &Path, replay: bool, profile: bool, jso
             receipt.objects_written
         );
         if profile {
+            if let Some(metrics) = session.last_commit_profile.as_ref() {
+                println!("Commit metrics: {}", commit_metrics_json(metrics));
+            }
             if let Some(cost) = session
                 .last_commit_profile
                 .as_ref()
@@ -426,6 +420,17 @@ fn execute_batch(dir: &Path, batch_file: &Path, replay: bool, profile: bool, jso
         }
     }
     EXIT_SUCCESS
+}
+
+fn commit_metrics_json(profile: &brix_kb::world::CommitProfile) -> serde_json::Value {
+    json!({
+        "total_ms": profile.total_ms,
+        "phases_ms": profile.phases,
+        "state_node_reads": profile.state_node_reads,
+        "state_bytes_read": profile.state_bytes_read,
+        "state_bytes_written": profile.state_bytes_written,
+        "chunks": profile.chunks,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

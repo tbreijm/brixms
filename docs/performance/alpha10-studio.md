@@ -2,14 +2,16 @@
 
 Five repetitions per cell of the full pinned public synthetic Studio model: 300 songs, 38,040 facts, twenty fixed edit commits. The candidate rewrites belief, harmony-plan and lift-goal helper views using optional joins. Song-pair maintenance remains enabled.
 
-| Progressions | Program | Median rebuild s [range] | Median disk MB | Rebuild ≤15 s | Disk ≤300 MB |
-| --- | --- | ---: | ---: | --- | --- |
-| 1,000,000 | alpha.9 | 18.3 [12.6, 43.9] | 217 | miss | pass |
-| 1,000,000 | alpha.10 optional rewrite | 17.2 [12.5, 18.2] | 212 | miss | pass |
-| 40 | alpha.9 | 86.4 [76.4, 87.5] | 873 | miss | miss |
-| 40 | alpha.10 optional rewrite | 78.7 [71.9, 98.3] | 868 | miss | miss |
+| Progressions | Program | Median rebuild s [range] | Median disk MB | Median of per-run commit medians ms [range] | Rebuild ≤15 s | Disk ≤300 MB |
+| --- | --- | ---: | ---: | ---: | --- | --- |
+| 1,000,000 | alpha.9 | 18.3 [12.6, 43.9] | 217 | 110.0 [93.0, 134.0] | miss | pass |
+| 1,000,000 | alpha.10 optional rewrite | 17.2 [12.5, 18.2] | 212 | 71.0 [68.0, 114.0] | miss | pass |
+| 40 | alpha.9 | 86.4 [76.4, 87.5] | 873 | 87.0 [78.0, 141.0] | miss | miss |
+| 40 | alpha.10 optional rewrite | 78.7 [71.9, 98.3] | 868 | 92.0 [80.0, 192.0] | miss | miss |
 
 The common-progression workload still misses the Studio budget. Fewer authored helper views are an expressiveness improvement; they do not remove the quadratic pair dependency. No general performance qualification or controlled speedup is claimed.
+
+The commit column summarizes the scale example's per-run median across its fixed edit commits, then reports the median and range across five runs. It describes those edits only; it is not a read-latency measurement.
 
 The capture preserves the reported view row counts and 300 goal decisions across all cells. Separate tests compare candidate, value and supporting input facts through edits for three Studio-shaped patterns; all 16 positive downstream model tests also pass against the rewritten full fixture.
 

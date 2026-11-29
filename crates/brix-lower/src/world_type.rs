@@ -416,7 +416,7 @@ fn bind_optional_pattern(
     match pattern {
         ast::Pattern::Wildcard => Ok(()),
         ast::Pattern::Var(name) => {
-            scope.insert(name.clone(), qualify_ty(expected, module, program));
+            bind_lexical_type(scope, name, qualify_ty(expected, module, program));
             Ok(())
         }
         ast::Pattern::Ctor { name, args } => {
@@ -437,6 +437,13 @@ fn bind_optional_pattern(
             let ast::ConfigBody::Sum(variants) = &config.body else {
                 return Err(format!("constructor pattern '{name}' requires a sum type"));
             };
+            let pattern_ty = constructor(name, module, program)
+                .ok_or_else(|| format!("unresolved constructor pattern '{name}'"))?;
+            if pattern_ty != qualify_ty(expected, module, program) {
+                return Err(format!(
+                    "constructor pattern '{name}' belongs to {pattern_ty:?}, expected {expected:?}"
+                ));
+            }
             let variant_name = name.rsplit("::").next().unwrap_or(name);
             let variant = variants
                 .iter()
@@ -455,6 +462,15 @@ fn bind_optional_pattern(
             Ok(())
         }
     }
+}
+
+/// A pattern variable shadows a row alias, including its flattened field keys.
+/// Keeping `alias.field` after rebinding `alias` would infer the outer row's
+/// field type instead of the pattern payload's type.
+fn bind_lexical_type(scope: &mut BTreeMap<String, Ty>, name: &str, ty: Ty) {
+    let prefix = format!("{name}.");
+    scope.retain(|field, _| !field.starts_with(&prefix));
+    scope.insert(name.to_string(), ty);
 }
 
 fn contains_any(ty: &Ty) -> bool {
@@ -828,7 +844,7 @@ fn bind_pattern(
 ) -> Option<()> {
     match pattern {
         ast::Pattern::Var(name) => {
-            fields.insert(name.clone(), qualify_ty(ty, module, program));
+            bind_lexical_type(fields, name, qualify_ty(ty, module, program));
         }
         ast::Pattern::Wildcard => {}
         ast::Pattern::Ctor { name, args } if !args.is_empty() => {

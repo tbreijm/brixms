@@ -49,6 +49,10 @@ constructors, scalar operators, matches and nonrecursive first-order helpers
 whose arguments and result agree with their declarations. Unsupported higher
 order expressions and recursive helpers in optional projections fail admission;
 this does not change the helper profile for existing ordinary relations.
+Pattern payloads have lexical scope, including when they shadow row aliases;
+qualified patterns must belong to the scrutinee's nominal sum. Helper result
+schemas use the existing annotation-based inference; add parameter or return
+annotations where that inference cannot resolve a helper's result.
 
 ## Composite absence and filtered zero counts
 

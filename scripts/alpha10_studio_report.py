@@ -4,6 +4,7 @@
 import argparse
 from collections import defaultdict
 import json
+import math
 from pathlib import Path
 import re
 import statistics
@@ -21,6 +22,14 @@ def load(path, rewritten):
             raise ValueError(f"unsuccessful or unexpected full-model workload in {path}")
         if row.get("optional_join_rewrite", False) != rewritten:
             raise ValueError(f"unexpected rewrite mode in {path}")
+        commit_median_ms = row.get("commit_median_ms")
+        if (
+            isinstance(commit_median_ms, bool)
+            or not isinstance(commit_median_ms, (int, float))
+            or not math.isfinite(commit_median_ms)
+            or commit_median_ms < 0
+        ):
+            raise ValueError(f"missing or invalid per-run commit median in {path}")
         groups[row["progressions"]].append(row)
     if set(groups) != {40, 1000000}:
         raise ValueError(f"incomplete progression matrix in {path}")
@@ -58,12 +67,15 @@ def main():
         for name, rows in [("alpha.9", baseline[pool]), ("alpha.10 optional rewrite", candidate[pool])]:
             times = [row["load_seconds"] for row in rows]
             disks = [row["disk_mb"] for row in rows]
+            commit_medians = [row["commit_median_ms"] for row in rows]
             cells.append({
                 "progressions": pool, "case": name, "repetitions": 5,
                 "load_median_seconds": statistics.median(times),
                 "load_range_seconds": [min(times), max(times)],
                 "disk_median_mb": statistics.median(disks),
                 "disk_range_mb": [min(disks), max(disks)],
+                "commit_median_ms_across_runs": statistics.median(commit_medians),
+                "commit_median_ms_across_runs_range": [min(commit_medians), max(commit_medians)],
                 "load_target_met": statistics.median(times) <= 15,
                 "disk_target_met": max(disks) <= 300,
                 "reported_result_counts": expected,
@@ -73,14 +85,16 @@ def main():
     lines = [
         "# Alpha 10 Studio measurements", "",
         "Five repetitions per cell of the full pinned public synthetic Studio model: 300 songs, 38,040 facts, twenty fixed edit commits. The candidate rewrites belief, harmony-plan and lift-goal helper views using optional joins. Song-pair maintenance remains enabled.", "",
-        "| Progressions | Program | Median rebuild s [range] | Median disk MB | Rebuild ≤15 s | Disk ≤300 MB |",
-        "| --- | --- | ---: | ---: | --- | --- |",
+        "| Progressions | Program | Median rebuild s [range] | Median disk MB | Median of per-run commit medians ms [range] | Rebuild ≤15 s | Disk ≤300 MB |",
+        "| --- | --- | ---: | ---: | ---: | --- | --- |",
     ]
     for cell in cells:
         low, high = cell["load_range_seconds"]
-        lines.append(f'| {cell["progressions"]:,} | {cell["case"]} | {cell["load_median_seconds"]:.1f} [{low:.1f}, {high:.1f}] | {cell["disk_median_mb"]:.0f} | {"pass" if cell["load_target_met"] else "miss"} | {"pass" if cell["disk_target_met"] else "miss"} |')
+        commit_low, commit_high = cell["commit_median_ms_across_runs_range"]
+        lines.append(f'| {cell["progressions"]:,} | {cell["case"]} | {cell["load_median_seconds"]:.1f} [{low:.1f}, {high:.1f}] | {cell["disk_median_mb"]:.0f} | {cell["commit_median_ms_across_runs"]:.1f} [{commit_low:.1f}, {commit_high:.1f}] | {"pass" if cell["load_target_met"] else "miss"} | {"pass" if cell["disk_target_met"] else "miss"} |')
     lines.extend([
         "", "The common-progression workload still misses the Studio budget. Fewer authored helper views are an expressiveness improvement; they do not remove the quadratic pair dependency. No general performance qualification or controlled speedup is claimed.", "",
+        "The commit column summarizes the scale example's per-run median across its fixed edit commits, then reports the median and range across five runs. It describes those edits only; it is not a read-latency measurement.", "",
         "The capture preserves the reported view row counts and 300 goal decisions across all cells. Separate tests compare candidate, value and supporting input facts through edits for three Studio-shaped patterns; all 16 positive downstream model tests also pass against the rewritten full fixture.", "",
         "## Method and limits", "",
         "Source fixture: Studio commit `3a9ff30f98a6f3512c748f290e8facbebc112695`. Baseline runtime: BrixMS `02e95637638cd93592810c30e80ae2a88f251c37`. Candidate runtime and source fingerprints, OS/architecture, build commands, binary/lockfile hashes, stdout and failures are recorded in the raw files. This branch contains the rewrite and capture scripts.", "",

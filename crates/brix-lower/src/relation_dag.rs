@@ -2076,27 +2076,12 @@ fn lower_optional_query(
             .map_err(RelationalLowerError::UnsupportedExpression)?;
     }
     let schemas = decision_field_schemas(dag, program);
-    validate_binding_fields(
-        &matched,
-        &bindings,
-        owner,
-        all_relations,
-        dag,
-        &schemas,
-        program,
-    )?;
+    // Projection fields are checked below by the strict expression checker,
+    // which understands pattern-local records and lexical alias shadowing.
+    // The ordinary row-binding walk treats every `p.field` as a source alias.
     validate_binding_fields(
         &predicate,
         &bindings,
-        owner,
-        all_relations,
-        dag,
-        &schemas,
-        program,
-    )?;
-    validate_binding_fields(
-        &missing,
-        std::slice::from_ref(left_binding),
         owner,
         all_relations,
         dag,

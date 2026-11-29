@@ -259,6 +259,7 @@ correctness, retraction, cold-open or audit checks.
 | A10-4 | Ruled; new policies deferred | [Atomic refusal and input-key distinction](alpha10-conflicts.md); no contested result or secondary uniqueness syntax |
 | A10-5–7 | Deferred | No decision-query profile, failed-guard evidence or program-change rebuild command added |
 | Functional qualification | Passed | 2,300 ordinary Rust tests, 13 doctests; 5,000-child gate separately debug/release; 45 release-binary SDK tests; 16 downstream tests; [qualification limits](alpha10-release-notes.md) |
+| Adversarial follow-up | Five findings fixed | Projection lexical scope and nominal patterns, human I/O metrics, edit-latency report, shared-cache SDK test lookup; 2,304 workspace tests plus final CLI regressions, 50 release-binary SDK tests; [review and qualification](alpha10-release-notes.md#adversarial-review-follow-up) |
 
 ### First executable slice
 

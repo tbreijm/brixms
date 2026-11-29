@@ -103,3 +103,64 @@ fn opt_in_profile_explains_commit_and_cached_receipt_has_no_fresh_work() {
         "legacy response remains opt-in"
     );
 }
+
+#[test]
+fn human_profile_includes_commit_io_and_replay_does_not_claim_fresh_work() {
+    let scratch = Scratch::new();
+    let source = scratch.0.join("music.brix");
+    fs::write(&source, "rel input songs: { id: Str } key id\n").unwrap();
+    let world = scratch.0.join("world");
+    brix(&[
+        "world",
+        "init",
+        "--json",
+        world.to_str().unwrap(),
+        source.to_str().unwrap(),
+    ]);
+    let batch = scratch.0.join("batch.json");
+    fs::write(
+        &batch,
+        json!({
+            "schema": "brix.world.batch@1", "expected_base_revision": 0,
+            "idempotency_key": "seed", "operations": [{"op": "upsert", "relation": "music::songs", "key": "a", "tuple": {"id":"a"}}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let args = [
+        "world",
+        "batch",
+        "--profile",
+        world.to_str().unwrap(),
+        batch.to_str().unwrap(),
+    ];
+    let output = Command::new(env!("CARGO_BIN_EXE_brix"))
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    let metrics: Value = serde_json::from_str(
+        text.lines()
+            .find_map(|line| line.strip_prefix("Commit metrics: "))
+            .expect("human profiling includes whole-commit metrics"),
+    )
+    .unwrap();
+    assert!(metrics["total_ms"].as_f64().unwrap() >= 0.0);
+    assert!(metrics["state_node_reads"].is_u64());
+    assert!(metrics["state_bytes_read"].is_u64());
+    assert!(metrics["state_bytes_written"].as_u64().unwrap() > 0);
+    assert!(metrics["chunks"].as_u64().unwrap() >= 1);
+    assert!(metrics["phases_ms"].is_array());
+    assert!(text.contains("Cost profile: "));
+
+    let replay = Command::new(env!("CARGO_BIN_EXE_brix"))
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(replay.status.success(), "{replay:?}");
+    let text = String::from_utf8(replay.stdout).unwrap();
+    assert!(text.contains("Idempotent replay:"));
+    assert!(!text.contains("Commit metrics:"));
+    assert!(!text.contains("Cost profile:"));
+}
