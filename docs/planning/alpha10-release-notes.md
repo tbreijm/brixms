@@ -90,3 +90,25 @@ from this build were removed.
 The full thirty-run alpha.9 8k/80k/800k matrix and the 28 ignored cases were
 not repeated here. This is functional qualification of a local candidate,
 not a published release or a claim to meet the Studio performance budget.
+
+## Local build workflow follow-up
+
+The disk audit after candidate checkpoint `3a226235` found 79 GiB of allocated
+space in the old default debug cache: 42 GiB incremental data and 36 GiB
+dependencies/test binaries. Milestone caches were also retained alongside
+release packages and a separate Git checkout. Those saved sources and artifacts
+must survive compiler-cache cleanup.
+
+Routine development/tests now use line-table debug information without
+incremental data. The local Cargo wrapper, test runner and Studio capture reuse
+one cache across Git worktrees, respecting explicit overrides. Cooperating
+builds serialize, and each benchmark retains its own executable snapshot.
+Full variable debugging has a separate opt-in profile. Profile-specific,
+previewable cleanup is documented in [CONTRIBUTING](../../CONTRIBUTING.md).
+
+Follow-up validation passed 25 Python checks, 43 focused `brix-canon` tests and
+its doctest phase, formatting, a fully reused repeat Cargo check, and two real
+Cargo builds proving an earlier captured executable survives cache replacement.
+The full Rust qualification above predates this workflow change; it was not
+repeated. The saved candidate binary and source archive still identify the
+original checkpoint.

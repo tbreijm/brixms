@@ -52,9 +52,9 @@ Every failure triages into exactly one bin:
 ## The bar for every change
 
 ```
-cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test  --workspace
+python3 scripts/cargo_local.py fmt --all --check
+python3 scripts/cargo_local.py clippy --workspace --all-targets -- -D warnings
+python3 scripts/test_workspace.py
 ```
 
 For faster local test runs, use the same parallel runner as CI:
@@ -70,12 +70,61 @@ runs all non-ignored unit/integration tests, then Cargo doctests, preserving a
 failure from either phase. It reports phase timings and writes test timings and
 failures to `target/nextest/local/junit.xml` under the workspace root (nextest's
 report directory is separate from Cargo's configurable build directory).
-Use `--target-dir` or `CARGO_TARGET_DIR` to reuse an existing build; `--build-jobs`
-controls compilation concurrency and `-j` controls test concurrency. The default
+The runner and `scripts/cargo_local.py` default to the main Git checkout's
+`target/cargo` directory, shared across linked worktrees. Source archives fall
+back to their own `target/cargo`. Both honor `--target-dir` first, then
+`CARGO_TARGET_DIR`; relative paths resolve from the calling directory.
+Use the wrapper for ordinary `build`, `check`, `clippy` and `run` commands too,
+so they reuse that cache. Direct Cargo commands retain Cargo's normal directory
+selection and do not acquire the scripts' lock. The scripts serialize operations
+in the same cache; do not mix direct Cargo builds into it during verification
+or benchmark capture. Run long-lived servers from their built executable so
+they do not hold the wrapper's build lock for the server's lifetime.
+
+`--build-jobs` controls compilation concurrency and `-j` controls test concurrency. The default
 is two build jobs and four test processes. There are no automatic retries or
 new timeouts that terminate slow tests. Ignored large acceptance workloads must
 still be run explicitly for release qualification. Avoid running the full suite
 twice concurrently against an actively changing checkout.
+
+Development and test profiles use line-table debug information for useful
+file/line backtraces, with incremental compilation disabled. This trades some
+recompilation speed for less retained disk space. For variable inspection, use
+`python3 scripts/cargo_local.py build --profile dev-debug`; this deliberately
+keeps a separate full-debug, incremental cache. Avoid repeatedly changing
+`RUSTFLAGS` or `CARGO_PROFILE_*` in the routine cache: each combination can leave
+another set of artifacts. Release settings are unchanged.
+
+Compiler caches are disposable; keep packages, captured worlds, qualification
+logs and source snapshots outside the shared `target/cargo` directory. The
+Studio capture script reuses this compiler cache and copies Cargo's reported
+executable into each capture's scratch directory before hashing and running it.
+Scratch sources and measurements remain independent of cache cleanup.
+
+Review retained cache size after a milestone or toolchain change. Preview and
+then explicitly clean individual profiles when they are no longer needed:
+
+```sh
+# Run this size check in the main checkout:
+du -sh target/cargo
+python3 scripts/cargo_local.py clean --profile dev --dry-run
+python3 scripts/cargo_local.py clean --profile dev
+# Optional profiles have independent lifetimes:
+python3 scripts/cargo_local.py clean --profile dev-debug --dry-run
+python3 scripts/cargo_local.py clean --profile release --dry-run
+```
+
+Legacy caches such as `target/debug` or `target/alpha9-build/debug` need a
+one-time, explicitly targeted cleanup. From the main checkout, preview the old
+default development cache, then remove `--dry-run` after review:
+
+```sh
+python3 scripts/cargo_local.py clean --target-dir target --profile dev --dry-run
+```
+
+Never recursively delete the top-level `target` directory: historical checkouts, release packages
+and qualification artifacts may also be stored there. Nothing auto-deletes old
+files or changes test selection.
 
 On macOS, a long pause even for a test binary's `--list` command is launch
 overhead, not time spent in its test bodies. Nextest documents

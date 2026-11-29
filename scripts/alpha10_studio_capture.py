@@ -19,6 +19,8 @@ import subprocess
 import tarfile
 import time
 
+from cargo_local import build_lock, target_directory
+
 
 def run(command, **kwargs):
     return subprocess.run(command, check=True, text=True, capture_output=True, **kwargs).stdout.strip()
@@ -35,11 +37,31 @@ def metric(pattern, output, cast=float):
     return cast(found.group(1))
 
 
+def build_snapshot(command, target, binary, env, log):
+    """Copy Cargo's reported executable before another cooperating build runs."""
+    with build_lock(target):
+        build = subprocess.run(command, env=env, text=True, capture_output=True)
+        log.write_text(build.stdout + build.stderr)
+        if build.returncode == 0:
+            artifacts = [json.loads(line) for line in build.stdout.splitlines() if line.strip()]
+            executables = {item["executable"] for item in artifacts
+                           if item.get("reason") == "compiler-artifact"
+                           and item.get("target", {}).get("name") == "scale"
+                           and "example" in item.get("target", {}).get("kind", [])
+                           and item.get("executable")}
+            if len(executables) != 1:
+                raise ValueError("successful build must report exactly one scale executable")
+            binary.parent.mkdir()
+            shutil.copy2(Path(executables.pop()), binary)
+        return build
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--studio", required=True, type=Path)
     parser.add_argument("--studio-commit", default="3a9ff30f98a6f3512c748f290e8facbebc112695")
     parser.add_argument("--runtime", required=True, type=Path, help="local brix-kb crate directory")
+    parser.add_argument("--target-dir", type=Path, help="reusable Cargo cache; defaults to the runtime repository's shared cache")
     parser.add_argument("--scratch", required=True, type=Path, help="new directory, retained after capture")
     parser.add_argument("--output", required=True, type=Path, help="new JSONL file")
     parser.add_argument("--songs", default=300, type=int)
@@ -113,17 +135,18 @@ def main():
     # Save the exact tracked runtime changes, rather than just their hash.
     (scratch / "runtime.patch").write_bytes(runtime_diff)
     (scratch / "runtime-sources.json").write_text(json.dumps(source_hashes, indent=2, sort_keys=True))
-    env = dict(os.environ, CARGO_TARGET_DIR=str(scratch / "target"))
-    command = ["cargo", "build", "--offline", "--release", "--jobs", "2", "--manifest-path", str(fixture / "Cargo.toml"), "--example", "scale"]
+    target = target_directory(runtime_root, args.target_dir)
+    env = dict(os.environ, CARGO_TARGET_DIR=str(target))
+    metadata["cargo_target_dir"] = str(target)
+    command = ["cargo", "build", "--offline", "--release", "--jobs", "2", "--message-format=json", "--manifest-path", str(fixture / "Cargo.toml"), "--example", "scale"]
     with args.output.open("x") as output:
         output.write(json.dumps({"phase": "build-start", "command": command, **metadata}) + "\n")
         output.flush()
-        build = subprocess.run(command, env=env, text=True, capture_output=True)
-        (scratch / "build.log").write_text(build.stdout + build.stderr)
+        binary = scratch / "bin/scale"
+        build = build_snapshot(command, target, binary, env, scratch / "build.log")
         if build.returncode:
             output.write(json.dumps({"phase": "build-failed", "returncode": build.returncode, "stderr": build.stderr, **metadata}) + "\n")
             raise SystemExit(build.returncode)
-        binary = scratch / "target/release/examples/scale"
         metadata["binary_sha256"] = sha(binary.read_bytes())
         metadata["lockfile_sha256"] = sha((fixture / "Cargo.lock").read_bytes())
         for pool in args.progressions:

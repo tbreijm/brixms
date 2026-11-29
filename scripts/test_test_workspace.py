@@ -3,6 +3,7 @@
 import contextlib
 import io
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -24,7 +25,12 @@ class VerificationExitTests(unittest.TestCase):
                 code = doc_exit
             return subprocess.CompletedProcess(command, code, stdout="", stderr="")
 
-        with patch.object(test_workspace.subprocess, "run", side_effect=cargo):
+        def selected_target(root, explicit):
+            return test_workspace.Path(explicit).resolve() if explicit else test_workspace.Path(cache)
+
+        with tempfile.TemporaryDirectory() as cache, \
+                patch.object(test_workspace, "target_directory", side_effect=selected_target), \
+                patch.object(test_workspace.subprocess, "run", side_effect=cargo):
             with contextlib.redirect_stdout(io.StringIO()):
                 code = test_workspace.main(list(args))
         return code, calls
@@ -48,6 +54,8 @@ class VerificationExitTests(unittest.TestCase):
         for command in calls[1:]:
             self.assertIn("--workspace", command)
         self.assertNotIn("--filterset", calls[1])
+        targets = [command[command.index("--target-dir") + 1] for command in calls[1:]]
+        self.assertEqual(targets[0], targets[1])
 
     def test_package_and_build_directory_apply_to_both_phases(self):
         code, calls = self.run_gate(0, 0, ["-p", "brix-kb", "--target-dir", "target/review"])
