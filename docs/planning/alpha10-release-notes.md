@@ -1,8 +1,13 @@
-# Alpha 10 candidate
+# Alpha 10 release notes
 
-Local development candidate, 2026-11-28. The workspace and Python package
-versions are `0.1.0-alpha.10` and `0.1.0a10`. No tag or hosted release is
-created by this build.
+Release version: `0.1.0-alpha.10` (Python package `0.1.0a10`), qualified
+2026-11-30. The release tag is `v0.1.0-alpha.10`; the release workflow builds,
+smoke-tests and publishes macOS Apple Silicon and Linux x86_64 archives after
+the tagged commit passes formatting, Clippy and the workspace test gate.
+
+The sections below retain the original candidate measurements and successive
+qualification checkpoints. The final performance checkpoint records the passing
+pinned Studio workload; earlier budget misses remain historical evidence.
 
 ## Implemented
 

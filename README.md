@@ -11,8 +11,8 @@ small policies once from the command line, and it keeps large, long-lived
 decision worlds up to date as facts change, doing work proportional to the
 change rather than to the size of the world.
 
-This branch prepares `0.1.0-alpha.10`; the installation instructions below
-refer to the published alpha.8 release. BrixMS is pre-release software for
+This is `0.1.0-alpha.10`; installation instructions are below.
+BrixMS is pre-release software for
 bounded policy and settlement workflows, with broader proof and production
 guarantees still in progress. See [Status and limits](#status-and-limits).
 
@@ -153,13 +153,19 @@ programs can be split into linked modules with `use`. The runtime compiles this
 into an **operator network** (joins, distinct sets, grouped counts, a
 candidate frontier) that it maintains incrementally.
 
-The alpha.10 candidate adds [optional equality joins](./spec/adr/ADR-0049_Optional_Equality_Joins.md),
+Alpha.10 adds [optional equality joins](./spec/adr/ADR-0049_Optional_Equality_Joins.md),
 composite correlated absence, filtered zero counts, and opt-in operator/view
-cost diagnostics through `world batch --profile`. See the
-[candidate contract](./spec/Alpha10_Release_Contract.md) for the supported
+cost diagnostics through `world batch --profile`. It also adds explicit
+[compact physical storage](./spec/adr/ADR-0050_Compact_Physical_Packs.md) for new
+worlds and reduces evaluator and scheduler overhead. Default storage remains
+V1; compact V2 packs require an alpha.10-compatible reader. See the
+[release contract](./spec/Alpha10_Release_Contract.md) for the supported
 profiles and the [delivery plan](./docs/planning/alpha10-studio-plan.md) for
-acceptance points. Fewer helper views do not imply that a model meets its
-rebuild or storage budget; measured Studio results are reported separately.
+acceptance points. The pinned 300-song Studio fixture, with the documented
+model rewrites and compact storage, measured a 13.57-second median rebuild and
+282.93 decimal MB with all history retained. These measurements apply to that
+fixture and recorded conditions; see the
+[performance report](./docs/performance/alpha10-studio-followup.md).
 
 Facts arrive in **batches**: a `brix.world.batch@1` file of upserts and removes
 with an expected base revision and an idempotency key. A batch commits
@@ -218,16 +224,16 @@ $BRIX world verify \
 A successful verification reports `status: audited` together with the work it
 did to re-derive the result.
 
-## Alpha.9 development status
+## Alpha.9 background
 
 Alpha.9 development adds host-scoped named queries, per-request finite-decision
 evidence contexts, composite relation keys, and versioned bounded-collection
 ordering. A9-1 through A9-7 are complete on this branch, with native macOS
 arm64 checks and all 30 scale-qualification runs passing. The workspace
-candidate is `0.1.0-alpha.9` and the Python SDK is `0.1.0a9`. The public scale
+version was `0.1.0-alpha.9` and the Python SDK was `0.1.0a9`. The public scale
 fixture is synthetic and Atlas-shaped; it does not measure the Atlas model.
-No alpha.9 tag or archive has been published, so the installation instructions
-below remain on alpha.8. See the
+Alpha.9 is available in the
+[release archive](https://github.com/tbreijm/brixms/releases/tag/v0.1.0-alpha.9). See the
 [Alpha.9 candidate notes](./docs/planning/alpha9-release-notes.md),
 [release contract](./spec/Alpha9_Release_Contract.md), and
 [scale qualification report](./docs/performance/alpha9-scale.md).
@@ -414,11 +420,11 @@ avoids reopening the world per request.
 Prerelease archives target macOS Apple Silicon (`aarch64-apple-darwin`) and
 Linux x86_64 (`x86_64-unknown-linux-gnu`), each with a SHA-256 sidecar. Pick a
 tag from the [GitHub Releases page](https://github.com/tbreijm/brixms/releases).
-The [alpha.8 release](https://github.com/tbreijm/brixms/releases/tag/v0.1.0-alpha.8)
+The [alpha.10 release](https://github.com/tbreijm/brixms/releases/tag/v0.1.0-alpha.10)
 has archives for both targets:
 
 ```bash
-VERSION=v0.1.0-alpha.8
+VERSION=v0.1.0-alpha.10
 TARGET=x86_64-unknown-linux-gnu # or aarch64-apple-darwin
 curl -LO "https://github.com/tbreijm/brixms/releases/download/${VERSION}/brix-${VERSION}-${TARGET}.tar.gz"
 curl -LO "https://github.com/tbreijm/brixms/releases/download/${VERSION}/brix-${VERSION}-${TARGET}.tar.gz.sha256"
