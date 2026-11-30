@@ -12,7 +12,15 @@ from unittest.mock import patch
 from scripts import alpha10_studio_report as report
 
 
-def capture(path: Path, rewritten: bool, *, latencies=None):
+def capture(
+    path: Path,
+    rewritten: bool,
+    *,
+    latencies=None,
+    ordinal_prejoin=False,
+    factor_pair_witnesses=False,
+    compact_storage=False,
+):
     latencies = latencies or {}
     with path.open("w", encoding="utf-8") as output:
         for progressions in (40, 1_000_000):
@@ -23,6 +31,9 @@ def capture(path: Path, rewritten: bool, *, latencies=None):
                     "songs": 300,
                     "facts": 38_040,
                     "optional_join_rewrite": rewritten,
+                    "ordinal_prejoin_rewrite": ordinal_prejoin,
+                    "factored_pair_witnesses": factor_pair_witnesses,
+                    "compact_storage": compact_storage,
                     "progressions": progressions,
                     "repetition": repetition,
                     "binary_sha256": "one-binary",
@@ -35,6 +46,33 @@ def capture(path: Path, rewritten: bool, *, latencies=None):
 
 
 class StudioReportTests(unittest.TestCase):
+    def test_compact_storage_results_require_explicit_report_mode(self):
+        with tempfile.TemporaryDirectory(prefix="a10-report-compact-") as tmp:
+            path = Path(tmp) / "candidate.jsonl"
+            capture(path, True, compact_storage=True)
+            with self.assertRaisesRegex(ValueError, "compact-storage mode"):
+                report.load(path, True)
+            self.assertEqual(
+                set(report.load(path, True, compact_storage=True)),
+                {40, 1_000_000},
+            )
+
+    def test_ordinal_prejoin_results_cannot_be_mislabeled_as_optional_only(self):
+        with tempfile.TemporaryDirectory(prefix="a10-report-mode-") as tmp:
+            path = Path(tmp) / "candidate.jsonl"
+            capture(path, True, ordinal_prejoin=True)
+            with self.assertRaisesRegex(ValueError, "ordinal-prejoin mode"):
+                report.load(path, True)
+            self.assertEqual(set(report.load(path, True, True)), {40, 1_000_000})
+
+    def test_factored_pair_results_require_explicit_report_mode(self):
+        with tempfile.TemporaryDirectory(prefix="a10-report-factored-") as tmp:
+            path = Path(tmp) / "candidate.jsonl"
+            capture(path, True, ordinal_prejoin=True, factor_pair_witnesses=True)
+            with self.assertRaisesRegex(ValueError, "pair-witness factoring mode"):
+                report.load(path, True, True)
+            self.assertEqual(set(report.load(path, True, True, True)), {40, 1_000_000})
+
     def test_report_summarizes_per_run_commit_medians_without_calling_them_reads(self):
         with tempfile.TemporaryDirectory(prefix="a10-studio-report-") as tmp:
             root = Path(tmp)
@@ -69,6 +107,7 @@ class StudioReportTests(unittest.TestCase):
             self.assertIn("Median of per-run commit medians ms [range]", markdown_text)
             self.assertIn("30.0 [10.0, 50.0]", markdown_text)
             self.assertIn("not a read-latency measurement", markdown_text)
+            self.assertIn("meets both recorded budgets", markdown_text)
 
     def test_report_rejects_missing_nonfinite_and_negative_commit_medians(self):
         invalid = [None, math.nan, math.inf, -0.1, True]

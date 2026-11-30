@@ -68,6 +68,9 @@ def main():
     parser.add_argument("--progressions", default=[40, 1000000], nargs="+", type=int)
     parser.add_argument("--repetitions", default=5, type=int)
     parser.add_argument("--optional-joins", action="store_true", help="rewrite only the pinned 3a9ff30 fixture")
+    parser.add_argument("--ordinal-prejoin", action="store_true", help="attach song ordinals before expanding progression pairs in the pinned fixture")
+    parser.add_argument("--factor-pair-witnesses", action="store_true", help="share distinct song-pair witnesses before the motif joins in the pinned fixture")
+    parser.add_argument("--compact-storage", action="store_true", help="opt fresh captured worlds into compressed packs and compact indexes")
     parser.add_argument("--keep-worlds", action="store_true", help="retain generated worlds after successful capture")
     args = parser.parse_args()
     if not 1 <= args.songs <= 300 or not 1 <= args.repetitions <= 10:
@@ -88,13 +91,30 @@ def main():
     with tarfile.open(fileobj=io.BytesIO(archive)) as bundle:
         bundle.extractall(scratch, filter="data")
     fixture = scratch / "crates/model"
-    if args.optional_joins:
+    if args.optional_joins or args.ordinal_prejoin or args.factor_pair_witnesses or args.compact_storage:
         if studio_commit != "3a9ff30f98a6f3512c748f290e8facbebc112695":
-            parser.error("--optional-joins is defined only for the pinned 3a9ff30 source")
+            parser.error("Studio rewrites are defined only for the pinned 3a9ff30 source")
+    if args.optional_joins:
         from alpha10_studio_rewrite import rewrite_snapshot
         rewrite_snapshot(fixture)
+    if args.ordinal_prejoin:
+        from alpha10_studio_rewrite import rewrite_ordinal_prejoin
+        rewrite_ordinal_prejoin(fixture)
+    if args.factor_pair_witnesses:
+        from alpha10_studio_rewrite import rewrite_factor_pair_witnesses
+        rewrite_factor_pair_witnesses(fixture)
+    if args.compact_storage:
+        from alpha10_studio_rewrite import rewrite_compact_storage
+        rewrite_compact_storage(fixture)
+    from alpha10_studio_rewrite import instrument_precise_metrics
+    instrument_precise_metrics(fixture)
+    # Cargo can otherwise reuse a same-named copied package whose source mtimes
+    # predate the previous build in a shared target. Keep library imports stable
+    # while making each retained capture's package identity unambiguous.
+    fixture_package = "tea-model-capture-" + sha(str(fixture).encode())[:16]
     manifest = (
-        '[package]\nname="tea-model"\nversion="0.0.0"\nedition="2024"\n'
+        f'[package]\nname={json.dumps(fixture_package)}\nversion="0.0.0"\nedition="2024"\n'
+        '[lib]\nname="tea_model"\n'
         '[workspace]\n[dependencies]\n'
         f'brix-kb={{path={json.dumps(str(runtime))}}}\nserde_json="1"\n'
         '[dev-dependencies]\ntempfile="3"\n[profile.release]\nlto="thin"\n'
@@ -123,14 +143,18 @@ def main():
         "runtime_path": str(runtime),
         "runtime_source_sha256": sha(json.dumps(source_hashes, sort_keys=True).encode()),
         "fixture_manifest": manifest,
+        "fixture_package": fixture_package,
         "host": platform.platform(),
         "machine": platform.machine(),
         "rustc": run(["rustc", "--version"]),
         "songs": args.songs,
         "optional_join_rewrite": args.optional_joins,
-        "rewrite_sha256": sha(Path(__file__).with_name("alpha10_studio_rewrite.py").read_bytes()) if args.optional_joins else None,
+        "ordinal_prejoin_rewrite": args.ordinal_prejoin,
+        "factored_pair_witnesses": args.factor_pair_witnesses,
+        "compact_storage": args.compact_storage,
+        "rewrite_sha256": sha(Path(__file__).with_name("alpha10_studio_rewrite.py").read_bytes()),
         "disk_accounting": "recursive file lengths, decimal MB, after twenty fixed edit commits",
-        "timing_precision": "original scale example rounds load seconds and commit milliseconds",
+        "timing_precision": "existing Instant values emitted as f64 seconds/milliseconds after measurement",
     }
     # Save the exact tracked runtime changes, rather than just their hash.
     (scratch / "runtime.patch").write_bytes(runtime_diff)
@@ -163,11 +187,26 @@ def main():
                     "stdout": result.stdout, "stderr": result.stderr,
                 }
                 if result.returncode == 0:
+                    measurements = [json.loads(line.removeprefix("BRIX_STUDIO_METRICS "))
+                                    for line in result.stdout.splitlines()
+                                    if line.startswith("BRIX_STUDIO_METRICS ")]
+                    if len(measurements) != 1:
+                        raise ValueError("successful capture must emit one precise measurement record")
+                    measurements = measurements[0]
+                    disk_bytes = sum(path.stat().st_size for path in world.rglob("*") if path.is_file())
+                    if disk_bytes != measurements["disk_bytes"]:
+                        raise ValueError("independent recursive disk accounting differs from the example")
                     record.update({
                         "facts": metric(r"facts (\d+)", result.stdout, int),
-                        "load_seconds": metric(r"load ([\d.]+) s", result.stdout),
-                        "disk_mb": metric(r"disk ([\d.]+) MB", result.stdout),
-                        "commit_median_ms": metric(r"commit median ([\d.]+) ms", result.stdout),
+                        "load_seconds": measurements["load_seconds"],
+                        "disk_mb": disk_bytes / 1_000_000,
+                        "disk_bytes": disk_bytes,
+                        "commit_median_ms": measurements["commit_median_ms"],
+                        "commit_p95_ms": measurements["commit_p95_ms"],
+                        "reopen_ms": measurements["reopen_ms"],
+                        "read_ms": measurements["read_ms"],
+                        "reported_load_seconds": metric(r"load ([\d.]+) s", result.stdout),
+                        "reported_disk_mb": metric(r"disk ([\d.]+) MB", result.stdout),
                     })
                 output.write(json.dumps(record) + "\n")
                 output.flush()

@@ -45,3 +45,98 @@ rel derived harmony_asks = select { id: q.id, known: q.known, allowed: p.allowed
   from b in lift_basis optional e in lift_eval on e.id == b.id
   otherwise { id: b.id, belief: b.belief, found: 0, from_total: 0, from_n: 1, to_total: 0, to_n: 1, by: 0 }''')
     music_path.write_text(music)
+
+
+def rewrite_ordinal_prejoin(fixture):
+    """Rewrite Studio's shared-progression join to prejoin song ordinals.
+
+    This is an explicit performance experiment. It can run independently of
+    ``rewrite_snapshot`` and leaves that historical optional-join rewrite
+    unchanged.
+    """
+    music_path = fixture / "brix/music.brix"
+    music = music_path.read_text()
+    music = replace_once(
+        music,
+        r"rel derived shared_progressions = select \{ a: x\.song, b: y\.song, signature: x\.signature \}\s+"
+        r"from x in progressions_heard, y in progressions_heard, sa in identity::songs, sb in identity::songs\s+"
+        r"where x\.signature == y\.signature && sa\.id == x\.song && sb\.id == y\.song && sa\.ordinal < sb\.ordinal",
+        """rel derived progressions_heard_ordered = select { song: p.song, signature: p.signature, sections: p.sections, ordinal: s.ordinal }
+  from p in progressions_heard, s in identity::songs where s.id == p.song
+rel derived shared_progressions = select { a: x.song, b: y.song, signature: x.signature }
+  from x in progressions_heard_ordered, y in progressions_heard_ordered
+  where x.signature == y.signature && x.ordinal < y.ordinal""",
+    )
+    music_path.write_text(music)
+
+
+def rewrite_factor_pair_witnesses(fixture):
+    """Factor progression signatures out of the Studio motif witness joins.
+
+    This opt-in rewrite preserves ``shared_progressions`` but routes the two
+    motif branches through distinct song-neighbor pairs. It changes the
+    relational program and proof shape.
+    """
+    music_path = fixture / "brix/music.brix"
+    music = music_path.read_text()
+    music = replace_once(
+        music,
+        r"rel derived motif_via =",
+        "rel derived shared_progression_neighbors = select { a: p.a, b: p.b } from p in shared_progressions\n"
+        "rel derived motif_via =",
+    )
+    music = replace_once(
+        music,
+        r"rel derived motif_via = select \{ song: p\.b, motif: u\.motif, via: p\.a \}\s+"
+        r"from p in shared_progressions, u in catalogue::motif_uses where u\.song == p\.a",
+        "rel derived motif_via = select { song: p.b, motif: u.motif, via: p.a }\n"
+        "  from p in shared_progression_neighbors, u in catalogue::motif_uses where u.song == p.a",
+    )
+    music = replace_once(
+        music,
+        r"rel derived motif_via_rev = select \{ song: p\.a, motif: u\.motif, via: p\.b \}\s+"
+        r"from p in shared_progressions, u in catalogue::motif_uses where u\.song == p\.b",
+        "rel derived motif_via_rev = select { song: p.a, motif: u.motif, via: p.b }\n"
+        "  from p in shared_progression_neighbors, u in catalogue::motif_uses where u.song == p.b",
+    )
+    music_path.write_text(music)
+
+
+def rewrite_compact_storage(fixture):
+    """Opt only the retained fixture's fresh worlds into compact physical packs."""
+    source_path = fixture / "src/lib.rs"
+    source = source_path.read_text()
+    source = replace_once(
+        source,
+        r"\.map\(\|session\| Self \{ session \}\)",
+        """.and_then(|mut session| {
+                if session.current_revision() == 0 {
+                    session.enable_compact_storage()?;
+                }
+                Ok(Self { session })
+            })""",
+    )
+    source_path.write_text(source)
+
+
+def instrument_precise_metrics(fixture):
+    """Print existing timer values without changing the measured workload."""
+    source_path = fixture / "examples/scale.rs"
+    source = replace_once(
+        source_path.read_text(),
+        r"\n\}\n\nfn walk\(",
+        '''
+    println!("BRIX_STUDIO_METRICS {}", json!({
+        "load_seconds": loaded.as_secs_f64(),
+        "disk_bytes": disk,
+        "commit_median_ms": commits[10],
+        "commit_p95_ms": commits[18],
+        "reopen_ms": reopened.as_secs_f64() * 1000.0,
+        "read_ms": read.as_secs_f64() * 1000.0,
+        "goal_decisions": plans
+    }));
+}
+
+fn walk(''',
+    )
+    source_path.write_text(source)

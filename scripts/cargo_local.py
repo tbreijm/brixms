@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Run Cargo with one reusable cache across this repository's Git worktrees.
+"""Run Cargo with an isolated default cache per canonical workspace root.
 
 Usage: python3 scripts/cargo_local.py build --workspace
-Cargo arguments pass through unchanged. --target-dir and CARGO_TARGET_DIR win.
-Source archives without Git use their own target/cargo directory.
+Cargo arguments pass through unchanged. --target-dir and CARGO_TARGET_DIR win
+without namespacing and are caller-managed. The Git default is isolated by the
+canonical workspace-root path; source archives use their own target/cargo.
 """
 
 from contextlib import contextmanager
@@ -24,15 +25,18 @@ def target_directory(root=ROOT, explicit=None, environ=None):
     selected = explicit or environ.get("CARGO_TARGET_DIR")
     if selected:
         return Path(selected).resolve()
+    workspace_root = Path(root).resolve()
     try:
         common = subprocess.check_output(
             ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
-            cwd=root, stderr=subprocess.DEVNULL, text=True,
+            cwd=workspace_root, stderr=subprocess.DEVNULL, text=True,
         ).strip()
     except (FileNotFoundError, subprocess.CalledProcessError):
-        return Path(root).resolve() / "target/cargo"
-    # Linked worktrees share the main checkout's .git, not their own temp path.
-    return Path(common).parent / "target/cargo"
+        return workspace_root / "target/cargo"
+    # Share the top-level target location across linked worktrees, but keep
+    # first-party compiler outputs namespaced by their canonical source root.
+    workspace_hash = hashlib.sha256(str(workspace_root).encode()).hexdigest()
+    return Path(common).parent / "target/cargo/workspaces" / workspace_hash
 
 
 @contextmanager

@@ -5,9 +5,30 @@ use brix_syntax::ast;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct CompiledWorldExpr {
     expr: L3ExprV2,
+    functions: Arc<BTreeMap<String, L3FunctionDef>>,
+    schemas: Arc<BTreeMap<String, L3Schema>>,
+    env_template: Arc<EvalEnv>,
+}
+
+impl std::fmt::Debug for CompiledWorldExpr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompiledWorldExpr")
+            .field("expr", &self.expr)
+            .field("functions", &self.functions)
+            .field("schemas", &self.schemas)
+            .finish()
+    }
+}
+
+/// Row bindings prepared once for expressions sharing a compiled program.
+/// Values and per-expression evaluation budgets retain their existing meaning.
+pub struct PreparedWorldBindings {
+    env: EvalEnv,
+    bound_lists: BTreeSet<usize>,
+    bindings: Arc<BTreeMap<String, L3ValueV2>>,
     functions: Arc<BTreeMap<String, L3FunctionDef>>,
     schemas: Arc<BTreeMap<String, L3Schema>>,
 }
@@ -381,6 +402,12 @@ impl CompiledProgramEnv {
             expr: lowered,
             functions: self.functions.clone(),
             schemas: self.schemas.clone(),
+            env_template: Arc::new(
+                EvalEnv::new()
+                    .with_functions(self.functions.clone())
+                    .with_schemas(self.schemas.clone())
+                    .with_checked_constructors(),
+            ),
         })
     }
 }
@@ -419,16 +446,56 @@ impl CompiledWorldExpr {
         bindings: &BTreeMap<String, L3ValueV2>,
         max_steps: Option<usize>,
     ) -> Result<(L3ValueV2, usize), String> {
-        let mut env = EvalEnv::new()
-            .with_functions(self.functions.clone())
-            .with_schemas(self.schemas.clone())
-            .with_checked_constructors();
+        let prepared = self.prepare_bindings(bindings);
+        self.eval_prepared_with_budget(&prepared, max_steps)
+    }
+
+    /// Build the immutable environment and bound-list inventory once per row.
+    pub fn prepare_bindings(
+        &self,
+        bindings: &BTreeMap<String, L3ValueV2>,
+    ) -> PreparedWorldBindings {
+        self.prepare_owned_bindings(bindings.clone())
+    }
+
+    /// Prepare an owned row snapshot, sharing the same map with the evaluator environment.
+    /// This avoids cloning every scalar value into a second lets map.
+    pub fn prepare_owned_bindings(
+        &self,
+        bindings: BTreeMap<String, L3ValueV2>,
+    ) -> PreparedWorldBindings {
+        let bindings = Arc::new(bindings);
         let mut bound_lists = BTreeSet::new();
-        for (name, value) in bindings {
+        for value in bindings.values() {
             collect_bound_lists(value, &mut bound_lists);
-            env = env.with_let(name, value.clone());
         }
-        let (value, steps) = l3_v2::eval_with_budget(&self.expr, &env, max_steps)
+        let env = self
+            .env_template
+            .as_ref()
+            .clone()
+            .with_shared_lets(bindings.clone());
+        PreparedWorldBindings {
+            env,
+            bound_lists,
+            bindings,
+            functions: self.functions.clone(),
+            schemas: self.schemas.clone(),
+        }
+    }
+
+    /// Reuse a row environment without sharing step budgets between expressions.
+    /// Independently compiled environments fall back to the ordinary path.
+    pub fn eval_prepared_with_budget(
+        &self,
+        prepared: &PreparedWorldBindings,
+        max_steps: Option<usize>,
+    ) -> Result<(L3ValueV2, usize), String> {
+        if !Arc::ptr_eq(&self.functions, &prepared.functions)
+            || !Arc::ptr_eq(&self.schemas, &prepared.schemas)
+        {
+            return self.eval_with_budget(prepared.bindings.as_ref(), max_steps);
+        }
+        let (value, steps) = l3_v2::eval_with_budget(&self.expr, &prepared.env, max_steps)
             .map_err(|fault| format!("Unknown(EvaluationFault): {fault}"))?;
         let mut remaining = crate::input::MAX_INPUT_VALUE_NODES;
         let mut world_remaining = crate::input::MAX_WORLD_VALUE_NODES;
@@ -437,7 +504,7 @@ impl CompiledWorldExpr {
             0,
             &mut remaining,
             &mut world_remaining,
-            &bound_lists,
+            &prepared.bound_lists,
         )?;
         validate_world_result(&value, &self.schemas)?;
         Ok((value, steps))

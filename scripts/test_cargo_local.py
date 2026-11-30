@@ -1,6 +1,7 @@
 """Cache selection and benchmark isolation regressions (no Rust compilation)."""
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -25,10 +26,21 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(cargo_local.target_directory(environ={"CARGO_TARGET_DIR": "relative-cache"}),
                          Path("relative-cache").resolve())
 
-    def test_worktrees_use_common_repository_cache(self):
+    def test_same_worktree_reuses_its_namespace_under_common_cache(self):
         with patch.object(cargo_local.subprocess, "check_output", return_value="/repo/.git\n"):
-            self.assertEqual(cargo_local.target_directory(Path("/tmp/worktree"), environ={}),
-                             Path("/repo/target/cargo"))
+            root = Path("/tmp/worktree").resolve()
+            expected = Path("/repo/target/cargo/workspaces") / hashlib.sha256(
+                str(root).encode()
+            ).hexdigest()
+            self.assertEqual(cargo_local.target_directory(root, environ={}), expected)
+
+    def test_different_worktrees_get_distinct_namespaces_under_common_cache(self):
+        with patch.object(cargo_local.subprocess, "check_output", return_value="/repo/.git\n"):
+            left = cargo_local.target_directory(Path("/tmp/worktree-a"), environ={})
+            right = cargo_local.target_directory(Path("/tmp/worktree-b"), environ={})
+        self.assertNotEqual(left, right)
+        self.assertEqual(left.parent, Path("/repo/target/cargo/workspaces"))
+        self.assertEqual(right.parent, Path("/repo/target/cargo/workspaces"))
 
     def test_source_archive_falls_back_to_its_own_cache(self):
         with patch.object(cargo_local.subprocess, "check_output", side_effect=subprocess.CalledProcessError(128, "git")):

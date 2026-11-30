@@ -121,7 +121,12 @@ fn preflight_read_only_store(root: &Path) -> Result<(), WorldError> {
     const PACK_MAGIC: &[u8; 8] = b"BRIXPK01";
     const PACK_END: &[u8; 8] = b"BRIXEND1";
     const IDX_MAGIC: &[u8; 8] = b"BRIXIDX1";
-    const RECORD: u64 = 80;
+    const V2_PACK_MAGIC: &[u8; 8] = b"BRIXPK02";
+    const V2_PACK_END: &[u8; 8] = b"BRIXEND2";
+    const V2_IDX_MAGIC: &[u8; 8] = b"BRIXIDX2";
+    const V1_RECORD: u64 = 80;
+    const V2_PACK_RECORD: u64 = 76;
+    const V2_IDX_RECORD: u64 = 36;
     const FOOTER: u64 = 56;
     const IDX_HEADER: u64 = 8 + 8 + 32 + 256 * 4;
     let objects = root.join("objects");
@@ -137,22 +142,39 @@ fn preflight_read_only_store(root: &Path) -> Result<(), WorldError> {
         }
         let mut file = fs::File::open(&pack)?;
         let size = file.metadata()?.len();
-        if size < 8 + RECORD + FOOTER {
+        if size < 8 + V1_RECORD + FOOTER {
             return Err(WorldError::InvalidSchema("invalid pack size".into()));
         }
         let mut magic = [0; 8];
         file.read_exact(&mut magic)?;
+        let (pack_end, idx_magic, pack_record, idx_record) = match &magic {
+            value if value == PACK_MAGIC => (
+                PACK_END.as_slice(),
+                IDX_MAGIC.as_slice(),
+                V1_RECORD,
+                V1_RECORD,
+            ),
+            value if value == V2_PACK_MAGIC => (
+                V2_PACK_END.as_slice(),
+                V2_IDX_MAGIC.as_slice(),
+                V2_PACK_RECORD,
+                V2_IDX_RECORD,
+            ),
+            _ => return Err(WorldError::InvalidSchema("invalid pack version".into())),
+        };
+        if size < 8 + pack_record + FOOTER {
+            return Err(WorldError::InvalidSchema("invalid pack size".into()));
+        }
         file.seek(SeekFrom::Start(size - FOOTER))?;
         let mut footer = [0; FOOTER as usize];
         file.read_exact(&mut footer)?;
         let start = u64::from_be_bytes(footer[..8].try_into().expect("fixed footer"));
         let count = u64::from_be_bytes(footer[8..16].try_into().expect("fixed footer"));
-        if &magic != PACK_MAGIC
-            || &footer[48..] != PACK_END
+        if &footer[48..] != pack_end
             || count == 0
             || start < 8
             || start
-                .checked_add(count.checked_mul(RECORD).ok_or_else(|| {
+                .checked_add(count.checked_mul(pack_record).ok_or_else(|| {
                     WorldError::InvalidSchema("pack record count overflow".into())
                 })?)
                 .and_then(|value| value.checked_add(FOOTER))
@@ -164,7 +186,7 @@ fn preflight_read_only_store(root: &Path) -> Result<(), WorldError> {
         let mut index = fs::File::open(idx)?;
         if index.metadata()?.len()
             != count
-                .checked_mul(RECORD)
+                .checked_mul(idx_record)
                 .and_then(|value| value.checked_add(IDX_HEADER + 32))
                 .ok_or_else(|| WorldError::InvalidSchema("index size overflow".into()))?
         {
@@ -174,7 +196,7 @@ fn preflight_read_only_store(root: &Path) -> Result<(), WorldError> {
         }
         let mut header = vec![0; IDX_HEADER as usize];
         index.read_exact(&mut header)?;
-        if &header[..8] != IDX_MAGIC
+        if &header[..8] != idx_magic
             || u64::from_be_bytes(header[8..16].try_into().expect("fixed index header")) != count
             || header[16..48] != footer[16..48]
         {
@@ -431,7 +453,9 @@ fn scoped_query_input_relations(
             return Ok(());
         }
         if program.decides.contains_key(&qname) {
-            return Err(WorldError::InvalidSchema(format!("named queries cannot depend on decision relation '{qname}' in the initial scope profile")));
+            return Err(WorldError::InvalidSchema(format!(
+                "named queries cannot depend on decision relation '{qname}' in the initial scope profile"
+            )));
         }
         if program.rel_inputs.contains_key(&qname) {
             inputs.insert(qname.to_string());
@@ -1696,6 +1720,35 @@ impl WorldSession {
         Ok(())
     }
 
+    /// Opt a new world into compressed physical packs and compact derived indexes.
+    ///
+    /// This changes only the storage envelope: canonical node bytes and revision
+    /// identities stay unchanged. Existing V1 packs remain readable, but a world
+    /// containing compact packs requires a reader that supports that format.
+    /// The opt-in is restricted to revision zero; it never migrates an existing
+    /// history. Future opens restore the mode from the store's operational marker.
+    pub fn enable_compact_storage(&mut self) -> Result<(), WorldError> {
+        if self.read_only {
+            return Err(WorldError::ReadOnlySession);
+        }
+        let _lock = WorldLockGuard::acquire_wait(&self.root, COMMIT_LOCK_WAIT)?;
+        let disk_head = self.read_disk_head()?;
+        if disk_head != self.current_revision {
+            return Err(WorldError::StaleBaseRevision {
+                expected: self.current_revision,
+                current: disk_head,
+            });
+        }
+        if self.current_revision != 0 {
+            return Err(WorldError::InvalidSchema(
+                "compact storage must be enabled before the first fact commit".into(),
+            ));
+        }
+        self.sync_gc_epoch()?;
+        self.node_store.enable_compact_storage()?;
+        Ok(())
+    }
+
     /// Persist the idempotency index and its sidecar for the current HEAD. A cache refresh,
     /// never authoritative, and built not to get in a writer's way: it fails fast with
     /// `WorldLocked` when a writer holds the lock, writes the trie's nodes (content-addressed
@@ -2264,27 +2317,42 @@ impl WorldSession {
                 // Pre-batch facts for a network that keeps no copy of its own.
                 let base_relations = &self.relations;
                 let base_store = &self.node_store;
-                let lookup =
-                    |rel: &str, key: &WorldKey| -> Result<Option<WorldTuple>, WorldError> {
-                        let trie = base_relations
-                            .get(rel)
-                            .ok_or_else(|| WorldError::UnknownRelation(rel.to_string()))?;
-                        Ok(trie.get_with_store(key, base_store)?)
-                    };
                 let hydrated_budget = self
                     .manifest
                     .apply_hydrated_bytes
                     .unwrap_or(DEFAULT_APPLY_HYDRATED_BYTES);
-                let (sn_applied, delta_report, run) = apply_ops_chunked(
-                    sn,
-                    net,
-                    &normalized_ops,
-                    limits,
-                    &lookup,
-                    self.chunk_policy.as_ref(),
-                    hydrated_budget,
-                    self.crash_injector,
-                )?;
+                // Enter the evaluator's guarded stack once for the complete
+                // staged batch. Otherwise each scalar expression with helpers
+                // in scope spawns its own evaluation thread. Keep this before
+                // publication, and construct the borrowed lookup on the worker
+                // rather than requiring every public BaseLookup to be Sync.
+                let (sn_applied, delta_report, run) =
+                    brix_lower::l3_v2::with_eval_stack(|| {
+                        let lookup = |rel: &str,
+                                      key: &WorldKey|
+                         -> Result<Option<WorldTuple>, WorldError> {
+                            let trie = base_relations
+                                .get(rel)
+                                .ok_or_else(|| WorldError::UnknownRelation(rel.to_string()))?;
+                            Ok(trie.get_with_store(key, base_store)?)
+                        };
+                        apply_ops_chunked(
+                            sn,
+                            net,
+                            &normalized_ops,
+                            limits,
+                            &lookup,
+                            self.chunk_policy.as_ref(),
+                            hydrated_budget,
+                            self.crash_injector,
+                        )
+                    })
+                    .ok_or_else(|| {
+                        WorldError::NetworkError(
+                            "Unknown(EvaluationFault): the bounded world evaluation thread could not run"
+                                .into(),
+                        )
+                    })??;
                 sn = sn_applied;
                 chunk_run = run;
                 operator_work = delta_report.diagnostics.work_units;

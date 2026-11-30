@@ -5,6 +5,7 @@ Git-worktree cache used by `scripts/cargo_local.py`. Plain Cargo builds can
 still be selected explicitly with `BRIX_BIN` or `CARGO_TARGET_DIR`.
 """
 
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -30,7 +31,9 @@ def _cargo_target_dir(root: Path, environ: dict[str, str]) -> Path:
         ).strip()
     except (FileNotFoundError, subprocess.CalledProcessError):
         return root.resolve() / "target/cargo"
-    return Path(common).parent / "target/cargo"
+    canonical_root = root.resolve()
+    workspace_hash = hashlib.sha256(str(canonical_root).encode()).hexdigest()
+    return Path(common).parent / "target/cargo/workspaces" / workspace_hash
 
 
 def resolve_brix_bin() -> Path:

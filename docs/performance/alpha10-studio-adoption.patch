@@ -1,0 +1,122 @@
+--- a/crates/model/brix/content.brix
++++ b/crates/model/brix/content.brix
+@@ -22,5 +22,5 @@
+   where u.subject == s.id && s.recording == r.id && u.pcm == r.pcm && u.current
+ export rel derived best_rank = select { subject: u.subject, rank: min(u.rank) } from u in live_runs group by u.subject
+-export rel derived top_runs = select { id: u.id, subject: u.subject }
++export rel derived top_runs = select { id: u.id, subject: u.subject, one: 1 }
+   from u in live_runs, b in best_rank where u.subject == b.subject && u.rank == b.rank
+ export rel derived top_count = select { id: s.id, n: count_or_zero() } from s in layer_subjects, t in top_runs
+@@ -31,12 +31,13 @@
+ // One row per subject for the belief decision. BrixMS has no optional join, so "the confirmed run, if
+ // any" and "the sole top run, if any" become explicit cases (see docs/brix-boundaries.md).
+-export rel derived case_confirmed = select { id: c.subject, confirmed: c.run, sole: "", top: 0 }
+-  from c in live_confirmed
+-export rel derived case_sole = select { id: t.subject, confirmed: "", sole: t.id, top: 1 }
+-  from t in top_runs, n in top_count where n.id == t.subject && n.n == 1
+-  && not exists c in live_confirmed where c.subject == t.subject
+-export rel derived case_other = select { id: n.id, confirmed: "", sole: "", top: n.n }
+-  from n in top_count where n.n != 1 && not exists c in live_confirmed where c.subject == n.id
+-export rel derived belief_cases = union distinct case_confirmed, case_sole, case_other
++export rel derived confirmation_cases = select { id: s.id, confirmed: c.run, fallback: false }
++  from s in layer_subjects optional c in live_confirmed on c.subject == s.id
++  otherwise { id: s.id, confirmed: "", fallback: true }
++export rel derived fallback_cases = select { id: n.id, top: n.n, sole: t.id, eligible: true }
++  from n in top_count optional t in top_runs on t.subject == n.id && t.one == n.n
++  otherwise { id: n.id, top: n.n, sole: "", eligible: true }
++export rel derived belief_cases = select { id: s.id, confirmed: "", sole: n.sole, top: n.top }
++  from s in confirmation_cases optional n in fallback_cases on n.id == s.id && n.eligible == s.fallback
++  otherwise { id: s.id, confirmed: s.confirmed, sole: "", top: 0 }
+
+ // --- the content of a run ------------------------------------------------------------------
+--- a/crates/model/brix/music.brix
++++ b/crates/model/brix/music.brix
+@@ -57,21 +57,19 @@
+ rel derived voice_range = select { voice: p.voice, low: min(p.low), high: max(p.high), parts: count() }
+   from p in parts_heard group by p.voice
+-rel derived lines_heard = select { id: l.id, recording: b.recording, section: l.section, part: l.part, low: l.low, high: l.high }
++rel derived lines_heard = select { a10_ready: 2, id: l.id, recording: b.recording, section: l.section, part: l.part, low: l.low, high: l.high }
+   from l in voices::lines, b in believed where l.run == b.run
+
+ // Each request becomes exactly one row, so the plan can say why when something is missing.
+-rel derived ask_ready = select { id: q.id, known: 2, allowed: a.allowed, vlow: v.low, vhigh: v.high, llow: l.low, lhigh: l.high }
+-  from q in voices::harmony_requests, a in voices::reuse, v in voice_range, l in lines_heard
+-  where a.voice == q.voice && v.voice == q.voice && l.id == q.line
+-rel derived ask_no_voice = select { id: q.id, known: 0, allowed: false, vlow: 0, vhigh: 0, llow: 0, lhigh: 0 }
+-  from q in voices::harmony_requests where not exists v in voice_range where v.voice == q.voice
+-rel derived ask_no_line = select { id: q.id, known: 1, allowed: false, vlow: 0, vhigh: 0, llow: 0, lhigh: 0 }
+-  from q in voices::harmony_requests, v in voice_range
+-  where v.voice == q.voice && not exists l in lines_heard where l.id == q.line
+-// Permission never recorded counts as not given.
+-rel derived ask_unasked = select { id: q.id, known: 2, allowed: false, vlow: 0, vhigh: 0, llow: 0, lhigh: 0 }
+-  from q in voices::harmony_requests, v in voice_range, l in lines_heard
+-  where v.voice == q.voice && l.id == q.line && not exists a in voices::reuse where a.voice == q.voice
+-rel derived harmony_asks = union distinct ask_ready, ask_no_voice, ask_no_line, ask_unasked
++fn a10_line_status(known: Int): Int = match known == 0 { true => 0 false => 1 }
++rel derived a10_reuse_ready = select { voice: p.voice, allowed: p.allowed, ready: 2 } from p in voices::reuse
++rel derived a10_harmony_voice = select { id: q.id, voice: q.voice, line: q.line, known: 2, vlow: v.low, vhigh: v.high }
++  from q in voices::harmony_requests optional v in voice_range on v.voice == q.voice
++  otherwise { id: q.id, voice: q.voice, line: q.line, known: 0, vlow: 0, vhigh: 0 }
++rel derived a10_harmony_line = select { id: q.id, voice: q.voice, known: 2, vlow: q.vlow, vhigh: q.vhigh, llow: l.low, lhigh: l.high }
++  from q in a10_harmony_voice optional l in lines_heard on l.id == q.line && l.a10_ready == q.known
++  otherwise { id: q.id, voice: q.voice, known: a10_line_status(q.known), vlow: 0, vhigh: 0, llow: 0, lhigh: 0 }
++rel derived harmony_asks = select { id: q.id, known: q.known, allowed: p.allowed, vlow: q.vlow, vhigh: q.vhigh, llow: q.llow, lhigh: q.lhigh }
++  from q in a10_harmony_line optional p in a10_reuse_ready on p.voice == q.voice && p.ready == q.known
++  otherwise { id: q.id, known: q.known, allowed: false, vlow: 0, vhigh: 0, llow: 0, lhigh: 0 }
+
+ config Interval = ThirdAbove | ThirdBelow | SixthBelow
+@@ -107,7 +105,9 @@
+   where p.run == b.run && b.recording == t.id group by t.song, p.signature
+ // Each unordered pair once: BrixMS cannot order strings, so the songs' ordinals decide.
++rel derived progressions_heard_ordered = select { song: p.song, signature: p.signature, sections: p.sections, ordinal: s.ordinal }
++  from p in progressions_heard, s in identity::songs where s.id == p.song
+ rel derived shared_progressions = select { a: x.song, b: y.song, signature: x.signature }
+-  from x in progressions_heard, y in progressions_heard, sa in identity::songs, sb in identity::songs
+-  where x.signature == y.signature && sa.id == x.song && sb.id == y.song && sa.ordinal < sb.ordinal
++  from x in progressions_heard_ordered, y in progressions_heard_ordered
++  where x.signature == y.signature && x.ordinal < y.ordinal
+
+ // --- catalogue ---------------------------------------------------------------------------------
+@@ -142,8 +142,9 @@
+ // first gathered as distinct (song, motif, via song) rows, counted, and only then decided
+ // (see docs/brix-boundaries.md).
++rel derived shared_progression_neighbors = select { a: p.a, b: p.b } from p in shared_progressions
+ rel derived motif_via = select { song: p.b, motif: u.motif, via: p.a }
+-  from p in shared_progressions, u in catalogue::motif_uses where u.song == p.a
++  from p in shared_progression_neighbors, u in catalogue::motif_uses where u.song == p.a
+ rel derived motif_via_rev = select { song: p.a, motif: u.motif, via: p.b }
+-  from p in shared_progressions, u in catalogue::motif_uses where u.song == p.b
++  from p in shared_progression_neighbors, u in catalogue::motif_uses where u.song == p.b
+ rel derived motif_via_both = union distinct motif_via, motif_via_rev
+ rel derived motif_suggested = select { song: x.song, motif: x.motif, via: count() }
+@@ -203,12 +204,8 @@
+   from g in intent::lift_goals, s in identity::selected_takes, l in content::layer_subjects, b in belief
+   where s.song == g.song && l.recording == s.id && l.layer == g.aspect && b.id == l.id
+-rel derived lift_found = select { id: g.id, n: count_or_zero() } from g in intent::lift_goals, e in lift_eval
+-  where e.id == g.id group by g.id
+-// One row per goal, measured or not, because BrixMS has no optional join (see docs/brix-boundaries.md).
+-rel derived lift_measured = select { id: e.id, belief: b.belief, found: 1, from_total: e.from_total, from_n: e.from_n,
+-  to_total: e.to_total, to_n: e.to_n, by: e.by } from e in lift_eval, b in lift_basis where b.id == e.id
+-rel derived lift_unmeasured = select { id: f.id, belief: b.belief, found: 0, from_total: 0, from_n: 1, to_total: 0, to_n: 1, by: 0 }
+-  from f in lift_found, b in lift_basis where b.id == f.id && f.n == 0
+-rel derived lift_cases = union distinct lift_measured, lift_unmeasured
++rel derived lift_cases = select { id: b.id, belief: b.belief, found: 1, from_total: e.from_total, from_n: e.from_n,
++  to_total: e.to_total, to_n: e.to_n, by: e.by }
++  from b in lift_basis optional e in lift_eval on e.id == b.id
++  otherwise { id: b.id, belief: b.belief, found: 0, from_total: 0, from_n: 1, to_total: 0, to_n: 1, by: 0 }
+ fn sure(belief: Str): Bool = belief == "confirmed" || belief == "sole"
+ config GoalStatus = Met | Missed(Int) | Uncertain(Str) | Unmeasured
+--- a/crates/model/src/lib.rs
++++ b/crates/model/src/lib.rs
+@@ -60,5 +60,10 @@
+             MODULES.iter().map(|(name, text)| (name.to_string(), text.to_string())).collect();
+         WorldSession::from_program_with_sources(dir, ROOT, &sources)
+-            .map(|session| Self { session })
++            .and_then(|mut session| {
++                if session.current_revision() == 0 {
++                    session.enable_compact_storage()?;
++                }
++                Ok(Self { session })
++            })
+             .map_err(|e| format!("{e:?}"))
+     }

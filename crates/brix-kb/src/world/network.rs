@@ -3991,12 +3991,22 @@ impl WorldNetwork {
         ops: &[WorldBatchOp],
         limits: &NetworkLimits,
     ) -> Result<NetworkDeltaReport, WorldError> {
-        self.apply_ops_staged_view(ops, limits, None)
+        brix_lower::l3_v2::with_eval_stack(|| self.apply_ops_staged_view(ops, limits, None))
+            .ok_or_else(|| {
+                WorldError::NetworkError(
+                    "Unknown(EvaluationFault): the bounded world evaluation thread could not run"
+                        .into(),
+                )
+            })?
     }
 
     /// As [`Self::apply_ops_staged_bounded`], reading pre-batch base facts through `base`.
     /// Required for a network restored from persisted state, which holds no base copy; a
     /// resident network ignores it. `base` must reflect the facts *before* `ops`.
+    /// This borrowed-lookup path runs on the calling thread. Callers performing repeated
+    /// helper-bearing expression evaluations can enter
+    /// [`brix_lower::l3_v2::with_eval_stack`] before constructing `base` and calling this
+    /// method; the lookup is intentionally borrowed and need not be `Send`.
     ///
     /// Exactly one chunk: [`Self::begin_batch`], [`Self::apply_chunk`], [`Self::finish_batch`].
     pub fn apply_ops_staged_view(
@@ -4182,13 +4192,16 @@ impl WorldNetwork {
             OperatorId,
             std::collections::VecDeque<OperatorWorkItem>,
         > = BTreeMap::new();
+        let mut queued_work_count = 0usize;
 
         let enqueue =
             |op: OperatorId,
              item: OperatorWorkItem,
+             queued_count: &mut usize,
              queues: &mut BTreeMap<OperatorId, std::collections::VecDeque<OperatorWorkItem>>,
              ready: &mut std::collections::VecDeque<OperatorId>,
              in_ready_set: &mut BTreeSet<OperatorId>| {
+                *queued_count += work_item_queued_count(&item);
                 queues.entry(op).or_default().push_back(item);
                 if in_ready_set.insert(op) {
                     ready.push_back(op);
@@ -4295,6 +4308,7 @@ impl WorldNetwork {
                                 enqueue(
                                     scan_op_id,
                                     OperatorWorkItem::Delta(ret_delta),
+                                    &mut queued_work_count,
                                     &mut operator_queues,
                                     &mut ready_operators,
                                     &mut in_ready,
@@ -4311,6 +4325,7 @@ impl WorldNetwork {
                             enqueue(
                                 scan_op_id,
                                 OperatorWorkItem::Delta(ins_delta),
+                                &mut queued_work_count,
                                 &mut operator_queues,
                                 &mut ready_operators,
                                 &mut in_ready,
@@ -4334,6 +4349,7 @@ impl WorldNetwork {
                                 enqueue(
                                     scan_op_id,
                                     OperatorWorkItem::Delta(ret_delta),
+                                    &mut queued_work_count,
                                     &mut operator_queues,
                                     &mut ready_operators,
                                     &mut in_ready,
@@ -4345,12 +4361,11 @@ impl WorldNetwork {
             }
         }
 
-        let init_q_len: usize = operator_queues
-            .values()
-            .map(|q| q.iter().map(work_item_queued_count).sum::<usize>())
-            .sum();
-        diagnostics.peak_queue_size = diagnostics.peak_queue_size.max(init_q_len);
-        if limits.max_queued_deltas.is_some_and(|max| init_q_len > max) {
+        diagnostics.peak_queue_size = diagnostics.peak_queue_size.max(queued_work_count);
+        if limits
+            .max_queued_deltas
+            .is_some_and(|max| queued_work_count > max)
+        {
             return Err(WorldError::BudgetExhausted);
         }
 
@@ -4389,6 +4404,7 @@ impl WorldNetwork {
                 let Some(item) = operator_queues.get_mut(&op_id).and_then(|q| q.pop_front()) else {
                     break;
                 };
+                queued_work_count -= work_item_queued_count(&item);
 
                 work_in_slice += 1;
                 total_work += 1;
@@ -4506,6 +4522,8 @@ impl WorldNetwork {
                             let mut projected = IntermediateTuple::new();
                             if !compiled_projections.is_empty() {
                                 let bindings = scalar_bindings(&tuple)?;
+                                let prepared =
+                                    compiled_projections[0].1.prepare_owned_bindings(bindings);
                                 for (name, compiled) in compiled_projections.iter() {
                                     diagnostics.expressions_evaluated += 1;
                                     total_expressions += 1;
@@ -4516,7 +4534,8 @@ impl WorldNetwork {
                                         return Err(WorldError::BudgetExhausted);
                                     }
                                     let l3_val = compiled
-                                        .eval(&bindings)
+                                        .eval_prepared_with_budget(&prepared, None)
+                                        .map(|(value, _)| value)
                                         .map_err(WorldError::NetworkError)?;
                                     let val = Value::from_scalar(l3_val)?;
                                     projected.insert(name.clone(), val);
@@ -4750,16 +4769,19 @@ impl WorldNetwork {
                         flush_diag(&mut diagnostics, page_matches);
                         let new_remaining = remaining.saturating_sub(page.len());
                         if new_remaining > 0 && next_cursor.is_some() {
-                            operator_queues.entry(op_id).or_default().push_front(
-                                OperatorWorkItem::JoinContinuation {
-                                    delta,
-                                    is_left,
-                                    join_key,
-                                    matches,
-                                    cursor: next_cursor,
-                                    remaining: new_remaining,
-                                },
-                            );
+                            let continuation = OperatorWorkItem::JoinContinuation {
+                                delta,
+                                is_left,
+                                join_key,
+                                matches,
+                                cursor: next_cursor,
+                                remaining: new_remaining,
+                            };
+                            queued_work_count += work_item_queued_count(&continuation);
+                            operator_queues
+                                .entry(op_id)
+                                .or_default()
+                                .push_front(continuation);
                         }
                     }
                     OperatorState::AntiJoin {
@@ -5412,7 +5434,17 @@ impl WorldNetwork {
                 report.intermediate_deltas_count += n_out;
                 let outputs = self.output_relations.get(&op_id);
                 let down = self.downstream.get(&op_id);
-                let mut uses_left = outputs.map_or(0, |o| o.len()) + down.map_or(0, |d| d.len());
+                let retained_outputs = outputs.map_or(0, |outputs| {
+                    outputs
+                        .iter()
+                        .filter(|relation| {
+                            self.decision_subscribers
+                                .get(*relation)
+                                .is_some_and(|subscribers| !subscribers.is_empty())
+                        })
+                        .count()
+                });
+                let mut uses_left = retained_outputs + down.map_or(0, |d| d.len());
 
                 if let Some(outputs) = outputs {
                     for rel_name in outputs {
@@ -5460,7 +5492,17 @@ impl WorldNetwork {
                                 }
                             }
                         }
+                    }
+                }
 
+                // All named output indexes above must see the deltas before a
+                // decision consumer can take ownership of the shared vector.
+                if let Some(outputs) = outputs {
+                    for rel_name in outputs.iter().filter(|relation| {
+                        self.decision_subscribers
+                            .get(*relation)
+                            .is_some_and(|subscribers| !subscribers.is_empty())
+                    }) {
                         uses_left -= 1;
                         let batch = if uses_left == 0 {
                             std::mem::take(&mut out_deltas)
@@ -5497,6 +5539,7 @@ impl WorldNetwork {
                             enqueue(
                                 *consumer,
                                 item,
+                                &mut queued_work_count,
                                 &mut operator_queues,
                                 &mut ready_operators,
                                 &mut in_ready,
@@ -5525,12 +5568,11 @@ impl WorldNetwork {
                 }
             }
 
-            let cur_q_len: usize = operator_queues
-                .values()
-                .map(|q| q.iter().map(work_item_queued_count).sum::<usize>())
-                .sum();
-            diagnostics.peak_queue_size = diagnostics.peak_queue_size.max(cur_q_len);
-            if limits.max_queued_deltas.is_some_and(|max| cur_q_len > max) {
+            diagnostics.peak_queue_size = diagnostics.peak_queue_size.max(queued_work_count);
+            if limits
+                .max_queued_deltas
+                .is_some_and(|max| queued_work_count > max)
+            {
                 return Err(WorldError::BudgetExhausted);
             }
         }
@@ -7029,5 +7071,75 @@ mod collect_accumulator_tests {
         assert_eq!(report.diagnostics.work_units, 11);
         assert_eq!(report.diagnostics.matches, 5);
         assert_eq!(report.diagnostics.expressions_evaluated, 6);
+    }
+}
+
+#[cfg(test)]
+mod multi_output_retention_tests {
+    use super::{DerivedRel, DerivedSupports, TupleRecord, WorldBatchOp, WorldKey, WorldNetwork};
+    use brix_lower::module_graph::{ModuleGraph, ModuleLoaderLimits};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn decision_retention_does_not_skip_later_named_output_indexes() {
+        let source = r#"
+rel input items: { id: Str } key id
+rel derived published = select { id: i.id } from i in items
+decide selected for p in published per id {
+  propose matched priority 1 when true = "matched"
+}
+"#;
+        let sources = BTreeMap::from([("root".to_string(), source.to_string())]);
+        let loader = |name: &str| sources.get(name).cloned();
+        let program = ModuleGraph::load("root", &loader, ModuleLoaderLimits::default())
+            .unwrap()
+            .link()
+            .unwrap();
+        let mut network = WorldNetwork::from_program(&program).unwrap();
+        let producer = network.dag.relation_outputs["root::published"];
+
+        // Model two named relations sharing one producer, ordered so the
+        // decision-retained name comes first. This is the ownership edge case
+        // that a source-level projection chain does not naturally produce.
+        network.output_relations.insert(
+            producer,
+            vec!["root::published".into(), "root::zzz_plain".into()],
+        );
+        network.derived_relations.insert(
+            "root::zzz_plain".into(),
+            DerivedRel::Counted(DerivedSupports::default()),
+        );
+
+        let mut tuple = TupleRecord::new();
+        tuple.set_str("id", "item-1");
+        network
+            .apply_ops(&[WorldBatchOp::Upsert {
+                relation: "root::items".into(),
+                key: WorldKey::from_str("item-1"),
+                tuple: tuple.to_tuple(),
+            }])
+            .unwrap();
+
+        assert_eq!(
+            network
+                .get_derived_tuples("root::published")
+                .unwrap()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            network
+                .get_derived_tuples("root::zzz_plain")
+                .unwrap()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(network.decision_count(), 1);
+        assert!(network
+            .explain_decision_for("root::selected", "item-1")
+            .unwrap()
+            .is_some());
     }
 }

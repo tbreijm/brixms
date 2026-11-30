@@ -1,5 +1,7 @@
 """Unit tests for the pytest CLI binary lookup policy."""
 
+import hashlib
+import os
 import subprocess
 
 import conftest
@@ -43,7 +45,8 @@ def test_default_uses_git_common_directory_cache(monkeypatch, tmp_path):
     root = tmp_path / "worktree"
     common_dir = tmp_path / "main-checkout" / ".git"
     legacy = root / "target/debug/brix"
-    shared = common_dir.parent / "target/cargo/debug/brix"
+    workspace_hash = hashlib.sha256(str(root.resolve()).encode()).hexdigest()
+    shared = common_dir.parent / "target/cargo/workspaces" / workspace_hash / "debug/brix"
     for path, contents in [(legacy, "stale per-worktree binary"), (shared, "current shared binary")]:
         path.parent.mkdir(parents=True)
         path.write_text(contents)
@@ -64,6 +67,37 @@ def test_default_uses_git_common_directory_cache(monkeypatch, tmp_path):
     assert calls[0][0] == [
         "git", "rev-parse", "--path-format=absolute", "--git-common-dir"
     ]
+
+
+def test_worktrees_with_identical_source_mtimes_get_distinct_default_caches(
+    monkeypatch, tmp_path
+):
+    common_dir = tmp_path / "checkout" / ".git"
+    roots = [tmp_path / "worktree-a", tmp_path / "worktree-b"]
+    fixed_time = 1_700_000_000_000_000_000
+    for index, root in enumerate(roots):
+        (root / "src").mkdir(parents=True)
+        source = root / "src/main.rs"
+        source.write_text(f"different checkout source {index}")
+        os.utime(source, ns=(fixed_time, fixed_time))
+
+    monkeypatch.delenv("BRIX_BIN", raising=False)
+    monkeypatch.delenv("CARGO_TARGET_DIR", raising=False)
+    monkeypatch.setattr(conftest, "repo_root", lambda: roots[0])
+    monkeypatch.setattr(
+        conftest.subprocess,
+        "check_output",
+        lambda *args, **kwargs: str(common_dir),
+    )
+    first = conftest.resolve_brix_bin().parents[1]
+    monkeypatch.setattr(conftest, "repo_root", lambda: roots[1])
+    second = conftest.resolve_brix_bin().parents[1]
+
+    assert (roots[0] / "src/main.rs").stat().st_mtime_ns == (
+        roots[1] / "src/main.rs"
+    ).stat().st_mtime_ns
+    assert first != second
+    assert first.parent == second.parent == common_dir.parent / "target/cargo/workspaces"
 
 
 def test_source_archive_falls_back_to_repo_cargo_cache(monkeypatch, tmp_path):

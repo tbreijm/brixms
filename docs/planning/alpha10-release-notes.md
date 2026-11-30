@@ -28,8 +28,21 @@ created by this build.
   producer-identity lookup at an intervening named relation; it does not change
   production state, canonical values or receipts. The separate production
   resolver for ordered collection identity is outside this repair.
+- Staged world evaluation reuses one guarded evaluator stack per batch and one
+  immutable binding environment per projected row. Scheduler queue accounting
+  is incremental; named-output delta retention follows actual decision
+  subscribers. Per-expression limits and observable output indexes are retained.
+- Explicit compact physical storage for new worlds, using compressed node
+  blocks and compact derived indexes. Default writes remain V1. Canonical node
+  bytes and revision identities are unchanged for the same program; V2 packs
+  require a compatible reader. See [ADR-0050](../../spec/adr/ADR-0050_Compact_Physical_Packs.md).
 
 ## Studio results
+
+The initial optional-only measurements below are preserved as historical
+evidence. The [performance follow-up](../performance/alpha10-studio-followup.md)
+records the later model rewrites, explicit compact-storage mode and all three
+measurement stages.
 
 Three Studio-shaped ledger fixtures preserve candidate, value and contributing
 input facts for belief, harmony plans and lift goals after each edit, including
@@ -101,7 +114,8 @@ must survive compiler-cache cleanup.
 
 Routine development/tests now use line-table debug information without
 incremental data. The local Cargo wrapper, test runner and Studio capture reuse
-one cache across Git worktrees, respecting explicit overrides. Cooperating
+one cache per canonical workspace root, respecting explicit overrides. Compiled
+outputs are isolated between worktrees; registry downloads remain shared. Cooperating
 builds serialize, and each benchmark retains its own executable snapshot.
 Full variable debugging has a separate opt-in profile. Profile-specific,
 previewable cleanup is documented in [CONTRIBUTING](../../CONTRIBUTING.md).
@@ -162,3 +176,44 @@ remain unsupported. Those two obsolete assertions were explicitly excluded
 from the boundary rerun; their new functionality is covered by the workspace
 acceptance tests. The original Studio checkout was not modified. Neither the
 large scale matrix nor `collect_size_5000` was repeated during this review.
+
+## Performance implementation checkpoint, 2026-11-30
+
+The runtime removes repeated evaluator-thread creation, shares immutable row
+bindings across projected fields, maintains the weighted queue count directly,
+and retains output delta vectors only for decision subscribers. The pinned
+Studio rewrite attaches song ordinals before pair expansion and factors
+signature witnesses out of motif-neighbor joins. All signature-bearing public
+rows remain maintained. The [adoption patch](../performance/alpha10-studio-adoption.patch)
+targets the pinned Studio source; building it requires this alpha.10 dependency
+and a fresh world. The artist's checkout was not changed.
+
+Compact storage is explicit and limited to revision zero. Mixed V1/V2 readers,
+read-only opening, missing-index repair, malformed framing, corruption after
+cache warming, larger nodes and all five GC crash boundaries are covered.
+The same factored program preserves all 28 program, HEAD and revision files
+byte for byte after the runtime and physical-storage changes.
+
+Final validation passed 2,329 workspace tests and all 13 doctests, formatting,
+workspace Clippy with warnings denied, all 34 script tests and all 51 Python
+SDK tests against the saved release binary. The separate 5,000-child lifecycle
+passed in release in 364.15 seconds, including fresh-process audits and replay
+after every accepted or rejected batch. All 16 positive full Studio model tests
+pass with the rewrites and compact storage. The saved binary restores and
+independently audits the pinned alpha.9 world, preserving its program, HEAD and
+genesis bytes, and restores and verifies the full 300-song compact world.
+The canonical cross-check reproduces all 69 frozen vectors; trusted-core and
+semantic-law checks pass.
+
+Storage reaches 282.93 decimal MB after the fixed twenty edits, with all
+revision history retained and no GC. Earlier five-run compact builds recorded
+14.04-second and 15.22-second medians. The latest allocation changes measured
+18.27 seconds on a host the user confirmed was running other work. All raw
+captures remain available. The 15-second timing qualification stays open for
+a quiet-machine rerun; these figures do not establish a causal speedup or
+regression.
+
+The 28 existing ignored tests and full thirty-run alpha.9 scale matrix remain
+unrepeated. The older debug 5,000-child qualification is historical; this
+checkpoint repeated that lifecycle in release. Source, measured executables,
+adoption patch and verification logs are saved separately from compiler caches.

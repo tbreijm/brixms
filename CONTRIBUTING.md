@@ -70,10 +70,20 @@ runs all non-ignored unit/integration tests, then Cargo doctests, preserving a
 failure from either phase. It reports phase timings and writes test timings and
 failures to `target/nextest/local/junit.xml` under the workspace root (nextest's
 report directory is separate from Cargo's configurable build directory).
-The runner and `scripts/cargo_local.py` default to the main Git checkout's
-`target/cargo` directory, shared across linked worktrees. Source archives fall
-back to their own `target/cargo`. Both honor `--target-dir` first, then
-`CARGO_TARGET_DIR`; relative paths resolve from the calling directory.
+The runner and `scripts/cargo_local.py` default to
+`<common-git-root>/target/cargo/workspaces/<workspace-root-sha256>`. The hash
+uses the canonical absolute workspace-root path, so builds, tests, and captures
+for that workspace reuse one cache while linked worktrees keep separate
+first-party outputs even when checkout mtimes overlap. Source archives use
+their own `<workspace-root>/target/cargo`. Cargo registry downloads remain
+shared through `CARGO_HOME`; compiled dependencies are duplicated between
+workspace caches to preserve correctness.
+
+Both wrappers honor `--target-dir` first, then `CARGO_TARGET_DIR`; relative
+paths resolve from the calling directory. These explicit paths are used exactly
+as supplied after path resolution, without workspace namespacing. Sharing an
+explicit target directory across source roots is caller-managed and can re-use
+stale artifacts if their source paths and mtimes collide.
 Use the wrapper for ordinary `build`, `check`, `clippy` and `run` commands too,
 so they reuse that cache. Direct Cargo commands retain Cargo's normal directory
 selection and do not acquire the scripts' lock. The scripts serialize operations

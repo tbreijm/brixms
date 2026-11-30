@@ -28,6 +28,8 @@
 //! Body buffering is fixed at 64 KiB, with one requested
 //! body allocated per read. Clones share the index and pending writer.
 //! Identical digests in several packs are tolerated (content-addressed).
+//! Opt-in v2 packs contain checksummed raw/LZ4 blocks and 76-byte inline records;
+//! their sorted sidecar stores 36-byte digest/slot records. v1 remains the default.
 
 use super::{DecodedNodeCache, NodeStore, StorageError};
 use brix_canon::{Digest, Domain};
@@ -41,6 +43,16 @@ use std::sync::{Arc, Mutex};
 const MAGIC: &[u8; 8] = b"BRIXPK01";
 const END: &[u8; 8] = b"BRIXEND1";
 const RECORD: u64 = 80;
+const V2_MAGIC: &[u8; 8] = b"BRIXPK02";
+const V2_END: &[u8; 8] = b"BRIXEND2";
+const V2_PACK_RECORD: u64 = 76;
+const V2_IDX_MAGIC: &[u8; 8] = b"BRIXIDX2";
+const V2_IDX_RECORD: u64 = 36;
+const V2_BLOCK_HEADER: u64 = 44;
+const V2_BLOCK_BYTES: usize = 64 * 1024;
+const BLOCK_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_V2_BLOCKS: usize = 1 << 20;
+const FORMAT_MARKER: &str = "PACK_FORMAT";
 const FOOTER: u64 = 56;
 const MAX_BODY: u64 = 64 * 1024 * 1024;
 const MAX_COUNT: u64 = 1 << 32;
@@ -51,6 +63,54 @@ const IDX_CACHE_FILES: usize = 64;
 const PACK_CACHE_FILES: usize = 32;
 const BUCKET_READ: u64 = 256;
 const KNOWN_CAP: usize = 1 << 18;
+
+mod block_codec;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PackFormat {
+    V1,
+    V2,
+}
+
+type LocatedPackEntry = (Arc<PathBuf>, Entry, PackFormat, Arc<Vec<BlockEntry>>);
+type ScannedPack = (Vec<(Digest, Entry)>, Digest, PackFormat, Vec<BlockEntry>);
+
+impl PackFormat {
+    fn magic(self) -> &'static [u8; 8] {
+        match self {
+            Self::V1 => MAGIC,
+            Self::V2 => V2_MAGIC,
+        }
+    }
+
+    fn end_magic(self) -> &'static [u8; 8] {
+        match self {
+            Self::V1 => END,
+            Self::V2 => V2_END,
+        }
+    }
+
+    fn pack_record_len(self) -> u64 {
+        match self {
+            Self::V1 => RECORD,
+            Self::V2 => V2_PACK_RECORD,
+        }
+    }
+
+    fn idx_magic(self) -> &'static [u8; 8] {
+        match self {
+            Self::V1 => IDX_MAGIC,
+            Self::V2 => V2_IDX_MAGIC,
+        }
+    }
+
+    fn idx_record_len(self) -> u64 {
+        match self {
+            Self::V1 => RECORD,
+            Self::V2 => V2_IDX_RECORD,
+        }
+    }
+}
 
 #[cfg(unix)]
 fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
@@ -70,7 +130,8 @@ static NONCE: AtomicU64 = AtomicU64::new(0);
 pub struct StoreIoStats {
     /// Node read attempts (including legacy misses).
     pub reads: u64,
-    /// Successfully read body bytes, plus pack metadata read at cold open.
+    /// Physical payload and metadata bytes read. Cache hits and logical slices of a decoded
+    /// V2 block do not add bytes because they cause no additional filesystem read.
     pub bytes_read: u64,
     /// Newly appended node records (the historical objects-written counter).
     pub writes: u64,
@@ -121,9 +182,18 @@ impl Write for CountedFile {
 
 #[derive(Clone, Debug)]
 struct Entry {
+    /// Physical byte offset in v1; logical `(block ordinal << 32 | offset)` in v2.
     offset: u64,
     length: u64,
     checksum: Digest,
+}
+#[derive(Clone, Debug)]
+struct BlockEntry {
+    raw_len: u32,
+    stored_len: u32,
+    codec: u8,
+    checksum: Digest,
+    payload_offset: u64,
 }
 /// One published pack: metadata only; records live in the sorted idx file.
 #[derive(Debug)]
@@ -133,6 +203,8 @@ struct PackRef {
     /// Offset of the pack's own index region (upper bound for bodies).
     start: u64,
     count: u64,
+    format: PackFormat,
+    blocks: Arc<Vec<BlockEntry>>,
     fanout: Box<[u32; 256]>,
     /// In-memory membership filter over this pack's digests (no false negatives).
     /// Built for free at flush; for packs found at open it is built lazily once
@@ -230,13 +302,13 @@ impl Bloom {
 }
 
 /// Read every digest of an idx file (sequential) into a filter and a sparse sample table.
-fn build_filter(idx_path: &Path, count: u64) -> io::Result<(Bloom, Sparse)> {
+fn build_filter(idx_path: &Path, count: u64, format: PackFormat) -> io::Result<(Bloom, Sparse)> {
     let mut file = File::open(idx_path)?;
     file.seek(SeekFrom::Start(IDX_HEADER))?;
     let mut reader = BufReader::with_capacity(256 * 1024, file);
     let mut bloom = Bloom::with_capacity(count);
     let mut sparse = Sparse::default();
-    let mut record = [0; RECORD as usize];
+    let mut record = vec![0; format.idx_record_len() as usize];
     for i in 0..count {
         reader.read_exact(&mut record)?;
         let digest = digest_at(&record, 0);
@@ -254,12 +326,63 @@ struct Pending {
     entries: Vec<(Digest, Entry)>,
     lookup: BTreeMap<Digest, usize>,
     end: u64,
+    format: PackFormat,
+    blocks: Arc<Vec<BlockEntry>>,
+    current_block: Vec<u8>,
     /// Read handle on the temporary pack, opened on the first read of a pending node and
     /// kept (the descriptor stays valid across the publish rename).
     reader: Option<Arc<File>>,
     /// Bytes of the pack known to have reached the file (`BufWriter` flushed up to here).
     flushed_end: u64,
 }
+
+impl Pending {
+    fn write_v2_block(&mut self, raw: &[u8]) -> io::Result<u32> {
+        if raw.is_empty() || raw.len() as u64 > MAX_BODY || self.blocks.len() >= MAX_V2_BLOCKS {
+            return Err(invalid("v2 block exceeds format bounds"));
+        }
+        let compressed = block_codec::compress(raw);
+        let (codec, stored) = if compressed.len() < raw.len() {
+            (1u8, compressed.as_slice())
+        } else {
+            (0u8, raw)
+        };
+        let ordinal =
+            u32::try_from(self.blocks.len()).map_err(|_| invalid("v2 block ordinal overflow"))?;
+        let stored_len =
+            u32::try_from(stored.len()).map_err(|_| invalid("v2 encoded block overflow"))?;
+        let payload_offset = self
+            .end
+            .checked_add(V2_BLOCK_HEADER)
+            .ok_or_else(|| invalid("v2 pack length overflow"))?;
+        self.end = payload_offset
+            .checked_add(u64::from(stored_len))
+            .ok_or_else(|| invalid("v2 pack length overflow"))?;
+        let checksum = Digest::of(Domain::Value, stored);
+        self.writer.write_all(&(raw.len() as u32).to_be_bytes())?;
+        self.writer.write_all(&stored_len.to_be_bytes())?;
+        self.writer.write_all(&[codec, 0, 0, 0])?;
+        self.writer.write_all(checksum.as_bytes())?;
+        self.writer.write_all(stored)?;
+        Arc::make_mut(&mut self.blocks).push(BlockEntry {
+            raw_len: raw.len() as u32,
+            stored_len,
+            codec,
+            checksum,
+            payload_offset,
+        });
+        Ok(ordinal)
+    }
+
+    fn flush_current_block(&mut self) -> io::Result<()> {
+        if !self.current_block.is_empty() {
+            let block = std::mem::take(&mut self.current_block);
+            self.write_v2_block(&block)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 struct State {
     packs: Vec<PackRef>,
@@ -274,6 +397,7 @@ struct State {
     #[allow(clippy::disallowed_types)]
     known: std::collections::HashSet<Digest>,
     pending: Option<Pending>,
+    writer_format: PackFormat,
     root_synced: bool,
     // Point lookups and FIFO eviction only (never iterated).
     #[allow(clippy::disallowed_types)]
@@ -283,6 +407,9 @@ struct State {
     /// Accounted bytes of `node_cache` (payload plus [`RAW_ENTRY_OVERHEAD`] per entry).
     cached_bytes: usize,
     max_cached_bytes: usize,
+    /// Bounded LRU of decoded v2 blocks, shared with cloned store handles.
+    block_cache: std::collections::VecDeque<(PathBuf, u32, Arc<Vec<u8>>)>,
+    block_cache_bytes: usize,
 }
 
 /// Accounted per-entry overhead of the raw node cache (map slot, queue slot, `Vec` header
@@ -290,6 +417,50 @@ struct State {
 const RAW_ENTRY_OVERHEAD: usize = 128;
 
 impl State {
+    fn cached_block(&mut self, path: &Path, ordinal: u32) -> Option<Arc<Vec<u8>>> {
+        let index = self
+            .block_cache
+            .iter()
+            .position(|(cached_path, cached_ordinal, _)| {
+                cached_path == path && *cached_ordinal == ordinal
+            })?;
+        let block = self.block_cache.remove(index)?;
+        let bytes = block.2.clone();
+        self.block_cache.push_back(block);
+        Some(bytes)
+    }
+
+    fn cache_block(&mut self, path: &Path, ordinal: u32, bytes: Arc<Vec<u8>>) {
+        if bytes.len() > BLOCK_CACHE_BYTES {
+            return;
+        }
+        if let Some(index) = self
+            .block_cache
+            .iter()
+            .position(|(cached_path, cached_ordinal, _)| {
+                cached_path == path && *cached_ordinal == ordinal
+            })
+        {
+            if let Some(old) = self.block_cache.remove(index) {
+                self.block_cache_bytes = self.block_cache_bytes.saturating_sub(old.2.len());
+            }
+        }
+        self.block_cache_bytes += bytes.len();
+        self.block_cache
+            .push_back((path.to_path_buf(), ordinal, bytes));
+        while self.block_cache_bytes > BLOCK_CACHE_BYTES {
+            let Some((_, _, evicted)) = self.block_cache.pop_front() else {
+                break;
+            };
+            self.block_cache_bytes = self.block_cache_bytes.saturating_sub(evicted.len());
+        }
+    }
+
+    fn clear_block_cache(&mut self) {
+        self.block_cache.clear();
+        self.block_cache_bytes = 0;
+    }
+
     fn cache_insert(&mut self, digest: Digest, bytes: Vec<u8>, io: &Counters) {
         let cost = bytes.len() + RAW_ENTRY_OVERHEAD;
         if cost > self.max_cached_bytes {
@@ -339,7 +510,7 @@ impl State {
 
     /// Locate a published node: fanout range, then binary search by positional
     /// reads. Every hit is bounds-checked against the owning pack.
-    fn find(&mut self, digest: &Digest) -> io::Result<Option<(Arc<PathBuf>, Entry)>> {
+    fn find(&mut self, digest: &Digest) -> io::Result<Option<LocatedPackEntry>> {
         let first = digest.as_bytes()[0] as usize;
         for n in (0..self.packs.len()).rev() {
             let pack = &self.packs[n];
@@ -352,12 +523,19 @@ impl State {
             if lo >= hi {
                 continue;
             }
-            let (path, start, idx_path) = (pack.path.clone(), pack.start, pack.idx_path.clone());
+            let (path, start, idx_path, format, blocks) = (
+                pack.path.clone(),
+                pack.start,
+                pack.idx_path.clone(),
+                pack.format,
+                pack.blocks.clone(),
+            );
+            let idx_record_len = format.idx_record_len();
             if self.packs[n].filter.is_none() {
                 let pack = &mut self.packs[n];
                 pack.probes = pack.probes.saturating_add(1);
                 if pack.probes > FILTER_AFTER_PROBES {
-                    let (filter, sparse) = build_filter(&pack.idx_path, pack.count)?;
+                    let (filter, sparse) = build_filter(&pack.idx_path, pack.count, pack.format)?;
                     pack.filter = Some(filter);
                     pack.sparse = Some(sparse);
                 }
@@ -392,7 +570,7 @@ impl State {
             while hi - lo > BUCKET_READ {
                 let mid = lo + (hi - lo) / 2;
                 let mut digest_bytes = [0u8; 32];
-                read_exact_at(file, &mut digest_bytes, IDX_HEADER + mid * RECORD)?;
+                read_exact_at(file, &mut digest_bytes, IDX_HEADER + mid * idx_record_len)?;
                 match Digest::from_bytes(digest_bytes).cmp(digest) {
                     std::cmp::Ordering::Less => lo = mid + 1,
                     std::cmp::Ordering::Greater => hi = mid,
@@ -402,34 +580,54 @@ impl State {
                     }
                 }
             }
-            let mut bucket = vec![0u8; ((hi - lo) * RECORD) as usize];
-            read_exact_at(file, &mut bucket, IDX_HEADER + lo * RECORD)?;
+            let mut bucket = vec![0u8; ((hi - lo) * idx_record_len) as usize];
+            read_exact_at(file, &mut bucket, IDX_HEADER + lo * idx_record_len)?;
             let base = lo;
             while lo < hi {
                 let mid = lo + (hi - lo) / 2;
-                let at = ((mid - base) * RECORD) as usize;
-                let record = &bucket[at..at + RECORD as usize];
+                let at = ((mid - base) * idx_record_len) as usize;
+                let record = &bucket[at..at + idx_record_len as usize];
                 let found = digest_at(record, 0);
                 match found.cmp(digest) {
                     std::cmp::Ordering::Less => lo = mid + 1,
                     std::cmp::Ordering::Greater => hi = mid,
                     std::cmp::Ordering::Equal => {
-                        let entry = Entry {
-                            offset: u64_at(record, 32),
-                            length: u64_at(record, 40),
-                            checksum: digest_at(record, 48),
+                        let entry = match format {
+                            PackFormat::V1 => Entry {
+                                offset: u64_at(record, 32),
+                                length: u64_at(record, 40),
+                                checksum: digest_at(record, 48),
+                            },
+                            PackFormat::V2 => {
+                                let ordinal = u64::from(u32::from_be_bytes(
+                                    record[32..36].try_into().expect("fixed framing"),
+                                ));
+                                if ordinal >= self.packs[n].count {
+                                    return Err(invalid("v2 idx slot out of bounds"));
+                                }
+                                let pack_file = self.pack_file(&path)?;
+                                let mut inline = [0u8; V2_PACK_RECORD as usize];
+                                read_exact_at(
+                                    &pack_file,
+                                    &mut inline,
+                                    start + ordinal * V2_PACK_RECORD,
+                                )?;
+                                if digest_at(&inline, 0) != *digest {
+                                    return Err(invalid(
+                                        "v2 idx digest does not match pack record",
+                                    ));
+                                }
+                                Entry {
+                                    offset: u64_at(&inline, 32),
+                                    length: u64::from(u32::from_be_bytes(
+                                        inline[40..44].try_into().expect("fixed framing"),
+                                    )),
+                                    checksum: digest_at(&inline, 44),
+                                }
+                            }
                         };
-                        if entry.offset < 8
-                            || entry.length == 0
-                            || entry.length > MAX_BODY
-                            || entry
-                                .offset
-                                .checked_add(entry.length)
-                                .is_none_or(|e| e > start)
-                        {
-                            return Err(invalid("idx record out of pack bounds"));
-                        }
-                        return Ok(Some((path, entry)));
+                        validate_entry(format, &entry, start, &blocks)?;
+                        return Ok(Some((path, entry, format, blocks)));
                     }
                 }
             }
@@ -447,6 +645,7 @@ impl Default for State {
             #[allow(clippy::disallowed_types)]
             known: std::collections::HashSet::new(),
             pending: None,
+            writer_format: PackFormat::V1,
             root_synced: false,
             #[allow(clippy::disallowed_types)]
             node_cache: std::collections::HashMap::new(),
@@ -454,6 +653,8 @@ impl Default for State {
             max_cached_nodes: 65_536,
             cached_bytes: 0,
             max_cached_bytes: usize::MAX,
+            block_cache: std::collections::VecDeque::new(),
+            block_cache_bytes: 0,
         }
     }
 }
@@ -487,6 +688,23 @@ pub use gc::StoreVerifyReport;
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
+fn read_writer_format(objects_dir: &Path) -> io::Result<PackFormat> {
+    let marker = objects_dir.join(FORMAT_MARKER);
+    let metadata = match fs::metadata(&marker) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(PackFormat::V1),
+        Err(error) => return Err(error),
+    };
+    if metadata.len() != b"BRIXPACK2\n".len() as u64 {
+        return Err(invalid("invalid pack format marker"));
+    }
+    match fs::read(marker) {
+        Ok(bytes) if bytes == b"BRIXPACK2\n" => Ok(PackFormat::V2),
+        Ok(bytes) if bytes == b"BRIXPACK1\n" => Ok(PackFormat::V1),
+        Ok(_) => Err(invalid("invalid pack format marker")),
+        Err(error) => Err(error),
+    }
+}
 fn chain_start() -> Digest {
     Digest::of(Domain::Value, b"brix:pack:index:v1")
 }
@@ -506,6 +724,65 @@ fn digest_at(bytes: &[u8], offset: usize) -> Digest {
             .expect("fixed framing"),
     )
 }
+fn chain_start_v2() -> Digest {
+    Digest::of(Domain::Value, b"brix:pack:index:v2")
+}
+fn chain_next_v2(previous: Digest, record: &[u8]) -> Digest {
+    debug_assert!(record.len() <= V2_PACK_RECORD as usize);
+    let mut bytes = [0u8; 32 + V2_PACK_RECORD as usize];
+    bytes[..32].copy_from_slice(previous.as_bytes());
+    bytes[32..32 + record.len()].copy_from_slice(record);
+    Digest::of(Domain::Value, &bytes[..32 + record.len()])
+}
+fn idx_chain_start_v2() -> Digest {
+    Digest::of(Domain::Value, b"brix:pack:idx:v2")
+}
+fn validate_entry(
+    format: PackFormat,
+    entry: &Entry,
+    index_start: u64,
+    blocks: &[BlockEntry],
+) -> io::Result<()> {
+    match format {
+        PackFormat::V1 => {
+            if entry.offset < 8
+                || entry.length == 0
+                || entry.length > MAX_BODY
+                || entry
+                    .offset
+                    .checked_add(entry.length)
+                    .is_none_or(|end| end > index_start)
+            {
+                return Err(invalid("idx record out of pack bounds"));
+            }
+        }
+        PackFormat::V2 => {
+            let ordinal = (entry.offset >> 32) as usize;
+            let offset = entry.offset as u32 as u64;
+            let block = blocks
+                .get(ordinal)
+                .ok_or_else(|| invalid("v2 entry block ordinal out of bounds"))?;
+            if entry.length == 0
+                || entry.length > MAX_BODY
+                || offset
+                    .checked_add(entry.length)
+                    .is_none_or(|end| end > u64::from(block.raw_len))
+            {
+                return Err(invalid("v2 entry out of decoded block bounds"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn encode_v2_pack_entry(digest: &Digest, entry: &Entry) -> [u8; V2_PACK_RECORD as usize] {
+    let mut bytes = [0; V2_PACK_RECORD as usize];
+    bytes[..32].copy_from_slice(digest.as_bytes());
+    bytes[32..40].copy_from_slice(&entry.offset.to_be_bytes());
+    bytes[40..44].copy_from_slice(&(entry.length as u32).to_be_bytes());
+    bytes[44..].copy_from_slice(entry.checksum.as_bytes());
+    bytes
+}
 fn encode_entry(digest: &Digest, entry: &Entry) -> [u8; 80] {
     let mut bytes = [0; 80];
     bytes[..32].copy_from_slice(digest.as_bytes());
@@ -519,6 +796,7 @@ impl FileNodeStore {
     pub fn new(root_dir: impl AsRef<Path>) -> io::Result<Self> {
         let objects_dir = root_dir.as_ref().join("objects");
         fs::create_dir_all(&objects_dir)?;
+        let writer_format = read_writer_format(&objects_dir)?;
         let store = Self {
             objects_dir,
             state: Arc::new(Mutex::new(State::default())),
@@ -528,6 +806,11 @@ impl FileNodeStore {
             legacy_shards: Arc::new((0..256).map(|_| AtomicBool::new(false)).collect()),
             decoded: Arc::new(DecodedNodeCache::new(0)),
         };
+        store
+            .state
+            .lock()
+            .map_err(|_| invalid("poisoned pack index"))?
+            .writer_format = writer_format;
         let mut state = store
             .state
             .lock()
@@ -556,87 +839,269 @@ impl FileNodeStore {
         Ok(store)
     }
 
-    /// Read and validate only the pack footer; returns (index start, count, chain).
-    fn read_footer(&self, file: &mut File) -> io::Result<(u64, u64, Digest)> {
-        let size = file.metadata()?.len();
-        if !(8 + RECORD + FOOTER..=MAX_PACK).contains(&size) {
-            return Err(invalid("invalid pack size"));
+    /// Opt in to compact v2 packs for future writes. Existing packs remain readable
+    /// and unchanged. The selection is shared by clones and persisted for later opens.
+    /// A pending pack prevents a mode switch so it can never be published with a
+    /// different framing than the one it started with.
+    pub fn enable_compact_storage(&mut self) -> io::Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| invalid("poisoned pack index"))?;
+        self.check()?;
+        if state.writer_format == PackFormat::V2 {
+            return Ok(());
         }
-        let mut magic = [0; 8];
-        file.read_exact(&mut magic)?;
-        if &magic != MAGIC {
-            return Err(invalid("invalid pack version"));
+        if state.pending.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot change pack format while a pack has pending nodes",
+            ));
+        }
+        let marker = self.objects_dir.join(FORMAT_MARKER);
+        let nonce = NONCE.fetch_add(1, Ordering::Relaxed);
+        let tmp = self
+            .objects_dir
+            .join(format!("{FORMAT_MARKER}.{nonce}.tmp"));
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        file.write_all(b"BRIXPACK2\n")?;
+        file.sync_all()?;
+        fs::rename(&tmp, &marker)?;
+        File::open(&self.objects_dir)?.sync_all()?;
+        state.writer_format = PackFormat::V2;
+        Ok(())
+    }
+
+    /// Read and validate only the pack footer; returns (index start, count, chain).
+    fn read_footer(&self, file: &mut File, format: PackFormat) -> io::Result<(u64, u64, Digest)> {
+        let size = file.metadata()?.len();
+        if !(8 + format.pack_record_len() + FOOTER..=MAX_PACK).contains(&size) {
+            return Err(invalid("invalid pack size"));
         }
         file.seek(SeekFrom::Start(size - FOOTER))?;
         let mut footer = [0; FOOTER as usize];
         file.read_exact(&mut footer)?;
         let start = u64_at(&footer, 0);
         let count = u64_at(&footer, 8);
-        if &footer[48..] != END
+        if &footer[48..] != format.end_magic()
             || count == 0
             || count > MAX_COUNT
             || start < 8
             || count
-                .checked_mul(RECORD)
+                .checked_mul(format.pack_record_len())
                 .and_then(|n| start.checked_add(n))
                 .and_then(|n| n.checked_add(FOOTER))
                 != Some(size)
         {
             return Err(invalid("invalid pack footer"));
         }
-        self.io.bytes_read.fetch_add(8 + FOOTER, Ordering::Relaxed);
+        self.io.bytes_read.fetch_add(FOOTER, Ordering::Relaxed);
         Ok((start, count, digest_at(&footer, 16)))
     }
 
+    /// Scan bounded v2 block headers without reading their payloads.
+    fn scan_blocks(&self, file: &File, index_start: u64) -> io::Result<Vec<BlockEntry>> {
+        let mut blocks = Vec::new();
+        let mut position = 8u64;
+        while position < index_start {
+            if blocks.len() >= MAX_V2_BLOCKS {
+                return Err(invalid("v2 block directory exceeds limit"));
+            }
+            let mut header = [0u8; V2_BLOCK_HEADER as usize];
+            read_exact_at(file, &mut header, position)?;
+            let raw_len = u32::from_be_bytes(header[0..4].try_into().expect("fixed framing"));
+            let stored_len = u32::from_be_bytes(header[4..8].try_into().expect("fixed framing"));
+            let codec = header[8];
+            let reserved = &header[9..12];
+            let checksum = digest_at(&header, 12);
+            let payload_offset = position + V2_BLOCK_HEADER;
+            let next = payload_offset
+                .checked_add(u64::from(stored_len))
+                .filter(|end| *end <= index_start)
+                .ok_or_else(|| invalid("v2 block payload out of bounds"))?;
+            if raw_len == 0
+                || u64::from(raw_len) > MAX_BODY
+                || stored_len == 0
+                || reserved != [0, 0, 0]
+                || !matches!(codec, 0 | 1)
+                || (codec == 0 && stored_len != raw_len)
+                || (codec == 1 && stored_len >= raw_len)
+            {
+                return Err(invalid("invalid v2 block header"));
+            }
+            blocks.push(BlockEntry {
+                raw_len,
+                stored_len,
+                codec,
+                checksum,
+                payload_offset,
+            });
+            position = next;
+        }
+        if position != index_start {
+            return Err(invalid("v2 blocks do not end at inline index"));
+        }
+        if blocks.is_empty() {
+            return Err(invalid("v2 pack has no data blocks"));
+        }
+        self.io.bytes_read.fetch_add(
+            (blocks.len() as u64).saturating_mul(V2_BLOCK_HEADER),
+            Ordering::Relaxed,
+        );
+        Ok(blocks)
+    }
+
+    fn pack_format(&self, file: &mut File) -> io::Result<PackFormat> {
+        let mut magic = [0u8; 8];
+        file.read_exact(&mut magic)?;
+        let format = if &magic == MAGIC {
+            Ok(PackFormat::V1)
+        } else if &magic == V2_MAGIC {
+            Ok(PackFormat::V2)
+        } else {
+            Err(invalid("invalid pack version"))
+        }?;
+        self.io.bytes_read.fetch_add(8, Ordering::Relaxed);
+        Ok(format)
+    }
+
     /// Full validation of a pack's own index; O(count). Used to (re)build an idx.
-    fn scan_pack(&self, path: &Path) -> io::Result<(Vec<(Digest, Entry)>, Digest)> {
+    fn scan_pack(&self, path: &Path) -> io::Result<ScannedPack> {
         let mut file = File::open(path)?;
-        let (start, count, footer_chain) = self.read_footer(&mut file)?;
-        let mut file = BufReader::new(file);
-        file.seek(SeekFrom::Start(start))?;
-        let mut chain = chain_start();
-        let mut expected_offset = 8;
+        let format = self.pack_format(&mut file)?;
+        let (start, count, footer_chain) = self.read_footer(&mut file, format)?;
+        let blocks = if format == PackFormat::V2 {
+            self.scan_blocks(&file, start)?
+        } else {
+            Vec::new()
+        };
+        let record_len = format.pack_record_len() as usize;
+        let mut position = start;
+        let mut chain = if format == PackFormat::V1 {
+            chain_start()
+        } else {
+            chain_start_v2()
+        };
+        let mut expected_offset = 8u64;
+        let mut previous_logical = None;
+        let mut previous_block = None;
+        let mut expected_block_offset = 0u64;
+        let mut block_entry_counts = vec![0usize; blocks.len()];
+        let mut block_is_whole_node = vec![false; blocks.len()];
         let mut entries = Vec::with_capacity(count as usize);
         for _ in 0..count {
-            let mut record = [0; RECORD as usize];
-            file.read_exact(&mut record)?;
-            chain = chain_next(chain, &record);
-            let entry = Entry {
-                offset: u64_at(&record, 32),
-                length: u64_at(&record, 40),
-                checksum: digest_at(&record, 48),
+            let mut record = vec![0; record_len];
+            read_exact_at(&file, &mut record, position)?;
+            position += record_len as u64;
+            chain = if format == PackFormat::V1 {
+                chain_next(chain, record.as_slice().try_into().expect("v1 record size"))
+            } else {
+                chain_next_v2(chain, &record)
             };
-            if entry.offset != expected_offset || entry.length == 0 || entry.length > MAX_BODY {
-                return Err(invalid("invalid pack record bounds"));
+            let entry = if format == PackFormat::V1 {
+                Entry {
+                    offset: u64_at(&record, 32),
+                    length: u64_at(&record, 40),
+                    checksum: digest_at(&record, 48),
+                }
+            } else {
+                Entry {
+                    offset: u64_at(&record, 32),
+                    length: u64::from(u32::from_be_bytes(
+                        record[40..44].try_into().expect("fixed framing"),
+                    )),
+                    checksum: digest_at(&record, 44),
+                }
+            };
+            if format == PackFormat::V1 {
+                if entry.offset != expected_offset || entry.length == 0 || entry.length > MAX_BODY {
+                    return Err(invalid("invalid pack record bounds"));
+                }
+                expected_offset = entry
+                    .offset
+                    .checked_add(entry.length)
+                    .filter(|end| *end <= start)
+                    .ok_or_else(|| invalid("pack body out of bounds"))?;
+            } else {
+                validate_entry(format, &entry, start, &blocks)?;
+                if previous_logical.is_some_and(|previous| previous >= entry.offset) {
+                    return Err(invalid("v2 pack records are not in body order"));
+                }
+                previous_logical = Some(entry.offset);
+                let ordinal = (entry.offset >> 32) as usize;
+                let block_offset = u64::from(entry.offset as u32);
+                match previous_block {
+                    Some(previous) if ordinal == previous => {
+                        if block_offset != expected_block_offset {
+                            return Err(invalid("v2 nodes are not contiguous within block"));
+                        }
+                    }
+                    Some(previous) if ordinal == previous + 1 => {
+                        if expected_block_offset != u64::from(blocks[previous].raw_len)
+                            || block_offset != 0
+                        {
+                            return Err(invalid("v2 block coverage is not contiguous"));
+                        }
+                    }
+                    None if ordinal == 0 && block_offset == 0 => {}
+                    _ => return Err(invalid("v2 block records are not contiguous")),
+                }
+                expected_block_offset = block_offset + entry.length;
+                previous_block = Some(ordinal);
+                block_entry_counts[ordinal] += 1;
+                if entry.offset as u32 == 0 && entry.length == u64::from(blocks[ordinal].raw_len) {
+                    block_is_whole_node[ordinal] = true;
+                }
             }
-            expected_offset = entry
-                .offset
-                .checked_add(entry.length)
-                .filter(|end| *end <= start)
-                .ok_or_else(|| invalid("pack body out of bounds"))?;
             entries.push((digest_at(&record, 0), entry));
         }
-        if expected_offset != start || chain != footer_chain {
+        if format == PackFormat::V1 && expected_offset != start {
+            return Err(invalid("pack bodies do not end at index"));
+        }
+        if format == PackFormat::V2 {
+            if previous_block != Some(blocks.len() - 1)
+                || expected_block_offset != u64::from(blocks.last().unwrap().raw_len)
+            {
+                return Err(invalid("v2 block directory is not fully referenced"));
+            }
+            for (ordinal, block) in blocks.iter().enumerate() {
+                if block.raw_len as usize > V2_BLOCK_BYTES
+                    && (block_entry_counts[ordinal] != 1 || !block_is_whole_node[ordinal])
+                {
+                    return Err(invalid("oversized v2 block is not one whole node"));
+                }
+                if block_entry_counts[ordinal] == 0 {
+                    return Err(invalid("unreferenced v2 block"));
+                }
+            }
+        }
+        if chain != footer_chain {
             return Err(invalid("pack index checksum mismatch"));
         }
         self.io
             .bytes_read
-            .fetch_add(count * RECORD, Ordering::Relaxed);
-        Ok((entries, footer_chain))
+            .fetch_add(count * format.pack_record_len(), Ordering::Relaxed);
+        Ok((entries, footer_chain, format, blocks))
     }
 
     /// Open one published pack: footer + idx header only; rebuild idx if unusable.
     fn open_pack(&self, path: &Path) -> io::Result<PackRef> {
         let mut file = File::open(path)?;
-        let (start, count, chain) = self.read_footer(&mut file)?;
+        let format = self.pack_format(&mut file)?;
+        let (start, count, chain) = self.read_footer(&mut file, format)?;
+        let blocks = if format == PackFormat::V2 {
+            Arc::new(self.scan_blocks(&file, start)?)
+        } else {
+            Arc::new(Vec::new())
+        };
         let idx_path = path.with_extension("idx");
-        let fanout = match self.read_idx_header(&idx_path, count, &chain) {
+        let fanout = match self.read_idx_header(&idx_path, count, &chain, format) {
             Ok(fanout) => fanout,
             Err(_) => {
-                let (mut entries, chain) = self.scan_pack(path)?;
-                let tmp = self.write_idx_tmp(&idx_path, &mut entries, &chain)?;
+                let (mut entries, chain, _, _) = self.scan_pack(path)?;
+                let tmp = self.write_idx_tmp(&idx_path, &mut entries, &chain, format)?;
                 fs::rename(&tmp, &idx_path)?;
-                self.read_idx_header(&idx_path, count, &chain)?
+                self.read_idx_header(&idx_path, count, &chain, format)?
             }
         };
         Ok(PackRef {
@@ -644,6 +1109,8 @@ impl FileNodeStore {
             idx_path,
             start,
             count,
+            format,
+            blocks,
             fanout,
             filter: None,
             sparse: None,
@@ -656,11 +1123,12 @@ impl FileNodeStore {
         idx_path: &Path,
         count: u64,
         chain: &Digest,
+        format: PackFormat,
     ) -> io::Result<Box<[u32; 256]>> {
         let mut file = File::open(idx_path)?;
         let size = file.metadata()?.len();
         if count
-            .checked_mul(RECORD)
+            .checked_mul(format.idx_record_len())
             .and_then(|n| n.checked_add(IDX_HEADER + 32))
             != Some(size)
         {
@@ -669,7 +1137,7 @@ impl FileNodeStore {
         let mut header = vec![0; IDX_HEADER as usize];
         file.read_exact(&mut header)?;
         self.io.bytes_read.fetch_add(IDX_HEADER, Ordering::Relaxed);
-        if &header[..8] != IDX_MAGIC
+        if &header[..8] != format.idx_magic()
             || u64_at(&header, 8) != count
             || digest_at(&header, 16) != *chain
         {
@@ -698,8 +1166,33 @@ impl FileNodeStore {
         idx_path: &Path,
         entries: &mut [(Digest, Entry)],
         pack_chain: &Digest,
+        format: PackFormat,
     ) -> io::Result<PathBuf> {
-        entries.sort_by_key(|a| a.0);
+        let v2_records = if format == PackFormat::V2 {
+            let mut records: Vec<_> = entries
+                .iter()
+                .enumerate()
+                .map(|(slot, (digest, _))| (*digest, slot as u32))
+                .collect();
+            // Slots break digest ties in body order, preserving the old stable
+            // sort's exact bytes without a second sort of the larger entries.
+            records.sort_unstable_by_key(|record| *record);
+            let mut destination_of_slot = vec![0usize; entries.len()];
+            for (destination, (_, slot)) in records.iter().enumerate() {
+                destination_of_slot[*slot as usize] = destination;
+            }
+            for slot in 0..entries.len() {
+                while destination_of_slot[slot] != slot {
+                    let destination = destination_of_slot[slot];
+                    entries.swap(slot, destination);
+                    destination_of_slot.swap(slot, destination);
+                }
+            }
+            Some(records)
+        } else {
+            entries.sort_by_key(|a| a.0);
+            None
+        };
         let mut fanout = [0u32; 256];
         for (digest, _) in entries.iter() {
             fanout[digest.as_bytes()[0] as usize] += 1;
@@ -719,17 +1212,31 @@ impl FileNodeStore {
                 io: self.io.clone(),
             },
         );
-        writer.write_all(IDX_MAGIC)?;
+        writer.write_all(format.idx_magic())?;
         writer.write_all(&(entries.len() as u64).to_be_bytes())?;
         writer.write_all(pack_chain.as_bytes())?;
         for v in fanout {
             writer.write_all(&v.to_be_bytes())?;
         }
-        let mut chain = chain_start();
-        for (digest, entry) in entries.iter() {
-            let record = encode_entry(digest, entry);
-            writer.write_all(&record)?;
-            chain = chain_next(chain, &record);
+        let mut chain = if format == PackFormat::V1 {
+            chain_start()
+        } else {
+            idx_chain_start_v2()
+        };
+        if format == PackFormat::V1 {
+            for (digest, entry) in entries.iter() {
+                let record = encode_entry(digest, entry);
+                writer.write_all(&record)?;
+                chain = chain_next(chain, &record);
+            }
+        } else if let Some(records) = v2_records {
+            for (digest, slot) in records {
+                let mut record = [0u8; V2_IDX_RECORD as usize];
+                record[..32].copy_from_slice(digest.as_bytes());
+                record[32..].copy_from_slice(&slot.to_be_bytes());
+                writer.write_all(&record)?;
+                chain = chain_next_v2(chain, &record);
+            }
         }
         writer.write_all(chain.as_bytes())?;
         writer.flush()?;
@@ -745,8 +1252,8 @@ impl FileNodeStore {
             .lock()
             .map_err(|_| invalid("poisoned pack index"))?;
         for pack in &state.packs {
-            let (mut entries, chain) = self.scan_pack(&pack.path)?;
-            let tmp = self.write_idx_tmp(&pack.idx_path, &mut entries, &chain)?;
+            let (mut entries, chain, format, _) = self.scan_pack(&pack.path)?;
+            let tmp = self.write_idx_tmp(&pack.idx_path, &mut entries, &chain, format)?;
             let expected = fs::read(&tmp);
             let _ = fs::remove_file(&tmp);
             if expected? != fs::read(&pack.idx_path)? {
@@ -856,7 +1363,7 @@ impl FileNodeStore {
         })())
     }
 
-    fn pending(&self) -> io::Result<Pending> {
+    fn pending(&self, format: PackFormat) -> io::Result<Pending> {
         let nonce = NONCE.fetch_add(1, Ordering::Relaxed);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -876,13 +1383,16 @@ impl FileNodeStore {
                 io: self.io.clone(),
             },
         );
-        writer.write_all(MAGIC)?;
+        writer.write_all(format.magic())?;
         Ok(Pending {
             path,
             writer,
             entries: Vec::new(),
             lookup: BTreeMap::new(),
             end: 8,
+            format,
+            blocks: Arc::new(Vec::new()),
+            current_block: Vec::with_capacity(V2_BLOCK_BYTES),
             reader: None,
             flushed_end: 0,
         })
@@ -923,19 +1433,17 @@ impl FileNodeStore {
     /// `(nodes, bytes)` appended to the not-yet-published pack. Zero when none is open.
     pub fn pending_stats(&self) -> (usize, u64) {
         let state = self.state.lock().expect("poisoned pack index");
-        state
-            .pending
-            .as_ref()
-            .map_or((0, 0), |p| (p.entries.len(), p.end))
+        state.pending.as_ref().map_or((0, 0), |p| {
+            (p.entries.len(), p.end + p.current_block.len() as u64)
+        })
     }
 
     /// Physical bytes on disk plus bytes still in the bounded pending buffer.
     pub fn total_bytes(&self) -> u64 {
         let state = self.state.lock().expect("poisoned pack index");
-        let mut total = state
-            .pending
-            .as_ref()
-            .map_or(0, |p| p.writer.buffer().len() as u64);
+        let mut total = state.pending.as_ref().map_or(0, |p| {
+            p.writer.buffer().len() as u64 + p.current_block.len() as u64
+        });
         if let Ok(items) = fs::read_dir(&self.objects_dir) {
             for item in items.flatten() {
                 if let Ok(meta) = item.metadata() {
@@ -964,25 +1472,38 @@ impl FileNodeStore {
             let Some(pending) = state.pending.as_mut() else {
                 return Ok(());
             };
-            let mut chain = chain_start();
+            if pending.format == PackFormat::V2 {
+                pending.flush_current_block()?;
+            }
+            let mut chain = if pending.format == PackFormat::V1 {
+                chain_start()
+            } else {
+                chain_start_v2()
+            };
             for (digest, entry) in &pending.entries {
-                let record = encode_entry(digest, entry);
-                pending.writer.write_all(&record)?;
-                chain = chain_next(chain, &record);
+                if pending.format == PackFormat::V1 {
+                    let record = encode_entry(digest, entry);
+                    pending.writer.write_all(&record)?;
+                    chain = chain_next(chain, &record);
+                } else {
+                    let record = encode_v2_pack_entry(digest, entry);
+                    pending.writer.write_all(&record)?;
+                    chain = chain_next_v2(chain, &record);
+                }
             }
             pending.writer.write_all(&pending.end.to_be_bytes())?;
             pending
                 .writer
                 .write_all(&(pending.entries.len() as u64).to_be_bytes())?;
             pending.writer.write_all(chain.as_bytes())?;
-            pending.writer.write_all(END)?;
+            pending.writer.write_all(pending.format.end_magic())?;
             pending.writer.flush()?;
             pending.writer.get_ref().file.sync_all()?;
             self.io.files_synced.fetch_add(1, Ordering::Relaxed);
             let published = pending.path.with_extension("pack");
             let idx_path = published.with_extension("idx");
             let mut sorted = pending.entries.clone();
-            let idx_tmp = self.write_idx_tmp(&idx_path, &mut sorted, &chain)?;
+            let idx_tmp = self.write_idx_tmp(&idx_path, &mut sorted, &chain, pending.format)?;
             fs::rename(&pending.path, &published)?;
             fs::rename(&idx_tmp, &idx_path)?;
             File::open(&self.objects_dir)?.sync_all()?;
@@ -1017,6 +1538,8 @@ impl FileNodeStore {
                 idx_path,
                 start: pending.end,
                 count: pending.entries.len() as u64,
+                format: pending.format,
+                blocks: pending.blocks.clone(),
                 fanout,
                 filter: Some(filter),
                 sparse: Some(sparse),
@@ -1026,12 +1549,131 @@ impl FileNodeStore {
         })())
     }
 
-    fn read_entry(&self, file: &File, entry: &Entry) -> io::Result<Vec<u8>> {
-        let mut bytes = vec![0; entry.length as usize];
-        read_exact_at(file, &mut bytes, entry.offset)?;
-        self.io
-            .bytes_read
-            .fetch_add(entry.length, Ordering::Relaxed);
+    fn read_entry(
+        &self,
+        file: &File,
+        path: &Path,
+        format: PackFormat,
+        blocks: &[BlockEntry],
+        entry: &Entry,
+    ) -> io::Result<Vec<u8>> {
+        self.read_entry_inner(file, path, format, blocks, entry, None)
+    }
+
+    /// Reads an entry using an audit-owned one-block cache, bypassing shared decoded blocks.
+    /// Pack records are emitted in write order, so consecutive entries usually reuse a block.
+    fn read_entry_for_audit(
+        &self,
+        file: &File,
+        path: &Path,
+        format: PackFormat,
+        blocks: &[BlockEntry],
+        entry: &Entry,
+        audit_block: &mut Option<(u32, Vec<u8>)>,
+    ) -> io::Result<Vec<u8>> {
+        self.read_entry_inner(file, path, format, blocks, entry, Some(audit_block))
+    }
+
+    fn read_entry_inner(
+        &self,
+        file: &File,
+        path: &Path,
+        format: PackFormat,
+        blocks: &[BlockEntry],
+        entry: &Entry,
+        audit_block: Option<&mut Option<(u32, Vec<u8>)>>,
+    ) -> io::Result<Vec<u8>> {
+        let bytes = if format == PackFormat::V1 {
+            let mut bytes = vec![0; entry.length as usize];
+            read_exact_at(file, &mut bytes, entry.offset)?;
+            self.io
+                .bytes_read
+                .fetch_add(entry.length, Ordering::Relaxed);
+            bytes
+        } else {
+            let ordinal = (entry.offset >> 32) as u32;
+            let offset = entry.offset as u32 as usize;
+            let block = blocks
+                .get(ordinal as usize)
+                .ok_or_else(|| invalid("v2 entry block ordinal out of bounds"))?;
+            let decoded = if let Some(audit_block) = audit_block {
+                if audit_block
+                    .as_ref()
+                    .is_none_or(|(cached, _)| *cached != ordinal)
+                {
+                    let mut stored = vec![0; block.stored_len as usize];
+                    read_exact_at(file, &mut stored, block.payload_offset)?;
+                    self.io
+                        .bytes_read
+                        .fetch_add(u64::from(block.stored_len), Ordering::Relaxed);
+                    if Digest::of(Domain::Value, &stored) != block.checksum {
+                        return Err(invalid("v2 encoded block checksum mismatch"));
+                    }
+                    let decoded = match block.codec {
+                        0 => stored,
+                        1 => block_codec::decompress(
+                            &stored,
+                            block.raw_len as usize,
+                            MAX_BODY as usize,
+                        )?,
+                        _ => return Err(invalid("unsupported v2 block codec")),
+                    };
+                    if decoded.len() != block.raw_len as usize {
+                        return Err(invalid("v2 decoded block length mismatch"));
+                    }
+                    *audit_block = Some((ordinal, decoded));
+                }
+                let decoded = &audit_block.as_ref().expect("audit block loaded").1;
+                let end = offset
+                    .checked_add(entry.length as usize)
+                    .filter(|end| *end <= decoded.len())
+                    .ok_or_else(|| invalid("v2 node slice out of block bounds"))?;
+                decoded[offset..end].to_vec()
+            } else {
+                let decoded = {
+                    let mut state = self
+                        .state
+                        .lock()
+                        .map_err(|_| invalid("poisoned pack index"))?;
+                    if let Some(cached) = state.cached_block(path, ordinal) {
+                        cached
+                    } else {
+                        drop(state);
+                        let mut stored = vec![0; block.stored_len as usize];
+                        read_exact_at(file, &mut stored, block.payload_offset)?;
+                        self.io
+                            .bytes_read
+                            .fetch_add(u64::from(block.stored_len), Ordering::Relaxed);
+                        if Digest::of(Domain::Value, &stored) != block.checksum {
+                            return Err(invalid("v2 encoded block checksum mismatch"));
+                        }
+                        let decoded = match block.codec {
+                            0 => stored,
+                            1 => block_codec::decompress(
+                                &stored,
+                                block.raw_len as usize,
+                                MAX_BODY as usize,
+                            )?,
+                            _ => return Err(invalid("unsupported v2 block codec")),
+                        };
+                        if decoded.len() != block.raw_len as usize {
+                            return Err(invalid("v2 decoded block length mismatch"));
+                        }
+                        let decoded = Arc::new(decoded);
+                        if let Ok(mut state) = self.state.lock() {
+                            state.cache_block(path, ordinal, decoded.clone());
+                        }
+                        decoded
+                    }
+                };
+                let end = offset
+                    .checked_add(entry.length as usize)
+                    .filter(|end| *end <= decoded.len())
+                    .ok_or_else(|| invalid("v2 node slice out of block bounds"))?;
+                decoded[offset..end].to_vec()
+            };
+            decoded
+        };
         if Digest::of(Domain::Value, &bytes) != entry.checksum {
             return Err(invalid("pack body checksum mismatch"));
         }
@@ -1103,11 +1745,20 @@ impl FileNodeStore {
                         .lock()
                         .map_err(|_| invalid("poisoned pack index"))?;
                     self.check()?;
-                    if let Some((path, entry)) = state.find(digest)? {
-                        Some((state.pack_file(&path)?, entry))
+                    if let Some((path, entry, format, blocks)) = state.find(digest)? {
+                        Some((
+                            state.pack_file(&path)?,
+                            path.as_ref().clone(),
+                            format,
+                            blocks,
+                            entry,
+                        ))
                     } else if let Some(pending) = state.pending.as_mut() {
                         if let Some(&idx) = pending.lookup.get(digest) {
                             // Flush the buffer only when the node is not yet in the file.
+                            if pending.format == PackFormat::V2 {
+                                pending.flush_current_block()?;
+                            }
                             if pending.flushed_end < pending.end {
                                 pending.writer.flush()?;
                                 pending.flushed_end = pending.end;
@@ -1121,6 +1772,9 @@ impl FileNodeStore {
                             }
                             Some((
                                 pending.reader.clone().expect("opened above"),
+                                pending.path.clone(),
+                                pending.format,
+                                pending.blocks.clone(),
                                 pending.entries[idx].1.clone(),
                             ))
                         } else {
@@ -1130,8 +1784,10 @@ impl FileNodeStore {
                         None
                     }
                 };
-                if let Some((file, entry)) = target {
-                    return self.read_entry(&file, &entry).map(Some);
+                if let Some((file, path, format, blocks, entry)) = target {
+                    return self
+                        .read_entry(&file, &path, format, &blocks, &entry)
+                        .map(Some);
                 }
                 if !self.legacy_shard_present(digest) {
                     return Ok(None);
@@ -1184,30 +1840,75 @@ impl FileNodeStore {
                 return Err(invalid("pack node exceeds body bounds"));
             }
             if state.pending.is_none() {
-                state.pending = Some(self.pending()?);
+                // Another independently opened handle may have persisted the
+                // opt-in marker since this handle was created.
+                state.writer_format = read_writer_format(&self.objects_dir)?;
+                let format = state.writer_format;
+                state.pending = Some(self.pending(format)?);
             }
             let pending = state.pending.as_mut().expect("pending pack");
             let count = pending.entries.len() as u64 + 1;
-            let end = pending
+            let checksum = Digest::of(Domain::Value, &bytes);
+            let entry = if pending.format == PackFormat::V1 {
+                let end = pending
+                    .end
+                    .checked_add(length)
+                    .ok_or_else(|| invalid("pack length overflow"))?;
+                if count > MAX_COUNT
+                    || end
+                        .checked_add(count * RECORD + FOOTER)
+                        .is_none_or(|size| size > MAX_PACK)
+                {
+                    return Err(invalid("pack exceeds format bounds"));
+                }
+                pending.writer.write_all(&bytes)?;
+                let entry = Entry {
+                    offset: pending.end,
+                    length,
+                    checksum,
+                };
+                pending.end = end;
+                entry
+            } else {
+                let (ordinal, offset) = if bytes.len() <= V2_BLOCK_BYTES {
+                    if pending.current_block.len() + bytes.len() > V2_BLOCK_BYTES {
+                        pending.flush_current_block()?;
+                    }
+                    let ordinal = u32::try_from(pending.blocks.len())
+                        .map_err(|_| invalid("v2 block ordinal overflow"))?;
+                    let offset = pending.current_block.len() as u32;
+                    pending.current_block.extend_from_slice(&bytes);
+                    (ordinal, offset)
+                } else {
+                    pending.flush_current_block()?;
+                    (pending.write_v2_block(&bytes)?, 0)
+                };
+                Entry {
+                    offset: (u64::from(ordinal) << 32) | u64::from(offset),
+                    length,
+                    checksum,
+                }
+            };
+            let estimated_end = pending
                 .end
-                .checked_add(length)
+                .checked_add(pending.current_block.len() as u64)
+                .and_then(|end| {
+                    end.checked_add(if pending.current_block.is_empty() {
+                        0
+                    } else {
+                        V2_BLOCK_HEADER
+                    })
+                })
                 .ok_or_else(|| invalid("pack length overflow"))?;
             if count > MAX_COUNT
-                || end
-                    .checked_add(count * RECORD + FOOTER)
+                || estimated_end
+                    .checked_add(count * pending.format.pack_record_len() + FOOTER)
                     .is_none_or(|size| size > MAX_PACK)
             {
                 return Err(invalid("pack exceeds format bounds"));
             }
-            pending.writer.write_all(&bytes)?;
-            let entry = Entry {
-                offset: pending.end,
-                length,
-                checksum: Digest::of(Domain::Value, &bytes),
-            };
             pending.lookup.insert(digest, pending.entries.len());
             pending.entries.push((digest, entry));
-            pending.end = end;
             self.io.writes.fetch_add(1, Ordering::Relaxed);
             // Write-through: freshly written nodes are the likeliest next reads.
             state.cache_insert(digest, bytes, &self.io);

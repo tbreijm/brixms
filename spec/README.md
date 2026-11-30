@@ -110,6 +110,11 @@ spec/
                                 ← PROPOSED: evidence-bearing types and
                                    proof-carrying judgments. Not part of the
                                    beta compatibility contract.
+    ADR-0049_Optional_Equality_Joins.md
+                                ← alpha.10 optional equality join profile
+    ADR-0050_Compact_Physical_Packs.md
+                                ← explicit alpha.10 physical storage opt-in;
+                                   canonical node bytes remain unchanged
   Build_Plan_v3_SOC.md          ← CURRENT master plan
   Next_Steps.md                 ← immediate actions
   Issue_Disposition_2026-07.md  ← issue re-classification + new issues
