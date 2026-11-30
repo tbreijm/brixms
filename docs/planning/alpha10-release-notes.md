@@ -209,9 +209,12 @@ Storage reaches 282.93 decimal MB after the fixed twenty edits, with all
 revision history retained and no GC. Earlier five-run compact builds recorded
 14.04-second and 15.22-second medians. The latest allocation changes measured
 18.27 seconds on a host the user confirmed was running other work. All raw
-captures remain available. The 15-second timing qualification stays open for
-a quiet-machine rerun; these figures do not establish a causal speedup or
-regression.
+captures remain available. A subsequent requested rerun of the same saved
+executable passed both budgets: five common-progression runs have a median of
+13.57 seconds (range 13.46–13.84) and all use 282.93 MB; five sparse-progression
+runs have a median of 5.34 seconds and all use 135.47 MB. This completes the
+timing reproduction for the pinned full workload under the recorded conditions;
+these figures do not establish a causal speedup or regression.
 
 The 28 existing ignored tests and full thirty-run alpha.9 scale matrix remain
 unrepeated. The older debug 5,000-child qualification is historical; this

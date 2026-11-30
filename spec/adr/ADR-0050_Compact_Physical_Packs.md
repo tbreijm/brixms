@@ -1,8 +1,9 @@
 # ADR-0050 — Opt-in compact physical packs
 
 Status: Implemented for the local alpha.10 candidate with explicit opt-in.
-Correctness qualification is recorded in the alpha.10 release notes; Studio
-timing qualification remains open. Default writes remain V1.
+Correctness qualification is recorded in the alpha.10 release notes. The
+requested five-run Studio reproduction meets its 15-second/300-MB budget for
+the pinned full workload. Default writes remain V1.
 
 ## Problem and identity boundary
 

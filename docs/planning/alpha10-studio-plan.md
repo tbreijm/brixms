@@ -253,20 +253,21 @@ correctness, retraction, cold-open or audit checks.
 | Architecture review | Consulted Astra | Preserve default conflict refusal; define optional-join multiplicity; scope before decision evaluation; explicit rebuild limits |
 | A10-0 full fixture capture | Complete | Five repetitions each for baseline/candidate and few/common progressions; [raw data and report](../performance/alpha10-studio.md) |
 | A10-1 costs | Implemented | Bounded operator/view work and output cardinalities; opt-in CLI/server/Python; per-view physical bytes and total support counts unavailable |
-| A10-1 Studio budget | Disk met; timing qualification open | Latest busy-host capture: common-progression median 18.27 s and 282.93 MB versus targets 15 s and 300 MB. Other work was running on the Mac; [all captures and limits](../performance/alpha10-studio-followup.md) |
+| A10-1 Studio budget | Met for the pinned full workload | Requested five-run rerun: common-progression median 13.57 s (13.46–13.84) and 282.93 MB; sparse median 5.34 s and 135.47 MB. Same saved executable, all outputs/history retained; [all captures and limits](../performance/alpha10-studio-followup.md) |
 | A10-2 | Implemented | Composite absence and child-local filtered zero counts; retraction, scoped absence and cold-reopen tests |
 | A10-3 | Implemented | Typed optional join lifecycle and scope; exact candidate/value/input-support equivalence for three Studio-shaped patterns; all 16 full downstream positive tests pass |
 | A10-4 | Ruled; new policies deferred | [Atomic refusal and input-key distinction](alpha10-conflicts.md); no contested result or secondary uniqueness syntax |
 | A10-5–7 | Deferred | No decision-query profile, failed-guard evidence or program-change rebuild command added |
 | Functional qualification | Passed | 2,300 ordinary Rust tests, 13 doctests; 5,000-child gate separately debug/release; 45 release-binary SDK tests; 16 downstream tests; [qualification limits](alpha10-release-notes.md) |
 | Adversarial follow-up | Five findings fixed | Projection lexical scope and nominal patterns, human I/O metrics, edit-latency report, shared-cache SDK test lookup; 2,304 workspace tests plus final CLI regressions, 50 release-binary SDK tests; [review and qualification](alpha10-release-notes.md#adversarial-review-follow-up) |
-| Studio performance follow-up | Implemented and correctness-qualified | Queue accounting, guarded evaluator reuse, immutable row environments, ordinal prejoin, shared pair witnesses, and opt-in compact physical storage. 2,329 workspace tests, 13 doctests, 51 release-binary SDK tests, 16 Studio tests and the release 5,000-child lifecycle pass. Quiet-machine timing qualification remains open. |
+| Studio performance follow-up | Implemented and qualified for the pinned workload | Queue accounting, guarded evaluator reuse, immutable row environments, ordinal prejoin, shared pair witnesses, and opt-in compact physical storage. 2,329 workspace tests, 13 doctests, 51 release-binary SDK tests, 16 Studio tests and the release 5,000-child lifecycle pass. The requested timing rerun meets both budgets. |
 
 The reviewed feature checkpoint is `3c643d7`. The performance follow-up is
 separate and does not replace its saved qualification evidence. Earlier
 five-run compact builds measured medians of 14.04 s and 15.22 s; the latest
-allocation changes were measured on a busy host. The raw records preserve all
-three stages, without a controlled speedup claim.
+allocation changes were first measured on a busy host. The subsequent requested
+rerun of the same saved executable records 13.57 s / 282.93 MB. The raw records
+preserve every stage, without a controlled speedup claim.
 [ADR-0050](../../spec/adr/ADR-0050_Compact_Physical_Packs.md) records the explicit
 physical-storage opt-in; default V1 worlds and canonical encodings remain
 unchanged.
