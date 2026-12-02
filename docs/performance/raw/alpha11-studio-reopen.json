@@ -187,6 +187,97 @@
           "max_ms": 969.269
         }
       }
+    },
+    {
+      "conditions": "After this task's builds and tests finished. Host background load and cold cache state uncontrolled",
+      "binary_sha256": "985a66b56874b403f4e801a71294c5f6f92620cc0fc67b78199cbb2c5851e793",
+      "program_digest": "4796609a3efc5e76a8aeaee8565656dd2ca07d4507aae61b9c981f7c4369d453",
+      "fixture_file_sha256": {
+        "HEAD": "8e38021dcf4d0a7216b92b1613f28f463ec75e9e354c58d7bf5b6d3c8c805156",
+        "world.json": "548bb8a6cdf0e9ec53331318903b21af1a3ba745c09de1129c89dab60d00e3e2",
+        "program.json": "5361a6fc6b11e51fc7d45de48e4c7714788e1620a4343490af73c4f935d9e078",
+        "revisions/26.json": "6ea185a8e0de50e6e5ee83c62e5fdc8bdb29044606192eed4fe64b3e580dd900"
+      },
+      "warmup": [
+        {
+          "runtime": "alpha10",
+          "milliseconds": 1978.549
+        },
+        {
+          "runtime": "alpha11",
+          "milliseconds": 430.235
+        }
+      ],
+      "runs": [
+        {
+          "runtime": "alpha10",
+          "milliseconds": 1031.139
+        },
+        {
+          "runtime": "alpha11",
+          "milliseconds": 421.776
+        },
+        {
+          "runtime": "alpha11",
+          "milliseconds": 425.096
+        },
+        {
+          "runtime": "alpha10",
+          "milliseconds": 1027.299
+        },
+        {
+          "runtime": "alpha10",
+          "milliseconds": 1038.54
+        },
+        {
+          "runtime": "alpha11",
+          "milliseconds": 423.653
+        },
+        {
+          "runtime": "alpha11",
+          "milliseconds": 424.377
+        },
+        {
+          "runtime": "alpha10",
+          "milliseconds": 1030.006
+        },
+        {
+          "runtime": "alpha10",
+          "milliseconds": 1049.904
+        },
+        {
+          "runtime": "alpha11",
+          "milliseconds": 422.6
+        },
+        {
+          "runtime": "alpha11",
+          "milliseconds": 423.624
+        },
+        {
+          "runtime": "alpha10",
+          "milliseconds": 1036.055
+        },
+        {
+          "runtime": "alpha10",
+          "milliseconds": 1281.872
+        },
+        {
+          "runtime": "alpha11",
+          "milliseconds": 522.149
+        }
+      ],
+      "summary": {
+        "alpha10": {
+          "median_ms": 1036.055,
+          "min_ms": 1027.299,
+          "max_ms": 1281.872
+        },
+        "alpha11": {
+          "median_ms": 423.653,
+          "min_ms": 421.776,
+          "max_ms": 522.149
+        }
+      }
     }
   ]
 }

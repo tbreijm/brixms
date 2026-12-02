@@ -62,14 +62,15 @@ modules stay outside the closure.
 | --- | ---: | ---: |
 | Workspace tests active | 1,207 [1,047–1,448] ms | 487 [429–534] ms |
 | Builds, Clippy and doctests complete, two collect scale tests active | 1,222 [1,086–1,347] ms | 555 [438–969] ms |
+| After this task's builds and tests stopped | 1,036 [1,027–1,282] ms | 424 [422–522] ms |
 
 Both versions used a single release executable and the same 300-song
 revision-26 fixture. Runs alternated order after one warm-up per version.
 Every open restored the alpha.10 profile and exposed the same 300 lift rows.
 The HEAD, manifest, program and revision file hashes stayed identical.
-The change removes most of the measured reopen cost. The 500 ms budget is
-still sensitive to host load, and the experiment did not control cold
-filesystem caching. See the [raw timings](raw/alpha11-studio-reopen.json).
+The final series met the 500 ms median budget with six of seven alpha.11
+samples within 500 ms. The series under load varied, and cold filesystem
+caching was uncontrolled. See the [raw timings](raw/alpha11-studio-reopen.json).
 The commit tail below remains separate release work.
 
 ## Commit tail in the evaluator and durable publication
