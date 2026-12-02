@@ -87,6 +87,15 @@ fn link_closure(
     Ok((linked, digest, closure))
 }
 
+struct SourceProgram<'a> {
+    root_module: &'a str,
+    sources: &'a BTreeMap<String, String>,
+}
+
+fn has_existing_world(root: &Path) -> bool {
+    root.join("world.json").exists() || root.join("HEAD").exists()
+}
+
 /// Share of the world's `node_cache_bytes` budget given to each cache tier: the raw
 /// encoded-node cache (cheap to hold, decoded on a hit) gets half, the operator-state decoded
 /// cache a quarter and the base-relation decoded cache an eighth, so the sum approximates the
@@ -1091,7 +1100,12 @@ impl ExecProfileV1 {
     pub fn is_supported_version(version: &str) -> bool {
         matches!(
             version,
-            "0.1.0-alpha.5" | "0.1.0-alpha.6" | "0.1.0-alpha.7" | "0.1.0-alpha.8" | "0.1.0-alpha.9"
+            "0.1.0-alpha.5"
+                | "0.1.0-alpha.6"
+                | "0.1.0-alpha.7"
+                | "0.1.0-alpha.8"
+                | "0.1.0-alpha.9"
+                | "0.1.0-alpha.10"
         ) || version == env!("CARGO_PKG_VERSION")
     }
 
@@ -1411,6 +1425,7 @@ impl WorldSession {
                 refresh_after_replay: false,
             },
             true,
+            None,
         )
     }
 
@@ -1428,13 +1443,14 @@ impl WorldSession {
 
     /// Open under an explicit [`OpenPolicy`].
     pub fn open_with_policy(root: &Path, policy: OpenPolicy) -> Result<Self, WorldError> {
-        Self::open_with_options(root, policy, false)
+        Self::open_with_options(root, policy, false, None)
     }
 
     fn open_with_options(
         root: &Path,
         policy: OpenPolicy,
         read_only: bool,
+        expected_program: Option<SourceProgram<'_>>,
     ) -> Result<Self, WorldError> {
         let started = Instant::now();
         let root = root.to_path_buf();
@@ -1628,6 +1644,25 @@ impl WorldSession {
                 return Err(WorldError::InvalidSchema(
                     "program closure digest does not match world manifest".into(),
                 ));
+            }
+            if let Some(expected) = expected_program.filter(|_| current_revision > 0) {
+                // Every stored module is reachable and the exact source bytes
+                // are authenticated above. Extra, unreachable caller modules
+                // are allowed, as when saving the closure at genesis.
+                if expected.root_module != root_mod
+                    || sources
+                        .iter()
+                        .any(|(name, source)| expected.sources.get(name) != Some(source))
+                {
+                    return Err(WorldError::InvalidSchema(
+                        "program differs from the program this world is bound to".into(),
+                    ));
+                }
+                if current_rev.program_digest != Some(pinned) {
+                    return Err(WorldError::InvalidSchema(
+                        "stored program is not bound to the current revision".into(),
+                    ));
+                }
             }
             brix_lower::relation_dag::admit_named_queries_v1(&linked).map_err(|error| {
                 WorldError::InvalidSchema(format!("named query admission failed: {error}"))
@@ -4327,33 +4362,45 @@ impl WorldSession {
         program: &LinkedProgram,
         requested: Option<CollectOrdering>,
     ) -> Result<Self, WorldError> {
-        let root = root.as_ref().to_path_buf();
-        if root.exists() && (root.join("world.json").exists() || root.join("HEAD").exists()) {
-            let mut session = Self::open(&root)?;
-            let ordering = session.selected_collect_ordering(program)?;
-            if requested.is_some_and(|requested| requested != ordering) {
-                return Err(WorldError::InvalidSchema(
-                    "cannot change an existing world's collection execution profile".into(),
-                ));
-            }
-            let network = WorldNetwork::from_program_with_collect_ordering(program, ordering)?;
-            validate_program_relations(&session.manifest, &network)?;
-            match &session.network {
-                // `open` already installed the world's own program (restored or replayed).
-                // The given program must be that program; installing a different one would
-                // file its state under the manifest's program digest.
-                Some(existing) => {
-                    if existing.fingerprint() != network.fingerprint() {
-                        return Err(WorldError::InvalidSchema(
-                            "program differs from the program this world is bound to".into(),
-                        ));
-                    }
-                }
-                None => session.set_network(network)?,
-            }
-            return Ok(session);
+        let root = root.as_ref();
+        if has_existing_world(root) {
+            let mut session = Self::open(root)?;
+            session.check_or_set_linked_program(program, requested)?;
+            Ok(session)
+        } else {
+            Self::create_from_linked_program(root, program, requested)
         }
+    }
 
+    fn check_or_set_linked_program(
+        &mut self,
+        program: &LinkedProgram,
+        requested: Option<CollectOrdering>,
+    ) -> Result<(), WorldError> {
+        let ordering = self.selected_collect_ordering(program)?;
+        if requested.is_some_and(|requested| requested != ordering) {
+            return Err(WorldError::InvalidSchema(
+                "cannot change an existing world's collection execution profile".into(),
+            ));
+        }
+        let network = WorldNetwork::from_program_with_collect_ordering(program, ordering)?;
+        validate_program_relations(&self.manifest, &network)?;
+        match &self.network {
+            Some(existing) if existing.fingerprint() != network.fingerprint() => {
+                Err(WorldError::InvalidSchema(
+                    "program differs from the program this world is bound to".into(),
+                ))
+            }
+            Some(_) => Ok(()),
+            None => self.set_network(network),
+        }
+    }
+
+    fn create_from_linked_program(
+        root: &Path,
+        program: &LinkedProgram,
+        requested: Option<CollectOrdering>,
+    ) -> Result<Self, WorldError> {
         let dag = lower_relations(program)?;
         let mut relations = Vec::new();
         for node in &dag.nodes {
@@ -4399,19 +4446,43 @@ impl WorldSession {
             None => default_collect_ordering(program)?,
         };
         let network = WorldNetwork::from_program_with_collect_ordering(program, ordering)?;
-        let mut session = Self::create(&root, manifest)?;
+        let mut session = Self::create(root, manifest)?;
         session.set_network(network)?;
         Ok(session)
     }
 
-    /// Initialize a world directly from its source closure, binding the full graph digest.
+    /// Initialize or open a world from its source closure, verifying the full graph binding.
     pub fn from_program_with_sources(
         root: impl AsRef<Path>,
         root_module: &str,
         sources: &BTreeMap<String, String>,
     ) -> Result<Self, WorldError> {
+        let root = root.as_ref();
+        let existing = if has_existing_world(root) {
+            let session = Self::open_with_options(
+                root,
+                OpenPolicy::default(),
+                false,
+                Some(SourceProgram {
+                    root_module,
+                    sources,
+                }),
+            )?;
+            if session.current_revision > 0 && session.network.is_some() {
+                return Ok(session);
+            }
+            Some(session)
+        } else {
+            None
+        };
         let (linked, _, _) = link_closure(root_module, sources)?;
-        let mut session = Self::from_program(root, &linked)?;
+        let mut session = match existing {
+            Some(mut session) => {
+                session.check_or_set_linked_program(&linked, None)?;
+                session
+            }
+            None => Self::create_from_linked_program(root, &linked, None)?,
+        };
         session.save_program_closure(root_module, sources)?;
         Ok(session)
     }

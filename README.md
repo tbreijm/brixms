@@ -11,7 +11,7 @@ small policies once from the command line, and it keeps large, long-lived
 decision worlds up to date as facts change, doing work proportional to the
 change rather than to the size of the world.
 
-This is `0.1.0-alpha.10`; installation instructions are below.
+The development version is `0.1.0-alpha.11`. The installation instructions below use the alpha.10 release.
 BrixMS is pre-release software for
 bounded policy and settlement workflows, with broader proof and production
 guarantees still in progress. See [Status and limits](#status-and-limits).
