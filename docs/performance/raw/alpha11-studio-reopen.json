@@ -1,0 +1,192 @@
+{
+  "date": "2026-12-02",
+  "machine": "Apple M1 Pro, macOS 15.6.1, rustc 1.96.1",
+  "alpha10": "91029d94ad1268330f6c9156d476b0ed52e2667c",
+  "alpha11": "33b1f17a9b730aaf4ff04bc8dbd7b4ee879d3e27",
+  "fixture": "Second consolidated Studio 300-song synthetic world at revision 26",
+  "method": "Both library revisions were linked into one release probe with thin LTO and one codegen unit. Each sample started a fresh process. One warm-up per revision preceded seven pairs in alternating order. Timing covered from_program_with_sources. The probe checked restored state, retained alpha.10 profile, revision digest and 300 lift rows after the timer. File hashes were checked after each series.",
+  "captures": [
+    {
+      "conditions": "Workspace test suite active",
+      "binary_sha256": "985a66b56874b403f4e801a71294c5f6f92620cc0fc67b78199cbb2c5851e793",
+      "program_digest": "4796609a3efc5e76a8aeaee8565656dd2ca07d4507aae61b9c981f7c4369d453",
+      "fixture_file_sha256": {
+        "HEAD": "8e38021dcf4d0a7216b92b1613f28f463ec75e9e354c58d7bf5b6d3c8c805156",
+        "world.json": "548bb8a6cdf0e9ec53331318903b21af1a3ba745c09de1129c89dab60d00e3e2",
+        "program.json": "5361a6fc6b11e51fc7d45de48e4c7714788e1620a4343490af73c4f935d9e078",
+        "revisions/26.json": "6ea185a8e0de50e6e5ee83c62e5fdc8bdb29044606192eed4fe64b3e580dd900"
+      },
+      "warmup": [
+        {
+          "runtime": "alpha10",
+          "milliseconds": 2245.386
+        },
+        {
+          "runtime": "alpha11",
+          "milliseconds": 433.548
+        }
+      ],
+      "runs": [
+        {
+          "runtime": "alpha10",
+          "milliseconds": 1046.817
+        },
+        {
+          "runtime": "alpha11",
+          "milliseconds": 429.255
+        },
+        {
+          "runtime": "alpha11",
+          "milliseconds": 489.616
+        },
+        {
+          "runtime": "alpha10",
+          "milliseconds": 1207.187
+        },
+        {
+          "runtime": "alpha10",
+          "milliseconds": 1159.373
+        },
+        {
+          "runtime": "alpha11",
+          "milliseconds": 486.962
+        },
+        {
+          "runtime": "alpha11",
+          "milliseconds": 484.546
+        },
+        {
+          "runtime": "alpha10",
+          "milliseconds": 1143.001
+        },
+        {
+          "runtime": "alpha10",
+          "milliseconds": 1229.433
+        },
+        {
+          "runtime": "alpha11",
+          "milliseconds": 533.523
+        },
+        {
+          "runtime": "alpha11",
+          "milliseconds": 474.214
+        },
+        {
+          "runtime": "alpha10",
+          "milliseconds": 1284.597
+        },
+        {
+          "runtime": "alpha10",
+          "milliseconds": 1448.365
+        },
+        {
+          "runtime": "alpha11",
+          "milliseconds": 510.284
+        }
+      ],
+      "summary": {
+        "alpha10": {
+          "median_ms": 1207.187,
+          "min_ms": 1046.817,
+          "max_ms": 1448.365
+        },
+        "alpha11": {
+          "median_ms": 486.962,
+          "min_ms": 429.255,
+          "max_ms": 533.523
+        }
+      }
+    },
+    {
+      "conditions": "Compilation, Clippy and doctests finished. Debug and release 5,000-member collect tests active",
+      "binary_sha256": "985a66b56874b403f4e801a71294c5f6f92620cc0fc67b78199cbb2c5851e793",
+      "program_digest": "4796609a3efc5e76a8aeaee8565656dd2ca07d4507aae61b9c981f7c4369d453",
+      "fixture_file_sha256": {
+        "HEAD": "8e38021dcf4d0a7216b92b1613f28f463ec75e9e354c58d7bf5b6d3c8c805156",
+        "world.json": "548bb8a6cdf0e9ec53331318903b21af1a3ba745c09de1129c89dab60d00e3e2",
+        "program.json": "5361a6fc6b11e51fc7d45de48e4c7714788e1620a4343490af73c4f935d9e078",
+        "revisions/26.json": "6ea185a8e0de50e6e5ee83c62e5fdc8bdb29044606192eed4fe64b3e580dd900"
+      },
+      "warmup": [
+        {
+          "runtime": "alpha10",
+          "milliseconds": 2149.136
+        },
+        {
+          "runtime": "alpha11",
+          "milliseconds": 458.096
+        }
+      ],
+      "runs": [
+        {
+          "runtime": "alpha10",
+          "milliseconds": 1085.892
+        },
+        {
+          "runtime": "alpha11",
+          "milliseconds": 438.192
+        },
+        {
+          "runtime": "alpha11",
+          "milliseconds": 439.178
+        },
+        {
+          "runtime": "alpha10",
+          "milliseconds": 1346.883
+        },
+        {
+          "runtime": "alpha10",
+          "milliseconds": 1198.365
+        },
+        {
+          "runtime": "alpha11",
+          "milliseconds": 555.101
+        },
+        {
+          "runtime": "alpha11",
+          "milliseconds": 525.133
+        },
+        {
+          "runtime": "alpha10",
+          "milliseconds": 1288.527
+        },
+        {
+          "runtime": "alpha10",
+          "milliseconds": 1328.932
+        },
+        {
+          "runtime": "alpha11",
+          "milliseconds": 969.269
+        },
+        {
+          "runtime": "alpha11",
+          "milliseconds": 554.751
+        },
+        {
+          "runtime": "alpha10",
+          "milliseconds": 1176.606
+        },
+        {
+          "runtime": "alpha10",
+          "milliseconds": 1221.503
+        },
+        {
+          "runtime": "alpha11",
+          "milliseconds": 922.495
+        }
+      ],
+      "summary": {
+        "alpha10": {
+          "median_ms": 1221.503,
+          "min_ms": 1085.892,
+          "max_ms": 1346.883
+        },
+        "alpha11": {
+          "median_ms": 554.751,
+          "min_ms": 438.192,
+          "max_ms": 969.269
+        }
+      }
+    }
+  ]
+}

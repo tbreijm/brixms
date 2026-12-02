@@ -34,8 +34,8 @@ compare fingerprints, then links and builds again in `save_program_closure`.
 For a populated world with the same closure, saving the closure ultimately
 returns without writing. The timing isolates the cost outside the inner open
 and does not divide it among those repeated passes. See
-[`from_program_ordering` and `from_program_with_sources`](../../crates/brix-kb/src/world/session.rs#L4325)
-and [`save_program_closure`](../../crates/brix-kb/src/world/session.rs#L3801).
+[`from_program_ordering` and `from_program_with_sources` in alpha.10](https://github.com/tbreijm/brixms/blob/91029d94ad1268330f6c9156d476b0ed52e2667c/crates/brix-kb/src/world/session.rs#L4325)
+and [`save_program_closure` in alpha.10](https://github.com/tbreijm/brixms/blob/91029d94ad1268330f6c9156d476b0ed52e2667c/crates/brix-kb/src/world/session.rs#L3801).
 
 **Release work.** Give the source-bound constructor a single verified
 link/compile path for an existing world. Carry the expected closure identity
@@ -48,6 +48,29 @@ profiles and corrupt state, and preserve legacy replay and revision-zero
 program creation. Include tests that count admission or network builds and
 that successful read-only-in-effect reopen preserves HEAD and program bytes.
 Keep the same public Studio constructor call.
+
+### Alpha.11 implementation
+
+The source-bound constructor now matches the caller's root and reachable
+module bytes against the revision-bound stored closure. It reuses the admitted
+network from open. Alpha.11 accepts the recorded alpha.10 execution profile for
+world restore, audit and decision evidence. The test suite checks that a
+source-only change in a reachable module is refused and that unused caller
+modules stay outside the closure.
+
+| Paired series, seven samples per version | Alpha.10 median [range] | Alpha.11 median [range] |
+| --- | ---: | ---: |
+| Workspace tests active | 1,207 [1,047–1,448] ms | 487 [429–534] ms |
+| Builds, Clippy and doctests complete, two collect scale tests active | 1,222 [1,086–1,347] ms | 555 [438–969] ms |
+
+Both versions used a single release executable and the same 300-song
+revision-26 fixture. Runs alternated order after one warm-up per version.
+Every open restored the alpha.10 profile and exposed the same 300 lift rows.
+The HEAD, manifest, program and revision file hashes stayed identical.
+The change removes most of the measured reopen cost. The 500 ms budget is
+still sensitive to host load, and the experiment did not control cold
+filesystem caching. See the [raw timings](raw/alpha11-studio-reopen.json).
+The commit tail below remains separate release work.
 
 ## Commit tail in the evaluator and durable publication
 
