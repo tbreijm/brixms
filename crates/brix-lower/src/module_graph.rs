@@ -190,6 +190,13 @@ impl QualifiedName {
             name: name.into(),
         }
     }
+
+    pub(crate) fn relation_reference(current_module: &str, reference: &str) -> Self {
+        let (module, name) = reference
+            .rsplit_once("::")
+            .unwrap_or((current_module, reference));
+        Self::new(module, name)
+    }
 }
 
 impl fmt::Display for QualifiedName {
@@ -1142,24 +1149,26 @@ fn trace_rel_query_deps(
 ) {
     trace_expr_deps(&query.select, current_module, reachable, all_configs);
     for binding in &query.from {
-        if let Some(q) = resolve_symbol_ref(&binding.relation, current_module, all_configs) {
-            reachable.insert(q);
-        }
+        reachable.insert(QualifiedName::relation_reference(
+            current_module,
+            &binding.relation,
+        ));
     }
     if let Some(w) = &query.where_clause {
         trace_expr_deps(w, current_module, reachable, all_configs);
     }
     if let Some(anti) = &query.not_exists {
-        if let Some(q) = resolve_symbol_ref(&anti.binding.relation, current_module, all_configs) {
-            reachable.insert(q);
-        }
+        reachable.insert(QualifiedName::relation_reference(
+            current_module,
+            &anti.binding.relation,
+        ));
         trace_expr_deps(&anti.predicate, current_module, reachable, all_configs);
     }
     if let Some(optional) = &query.optional {
-        if let Some(q) = resolve_symbol_ref(&optional.binding.relation, current_module, all_configs)
-        {
-            reachable.insert(q);
-        }
+        reachable.insert(QualifiedName::relation_reference(
+            current_module,
+            &optional.binding.relation,
+        ));
         trace_expr_deps(&optional.predicate, current_module, reachable, all_configs);
     }
     if let Some(otherwise) = &query.otherwise {

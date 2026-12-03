@@ -166,6 +166,50 @@ fn describe_and_checks_follow_the_compiler_and_the_current_revision() {
 }
 
 #[test]
+fn relation_dependencies_agree_when_a_constructor_has_the_same_name() {
+    let fixture = Fixture::new();
+    fixture.write("leg.brix", "export config stock = Rows | Out\n");
+    fixture.write(
+        "leg/stock.brix",
+        "export rel input Rows: { id: Str } key id\n",
+    );
+    fixture.write(
+        "main.brix",
+        "use leg\nuse leg::stock\nrel derived report = select { id: r.id } from r in leg::stock::Rows\n",
+    );
+    assert_eq!(fixture.run(&["check", "main.brix"], 0)["ok"], true);
+    let description = fixture.run(&["describe", "main.brix"], 0);
+    assert_eq!(
+        declaration(&description, "main::report")["depends_on"],
+        json!(["leg::stock::Rows"])
+    );
+    fixture.run(&["world", "init", "world", "main.brix"], 0);
+    let description = fixture.run(&["describe", "main.brix", "--world", "world"], 0);
+    assert_eq!(
+        declaration(&description, "leg::stock::Rows")["row_count"],
+        0
+    );
+}
+
+#[test]
+fn import_only_check_locates_a_missing_module() {
+    let fixture = Fixture::new();
+    fixture.write("main.brix", "// Plan model entry point.\n  use missing\n");
+    for command in ["check", "describe"] {
+        let output = fixture.run(&[command, "main.brix"], 1);
+        let error = &output["errors"][0];
+        assert_eq!(error["code"], "module-not-found");
+        assert_eq!(error["file"], "main.brix");
+        assert_eq!(error["line"], 2);
+        assert_eq!(error["column"], 3);
+        assert!(error["message"].as_str().unwrap().contains("missing"));
+    }
+
+    fixture.write("main.brix", "use brix.soc\n");
+    assert_eq!(fixture.run(&["check", "main.brix"], 0)["ok"], true);
+}
+
+#[test]
 fn world_free_check_locates_import_and_relation_errors() {
     let fixture = Fixture::new();
     fixture.write_model();
@@ -224,6 +268,51 @@ fn sqlite(fixture: &Fixture, sql: &str) {
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn sqlite_sync_matches_column_names_using_sqlite_identifier_rules() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "main.brix",
+        "rel input tasks: { id: Str, title: Str } key id\n",
+    );
+    fixture.run(&["world", "init", "world", "main.brix"], 0);
+    sqlite(
+        &fixture,
+        r#"CREATE TABLE tasks ("ID" TEXT, "é" TEXT, "É" TEXT);
+           INSERT INTO tasks VALUES ('one', 'lowercase column', 'uppercase column');"#,
+    );
+    let mut bindings = json!({
+        "schema": "brix.sqlite-bindings@1",
+        "database": "inputs.sqlite",
+        "relations": {"main::tasks": {"table": "TASKS", "columns": {"title": "é"}}},
+    });
+    fixture.write("bindings.json", &bindings.to_string());
+    let sync = ["world", "sync", "world", "--bindings", "bindings.json"];
+    let query = ["world", "query", "world", "main::tasks", "--typed"];
+    assert_eq!(fixture.run(&sync, 0)["revision"], 1);
+    assert_eq!(
+        fixture.run(&query, 0)["entries"][0]["tuple"],
+        json!({"id": "one", "title": "lowercase column"})
+    );
+
+    sqlite(
+        &fixture,
+        r#"ALTER TABLE tasks RENAME COLUMN "É" TO "other";"#,
+    );
+    bindings["relations"]["main::tasks"]["columns"]["title"] = json!("É");
+    fixture.write("bindings.json", &bindings.to_string());
+    let head_path = fixture.0.join("world/HEAD");
+    let head = fs::read(&head_path).unwrap();
+    let bad = fixture.run(&sync, 1);
+    assert_eq!(bad["errors"][0]["code"], "missing-column");
+    assert_eq!(bad["errors"][0]["column"], "É");
+    assert_eq!(fs::read(&head_path).unwrap(), head);
+    assert_eq!(
+        fixture.run(&query, 0)["entries"][0]["tuple"]["title"],
+        "lowercase column"
     );
 }
 

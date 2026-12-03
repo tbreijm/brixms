@@ -78,7 +78,8 @@ pub fn execute_audit_with_context(
         Err(code) => return code,
     };
     let resolved_module =
-        match pipeline::stage_resolve_imports("audit", &parsed.module, package_paths, json) {
+        match pipeline::stage_resolve_imports("audit", &file_display, &parsed, package_paths, json)
+        {
             Ok(m) => m,
             Err(code) => return code,
         };

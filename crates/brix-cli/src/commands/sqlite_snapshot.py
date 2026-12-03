@@ -3,7 +3,12 @@
 import json
 from pathlib import Path
 import sqlite3
+from string import ascii_lowercase, ascii_uppercase
 import sys
+
+
+# SQLite folds ASCII letters only when resolving identifiers.
+IDENTIFIER_FOLD = str.maketrans(ascii_uppercase, ascii_lowercase)
 
 
 def quote_identifier(value):
@@ -38,7 +43,7 @@ def read_snapshot(database, relations):
                 errors.append({"code": "missing-table", "relation": relation, "table": table})
                 continue
             columns = {
-                name.casefold(): declared
+                name.translate(IDENTIFIER_FOLD): (name, declared)
                 for name, declared in connection.execute(
                     "SELECT name, type FROM pragma_table_xinfo(?)", (match[0],)
                 )
@@ -47,19 +52,21 @@ def read_snapshot(database, relations):
             field_sources = []
             for field in fields:
                 source, expected = request["fields"][field]
-                declared = columns.get(source.casefold())
-                if declared is None:
+                column = columns.get(source.translate(IDENTIFIER_FOLD))
+                if column is None:
                     errors.append({
                         "code": "missing-column", "relation": relation, "table": table,
                         "column": source, "field": field,
                     })
-                elif not column_accepts(declared, expected):
+                    continue
+                name, declared = column
+                if not column_accepts(declared, expected):
                     errors.append({
                         "code": "column-type", "relation": relation, "table": table,
                         "column": source, "field": field, "expected": expected,
                         "actual": declared,
                     })
-                field_sources.append(quote_identifier(source))
+                field_sources.append("source_row." + quote_identifier(name))
             reads.append((relation, match[0], fields, field_sources))
 
         if errors:
@@ -68,7 +75,7 @@ def read_snapshot(database, relations):
         bytes_read = 0
         for relation, table, fields, sources in reads:
             rows = []
-            query = "SELECT " + ", ".join(sources) + " FROM " + quote_identifier(table)
+            query = f"SELECT {', '.join(sources)} FROM {quote_identifier(table)} AS source_row"
             for number, row in enumerate(connection.execute(query), start=1):
                 converted = {}
                 for field, value in zip(fields, row):

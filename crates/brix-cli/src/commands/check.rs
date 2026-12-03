@@ -60,7 +60,8 @@ pub fn execute_check_with_context(
     let resolved_module = if has_world_relational_items {
         parsed.module.clone()
     } else {
-        match pipeline::stage_resolve_imports("check", &parsed.module, package_paths, json) {
+        match pipeline::stage_resolve_imports("check", &file_display, &parsed, package_paths, json)
+        {
             Ok(m) => m,
             Err(code) => return code,
         }

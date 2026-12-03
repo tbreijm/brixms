@@ -273,16 +273,8 @@ fn import_location(path: &Path, name: &str) -> Option<(PathBuf, usize, usize)> {
     let (module, map) =
         brix_syntax::parse_bounded_with_source_map(&source, brix_syntax::ParseLimits::generous())
             .ok()?;
-    module
-        .items
-        .iter()
-        .zip(map.items.iter())
-        .find_map(|(item, info)| {
-            matches!(item, Item::Use(import) if import == name).then(|| {
-                let span = info.span;
-                (path.to_owned(), span.start_line, span.start_col)
-            })
-        })
+    let span = crate::pipeline::import_span(&module, &map, name)?;
+    Some((path.to_owned(), span.start_line, span.start_col))
 }
 
 pub fn is_relational_item(item: &Item) -> bool {

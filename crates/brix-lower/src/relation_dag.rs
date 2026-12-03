@@ -334,11 +334,7 @@ fn prune_query_relations(
         derived: &mut BTreeSet<crate::module_graph::QualifiedName>,
         visiting: &mut BTreeSet<crate::module_graph::QualifiedName>,
     ) -> Result<(), RelationalLowerError> {
-        let qname = if let Some((module, local)) = relation.rsplit_once("::") {
-            crate::module_graph::QualifiedName::new(module, local)
-        } else {
-            crate::module_graph::QualifiedName::new(owner, relation)
-        };
+        let qname = crate::module_graph::QualifiedName::relation_reference(owner, relation);
         if inputs.contains(&qname) || derived.contains(&qname) {
             return Ok(());
         }
