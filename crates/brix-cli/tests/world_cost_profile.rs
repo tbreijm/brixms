@@ -27,11 +27,15 @@ impl Drop for Scratch {
     }
 }
 
+fn brix_bin() -> PathBuf {
+    std::env::var_os("CARGO_BIN_EXE_brix")
+        .or_else(|| std::env::var_os("NEXTEST_BIN_EXE_brix"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_brix")))
+}
+
 fn brix(args: &[&str]) -> Value {
-    let output = Command::new(env!("CARGO_BIN_EXE_brix"))
-        .args(args)
-        .output()
-        .unwrap();
+    let output = Command::new(brix_bin()).args(args).output().unwrap();
     assert!(
         output.status.success(),
         "{}",
@@ -134,10 +138,7 @@ fn human_profile_includes_commit_io_and_replay_does_not_claim_fresh_work() {
         world.to_str().unwrap(),
         batch.to_str().unwrap(),
     ];
-    let output = Command::new(env!("CARGO_BIN_EXE_brix"))
-        .args(args)
-        .output()
-        .unwrap();
+    let output = Command::new(brix_bin()).args(args).output().unwrap();
     assert!(output.status.success(), "{output:?}");
     let text = String::from_utf8(output.stdout).unwrap();
     let metrics: Value = serde_json::from_str(
@@ -154,10 +155,7 @@ fn human_profile_includes_commit_io_and_replay_does_not_claim_fresh_work() {
     assert!(metrics["phases_ms"].is_array());
     assert!(text.contains("Cost profile: "));
 
-    let replay = Command::new(env!("CARGO_BIN_EXE_brix"))
-        .args(args)
-        .output()
-        .unwrap();
+    let replay = Command::new(brix_bin()).args(args).output().unwrap();
     assert!(replay.status.success(), "{replay:?}");
     let text = String::from_utf8(replay.stdout).unwrap();
     assert!(text.contains("Idempotent replay:"));

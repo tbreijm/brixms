@@ -26,7 +26,11 @@ impl Fixture {
     }
 
     fn run(&self, args: &[&str], code: i32) -> Value {
-        let output = Command::new(env!("CARGO_BIN_EXE_brix"))
+        let binary = std::env::var_os("CARGO_BIN_EXE_brix")
+            .or_else(|| std::env::var_os("NEXTEST_BIN_EXE_brix"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_brix")));
+        let output = Command::new(binary)
             .current_dir(&self.0)
             .args(args)
             .arg("--json")
