@@ -103,17 +103,33 @@ commits. This command uses Python 3's standard-library SQLite module.
 
 ## Run and explain decisions
 
+The [shipping policy](./examples/shipping.brix) declares three candidates and
+commits the eligible candidate with the lowest priority number.
+
+```brix
+config Decision = Expedite | Ship | Hold
+
+rule stock() = 12
+rule threshold() = 10
+
+propose expedite(stock) priority 5 when stock >= 50 = Expedite
+propose ship(stock, threshold) priority 10 when stock >= threshold = Ship
+propose hold() priority 100 when true = Hold
+
+commit shipping from (expedite, ship, hold)
+show shipping
+```
+
 ```sh
 ./brix run examples/shipping.brix
 ./brix why examples/shipping.brix --candidate ship
 ./brix run examples/shipping-input.brix --input examples/shipping-input.json
 ```
 
-The shipping policy compares `Expedite`, `Ship`, and `Hold` and records which
-candidates were eligible. The winning candidate is `ship`. A settled result is
-`@Derived`. Independent verification of an audit bundle can produce a
-separate `@Audited` receipt. Unsupported work, incomplete search, and exhausted
-resource budgets surface as `Unknown`.
+With 12 in stock, `ship` wins. Brix records which candidates were eligible,
+and the settled result is `@Derived`. Independent verification of an audit
+bundle can produce a separate `@Audited` receipt. Unsupported work, incomplete
+search, and exhausted resource budgets surface as `Unknown`.
 
 A persistent world binds one program to a revision history. It maintains
 joins, aggregates, derived relations, and decisions incrementally as batches
