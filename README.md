@@ -12,6 +12,9 @@ decision worlds up to date as facts change, doing work proportional to the
 change rather than to the size of the world.
 
 The development version is `0.1.0-alpha.11`. The installation instructions below use the alpha.10 release.
+
+See [world tooling](docs/world-profile.md#compiler-inspection-and-declared-checks) for compiler
+inspection, declared checks, world-free validation and SQLite input bindings.
 BrixMS is pre-release software for
 bounded policy and settlement workflows, with broader proof and production
 guarantees still in progress. See [Status and limits](#status-and-limits).

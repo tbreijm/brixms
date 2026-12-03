@@ -443,9 +443,12 @@ impl Parser {
                     self.parse_rel_input_decl().map(Item::RelInput)
                 } else if matches!(self.peek(), TokenKind::Ident(s) if s == "derived") {
                     self.advance();
-                    self.parse_rel_derived_decl().map(Item::RelDerived)
+                    self.parse_rel_derived_decl(false).map(Item::RelDerived)
+                } else if matches!(self.peek(), TokenKind::Ident(s) if s == "check") {
+                    self.advance();
+                    self.parse_rel_derived_decl(true).map(Item::RelDerived)
                 } else {
-                    Err(self.error("Expected 'input' or 'derived' after 'rel'"))
+                    Err(self.error("Expected 'input', 'derived', or 'check' after 'rel'"))
                 }
             }
             // `newtype`, `type`, and `assume` are contextual item introducers
@@ -495,8 +498,16 @@ impl Parser {
         })
     }
 
-    fn parse_rel_derived_decl(&mut self) -> Result<RelDerivedDecl, ParseError> {
-        let name = self.expect_ident("rel derived name")?.0;
+    fn parse_rel_derived_decl(
+        &mut self,
+        declared_check: bool,
+    ) -> Result<RelDerivedDecl, ParseError> {
+        let name = self.expect_ident("relation name")?.0;
+        let check = if declared_check {
+            Some(self.parse_rel_check()?)
+        } else {
+            None
+        };
         self.consume(TokenKind::Equals, "rel derived '='")?;
         if matches!(self.peek(), TokenKind::Ident(s) if s == "union") {
             self.advance();
@@ -552,6 +563,7 @@ impl Parser {
                 .collect();
             return Ok(RelDerivedDecl {
                 name,
+                check,
                 query: RelQuery {
                     union_keys,
                     union_distinct,
@@ -658,6 +670,7 @@ impl Parser {
         };
         Ok(RelDerivedDecl {
             name,
+            check,
             query: RelQuery {
                 union_keys: None,
                 union_distinct: false,
@@ -670,6 +683,33 @@ impl Parser {
                 group_by,
             },
         })
+    }
+
+    fn parse_rel_check(&mut self) -> Result<RelCheck, ParseError> {
+        if !matches!(self.peek(), TokenKind::Ident(word) if word == "severity") {
+            return Err(self.error("expected 'severity' after check name"));
+        }
+        self.advance();
+        let severity = match self.peek() {
+            TokenKind::Ident(word) if word == "error" => CheckSeverity::Error,
+            TokenKind::Ident(word) if word == "warning" => CheckSeverity::Warning,
+            TokenKind::Ident(word) if word == "info" => CheckSeverity::Info,
+            _ => return Err(self.error("expected check severity 'error', 'warning', or 'info'")),
+        };
+        self.advance();
+        if !matches!(self.peek(), TokenKind::Ident(word) if word == "message") {
+            return Err(self.error("expected 'message' after check severity"));
+        }
+        self.advance();
+        let TokenKind::Str(message) = self.peek() else {
+            return Err(self.error("expected a string for the check message"));
+        };
+        let message = message.clone();
+        if message.trim().is_empty() {
+            return Err(self.error("check message must not be empty"));
+        }
+        self.advance();
+        Ok(RelCheck { severity, message })
     }
 
     fn parse_query_decl(&mut self) -> Result<QueryDecl, ParseError> {

@@ -90,6 +90,31 @@ pub struct RelInputDecl {
 pub struct RelDerivedDecl {
     pub name: String,
     pub query: RelQuery,
+    pub check: Option<RelCheck>,
+}
+
+/// An empty-relation expectation attached to a derived declaration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelCheck {
+    pub severity: CheckSeverity,
+    pub message: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckSeverity {
+    Error,
+    Warning,
+    Info,
+}
+
+impl CheckSeverity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warning => "warning",
+            Self::Info => "info",
+        }
+    }
 }
 
 /// Read-only named query. This additive declaration has its own identity and

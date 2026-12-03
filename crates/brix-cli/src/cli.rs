@@ -22,6 +22,12 @@ pub enum Command {
         simulation: bool,
         json: bool,
     },
+    Describe {
+        file: PathBuf,
+        world: Option<PathBuf>,
+        package_paths: Vec<PathBuf>,
+        json: bool,
+    },
     Check {
         file: PathBuf,
         input_paths: Vec<PathBuf>,
@@ -96,6 +102,13 @@ pub enum Command {
 /// A `brix world` sub-operation and its arguments (ADR-0046 P5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorldOp {
+    Checks {
+        dir: PathBuf,
+    },
+    Sync {
+        dir: PathBuf,
+        bindings: PathBuf,
+    },
     NamedQuery {
         dir: PathBuf,
         name: String,
@@ -352,6 +365,7 @@ where
     match subcmd {
         "context" => parse_context_args(subcmd_args, json_requested),
         "check" => parse_check_args(subcmd_args, json_requested),
+        "describe" => parse_describe_args(subcmd_args, json_requested),
         "run" => parse_run_args(subcmd_args, json_requested),
         "audit" => parse_audit_args(subcmd_args, json_requested),
         "verify" => parse_verify_args(subcmd_args, json_requested),
@@ -459,6 +473,49 @@ pub fn try_parse_input_flag(
     } else {
         Ok(false)
     }
+}
+
+fn parse_describe_args(args: &[String], json: bool) -> Result<Command, CliUsageError> {
+    let fail = || {
+        CliUsageError::usage(
+            "usage: brix describe FILE [--world DIR] [--package-path DIR] [--json]",
+            json,
+            Some("describe".into()),
+        )
+    };
+    let mut args = args.iter();
+    let mut file = None;
+    let mut world = None;
+    let mut package_paths = Vec::new();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--json" => {}
+            "--world" if world.is_none() => {
+                let value = args
+                    .next()
+                    .filter(|arg| !arg.starts_with('-'))
+                    .ok_or_else(fail)?;
+                world = Some(PathBuf::from(value));
+            }
+            "--package-path" => {
+                let value = args
+                    .next()
+                    .filter(|arg| !arg.starts_with('-'))
+                    .ok_or_else(fail)?;
+                package_paths.push(PathBuf::from(value));
+            }
+            filename if !filename.starts_with('-') && file.is_none() => {
+                file = Some(PathBuf::from(filename));
+            }
+            _ => return Err(fail()),
+        }
+    }
+    Ok(Command::Describe {
+        file: file.ok_or_else(fail)?,
+        world,
+        package_paths,
+        json,
+    })
 }
 
 fn parse_check_args(args: &[String], json: bool) -> Result<Command, CliUsageError> {
@@ -1546,7 +1603,7 @@ fn parse_rev(raw: &str, cmd_name: &str, json: bool) -> Result<u64, CliUsageError
 pub fn parse_world_args(args: &[String], json: bool) -> Result<Command, CliUsageError> {
     if args.is_empty() {
         return Err(CliUsageError::usage(
-            "missing sub-command for 'brix world'\nUsage: brix world <init|batch|query|query-named|decide|show|explain|audit|verify|import-kb|open-check|gc> ...".to_string(),
+            "missing sub-command for 'brix world'\nUsage: brix world <init|batch|checks|sync|query|query-named|decide|show|explain|audit|verify|import-kb|open-check|gc> ...".to_string(),
             json,
             Some("world".to_string()),
         ));
@@ -1558,6 +1615,14 @@ pub fn parse_world_args(args: &[String], json: bool) -> Result<Command, CliUsage
         "batch" => parse_world_batch_args(rest, json)?,
         "query" => parse_world_query_args(rest, json)?,
         "query-named" => parse_world_named_query_args(rest, json)?,
+        "sync" => parse_world_sync_args(rest, json)?,
+        "checks" => {
+            let paths: Vec<_> = rest.iter().filter(|arg| arg.as_str() != "--json").collect();
+            match paths.as_slice() {
+                [dir] if !dir.starts_with('-') => WorldOp::Checks { dir: PathBuf::from(dir) },
+                _ => return Err(CliUsageError::usage("usage: brix world checks DIR [--json]", json, Some("world checks".into()))),
+            }
+        }
         "decide" => parse_world_decide_args(rest, json)?,
         "show" => parse_world_show_args(rest, json)?,
         "explain" => parse_world_explain_args(rest, json)?,
@@ -1571,7 +1636,7 @@ pub fn parse_world_args(args: &[String], json: bool) -> Result<Command, CliUsage
         other => {
             return Err(CliUsageError::usage(
                 format!(
-                    "unknown 'brix world' sub-command: '{other}'\nUsage: brix world <init|batch|query|query-named|decide|show|explain|audit|verify|evidence|verify-evidence|import-kb|open-check|gc> ..."
+                    "unknown 'brix world' sub-command: '{other}'\nUsage: brix world <init|batch|checks|sync|query|query-named|decide|show|explain|audit|verify|evidence|verify-evidence|import-kb|open-check|gc> ..."
                 ),
                 json,
                 Some("world".to_string()),
@@ -1579,6 +1644,39 @@ pub fn parse_world_args(args: &[String], json: bool) -> Result<Command, CliUsage
         }
     };
     Ok(Command::World { op, json })
+}
+
+fn parse_world_sync_args(args: &[String], json: bool) -> Result<WorldOp, CliUsageError> {
+    let fail = || {
+        CliUsageError::usage(
+            "usage: brix world sync DIR --bindings FILE [--json]",
+            json,
+            Some("world sync".into()),
+        )
+    };
+    let mut args = args.iter();
+    let mut dir = None;
+    let mut bindings = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--json" => {}
+            "--bindings" if bindings.is_none() => {
+                let value = args
+                    .next()
+                    .filter(|arg| !arg.starts_with('-'))
+                    .ok_or_else(fail)?;
+                bindings = Some(PathBuf::from(value));
+            }
+            filename if !filename.starts_with('-') && dir.is_none() => {
+                dir = Some(PathBuf::from(filename));
+            }
+            _ => return Err(fail()),
+        }
+    }
+    Ok(WorldOp::Sync {
+        dir: dir.ok_or_else(fail)?,
+        bindings: bindings.ok_or_else(fail)?,
+    })
 }
 
 fn parse_world_init_args(args: &[String], json: bool) -> Result<WorldOp, CliUsageError> {
@@ -2930,6 +3028,9 @@ Commands:
       Inspect context dimensions, or validate against an independent identity pin.
       Inspection without --expect establishes no trust. Never publishes a theorem.
 
+  describe <file.brix> [--world <dir>] [--package-path <dir>...] [--json]
+      Show compiler-resolved modules, relation schemas and dependencies.
+
   check <file.brix> [--input <path>...] [--json] [--package-path <dir>...]
       Parse, resolve imports, and check a Brix module. Runs profile preflight for finite-decision.
 
@@ -2985,7 +3086,7 @@ Commands:
       Verify the whole knowledge base: every revision's digest, parent chain,
       recomputed program/snapshot identities, and a fresh replay of its result.
 
-  world <init|batch|query|query-named|decide|show|explain|audit|verify|import-kb|open-check|gc> <dir> ... [--json]
+  world <init|batch|checks|sync|query|query-named|decide|show|explain|audit|verify|import-kb|open-check|gc> <dir> ... [--json]
       The persistent world runtime (ADR-0046): facts, operator state and decisions in a
       content-addressed store; opening restores state without replaying facts and a
       commit costs time proportional to the change. 'open-check' reports how a world
@@ -2997,6 +3098,12 @@ Commands:
       [--args <JSON-object>] [--rev <N>] [--limit <N>] [--cursor <token>] [--json]
       Run a declared read with typed parameters, a pinned revision and host-owned scope.
       Supports Str, Int and Bool parameters in the initial query profile.
+
+  world checks <dir> [--json]
+      Report declared empty-relation checks with row counts, samples and explain handles.
+
+  world sync <dir> --bindings <file.json> [--json]
+      Validate a SQLite snapshot and reconcile all inputs in one world revision.
 
   world batch <dir> <batch.json> [--profile] [--json]
       Apply one atomic batch. --profile includes bounded operator/view costs and

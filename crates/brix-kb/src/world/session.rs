@@ -1,7 +1,9 @@
 //! Library session API for the persistent world runtime (ADR-0046 §3.2, P3).
 
 use brix_canon::{CanonReader, CanonWriter, Digest, Domain};
-use brix_lower::module_graph::{LinkedProgram, ModuleGraph, ModuleLoaderLimits, QualifiedName};
+use brix_lower::module_graph::{
+    LinkedProgram, ModuleGraph, ModuleLoaderLimits, ProgramGraphManifest, QualifiedName,
+};
 use brix_lower::relation_dag::{lower_relations, OperatorNode};
 use soc_core::store::{FileNodeStore, TrieMap};
 
@@ -68,7 +70,14 @@ fn parse_digest(hex: &str, field: &str) -> Result<Digest, WorldError> {
 fn link_closure(
     root_module: &str,
     sources: &BTreeMap<String, String>,
-) -> Result<(LinkedProgram, Digest, BTreeMap<String, String>), WorldError> {
+) -> Result<
+    (
+        LinkedProgram,
+        ProgramGraphManifest,
+        BTreeMap<String, String>,
+    ),
+    WorldError,
+> {
     let loader = |name: &str| sources.get(name).cloned();
     let graph = ModuleGraph::load(root_module, &loader, ModuleLoaderLimits::default())
         .map_err(|e| WorldError::NetworkError(format!("module load error: {e}")))?;
@@ -76,7 +85,6 @@ fn link_closure(
         .link()
         .map_err(|e| WorldError::NetworkError(format!("module link error: {e}")))?;
     let graph_manifest = graph.manifest(WORLD_PROFILE);
-    let digest = graph_manifest.transitive_manifest_digest;
     let mut closure = BTreeMap::new();
     for name in graph_manifest.modules.keys() {
         let source = sources
@@ -84,7 +92,19 @@ fn link_closure(
             .ok_or_else(|| WorldError::NetworkError(format!("missing loaded source '{name}'")))?;
         closure.insert(name.clone(), source.clone());
     }
-    Ok((linked, digest, closure))
+    Ok((linked, graph_manifest, closure))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionAccess {
+    Writer,
+    Inspect,
+    Scoped,
+}
+
+struct ScopedProgram {
+    program: LinkedProgram,
+    manifest: ProgramGraphManifest,
 }
 
 struct SourceProgram<'a> {
@@ -1277,6 +1297,8 @@ pub struct WorldSession {
     pub checkpoint_autowrite: bool,
     /// A read-only open never publishes cache/checkpoint artifacts or batches.
     read_only: bool,
+    /// The validated source closure of a scoped read-only session.
+    scoped_program: Option<ScopedProgram>,
     pub crash_injector: Option<CrashPoint>,
     pub network: Option<WorldNetwork>,
     /// Diagnostic: post-commit dehydrations that failed (network kept hydrated).
@@ -1386,6 +1408,7 @@ impl WorldSession {
             gc_epoch,
             checkpoint_autowrite: true,
             read_only: false,
+            scoped_program: None,
             crash_injector: None,
             network: None,
             dehydrate_failures: 0,
@@ -1424,7 +1447,7 @@ impl WorldSession {
                 force_replay: true,
                 refresh_after_replay: false,
             },
-            true,
+            SessionAccess::Scoped,
             None,
         )
     }
@@ -1441,17 +1464,31 @@ impl WorldSession {
         )
     }
 
+    /// Open the full network for local inspection without changing persisted state.
+    pub fn open_for_inspection(root: &Path) -> Result<Self, WorldError> {
+        Self::open_with_options(
+            root,
+            OpenPolicy {
+                force_replay: false,
+                refresh_after_replay: false,
+            },
+            SessionAccess::Inspect,
+            None,
+        )
+    }
+
     /// Open under an explicit [`OpenPolicy`].
     pub fn open_with_policy(root: &Path, policy: OpenPolicy) -> Result<Self, WorldError> {
-        Self::open_with_options(root, policy, false, None)
+        Self::open_with_options(root, policy, SessionAccess::Writer, None)
     }
 
     fn open_with_options(
         root: &Path,
         policy: OpenPolicy,
-        read_only: bool,
+        access: SessionAccess,
         expected_program: Option<SourceProgram<'_>>,
     ) -> Result<Self, WorldError> {
+        let read_only = access != SessionAccess::Writer;
         let started = Instant::now();
         let root = root.to_path_buf();
         let paths = WorldPaths::new(&root);
@@ -1579,6 +1616,7 @@ impl WorldSession {
             gc_epoch,
             checkpoint_autowrite: policy.refresh_after_replay,
             read_only,
+            scoped_program: None,
             crash_injector: None,
             network: None,
             dehydrate_failures: 0,
@@ -1627,7 +1665,8 @@ impl WorldSession {
                     "unsupported program closure schema".into(),
                 ));
             }
-            let (linked, closure_digest, closure_sources) = link_closure(root_mod, &sources)?;
+            let (linked, graph_manifest, closure_sources) = link_closure(root_mod, &sources)?;
+            let closure_digest = graph_manifest.transitive_manifest_digest;
             if closure_sources.len() != sources.len() {
                 return Err(WorldError::InvalidSchema(
                     "program source map contains modules outside the transitive closure".into(),
@@ -1675,7 +1714,12 @@ impl WorldSession {
             if let Some(profile_val) = val.get("exec_profile") {
                 session.exec_profile = Some(ExecProfileV1::from_json(profile_val)?);
             }
-            if !read_only {
+            if access == SessionAccess::Scoped {
+                session.scoped_program = Some(ScopedProgram {
+                    program: linked,
+                    manifest: graph_manifest,
+                });
+            } else {
                 let ordering = session
                     .exec_profile
                     .as_ref()
@@ -1711,10 +1755,10 @@ impl WorldSession {
         if let Some(network) = pending_network {
             session.install_network(network, &current_rev, policy)?;
         }
-        if !read_only && current_rev.decision_delta_digest.is_some() {
+        if access != SessionAccess::Scoped && current_rev.decision_delta_digest.is_some() {
             session.decision_delta(current_revision)?;
         }
-        if !read_only {
+        if access != SessionAccess::Scoped {
             if let (Some(expected), Some(net)) = (current_rev.decision_root, &session.network) {
                 if net.decision_root() != expected {
                     return Err(WorldError::NetworkError(
@@ -2079,12 +2123,10 @@ impl WorldSession {
             reason
         };
         if self.read_only {
-            network.attach_state_store(StateStore::from_file(
-                self.node_store.clone(),
-                state_cache_share(self.node_cache_budget()),
-            ));
+            network.attach_state_store(StateStore::memory(self.node_cache_budget()));
             self.apply_base_facts(&mut network)?;
             network.current_revision = self.current_revision;
+            self.open_mode = OpenMode::Replay;
             self.network = Some(network);
         } else {
             self.set_network(network)?;
@@ -3086,6 +3128,14 @@ impl WorldSession {
         })
     }
 
+    /// Number of active typed rows in an input or derived relation, without scanning it.
+    pub fn relation_row_count(&self, relation: &str) -> Option<usize> {
+        self.relations
+            .get(relation)
+            .map(TrieMap::len)
+            .or_else(|| self.network.as_ref()?.derived_row_count(relation))
+    }
+
     /// Retrieve derived tuples for a relation from the active operator network.
     ///
     /// `Ok(None)` if there is no network or `relation` is not derived; `Err` if persisted
@@ -3841,7 +3891,8 @@ impl WorldSession {
         if self.read_only {
             return Err(WorldError::ReadOnlySession);
         }
-        let (linked, closure_digest, closure_sources) = link_closure(root_module, sources)?;
+        let (linked, graph_manifest, closure_sources) = link_closure(root_module, sources)?;
+        let closure_digest = graph_manifest.transitive_manifest_digest;
         brix_lower::relation_dag::admit_named_queries_v1(&linked).map_err(|error| {
             WorldError::InvalidSchema(format!("named query admission failed: {error}"))
         })?;
@@ -3975,6 +4026,9 @@ impl WorldSession {
     /// preimage committed by this world's `program_digest`. Suitable for a
     /// host `ContextResolverV2`; this method performs no writes.
     pub fn program_artifact_preimage(&self) -> Result<Vec<u8>, WorldError> {
+        if let Some(scoped) = self.bound_scoped_program() {
+            return Ok(scoped.manifest.canonical_preimage());
+        }
         let bytes = fs::read(self.paths.root.join("program.json"))?;
         let value: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|e| WorldError::Json(e.to_string()))?;
@@ -4017,6 +4071,9 @@ impl WorldSession {
     /// Load the world-bound executable source closure. The returned graph is
     /// checked against the immutable program digest in this session's manifest.
     pub fn load_linked_program(&self) -> Result<LinkedProgram, WorldError> {
+        if let Some(scoped) = self.bound_scoped_program() {
+            return Ok(scoped.program.clone());
+        }
         let bytes = fs::read(self.paths.root.join("program.json"))?;
         let value: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|e| WorldError::Json(e.to_string()))?;
@@ -4062,6 +4119,12 @@ impl WorldSession {
         Ok(linked)
     }
 
+    fn bound_scoped_program(&self) -> Option<&ScopedProgram> {
+        self.scoped_program.as_ref().filter(|scoped| {
+            scoped.manifest.transitive_manifest_digest == self.manifest.program_digest
+        })
+    }
+
     /// Execute one host-authorized named query over an ephemeral network whose
     /// base relations have already been reduced to the authorized partition.
     /// The persistent world, HEAD, caches and checkpoints are never modified.
@@ -4094,7 +4157,13 @@ impl WorldSession {
                 "named query read budget is invalid or exceeds the host maximum".into(),
             ));
         }
-        let program = self.load_linked_program()?;
+        let loaded;
+        let program = if let Some(scoped) = self.bound_scoped_program() {
+            &scoped.program
+        } else {
+            loaded = self.load_linked_program()?;
+            &loaded
+        };
         let query = program
             .root_items
             .iter()
@@ -4163,12 +4232,11 @@ impl WorldSession {
             None => 0,
         };
 
-        let lowered = brix_lower::lower_named_query_v1(
-            &program,
-            query,
-            &request.arguments.lower_scalars(),
-        )
-        .map_err(|e| WorldError::InvalidSchema(format!("named query admission failed: {e}")))?;
+        let lowered =
+            brix_lower::lower_named_query_v1(program, query, &request.arguments.lower_scalars())
+                .map_err(|e| {
+                    WorldError::InvalidSchema(format!("named query admission failed: {e}"))
+                })?;
         let output_schema = lowered
             .dag
             .relation_schemas
@@ -4259,8 +4327,9 @@ impl WorldSession {
                 }
             }
         }
-        let mut network = WorldNetwork::from_program_with_collect_ordering(
+        let mut network = WorldNetwork::from_lowered_program(
             &lowered.program,
+            lowered.dag,
             CollectOrdering::TypedKeyV1,
         )?;
         let evaluation_report = network.apply_ops_bounded(
@@ -4462,7 +4531,7 @@ impl WorldSession {
             let session = Self::open_with_options(
                 root,
                 OpenPolicy::default(),
-                false,
+                SessionAccess::Writer,
                 Some(SourceProgram {
                     root_module,
                     sources,

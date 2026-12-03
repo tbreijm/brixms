@@ -360,7 +360,7 @@ mod tests {
                 ("root::first_view".into(), OperatorId(0)),
                 ("root::second_view".into(), OperatorId(2)),
             ]),
-            relation_schemas: BTreeMap::new(),
+            ..RelationDag::default()
         };
         let diagnostics = NetworkDiagnostics {
             operator_work: BTreeMap::from([

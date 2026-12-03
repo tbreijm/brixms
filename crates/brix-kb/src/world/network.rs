@@ -3689,7 +3689,14 @@ impl WorldNetwork {
         program: &LinkedProgram,
         ordering: CollectOrdering,
     ) -> Result<Self, WorldError> {
-        let mut dag = lower_relations(program)?;
+        Self::from_lowered_program(program, lower_relations(program)?, ordering)
+    }
+
+    pub(crate) fn from_lowered_program(
+        program: &LinkedProgram,
+        mut dag: RelationDag,
+        ordering: CollectOrdering,
+    ) -> Result<Self, WorldError> {
         for node in &mut dag.nodes {
             if let OperatorNode::Scan {
                 relation, schema, ..
@@ -5895,6 +5902,56 @@ impl WorldNetwork {
     /// Canonical decision root, maintained only for affected entities.
     pub fn decision_root(&self) -> Digest {
         self.decision_tree.root()
+    }
+
+    /// Typed output cardinality, counting each row once regardless of its supports.
+    pub fn derived_row_count(&self, relation: &str) -> Option<usize> {
+        match self.derived_relations.get(relation)? {
+            DerivedRel::Counted(supports) => Some(supports.len()),
+            DerivedRel::DistinctOutput(operator) => match self.operator_states.get(&operator.0)? {
+                OperatorState::Distinct { supports, .. }
+                | OperatorState::UnionDistinct { supports, .. } => Some(supports.len()),
+                _ => None,
+            },
+        }
+    }
+
+    /// A bounded sample of typed rows in persisted trie order.
+    pub fn sample_derived_rows(
+        &self,
+        relation: &str,
+        limit: usize,
+    ) -> Result<Vec<BTreeMap<String, serde_json::Value>>, WorldError> {
+        fn keys<I: SupportItem>(
+            supports: &SupportIndex<IntermediateTuple, I>,
+            limit: usize,
+            state: &StateStore,
+        ) -> Result<Vec<IntermediateTuple>, WorldError> {
+            let (rows, _) = supports.outer.page(None, limit, state)?;
+            Ok(rows.into_iter().map(|(row, _)| row).collect())
+        }
+        let rows = match self.derived_relations.get(relation) {
+            Some(DerivedRel::Counted(supports)) => keys(supports, limit, &self.state)?,
+            Some(DerivedRel::DistinctOutput(operator)) => {
+                match self.operator_states.get(&operator.0) {
+                    Some(
+                        OperatorState::Distinct { supports, .. }
+                        | OperatorState::UnionDistinct { supports, .. },
+                    ) => keys(supports, limit, &self.state)?,
+                    _ => return Err(WorldError::NetworkError("missing derived row index".into())),
+                }
+            }
+            None => return Err(WorldError::UnknownRelation(relation.to_owned())),
+        };
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                row.fields
+                    .into_iter()
+                    .map(|(field, value)| (field, value.to_query_json()))
+                    .collect()
+            })
+            .collect())
     }
 
     /// Retrieve all derived tuples produced for a relation, in `TupleRecord` order.

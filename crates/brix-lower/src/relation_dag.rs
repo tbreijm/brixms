@@ -137,6 +137,10 @@ pub struct RelationDag {
     pub relation_outputs: BTreeMap<String, OperatorId>,
     /// Maps each relation name to its output field schemas.
     pub relation_schemas: BTreeMap<String, BTreeMap<String, ast::Ty>>,
+    /// Direct relation dependencies resolved by the relational compiler.
+    pub relation_dependencies: BTreeMap<String, Vec<String>>,
+    /// Declared expectations on derived relations, keyed by qualified name.
+    pub relation_checks: BTreeMap<String, ast::RelCheck>,
 }
 
 /// Typed data supplied to a named query. This is intentionally a scalar-only
@@ -299,9 +303,14 @@ pub fn lower_named_query_v1(
     {
         return Err(RelationalLowerError::DuplicateRelation(qname.to_string()));
     }
-    ephemeral
-        .rel_derived
-        .insert(qname.clone(), ast::RelDerivedDecl { name: local, query });
+    ephemeral.rel_derived.insert(
+        qname.clone(),
+        ast::RelDerivedDecl {
+            name: local,
+            query,
+            check: None,
+        },
+    );
     let dag = lower_relations(&ephemeral)?;
     Ok(LoweredNamedQueryV1 {
         program: ephemeral,
@@ -554,6 +563,8 @@ impl RelationDag {
             nodes: Vec::new(),
             relation_outputs: BTreeMap::new(),
             relation_schemas: BTreeMap::new(),
+            relation_dependencies: BTreeMap::new(),
+            relation_checks: BTreeMap::new(),
         }
     }
 
@@ -649,6 +660,22 @@ impl std::error::Error for RelationalLowerError {}
 
 /// Lower a linked program's relations into an explicit [`RelationDag`].
 pub fn lower_relations(program: &LinkedProgram) -> Result<RelationDag, RelationalLowerError> {
+    lower_relations_impl(program, |_| {})
+}
+
+/// Lower with the name of the declaration being checked when a diagnostic occurs.
+pub fn lower_relations_located(
+    program: &LinkedProgram,
+) -> Result<RelationDag, (Option<String>, RelationalLowerError)> {
+    let mut subject = None;
+    lower_relations_impl(program, |name| subject = Some(name.to_owned()))
+        .map_err(|error| (subject, error))
+}
+
+fn lower_relations_impl(
+    program: &LinkedProgram,
+    mut enter_relation: impl FnMut(&str),
+) -> Result<RelationDag, RelationalLowerError> {
     let mut all_relations: BTreeMap<String, RelationSource> = BTreeMap::new();
 
     // Collect all rel inputs
@@ -696,6 +723,7 @@ pub fn lower_relations(program: &LinkedProgram) -> Result<RelationDag, Relationa
     // 1. Build relation dependency graph
     let mut dependencies: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (name, source) in &all_relations {
+        enter_relation(name);
         match source {
             RelationSource::Input(_) => {
                 dependencies.insert(name.clone(), Vec::new());
@@ -744,6 +772,7 @@ pub fn lower_relations(program: &LinkedProgram) -> Result<RelationDag, Relationa
 
     // 3. Check for unstratified negation (ADR-0046 §3.5)
     for (name, source) in &all_relations {
+        enter_relation(name);
         if let RelationSource::Derived(derived) = source {
             if let Some(w) = &derived.query.where_clause {
                 check_negation(name, w, &dependencies)?;
@@ -782,8 +811,20 @@ pub fn lower_relations(program: &LinkedProgram) -> Result<RelationDag, Relationa
 
     // 5. Lower into Operator DAG
     let mut dag = RelationDag::new();
+    dag.relation_dependencies = dependencies;
+    dag.relation_checks = program
+        .rel_derived
+        .iter()
+        .filter_map(|(name, relation)| {
+            relation
+                .check
+                .as_ref()
+                .map(|check| (name.to_string(), check.clone()))
+        })
+        .collect();
 
     for rel_name in order {
+        enter_relation(&rel_name);
         let source = &all_relations[&rel_name];
         match source {
             RelationSource::Input(input_decl) => {
@@ -941,6 +982,7 @@ pub fn lower_relations(program: &LinkedProgram) -> Result<RelationDag, Relationa
             .insert(rel_name.clone(), schemas[op.0].clone());
     }
     for (qname, decl) in &program.decides {
+        enter_relation(&qname.to_string());
         if let Some(source) =
             resolve_decide_source_relation(&decl.list, &qname.module, &dag.relation_outputs)
         {

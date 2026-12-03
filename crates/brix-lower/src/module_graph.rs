@@ -5,7 +5,6 @@ use std::fmt;
 
 use brix_canon::{CanonWriter, Digest, Domain};
 use brix_syntax::ast::{self, Item};
-use brix_syntax::parse_bounded;
 use brix_syntax::ParseLimits;
 
 /// Limits enforced when loading and linking a module graph.
@@ -38,7 +37,12 @@ pub enum ModuleLinkError {
     /// Package or module source was not found.
     NotFound(String),
     /// Module failed to parse.
-    Parse { module: String, error: String },
+    Parse {
+        module: String,
+        error: String,
+        line: Option<usize>,
+        column: Option<usize>,
+    },
     /// Import cycle detected.
     Cycle(Vec<String>),
     /// Import depth exceeded limit before descending.
@@ -93,7 +97,7 @@ impl fmt::Display for ModuleLinkError {
                 write!(f, "ambiguous symbol '{name}': {}", alternatives.join(", "))
             }
             Self::NotFound(pkg) => write!(f, "module or package '{pkg}' was not found"),
-            Self::Parse { module, error } => {
+            Self::Parse { module, error, .. } => {
                 write!(f, "module '{module}' failed to parse: {error}")
             }
             Self::Cycle(chain) => write!(f, "import cycle detected: {}", chain.join(" -> ")),
@@ -257,6 +261,7 @@ pub struct LoadedModule {
     pub name: String,
     pub source: String,
     pub ast: ast::Module,
+    pub source_map: std::sync::Arc<brix_syntax::SourceMap>,
     pub source_digest: Digest,
     pub interface_digest: Digest,
     pub direct_imports: Vec<String>,
@@ -411,6 +416,8 @@ impl ModuleGraph {
                 return Err(ModuleLinkError::Parse {
                     module: module_name.to_string(),
                     error: format!("reserved keyword '{component}' cannot be a module name; rename it (for example '{component}_module')"),
+                    line: None,
+                    column: None,
                 });
             }
         }
@@ -438,12 +445,15 @@ impl ModuleGraph {
         }
         *total_bytes += source.len();
 
-        let parsed = parse_bounded(&source, ParseLimits::generous()).map_err(|e| {
-            ModuleLinkError::Parse {
-                module: module_name.to_string(),
-                error: e.to_string(),
-            }
-        })?;
+        let (parsed, source_map) =
+            brix_syntax::parse_bounded_with_source_map(&source, ParseLimits::generous()).map_err(
+                |e| ModuleLinkError::Parse {
+                    module: module_name.to_string(),
+                    error: e.to_string(),
+                    line: e.line,
+                    column: e.col,
+                },
+            )?;
 
         let source_digest = Digest::of(Domain::Value, source.as_bytes());
 
@@ -481,6 +491,7 @@ impl ModuleGraph {
                 name: module_name.to_string(),
                 source,
                 ast: parsed,
+                source_map: std::sync::Arc::new(source_map),
                 source_digest,
                 interface_digest,
                 direct_imports,
@@ -519,6 +530,16 @@ impl ModuleGraph {
 
     /// Link the modules into a [`LinkedProgram`] with qualified symbols and dead-code reachability pruning.
     pub fn link(&self) -> Result<LinkedProgram, ModuleLinkError> {
+        self.link_with_reachability(true)
+    }
+
+    /// Link every declaration in the loaded source closure for introspection.
+    /// World execution continues to link only the declarations it can reach.
+    pub fn link_for_description(&self) -> Result<LinkedProgram, ModuleLinkError> {
+        self.link_with_reachability(false)
+    }
+
+    fn link_with_reachability(&self, prune: bool) -> Result<LinkedProgram, ModuleLinkError> {
         // Resolve nominal names in their lexical module before pruning or
         // compiling helpers. A process-wide constructor table cannot represent
         // private types or two packages that use the same local type names.
@@ -532,10 +553,10 @@ impl ModuleGraph {
                 resolver.item(item)?;
             }
         }
-        resolved.link_resolved()
+        resolved.link_resolved(prune)
     }
 
-    fn link_resolved(&self) -> Result<LinkedProgram, ModuleLinkError> {
+    fn link_resolved(&self, prune: bool) -> Result<LinkedProgram, ModuleLinkError> {
         let root = self
             .modules
             .get(&self.root_module)
@@ -666,10 +687,18 @@ impl ModuleGraph {
             }
         }
 
+        if !prune {
+            return Ok(all);
+        }
+
         // 2. Dead-code reachability pruning:
         //    Seeds: All items declared in the root module.
         //    Trace referenced symbols (functions, configs, relations) transitively.
-        let mut reachable_symbols: BTreeSet<QualifiedName> = BTreeSet::new();
+        let mut reachable_symbols: BTreeSet<QualifiedName> = all_rel_derived
+            .iter()
+            .filter(|(_, declaration)| declaration.check.is_some())
+            .map(|(name, _)| name.clone())
+            .collect();
 
         // Initialize seeds from root module
         for item in &root.ast.items {
@@ -1075,7 +1104,10 @@ fn extract_exported_symbol(item: &Item) -> Option<ExportedSymbol> {
             kind: ExportKind::RelDerived,
             // Until output types are inferred, conservatively invalidate the
             // interface when the expression changes; never miss schema edits.
-            signature: format!("rel derived {} {:?}", r.name, r.query),
+            signature: match &r.check {
+                Some(check) => format!("rel check {} {:?} {:?}", r.name, check, r.query),
+                None => format!("rel derived {} {:?}", r.name, r.query),
+            },
         }),
         Item::Rule(r) => Some(ExportedSymbol {
             name: r.name.clone(),
@@ -1294,7 +1326,7 @@ fn trace_expr_deps(
 fn resolve_symbol_ref(
     symbol: &str,
     current_module: &str,
-    _all_configs: &BTreeMap<QualifiedName, ast::ConfigDecl>,
+    all_configs: &BTreeMap<QualifiedName, ast::ConfigDecl>,
 ) -> Option<QualifiedName> {
     if crate::l3_v2::is_reserved_list_operation_name(symbol)
         || crate::l3_v2::NumericBuiltinV2::from_name(symbol).is_some()
@@ -1303,12 +1335,19 @@ fn resolve_symbol_ref(
         return None;
     }
 
-    let parts: Vec<&str> = symbol.split("::").collect();
-    match parts.as_slice() {
-        [module, config, _variant] => Some(QualifiedName::new(*module, *config)),
-        [module, name] => Some(QualifiedName::new(*module, *name)),
-        _ => Some(QualifiedName::new(current_module, symbol)),
+    let Some((owner, name)) = symbol.rsplit_once("::") else {
+        return Some(QualifiedName::new(current_module, symbol));
+    };
+    if let Some((module, config)) = owner.rsplit_once("::") {
+        let nominal = QualifiedName::new(module, config);
+        if all_configs.get(&nominal).is_some_and(|decl| {
+            matches!(&decl.body, ast::ConfigBody::Sum(variants)
+                if variants.iter().any(|variant| variant.name == name))
+        }) {
+            return Some(nominal);
+        }
     }
+    Some(QualifiedName::new(owner, name))
 }
 
 /// Lexical resolution for nominal types, constructors and helper calls.

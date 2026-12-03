@@ -110,7 +110,14 @@ pub(crate) fn item_kind_name(item: &Item) -> (&'static str, Option<String>) {
             ("export", name)
         }
         Item::RelInput(r) => ("rel_input", Some(r.name.clone())),
-        Item::RelDerived(r) => ("rel_derived", Some(r.name.clone())),
+        Item::RelDerived(r) => (
+            if r.check.is_some() {
+                "rel_check"
+            } else {
+                "rel_derived"
+            },
+            Some(r.name.clone()),
+        ),
         Item::Query(q) => ("query", Some(q.name.clone())),
         Item::Newtype(n) => ("newtype", Some(n.name.clone())),
         Item::TypeDef(t) => ("type", Some(t.name.clone())),

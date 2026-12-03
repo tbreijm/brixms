@@ -107,7 +107,16 @@ pub fn stage_parse(
             }
             let payload = CliResultJson::failure(cmd, None, None, None, "rejected", vec![msg])
                 .with_locations(locations);
-            emit_failure(json, payload, &human);
+            if json && cmd == "check" {
+                let mut result = serde_json::to_value(&payload).expect("serializable result");
+                result["errors"] = serde_json::json!([{
+                    "file": file_display, "line": err.line.unwrap_or(1), "column": err.col.unwrap_or(1),
+                    "code": "parse-error", "message": err.message,
+                }]);
+                crate::json::emit_result_json(&result);
+            } else {
+                emit_failure(json, payload, &human);
+            }
             Err(EXIT_REJECTED_OR_UNKNOWN)
         }
     }
