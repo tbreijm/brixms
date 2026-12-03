@@ -1,6 +1,7 @@
 pub mod audit;
 pub mod check;
 pub mod context;
+pub mod describe;
 pub mod explain_render;
 pub mod kb;
 pub mod run;
@@ -8,6 +9,9 @@ pub mod test;
 pub mod verify;
 pub mod why;
 pub mod world;
+mod world_checks;
+pub mod world_program;
+mod world_sync;
 
 use std::path::PathBuf;
 

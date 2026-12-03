@@ -41,18 +41,21 @@ fn copy_tree(source: &Path, target: &Path) {
 }
 
 #[test]
-fn alpha9_profiles_are_current_and_alpha8_remains_supported() {
+fn alpha11_profiles_are_current_and_previous_profiles_remain_supported() {
     let current_audit = audit::ExecProfileV1::default();
     assert_eq!(current_audit.crate_version, env!("CARGO_PKG_VERSION"));
-    assert_eq!(current_audit.crate_version, "0.1.0-alpha.9");
+    assert_eq!(current_audit.crate_version, "0.1.0-alpha.11");
     assert!(current_audit.is_supported());
     assert!(current_audit.is_supported_for_decision_evidence());
 
-    let mut alpha8_audit = current_audit.clone();
-    alpha8_audit.crate_version = "0.1.0-alpha.8".into();
-    assert!(alpha8_audit.is_supported());
-    assert!(alpha8_audit.is_supported_for_decision_evidence());
-    assert_ne!(alpha8_audit.digest(), current_audit.digest());
+    for version in ["0.1.0-alpha.8", "0.1.0-alpha.9", "0.1.0-alpha.10"] {
+        let mut previous = current_audit.clone();
+        previous.crate_version = version.into();
+        assert!(previous.is_supported());
+        assert!(previous.is_supported_for_decision_evidence());
+        assert_ne!(previous.digest(), current_audit.digest());
+        assert!(session::ExecProfileV1::is_supported_version(version));
+    }
 
     let mut unsupported_evidence_audit = current_audit.clone();
     unsupported_evidence_audit.crate_version = "0.1.0-alpha.7".into();
@@ -67,12 +70,6 @@ fn alpha9_profiles_are_current_and_alpha8_remains_supported() {
     let current_runtime = session::ExecProfileV1::current_for_network();
     assert_eq!(current_runtime.crate_version, env!("CARGO_PKG_VERSION"));
     assert!(current_runtime.is_supported());
-    assert!(session::ExecProfileV1::is_supported_version(
-        "0.1.0-alpha.8"
-    ));
-    assert!(session::ExecProfileV1::is_supported_version(
-        "0.1.0-alpha.9"
-    ));
     assert!(!session::ExecProfileV1::is_supported_version(
         "0.1.0-alpha.4"
     ));

@@ -2976,6 +2976,12 @@ impl EvalEnv {
         self
     }
 
+    /// Attach an already-owned immutable row binding map without cloning its values.
+    pub(crate) fn with_shared_lets(mut self, lets: Arc<BTreeMap<String, L3ValueV2>>) -> Self {
+        self.lets = lets;
+        self
+    }
+
     pub fn with_documentary_registry(mut self, registry: Arc<DocumentaryRegistry>) -> Self {
         self.documentary_registry = registry;
         self

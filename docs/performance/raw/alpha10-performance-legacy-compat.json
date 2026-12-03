@@ -1,0 +1,77 @@
+{
+  "schema": "brix.alpha10.performance-legacy-compat@1",
+  "binary_sha256": "13c71066a048c5d05e4d05ae6bbd688910f43e4592184a0f79df111735c1e242",
+  "producing_version": "0.1.0-alpha.9",
+  "preserved_files": {
+    "program.json": "b412b85c6781d321a97d98d2f9488f0a1406b7901832c455a35be43984724fa4",
+    "HEAD": "a97b758185e2ee76f8530d0b563d74eaff4276eb03c73443333d02cb8374efe8",
+    "revisions/0.json": "2420247b73c9782447553b472e7b4b98dcbb57c5459132e85a8e4651658e948a"
+  },
+  "results": [
+    {
+      "command": [
+        "/Users/tonyreijm/Projects/brixms-v3/target/alpha10-performance-final/brix",
+        "--version"
+      ],
+      "returncode": 0,
+      "stdout_sha256": "d8a8b3c62e40fe9e487dfa50c47918fdfbde7596ce8960689243b82f58075f71",
+      "result": "brix 0.1.0-alpha.10"
+    },
+    {
+      "command": [
+        "/Users/tonyreijm/Projects/brixms-v3/target/alpha10-performance-final/brix",
+        "world",
+        "open-check",
+        "/private/tmp/brix-alpha10-legacy-world",
+        "--verify-state",
+        "--verify-store",
+        "--json"
+      ],
+      "returncode": 0,
+      "stdout_sha256": "b3fe25c6e6d4d22ce2b4ae3694abe438ab2461ea2db8199578816206f6e5b91f",
+      "result": {
+        "ok": true,
+        "open_mode": "restored",
+        "verified_state": true,
+        "verified_store": {
+          "body_bytes": 1247656,
+          "legacy_nodes": 0,
+          "nodes": 7290,
+          "packs": 21
+        }
+      }
+    },
+    {
+      "command": [
+        "/Users/tonyreijm/Projects/brixms-v3/target/alpha10-performance-final/brix",
+        "world",
+        "verify",
+        "--in-place",
+        "/private/tmp/brix-alpha10-legacy-world",
+        "--expect-head",
+        "44887a05c52247bc2fdcedd654973cadd989415ec06fd97aeca543f99aaf3a9d",
+        "--expect-program",
+        "a091bc58936c292e5d1fef78cd8f1b4860f3d859305d89209c6091d2b520325a",
+        "--json"
+      ],
+      "returncode": 0,
+      "stdout_sha256": "35a7777bec74d7471e41755955bf695b6673839fe7d95badffb093b721d184c7",
+      "result": {
+        "ok": true,
+        "status": "audited",
+        "scope": "complete-from-genesis (0..HEAD)",
+        "head_digest": "44887a05c52247bc2fdcedd654973cadd989415ec06fd97aeca543f99aaf3a9d",
+        "program_digest": "a091bc58936c292e5d1fef78cd8f1b4860f3d859305d89209c6091d2b520325a",
+        "work": {
+          "candidates_evaluated": 11172,
+          "index_rows_rebuilt": 0,
+          "revisions_replayed": 21,
+          "settlements_computed": 4326,
+          "trie_nodes_built": 591,
+          "tuples_decoded": 40620
+        },
+        "audited_settlements": 1512
+      }
+    }
+  ]
+}

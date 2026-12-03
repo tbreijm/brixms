@@ -29,14 +29,15 @@ use brix_lower::finite_decision::{
     finite_decision_program_id, lower_finite_decision_plan, FiniteDecisionPlan,
     FiniteDecisionRuntime, FINITE_DECISION_PROFILE,
 };
-use brix_lower::imports::resolve_imports;
+use brix_lower::imports::{resolve_imports, ImportError};
 use brix_lower::input::InputSnapshot;
-use brix_syntax::ast::Module;
+use brix_syntax::ast::{Item, Module};
+use brix_syntax::source_map::SourceSpan;
 use brix_syntax::{parse_bounded_with_source_map, ParseLimits, SourceMap};
 
 use crate::cli::{EXIT_REJECTED_OR_UNKNOWN, EXIT_USAGE_OR_IO};
 use crate::commands::CliInputError;
-use crate::json::CliResultJson;
+use crate::json::{CliResultJson, LocationJson};
 use crate::packages::{make_package_loader, read_source_bounded};
 
 /// Print `payload` as pretty JSON, or `human_line` to stderr — the one place
@@ -107,7 +108,16 @@ pub fn stage_parse(
             }
             let payload = CliResultJson::failure(cmd, None, None, None, "rejected", vec![msg])
                 .with_locations(locations);
-            emit_failure(json, payload, &human);
+            if json && cmd == "check" {
+                let mut result = serde_json::to_value(&payload).expect("serializable result");
+                result["errors"] = serde_json::json!([{
+                    "file": file_display, "line": err.line.unwrap_or(1), "column": err.col.unwrap_or(1),
+                    "code": "parse-error", "message": err.message,
+                }]);
+                crate::json::emit_result_json(&result);
+            } else {
+                emit_failure(json, payload, &human);
+            }
             Err(EXIT_REJECTED_OR_UNKNOWN)
         }
     }
@@ -117,24 +127,56 @@ pub fn stage_parse(
 ///
 /// On failure: JSON status `"rejected"` with diagnostic
 /// `"import error: {err}"` (now [`std::fmt::Display`], not `{err:?}`); human
-/// `brix {cmd}: rejected: {msg}`.
+/// `brix {cmd}: rejected: {msg}`. A missing direct import in `check --json`
+/// also carries a structured diagnostic at the `use` statement.
 pub fn stage_resolve_imports(
     cmd: &str,
-    module: &Module,
+    file_display: &str,
+    parsed: &ParsedSource,
     package_paths: &[PathBuf],
     json: bool,
 ) -> Result<Module, u8> {
     let loader = make_package_loader(package_paths);
-    match resolve_imports(module, &loader) {
+    match resolve_imports(&parsed.module, &loader) {
         Ok(m) => Ok(m),
         Err(err) => {
             let msg = format!("import error: {err}");
             let payload =
                 CliResultJson::failure(cmd, None, None, None, "rejected", vec![msg.clone()]);
+            if let (true, "check", ImportError::NotFound(module)) = (json, cmd, &err) {
+                if let Some(span) = import_span(&parsed.module, &parsed.source_map, module) {
+                    let payload = payload.with_locations(Some(vec![LocationJson::new(
+                        file_display,
+                        span.start_line,
+                        span.start_col,
+                    )]));
+                    let mut result = serde_json::to_value(&payload).expect("serializable result");
+                    result["errors"] = serde_json::json!([{
+                        "file": file_display, "line": span.start_line, "column": span.start_col,
+                        "code": "module-not-found", "message": msg,
+                    }]);
+                    crate::json::emit_result_json(&result);
+                    return Err(EXIT_REJECTED_OR_UNKNOWN);
+                }
+            }
             emit_failure(json, payload, &format!("brix {cmd}: rejected: {msg}"));
             Err(EXIT_REJECTED_OR_UNKNOWN)
         }
     }
+}
+
+pub(crate) fn import_span(
+    module: &Module,
+    source_map: &SourceMap,
+    name: &str,
+) -> Option<SourceSpan> {
+    module
+        .items
+        .iter()
+        .zip(&source_map.items)
+        .find_map(|(item, info)| {
+            matches!(item, Item::Use(import) if import == name).then_some(info.span)
+        })
 }
 
 /// Stage: lower a (`show`-stripped) resolved module into a finite-decision

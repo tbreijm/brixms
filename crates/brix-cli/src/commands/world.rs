@@ -13,7 +13,6 @@ use brix_kb::world::verify::{verify_world_audit_bundle, VerifyOptions};
 use brix_kb::world::{
     OpenPolicy, TupleRecord, Value, WorldBatch, WorldError, WorldKey, WorldSession,
 };
-use brix_lower::module_graph::{ModuleGraph, ModuleLoaderLimits};
 use serde_json::json;
 
 use crate::cli::WorldOp;
@@ -42,6 +41,8 @@ pub const WORLD_JSON_SCHEMA: &str = "brix.cli.world-result@1";
 /// Main entry point for `brix world` subcommand execution.
 pub fn execute_world(op: &WorldOp, json_out: bool) -> u8 {
     match op {
+        WorldOp::Checks { dir } => super::world_checks::execute(dir, json_out),
+        WorldOp::Sync { dir, bindings } => super::world_sync::execute(dir, bindings, json_out),
         WorldOp::NamedQuery {
             dir,
             name,
@@ -69,7 +70,8 @@ pub fn execute_world(op: &WorldOp, json_out: bool) -> u8 {
             dir,
             batch_file,
             replay,
-        } => execute_batch(dir, batch_file, *replay, json_out),
+            profile,
+        } => execute_batch(dir, batch_file, *replay, *profile, json_out),
         WorldOp::Query {
             dir,
             relation,
@@ -190,80 +192,29 @@ pub fn execute_world(op: &WorldOp, json_out: bool) -> u8 {
     }
 }
 
-/// Helper to load a program file and its imports into a source map closure.
-pub fn load_program_and_sources(
-    program: &Path,
-    package_paths: &[PathBuf],
-) -> Result<(String, BTreeMap<String, String>), WorldError> {
-    let mut sources = BTreeMap::new();
-    let root_src = fs::read_to_string(program).map_err(|e| {
-        WorldError::Io(std::io::Error::new(
-            e.kind(),
-            format!("failed to read program file '{}': {e}", program.display()),
-        ))
-    })?;
-
-    let root_stem = program
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("root")
-        .to_string();
-
-    sources.insert(root_stem.clone(), root_src);
-
-    let prog_parent = program.parent().unwrap_or_else(|| Path::new("."));
-    let mut search_dirs = vec![prog_parent.to_path_buf()];
-    search_dirs.extend_from_slice(package_paths);
-
-    // Read sibling .brix files into sources for import resolution
-    for search_dir in &search_dirs {
-        if let Ok(entries) = fs::read_dir(search_dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.extension().and_then(|s| s.to_str()) == Some("brix") {
-                    if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                        if !sources.contains_key(stem) {
-                            if let Ok(src) = fs::read_to_string(&p) {
-                                sources.insert(stem.to_string(), src);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    Ok((root_stem, sources))
-}
-
 fn execute_init(dir: &Path, program: &Path, package_paths: &[PathBuf], json_out: bool) -> u8 {
-    let (root_name, sources) = match load_program_and_sources(program, package_paths) {
-        Ok(res) => res,
-        Err(e) => return print_world_error("world init", &e, json_out),
-    };
-
-    let loader = |name: &str| sources.get(name).cloned();
-    let graph = match ModuleGraph::load(&root_name, &loader, ModuleLoaderLimits::default()) {
-        Ok(g) => g,
-        Err(e) => {
-            let err = WorldError::NetworkError(format!("module load error: {e}"));
-            return print_world_error("world init", &err, json_out);
+    let source = match super::world_program::WorldProgram::load(program, package_paths) {
+        Ok(source) => source,
+        Err(error) => {
+            let error = if error.code == "source-io" {
+                WorldError::Io(std::io::Error::other(error.message))
+            } else {
+                WorldError::NetworkError(error.message)
+            };
+            return print_world_error("world init", &error, json_out);
         }
     };
-
-    let linked = match graph.link() {
-        Ok(l) => l,
-        Err(e) => {
-            let err = WorldError::NetworkError(format!("module link error: {e}"));
-            return print_world_error("world init", &err, json_out);
-        }
-    };
-
-    let session = match WorldSession::from_program_with_sources(dir, &linked.root_module, &sources)
-    {
-        Ok(s) => s,
-        Err(e) => return print_world_error("world init", &e, json_out),
-    };
+    let sources = source
+        .graph
+        .modules
+        .into_iter()
+        .map(|(module, loaded)| (module, loaded.source))
+        .collect();
+    let session =
+        match WorldSession::from_program_with_sources(dir, &source.graph.root_module, &sources) {
+            Ok(s) => s,
+            Err(e) => return print_world_error("world init", &e, json_out),
+        };
 
     if json_out {
         let relations: Vec<String> = session.manifest.relations.keys().cloned().collect();
@@ -314,7 +265,7 @@ fn execute_init(dir: &Path, program: &Path, package_paths: &[PathBuf], json_out:
     EXIT_SUCCESS
 }
 
-fn execute_batch(dir: &Path, batch_file: &Path, replay: bool, json_out: bool) -> u8 {
+fn execute_batch(dir: &Path, batch_file: &Path, replay: bool, profile: bool, json_out: bool) -> u8 {
     let mut session = match open_session(dir, replay) {
         Ok(s) => s,
         Err(e) => return print_world_error("world batch", &e, json_out),
@@ -368,6 +319,27 @@ fn execute_batch(dir: &Path, batch_file: &Path, replay: bool, json_out: bool) ->
             "objects_written": receipt.objects_written,
             "decision_root": decision_root,
         });
+        if profile {
+            res["cost_profile"] = if receipt.is_idempotent_replay {
+                serde_json::Value::Null
+            } else {
+                session
+                    .last_commit_profile
+                    .as_ref()
+                    .and_then(|p| p.cost_profile.as_ref())
+                    .map(|p| p.to_json())
+                    .unwrap_or(serde_json::Value::Null)
+            };
+            res["commit_metrics"] = if receipt.is_idempotent_replay {
+                serde_json::Value::Null
+            } else {
+                session
+                    .last_commit_profile
+                    .as_ref()
+                    .map(commit_metrics_json)
+                    .unwrap_or(serde_json::Value::Null)
+            };
+        }
         add_open_info(&mut res, &session);
         crate::json::emit_result_json(&res);
     } else if receipt.is_idempotent_replay {
@@ -384,8 +356,31 @@ fn execute_batch(dir: &Path, batch_file: &Path, replay: bool, json_out: bool) ->
             receipt.changed_keys_count,
             receipt.objects_written
         );
+        if profile {
+            if let Some(metrics) = session.last_commit_profile.as_ref() {
+                println!("Commit metrics: {}", commit_metrics_json(metrics));
+            }
+            if let Some(cost) = session
+                .last_commit_profile
+                .as_ref()
+                .and_then(|p| p.cost_profile.as_ref())
+            {
+                println!("Cost profile: {}", cost.to_json());
+            }
+        }
     }
     EXIT_SUCCESS
+}
+
+fn commit_metrics_json(profile: &brix_kb::world::CommitProfile) -> serde_json::Value {
+    json!({
+        "total_ms": profile.total_ms,
+        "phases_ms": profile.phases,
+        "state_node_reads": profile.state_node_reads,
+        "state_bytes_read": profile.state_bytes_read,
+        "state_bytes_written": profile.state_bytes_written,
+        "chunks": profile.chunks,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -788,6 +783,9 @@ fn execute_explain(
     replay: bool,
     json_out: bool,
 ) -> u8 {
+    if decide_filter.is_none() && entity.starts_with(super::world_checks::HANDLE_PREFIX) {
+        return super::world_checks::explain(dir, entity, rev, json_out);
+    }
     let session = match open_session(dir, replay) {
         Ok(s) => s,
         Err(e) => return print_world_error("world explain", &e, json_out),
@@ -1195,7 +1193,7 @@ fn execute_gc(dir: &Path, dry_run: bool, keep_revisions: Option<u64>, json_out: 
     EXIT_SUCCESS
 }
 
-fn print_world_error(cmd: &str, err: &WorldError, json_out: bool) -> u8 {
+pub(super) fn print_world_error(cmd: &str, err: &WorldError, json_out: bool) -> u8 {
     let (status, exit_code) = match err {
         WorldError::UnknownRelation(_)
         | WorldError::ManifestNotFound

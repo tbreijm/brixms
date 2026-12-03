@@ -12,6 +12,8 @@ import subprocess
 import sys
 import time
 
+from cargo_local import build_lock, target_directory
+
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -43,9 +45,8 @@ def main(argv=None):
             shared.extend(["--package", package])
     else:
         shared.append("--workspace")
-    if args.target_dir:
-        # Resolve before changing cwd, including paths supplied from elsewhere.
-        shared.extend(["--target-dir", str(args.target_dir.resolve())])
+    target = target_directory(ROOT, args.target_dir)
+    shared.extend(["--target-dir", str(target)])
     if args.release:
         shared.append("--release")
 
@@ -78,13 +79,15 @@ def main(argv=None):
     print("Scope: " + (", ".join(args.package) if args.package else "entire workspace")
           + (f"; test filter: {args.filter}" if args.filter else "; all non-ignored tests"),
           flush=True)
-    for label, command in [("Unit/integration tests", tests), ("Doctests", docs)]:
-        print(f"\n{label}: {shlex.join(command)}", flush=True)
-        phase_started = time.monotonic()
-        completed = subprocess.run(command, cwd=ROOT)
-        elapsed = time.monotonic() - phase_started
-        results.append((label, completed.returncode, elapsed))
-        print(f"{label}: exit {completed.returncode}, {elapsed:.2f}s", flush=True)
+    print(f"Cargo cache: {target}", flush=True)
+    with build_lock(target):
+        for label, command in [("Unit/integration tests", tests), ("Doctests", docs)]:
+            print(f"\n{label}: {shlex.join(command)}", flush=True)
+            phase_started = time.monotonic()
+            completed = subprocess.run(command, cwd=ROOT)
+            elapsed = time.monotonic() - phase_started
+            results.append((label, completed.returncode, elapsed))
+            print(f"{label}: exit {completed.returncode}, {elapsed:.2f}s", flush=True)
 
     print(f"\nVerification finished in {time.monotonic() - started:.2f}s", flush=True)
     for label, code, elapsed in results:

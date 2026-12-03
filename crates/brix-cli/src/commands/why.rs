@@ -68,11 +68,16 @@ pub fn execute_why_or_whynot_with_context(
         Ok(p) => p,
         Err(code) => return code,
     };
-    let resolved_module =
-        match pipeline::stage_resolve_imports(cmd_name, &parsed.module, package_paths, json) {
-            Ok(m) => m,
-            Err(code) => return code,
-        };
+    let resolved_module = match pipeline::stage_resolve_imports(
+        cmd_name,
+        &file_display,
+        &parsed,
+        package_paths,
+        json,
+    ) {
+        Ok(m) => m,
+        Err(code) => return code,
+    };
 
     let mut resolved_module = resolved_module;
     crate::commands::prepare_finite_decision_module(&mut resolved_module);

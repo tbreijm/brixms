@@ -126,7 +126,7 @@ pub fn execute_run_with_context(
         Err(code) => return code,
     };
     let resolved_module =
-        match pipeline::stage_resolve_imports("run", &parsed.module, package_paths, json) {
+        match pipeline::stage_resolve_imports("run", &file_display, &parsed, package_paths, json) {
             Ok(m) => m,
             Err(code) => return code,
         };

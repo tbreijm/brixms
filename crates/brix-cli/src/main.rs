@@ -95,6 +95,12 @@ where
             cli::print_version();
             cli::EXIT_SUCCESS
         }
+        Ok(cli::Command::Describe {
+            file,
+            world,
+            package_paths,
+            json,
+        }) => commands::describe::execute(&file, world.as_deref(), &package_paths, json),
         Ok(cli::Command::Check {
             file,
             json,

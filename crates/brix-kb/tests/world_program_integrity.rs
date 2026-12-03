@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 
-use brix_kb::world::{WorldBatch, WorldSession};
+use brix_kb::world::{WorldBatch, WorldError, WorldSession};
 
 const SOURCE: &str = "rel input orders: { id: Str, item: Str } key id";
 
@@ -73,6 +73,48 @@ fn executable_program_cannot_be_rebound_after_a_commit() {
 }
 
 #[test]
+fn source_bound_reopen_checks_the_complete_reachable_source() {
+    let dir = test_dir("source_bound_reopen");
+    let mut sources = BTreeMap::from([
+        (
+            "root".into(),
+            "use stock\nrel derived listed = select { id: o.id } from o in stock::orders".into(),
+        ),
+        ("stock".into(), format!("export {SOURCE}")),
+    ]);
+    let mut world = WorldSession::from_program_with_sources(&dir, "root", &sources).unwrap();
+    let receipt = world
+        .apply_batch(WorldBatch::new(0, "one", Vec::new()))
+        .unwrap();
+    drop(world);
+
+    let program_path = dir.join("program.json");
+    let before = fs::read(&program_path).unwrap();
+    let head_before = fs::read(dir.join("HEAD")).unwrap();
+    sources.insert("unused".into(), "this is not parsed".into());
+    let opened = WorldSession::from_program_with_sources(&dir, "root", &sources).unwrap();
+    assert_eq!(
+        opened.current_revision_digest(),
+        Some(receipt.revision_digest)
+    );
+    assert_eq!(opened.open_mode.as_str(), "restored");
+    drop(opened);
+
+    // The edit leaves the executable behavior identical but changes its source identity.
+    sources
+        .get_mut("stock")
+        .unwrap()
+        .push_str("\n// changed source");
+    assert!(matches!(
+        WorldSession::from_program_with_sources(&dir, "root", &sources),
+        Err(WorldError::InvalidSchema(_))
+    ));
+    assert_eq!(fs::read(&program_path).unwrap(), before);
+    assert_eq!(fs::read(dir.join("HEAD")).unwrap(), head_before);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn executable_world_fails_closed_for_missing_or_tampered_closure() {
     let dir = test_dir("tampered");
     let source_map = sources();
@@ -88,6 +130,7 @@ fn executable_world_fails_closed_for_missing_or_tampered_closure() {
         WorldSession::open(&dir).is_err(),
         "tampered executable closure must be rejected"
     );
+    assert!(WorldSession::from_program_with_sources(&dir, "root", &source_map).is_err());
 
     fs::remove_file(&closure_path).unwrap();
     assert!(

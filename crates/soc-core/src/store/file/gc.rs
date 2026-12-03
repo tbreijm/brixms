@@ -36,7 +36,11 @@ impl FileNodeStore {
         self.state
             .lock()
             .ok()
-            .and_then(|s| s.pending.as_ref().map(|p| p.end))
+            .and_then(|s| {
+                s.pending
+                    .as_ref()
+                    .map(|p| p.end + p.current_block.len() as u64)
+            })
             .unwrap_or(0)
     }
 
@@ -95,6 +99,7 @@ impl FileNodeStore {
             state.node_cache.clear();
             state.cache_lru.clear();
             state.cached_bytes = 0;
+            state.clear_block_cache();
             // A decoded-cache hit is taken as proof a node is stored (trie persistence), which
             // no longer holds for nodes that lived only in the retired packs.
             self.decoded.clear();
@@ -131,6 +136,7 @@ impl FileNodeStore {
             .state
             .lock()
             .map_err(|_| invalid("poisoned pack index"))?;
+        state.writer_format = read_writer_format(&self.objects_dir)?;
         let mut packs = Vec::new();
         for item in fs::read_dir(&self.objects_dir)? {
             let path = item?.path();
@@ -154,6 +160,7 @@ impl FileNodeStore {
         state.node_cache.clear();
         state.cache_lru.clear();
         state.cached_bytes = 0;
+        state.clear_block_cache();
         self.decoded.clear();
         self.clear_corruption_latch();
         Ok(())
@@ -176,7 +183,7 @@ impl FileNodeStore {
     pub fn unique_node_count(&self) -> io::Result<u64> {
         use std::cmp::Reverse;
         use std::collections::BinaryHeap;
-        let idx_paths: Vec<(PathBuf, u64)> = {
+        let idx_paths: Vec<(PathBuf, u64, u64)> = {
             let state = self
                 .state
                 .lock()
@@ -184,30 +191,32 @@ impl FileNodeStore {
             state
                 .packs
                 .iter()
-                .map(|p| (p.idx_path.clone(), p.count))
+                .map(|p| (p.idx_path.clone(), p.count, p.format.idx_record_len()))
                 .collect()
         };
         struct Cursor {
             reader: BufReader<File>,
             left: u64,
+            record_len: usize,
         }
         fn next(c: &mut Cursor) -> io::Result<Option<Digest>> {
             if c.left == 0 {
                 return Ok(None);
             }
-            let mut rec = [0u8; RECORD as usize];
+            let mut rec = vec![0u8; c.record_len];
             c.reader.read_exact(&mut rec)?;
             c.left -= 1;
             Ok(Some(digest_at(&rec, 0)))
         }
         let mut cursors = Vec::with_capacity(idx_paths.len());
         let mut heap = BinaryHeap::new();
-        for (i, (path, count)) in idx_paths.iter().enumerate() {
+        for (i, (path, count, record_len)) in idx_paths.iter().enumerate() {
             let mut file = File::open(path)?;
             file.seek(SeekFrom::Start(IDX_HEADER))?;
             let mut c = Cursor {
                 reader: BufReader::with_capacity(64 * 1024, file),
                 left: *count,
+                record_len: *record_len as usize,
             };
             if let Some(d) = next(&mut c)? {
                 heap.push(Reverse((d, i)));
@@ -277,10 +286,11 @@ impl FileNodeStore {
             ..Default::default()
         };
         for path in paths {
-            let (entries, _) = self.scan_pack(&path)?;
+            let (entries, _, format, blocks) = self.scan_pack(&path)?;
             let file = File::open(&path)?;
+            let mut audit_block = None;
             for (_, entry) in &entries {
-                self.read_entry(&file, entry)?;
+                self.read_entry_for_audit(&file, &path, format, &blocks, entry, &mut audit_block)?;
                 report.nodes += 1;
                 report.body_bytes += entry.length;
             }

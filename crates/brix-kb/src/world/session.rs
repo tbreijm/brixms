@@ -1,7 +1,9 @@
 //! Library session API for the persistent world runtime (ADR-0046 §3.2, P3).
 
 use brix_canon::{CanonReader, CanonWriter, Digest, Domain};
-use brix_lower::module_graph::{LinkedProgram, ModuleGraph, ModuleLoaderLimits, QualifiedName};
+use brix_lower::module_graph::{
+    LinkedProgram, ModuleGraph, ModuleLoaderLimits, ProgramGraphManifest, QualifiedName,
+};
 use brix_lower::relation_dag::{lower_relations, OperatorNode};
 use soc_core::store::{FileNodeStore, TrieMap};
 
@@ -19,6 +21,7 @@ use super::chunk_policy::{
     PENDING_INDEX_BYTES_PER_NODE,
 };
 use super::codec::{encode_secondary_key, extract_indexed_field, TupleRecord};
+use super::cost_profile::CommitCostProfileV1;
 use super::decision_codec::compute_decision_root;
 use super::error::{CrashPoint, WorldError};
 use super::idempotency::{IdempotencyIndex, IdempotencySource};
@@ -67,7 +70,14 @@ fn parse_digest(hex: &str, field: &str) -> Result<Digest, WorldError> {
 fn link_closure(
     root_module: &str,
     sources: &BTreeMap<String, String>,
-) -> Result<(LinkedProgram, Digest, BTreeMap<String, String>), WorldError> {
+) -> Result<
+    (
+        LinkedProgram,
+        ProgramGraphManifest,
+        BTreeMap<String, String>,
+    ),
+    WorldError,
+> {
     let loader = |name: &str| sources.get(name).cloned();
     let graph = ModuleGraph::load(root_module, &loader, ModuleLoaderLimits::default())
         .map_err(|e| WorldError::NetworkError(format!("module load error: {e}")))?;
@@ -75,7 +85,6 @@ fn link_closure(
         .link()
         .map_err(|e| WorldError::NetworkError(format!("module link error: {e}")))?;
     let graph_manifest = graph.manifest(WORLD_PROFILE);
-    let digest = graph_manifest.transitive_manifest_digest;
     let mut closure = BTreeMap::new();
     for name in graph_manifest.modules.keys() {
         let source = sources
@@ -83,7 +92,28 @@ fn link_closure(
             .ok_or_else(|| WorldError::NetworkError(format!("missing loaded source '{name}'")))?;
         closure.insert(name.clone(), source.clone());
     }
-    Ok((linked, digest, closure))
+    Ok((linked, graph_manifest, closure))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionAccess {
+    Writer,
+    Inspect,
+    Scoped,
+}
+
+struct ScopedProgram {
+    program: LinkedProgram,
+    manifest: ProgramGraphManifest,
+}
+
+struct SourceProgram<'a> {
+    root_module: &'a str,
+    sources: &'a BTreeMap<String, String>,
+}
+
+fn has_existing_world(root: &Path) -> bool {
+    root.join("world.json").exists() || root.join("HEAD").exists()
 }
 
 /// Share of the world's `node_cache_bytes` budget given to each cache tier: the raw
@@ -120,7 +150,12 @@ fn preflight_read_only_store(root: &Path) -> Result<(), WorldError> {
     const PACK_MAGIC: &[u8; 8] = b"BRIXPK01";
     const PACK_END: &[u8; 8] = b"BRIXEND1";
     const IDX_MAGIC: &[u8; 8] = b"BRIXIDX1";
-    const RECORD: u64 = 80;
+    const V2_PACK_MAGIC: &[u8; 8] = b"BRIXPK02";
+    const V2_PACK_END: &[u8; 8] = b"BRIXEND2";
+    const V2_IDX_MAGIC: &[u8; 8] = b"BRIXIDX2";
+    const V1_RECORD: u64 = 80;
+    const V2_PACK_RECORD: u64 = 76;
+    const V2_IDX_RECORD: u64 = 36;
     const FOOTER: u64 = 56;
     const IDX_HEADER: u64 = 8 + 8 + 32 + 256 * 4;
     let objects = root.join("objects");
@@ -136,22 +171,39 @@ fn preflight_read_only_store(root: &Path) -> Result<(), WorldError> {
         }
         let mut file = fs::File::open(&pack)?;
         let size = file.metadata()?.len();
-        if size < 8 + RECORD + FOOTER {
+        if size < 8 + V1_RECORD + FOOTER {
             return Err(WorldError::InvalidSchema("invalid pack size".into()));
         }
         let mut magic = [0; 8];
         file.read_exact(&mut magic)?;
+        let (pack_end, idx_magic, pack_record, idx_record) = match &magic {
+            value if value == PACK_MAGIC => (
+                PACK_END.as_slice(),
+                IDX_MAGIC.as_slice(),
+                V1_RECORD,
+                V1_RECORD,
+            ),
+            value if value == V2_PACK_MAGIC => (
+                V2_PACK_END.as_slice(),
+                V2_IDX_MAGIC.as_slice(),
+                V2_PACK_RECORD,
+                V2_IDX_RECORD,
+            ),
+            _ => return Err(WorldError::InvalidSchema("invalid pack version".into())),
+        };
+        if size < 8 + pack_record + FOOTER {
+            return Err(WorldError::InvalidSchema("invalid pack size".into()));
+        }
         file.seek(SeekFrom::Start(size - FOOTER))?;
         let mut footer = [0; FOOTER as usize];
         file.read_exact(&mut footer)?;
         let start = u64::from_be_bytes(footer[..8].try_into().expect("fixed footer"));
         let count = u64::from_be_bytes(footer[8..16].try_into().expect("fixed footer"));
-        if &magic != PACK_MAGIC
-            || &footer[48..] != PACK_END
+        if &footer[48..] != pack_end
             || count == 0
             || start < 8
             || start
-                .checked_add(count.checked_mul(RECORD).ok_or_else(|| {
+                .checked_add(count.checked_mul(pack_record).ok_or_else(|| {
                     WorldError::InvalidSchema("pack record count overflow".into())
                 })?)
                 .and_then(|value| value.checked_add(FOOTER))
@@ -163,7 +215,7 @@ fn preflight_read_only_store(root: &Path) -> Result<(), WorldError> {
         let mut index = fs::File::open(idx)?;
         if index.metadata()?.len()
             != count
-                .checked_mul(RECORD)
+                .checked_mul(idx_record)
                 .and_then(|value| value.checked_add(IDX_HEADER + 32))
                 .ok_or_else(|| WorldError::InvalidSchema("index size overflow".into()))?
         {
@@ -173,7 +225,7 @@ fn preflight_read_only_store(root: &Path) -> Result<(), WorldError> {
         }
         let mut header = vec![0; IDX_HEADER as usize];
         index.read_exact(&mut header)?;
-        if &header[..8] != IDX_MAGIC
+        if &header[..8] != idx_magic
             || u64::from_be_bytes(header[8..16].try_into().expect("fixed index header")) != count
             || header[16..48] != footer[16..48]
         {
@@ -430,7 +482,9 @@ fn scoped_query_input_relations(
             return Ok(());
         }
         if program.decides.contains_key(&qname) {
-            return Err(WorldError::InvalidSchema(format!("named queries cannot depend on decision relation '{qname}' in the initial scope profile")));
+            return Err(WorldError::InvalidSchema(format!(
+                "named queries cannot depend on decision relation '{qname}' in the initial scope profile"
+            )));
         }
         if program.rel_inputs.contains_key(&qname) {
             inputs.insert(qname.to_string());
@@ -442,6 +496,15 @@ fn scoped_query_input_relations(
             }
             if let Some(anti) = &derived.query.not_exists {
                 visit(program, &anti.binding.relation, &qname.module, inputs, seen)?;
+            }
+            if let Some(optional) = &derived.query.optional {
+                visit(
+                    program,
+                    &optional.binding.relation,
+                    &qname.module,
+                    inputs,
+                    seen,
+                )?;
             }
             return Ok(());
         }
@@ -464,6 +527,15 @@ fn scoped_query_input_relations(
         visit(
             program,
             &anti.binding.relation,
+            &program.root_module,
+            &mut inputs,
+            &mut seen,
+        )?;
+    }
+    if let Some(optional) = &query.query.optional {
+        visit(
+            program,
+            &optional.binding.relation,
             &program.root_module,
             &mut inputs,
             &mut seen,
@@ -524,6 +596,9 @@ pub struct CommitProfile {
     pub matches: u64,
     /// Actual predicate/projection expressions evaluated by the incremental network.
     pub expressions_evaluated: u64,
+    /// Bounded operator and maintained-relation attribution for this commit.
+    /// This is observation only and never enters revision receipts or digests.
+    pub cost_profile: Option<CommitCostProfileV1>,
 }
 
 /// Outcome receipt returned upon applying a batch.
@@ -1045,7 +1120,12 @@ impl ExecProfileV1 {
     pub fn is_supported_version(version: &str) -> bool {
         matches!(
             version,
-            "0.1.0-alpha.5" | "0.1.0-alpha.6" | "0.1.0-alpha.7" | "0.1.0-alpha.8"
+            "0.1.0-alpha.5"
+                | "0.1.0-alpha.6"
+                | "0.1.0-alpha.7"
+                | "0.1.0-alpha.8"
+                | "0.1.0-alpha.9"
+                | "0.1.0-alpha.10"
         ) || version == env!("CARGO_PKG_VERSION")
     }
 
@@ -1217,6 +1297,8 @@ pub struct WorldSession {
     pub checkpoint_autowrite: bool,
     /// A read-only open never publishes cache/checkpoint artifacts or batches.
     read_only: bool,
+    /// The validated source closure of a scoped read-only session.
+    scoped_program: Option<ScopedProgram>,
     pub crash_injector: Option<CrashPoint>,
     pub network: Option<WorldNetwork>,
     /// Diagnostic: post-commit dehydrations that failed (network kept hydrated).
@@ -1326,6 +1408,7 @@ impl WorldSession {
             gc_epoch,
             checkpoint_autowrite: true,
             read_only: false,
+            scoped_program: None,
             crash_injector: None,
             network: None,
             dehydrate_failures: 0,
@@ -1364,7 +1447,8 @@ impl WorldSession {
                 force_replay: true,
                 refresh_after_replay: false,
             },
-            true,
+            SessionAccess::Scoped,
+            None,
         )
     }
 
@@ -1380,16 +1464,31 @@ impl WorldSession {
         )
     }
 
+    /// Open the full network for local inspection without changing persisted state.
+    pub fn open_for_inspection(root: &Path) -> Result<Self, WorldError> {
+        Self::open_with_options(
+            root,
+            OpenPolicy {
+                force_replay: false,
+                refresh_after_replay: false,
+            },
+            SessionAccess::Inspect,
+            None,
+        )
+    }
+
     /// Open under an explicit [`OpenPolicy`].
     pub fn open_with_policy(root: &Path, policy: OpenPolicy) -> Result<Self, WorldError> {
-        Self::open_with_options(root, policy, false)
+        Self::open_with_options(root, policy, SessionAccess::Writer, None)
     }
 
     fn open_with_options(
         root: &Path,
         policy: OpenPolicy,
-        read_only: bool,
+        access: SessionAccess,
+        expected_program: Option<SourceProgram<'_>>,
     ) -> Result<Self, WorldError> {
+        let read_only = access != SessionAccess::Writer;
         let started = Instant::now();
         let root = root.to_path_buf();
         let paths = WorldPaths::new(&root);
@@ -1517,6 +1616,7 @@ impl WorldSession {
             gc_epoch,
             checkpoint_autowrite: policy.refresh_after_replay,
             read_only,
+            scoped_program: None,
             crash_injector: None,
             network: None,
             dehydrate_failures: 0,
@@ -1565,7 +1665,8 @@ impl WorldSession {
                     "unsupported program closure schema".into(),
                 ));
             }
-            let (linked, closure_digest, closure_sources) = link_closure(root_mod, &sources)?;
+            let (linked, graph_manifest, closure_sources) = link_closure(root_mod, &sources)?;
+            let closure_digest = graph_manifest.transitive_manifest_digest;
             if closure_sources.len() != sources.len() {
                 return Err(WorldError::InvalidSchema(
                     "program source map contains modules outside the transitive closure".into(),
@@ -1583,6 +1684,25 @@ impl WorldSession {
                     "program closure digest does not match world manifest".into(),
                 ));
             }
+            if let Some(expected) = expected_program.filter(|_| current_revision > 0) {
+                // Every stored module is reachable and the exact source bytes
+                // are authenticated above. Extra, unreachable caller modules
+                // are allowed, as when saving the closure at genesis.
+                if expected.root_module != root_mod
+                    || sources
+                        .iter()
+                        .any(|(name, source)| expected.sources.get(name) != Some(source))
+                {
+                    return Err(WorldError::InvalidSchema(
+                        "program differs from the program this world is bound to".into(),
+                    ));
+                }
+                if current_rev.program_digest != Some(pinned) {
+                    return Err(WorldError::InvalidSchema(
+                        "stored program is not bound to the current revision".into(),
+                    ));
+                }
+            }
             brix_lower::relation_dag::admit_named_queries_v1(&linked).map_err(|error| {
                 WorldError::InvalidSchema(format!("named query admission failed: {error}"))
             })?;
@@ -1594,7 +1714,12 @@ impl WorldSession {
             if let Some(profile_val) = val.get("exec_profile") {
                 session.exec_profile = Some(ExecProfileV1::from_json(profile_val)?);
             }
-            if !read_only {
+            if access == SessionAccess::Scoped {
+                session.scoped_program = Some(ScopedProgram {
+                    program: linked,
+                    manifest: graph_manifest,
+                });
+            } else {
                 let ordering = session
                     .exec_profile
                     .as_ref()
@@ -1630,10 +1755,10 @@ impl WorldSession {
         if let Some(network) = pending_network {
             session.install_network(network, &current_rev, policy)?;
         }
-        if !read_only && current_rev.decision_delta_digest.is_some() {
+        if access != SessionAccess::Scoped && current_rev.decision_delta_digest.is_some() {
             session.decision_delta(current_revision)?;
         }
-        if !read_only {
+        if access != SessionAccess::Scoped {
             if let (Some(expected), Some(net)) = (current_rev.decision_root, &session.network) {
                 if net.decision_root() != expected {
                     return Err(WorldError::NetworkError(
@@ -1671,6 +1796,35 @@ impl WorldSession {
             }
             self.gc_epoch = now;
         }
+        Ok(())
+    }
+
+    /// Opt a new world into compressed physical packs and compact derived indexes.
+    ///
+    /// This changes only the storage envelope: canonical node bytes and revision
+    /// identities stay unchanged. Existing V1 packs remain readable, but a world
+    /// containing compact packs requires a reader that supports that format.
+    /// The opt-in is restricted to revision zero; it never migrates an existing
+    /// history. Future opens restore the mode from the store's operational marker.
+    pub fn enable_compact_storage(&mut self) -> Result<(), WorldError> {
+        if self.read_only {
+            return Err(WorldError::ReadOnlySession);
+        }
+        let _lock = WorldLockGuard::acquire_wait(&self.root, COMMIT_LOCK_WAIT)?;
+        let disk_head = self.read_disk_head()?;
+        if disk_head != self.current_revision {
+            return Err(WorldError::StaleBaseRevision {
+                expected: self.current_revision,
+                current: disk_head,
+            });
+        }
+        if self.current_revision != 0 {
+            return Err(WorldError::InvalidSchema(
+                "compact storage must be enabled before the first fact commit".into(),
+            ));
+        }
+        self.sync_gc_epoch()?;
+        self.node_store.enable_compact_storage()?;
         Ok(())
     }
 
@@ -1969,12 +2123,10 @@ impl WorldSession {
             reason
         };
         if self.read_only {
-            network.attach_state_store(StateStore::from_file(
-                self.node_store.clone(),
-                state_cache_share(self.node_cache_budget()),
-            ));
+            network.attach_state_store(StateStore::memory(self.node_cache_budget()));
             self.apply_base_facts(&mut network)?;
             network.current_revision = self.current_revision;
+            self.open_mode = OpenMode::Replay;
             self.network = Some(network);
         } else {
             self.set_network(network)?;
@@ -2233,6 +2385,7 @@ impl WorldSession {
         let mut operator_work = 0;
         let mut matches = 0;
         let mut expressions_evaluated = 0;
+        let mut cost_profile = None;
         // Stage operator network updates and deliberation if network is present
         let (staged_network, decision_root, decision_delta_digest, decision_delta_body) =
             if let Some(ref net) = self.network {
@@ -2241,32 +2394,51 @@ impl WorldSession {
                 // Pre-batch facts for a network that keeps no copy of its own.
                 let base_relations = &self.relations;
                 let base_store = &self.node_store;
-                let lookup =
-                    |rel: &str, key: &WorldKey| -> Result<Option<WorldTuple>, WorldError> {
-                        let trie = base_relations
-                            .get(rel)
-                            .ok_or_else(|| WorldError::UnknownRelation(rel.to_string()))?;
-                        Ok(trie.get_with_store(key, base_store)?)
-                    };
                 let hydrated_budget = self
                     .manifest
                     .apply_hydrated_bytes
                     .unwrap_or(DEFAULT_APPLY_HYDRATED_BYTES);
-                let (sn_applied, delta_report, run) = apply_ops_chunked(
-                    sn,
-                    net,
-                    &normalized_ops,
-                    limits,
-                    &lookup,
-                    self.chunk_policy.as_ref(),
-                    hydrated_budget,
-                    self.crash_injector,
-                )?;
+                // Enter the evaluator's guarded stack once for the complete
+                // staged batch. Otherwise each scalar expression with helpers
+                // in scope spawns its own evaluation thread. Keep this before
+                // publication, and construct the borrowed lookup on the worker
+                // rather than requiring every public BaseLookup to be Sync.
+                let (sn_applied, delta_report, run) =
+                    brix_lower::l3_v2::with_eval_stack(|| {
+                        let lookup = |rel: &str,
+                                      key: &WorldKey|
+                         -> Result<Option<WorldTuple>, WorldError> {
+                            let trie = base_relations
+                                .get(rel)
+                                .ok_or_else(|| WorldError::UnknownRelation(rel.to_string()))?;
+                            Ok(trie.get_with_store(key, base_store)?)
+                        };
+                        apply_ops_chunked(
+                            sn,
+                            net,
+                            &normalized_ops,
+                            limits,
+                            &lookup,
+                            self.chunk_policy.as_ref(),
+                            hydrated_budget,
+                            self.crash_injector,
+                        )
+                    })
+                    .ok_or_else(|| {
+                        WorldError::NetworkError(
+                            "Unknown(EvaluationFault): the bounded world evaluation thread could not run"
+                                .into(),
+                        )
+                    })??;
                 sn = sn_applied;
                 chunk_run = run;
                 operator_work = delta_report.diagnostics.work_units;
                 matches = delta_report.diagnostics.matches;
                 expressions_evaluated = delta_report.diagnostics.expressions_evaluated;
+                cost_profile = Some(CommitCostProfileV1::from_network_and_diagnostics(
+                    &sn,
+                    &delta_report.diagnostics,
+                ));
                 phase!("apply_ops");
                 if sn.decides.is_empty() {
                     (Some(sn), None, None, None)
@@ -2705,6 +2877,7 @@ impl WorldSession {
             operator_work,
             matches,
             expressions_evaluated,
+            cost_profile,
         });
         Ok(RevisionReceipt {
             revision_seq: new_seq,
@@ -2953,6 +3126,14 @@ impl WorldSession {
             next_cursor,
             has_more,
         })
+    }
+
+    /// Number of active typed rows in an input or derived relation, without scanning it.
+    pub fn relation_row_count(&self, relation: &str) -> Option<usize> {
+        self.relations
+            .get(relation)
+            .map(TrieMap::len)
+            .or_else(|| self.network.as_ref()?.derived_row_count(relation))
     }
 
     /// Retrieve derived tuples for a relation from the active operator network.
@@ -3710,7 +3891,8 @@ impl WorldSession {
         if self.read_only {
             return Err(WorldError::ReadOnlySession);
         }
-        let (linked, closure_digest, closure_sources) = link_closure(root_module, sources)?;
+        let (linked, graph_manifest, closure_sources) = link_closure(root_module, sources)?;
+        let closure_digest = graph_manifest.transitive_manifest_digest;
         brix_lower::relation_dag::admit_named_queries_v1(&linked).map_err(|error| {
             WorldError::InvalidSchema(format!("named query admission failed: {error}"))
         })?;
@@ -3844,6 +4026,9 @@ impl WorldSession {
     /// preimage committed by this world's `program_digest`. Suitable for a
     /// host `ContextResolverV2`; this method performs no writes.
     pub fn program_artifact_preimage(&self) -> Result<Vec<u8>, WorldError> {
+        if let Some(scoped) = self.bound_scoped_program() {
+            return Ok(scoped.manifest.canonical_preimage());
+        }
         let bytes = fs::read(self.paths.root.join("program.json"))?;
         let value: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|e| WorldError::Json(e.to_string()))?;
@@ -3886,6 +4071,9 @@ impl WorldSession {
     /// Load the world-bound executable source closure. The returned graph is
     /// checked against the immutable program digest in this session's manifest.
     pub fn load_linked_program(&self) -> Result<LinkedProgram, WorldError> {
+        if let Some(scoped) = self.bound_scoped_program() {
+            return Ok(scoped.program.clone());
+        }
         let bytes = fs::read(self.paths.root.join("program.json"))?;
         let value: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|e| WorldError::Json(e.to_string()))?;
@@ -3931,6 +4119,12 @@ impl WorldSession {
         Ok(linked)
     }
 
+    fn bound_scoped_program(&self) -> Option<&ScopedProgram> {
+        self.scoped_program.as_ref().filter(|scoped| {
+            scoped.manifest.transitive_manifest_digest == self.manifest.program_digest
+        })
+    }
+
     /// Execute one host-authorized named query over an ephemeral network whose
     /// base relations have already been reduced to the authorized partition.
     /// The persistent world, HEAD, caches and checkpoints are never modified.
@@ -3963,7 +4157,13 @@ impl WorldSession {
                 "named query read budget is invalid or exceeds the host maximum".into(),
             ));
         }
-        let program = self.load_linked_program()?;
+        let loaded;
+        let program = if let Some(scoped) = self.bound_scoped_program() {
+            &scoped.program
+        } else {
+            loaded = self.load_linked_program()?;
+            &loaded
+        };
         let query = program
             .root_items
             .iter()
@@ -4032,12 +4232,11 @@ impl WorldSession {
             None => 0,
         };
 
-        let lowered = brix_lower::lower_named_query_v1(
-            &program,
-            query,
-            &request.arguments.lower_scalars(),
-        )
-        .map_err(|e| WorldError::InvalidSchema(format!("named query admission failed: {e}")))?;
+        let lowered =
+            brix_lower::lower_named_query_v1(program, query, &request.arguments.lower_scalars())
+                .map_err(|e| {
+                    WorldError::InvalidSchema(format!("named query admission failed: {e}"))
+                })?;
         let output_schema = lowered
             .dag
             .relation_schemas
@@ -4128,8 +4327,9 @@ impl WorldSession {
                 }
             }
         }
-        let mut network = WorldNetwork::from_program_with_collect_ordering(
+        let mut network = WorldNetwork::from_lowered_program(
             &lowered.program,
+            lowered.dag,
             CollectOrdering::TypedKeyV1,
         )?;
         let evaluation_report = network.apply_ops_bounded(
@@ -4231,33 +4431,45 @@ impl WorldSession {
         program: &LinkedProgram,
         requested: Option<CollectOrdering>,
     ) -> Result<Self, WorldError> {
-        let root = root.as_ref().to_path_buf();
-        if root.exists() && (root.join("world.json").exists() || root.join("HEAD").exists()) {
-            let mut session = Self::open(&root)?;
-            let ordering = session.selected_collect_ordering(program)?;
-            if requested.is_some_and(|requested| requested != ordering) {
-                return Err(WorldError::InvalidSchema(
-                    "cannot change an existing world's collection execution profile".into(),
-                ));
-            }
-            let network = WorldNetwork::from_program_with_collect_ordering(program, ordering)?;
-            validate_program_relations(&session.manifest, &network)?;
-            match &session.network {
-                // `open` already installed the world's own program (restored or replayed).
-                // The given program must be that program; installing a different one would
-                // file its state under the manifest's program digest.
-                Some(existing) => {
-                    if existing.fingerprint() != network.fingerprint() {
-                        return Err(WorldError::InvalidSchema(
-                            "program differs from the program this world is bound to".into(),
-                        ));
-                    }
-                }
-                None => session.set_network(network)?,
-            }
-            return Ok(session);
+        let root = root.as_ref();
+        if has_existing_world(root) {
+            let mut session = Self::open(root)?;
+            session.check_or_set_linked_program(program, requested)?;
+            Ok(session)
+        } else {
+            Self::create_from_linked_program(root, program, requested)
         }
+    }
 
+    fn check_or_set_linked_program(
+        &mut self,
+        program: &LinkedProgram,
+        requested: Option<CollectOrdering>,
+    ) -> Result<(), WorldError> {
+        let ordering = self.selected_collect_ordering(program)?;
+        if requested.is_some_and(|requested| requested != ordering) {
+            return Err(WorldError::InvalidSchema(
+                "cannot change an existing world's collection execution profile".into(),
+            ));
+        }
+        let network = WorldNetwork::from_program_with_collect_ordering(program, ordering)?;
+        validate_program_relations(&self.manifest, &network)?;
+        match &self.network {
+            Some(existing) if existing.fingerprint() != network.fingerprint() => {
+                Err(WorldError::InvalidSchema(
+                    "program differs from the program this world is bound to".into(),
+                ))
+            }
+            Some(_) => Ok(()),
+            None => self.set_network(network),
+        }
+    }
+
+    fn create_from_linked_program(
+        root: &Path,
+        program: &LinkedProgram,
+        requested: Option<CollectOrdering>,
+    ) -> Result<Self, WorldError> {
         let dag = lower_relations(program)?;
         let mut relations = Vec::new();
         for node in &dag.nodes {
@@ -4303,19 +4515,43 @@ impl WorldSession {
             None => default_collect_ordering(program)?,
         };
         let network = WorldNetwork::from_program_with_collect_ordering(program, ordering)?;
-        let mut session = Self::create(&root, manifest)?;
+        let mut session = Self::create(root, manifest)?;
         session.set_network(network)?;
         Ok(session)
     }
 
-    /// Initialize a world directly from its source closure, binding the full graph digest.
+    /// Initialize or open a world from its source closure, verifying the full graph binding.
     pub fn from_program_with_sources(
         root: impl AsRef<Path>,
         root_module: &str,
         sources: &BTreeMap<String, String>,
     ) -> Result<Self, WorldError> {
+        let root = root.as_ref();
+        let existing = if has_existing_world(root) {
+            let session = Self::open_with_options(
+                root,
+                OpenPolicy::default(),
+                SessionAccess::Writer,
+                Some(SourceProgram {
+                    root_module,
+                    sources,
+                }),
+            )?;
+            if session.current_revision > 0 && session.network.is_some() {
+                return Ok(session);
+            }
+            Some(session)
+        } else {
+            None
+        };
         let (linked, _, _) = link_closure(root_module, sources)?;
-        let mut session = Self::from_program(root, &linked)?;
+        let mut session = match existing {
+            Some(mut session) => {
+                session.check_or_set_linked_program(&linked, None)?;
+                session
+            }
+            None => Self::create_from_linked_program(root, &linked, None)?,
+        };
         session.save_program_closure(root_module, sources)?;
         Ok(session)
     }

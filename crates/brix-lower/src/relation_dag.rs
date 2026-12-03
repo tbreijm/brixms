@@ -137,6 +137,10 @@ pub struct RelationDag {
     pub relation_outputs: BTreeMap<String, OperatorId>,
     /// Maps each relation name to its output field schemas.
     pub relation_schemas: BTreeMap<String, BTreeMap<String, ast::Ty>>,
+    /// Direct relation dependencies resolved by the relational compiler.
+    pub relation_dependencies: BTreeMap<String, Vec<String>>,
+    /// Declared expectations on derived relations, keyed by qualified name.
+    pub relation_checks: BTreeMap<String, ast::RelCheck>,
 }
 
 /// Typed data supplied to a named query. This is intentionally a scalar-only
@@ -269,6 +273,11 @@ pub fn lower_named_query_v1(
             .not_exists
             .as_ref()
             .is_some_and(|anti| param_names.contains(&anti.binding.var))
+        || declaration
+            .query
+            .optional
+            .as_ref()
+            .is_some_and(|optional| param_names.contains(&optional.binding.var))
     {
         return Err(RelationalLowerError::UnsupportedExpression(
             "named query parameter shadows a relation binding".into(),
@@ -294,9 +303,14 @@ pub fn lower_named_query_v1(
     {
         return Err(RelationalLowerError::DuplicateRelation(qname.to_string()));
     }
-    ephemeral
-        .rel_derived
-        .insert(qname.clone(), ast::RelDerivedDecl { name: local, query });
+    ephemeral.rel_derived.insert(
+        qname.clone(),
+        ast::RelDerivedDecl {
+            name: local,
+            query,
+            check: None,
+        },
+    );
     let dag = lower_relations(&ephemeral)?;
     Ok(LoweredNamedQueryV1 {
         program: ephemeral,
@@ -320,11 +334,7 @@ fn prune_query_relations(
         derived: &mut BTreeSet<crate::module_graph::QualifiedName>,
         visiting: &mut BTreeSet<crate::module_graph::QualifiedName>,
     ) -> Result<(), RelationalLowerError> {
-        let qname = if let Some((module, local)) = relation.rsplit_once("::") {
-            crate::module_graph::QualifiedName::new(module, local)
-        } else {
-            crate::module_graph::QualifiedName::new(owner, relation)
-        };
+        let qname = crate::module_graph::QualifiedName::relation_reference(owner, relation);
         if inputs.contains(&qname) || derived.contains(&qname) {
             return Ok(());
         }
@@ -366,6 +376,16 @@ fn prune_query_relations(
                 visiting,
             )?;
         }
+        if let Some(optional) = &source.query.optional {
+            visit(
+                program,
+                &optional.binding.relation,
+                &qname.module,
+                inputs,
+                derived,
+                visiting,
+            )?;
+        }
         visiting.remove(&qname);
         Ok(())
     }
@@ -393,6 +413,16 @@ fn prune_query_relations(
             &mut visiting,
         )?;
     }
+    if let Some(optional) = &query.optional {
+        visit(
+            program,
+            &optional.binding.relation,
+            &program.root_module,
+            &mut inputs,
+            &mut derived,
+            &mut visiting,
+        )?;
+    }
 
     let mut pruned = program.clone();
     pruned.rel_inputs.retain(|name, _| inputs.contains(name));
@@ -409,6 +439,12 @@ fn substitute_query_parameters(query: &mut ast::RelQuery, args: &BTreeMap<String
     }
     if let Some(anti) = &mut query.not_exists {
         substitute_expr(&mut anti.predicate, args, &mut scope);
+    }
+    if let Some(optional) = &mut query.optional {
+        substitute_expr(&mut optional.predicate, args, &mut scope);
+    }
+    if let Some(otherwise) = &mut query.otherwise {
+        substitute_expr(otherwise, args, &mut scope);
     }
     for expr in &mut query.group_by {
         substitute_expr(expr, args, &mut scope);
@@ -523,6 +559,8 @@ impl RelationDag {
             nodes: Vec::new(),
             relation_outputs: BTreeMap::new(),
             relation_schemas: BTreeMap::new(),
+            relation_dependencies: BTreeMap::new(),
+            relation_checks: BTreeMap::new(),
         }
     }
 
@@ -618,6 +656,22 @@ impl std::error::Error for RelationalLowerError {}
 
 /// Lower a linked program's relations into an explicit [`RelationDag`].
 pub fn lower_relations(program: &LinkedProgram) -> Result<RelationDag, RelationalLowerError> {
+    lower_relations_impl(program, |_| {})
+}
+
+/// Lower with the name of the declaration being checked when a diagnostic occurs.
+pub fn lower_relations_located(
+    program: &LinkedProgram,
+) -> Result<RelationDag, (Option<String>, RelationalLowerError)> {
+    let mut subject = None;
+    lower_relations_impl(program, |name| subject = Some(name.to_owned()))
+        .map_err(|error| (subject, error))
+}
+
+fn lower_relations_impl(
+    program: &LinkedProgram,
+    mut enter_relation: impl FnMut(&str),
+) -> Result<RelationDag, RelationalLowerError> {
     let mut all_relations: BTreeMap<String, RelationSource> = BTreeMap::new();
 
     // Collect all rel inputs
@@ -635,7 +689,7 @@ pub fn lower_relations(program: &LinkedProgram) -> Result<RelationDag, Relationa
         if all_relations.contains_key(&name) {
             return Err(RelationalLowerError::DuplicateRelation(name));
         }
-        all_relations.insert(name, RelationSource::Derived(decl.clone()));
+        all_relations.insert(name, RelationSource::Derived(Box::new(decl.clone())));
     }
 
     // A decide is also a relation producer: its output is the one settled
@@ -665,6 +719,7 @@ pub fn lower_relations(program: &LinkedProgram) -> Result<RelationDag, Relationa
     // 1. Build relation dependency graph
     let mut dependencies: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (name, source) in &all_relations {
+        enter_relation(name);
         match source {
             RelationSource::Input(_) => {
                 dependencies.insert(name.clone(), Vec::new());
@@ -682,6 +737,13 @@ pub fn lower_relations(program: &LinkedProgram) -> Result<RelationDag, Relationa
                 if let Some(anti) = &derived.query.not_exists {
                     deps.push(resolve_binding_relation(
                         &anti.binding.relation,
+                        owner_module(name),
+                        &all_relations,
+                    )?);
+                }
+                if let Some(optional) = &derived.query.optional {
+                    deps.push(resolve_binding_relation(
+                        &optional.binding.relation,
                         owner_module(name),
                         &all_relations,
                     )?);
@@ -706,6 +768,7 @@ pub fn lower_relations(program: &LinkedProgram) -> Result<RelationDag, Relationa
 
     // 3. Check for unstratified negation (ADR-0046 §3.5)
     for (name, source) in &all_relations {
+        enter_relation(name);
         if let RelationSource::Derived(derived) = source {
             if let Some(w) = &derived.query.where_clause {
                 check_negation(name, w, &dependencies)?;
@@ -713,6 +776,19 @@ pub fn lower_relations(program: &LinkedProgram) -> Result<RelationDag, Relationa
             if let Some(anti) = &derived.query.not_exists {
                 let target = resolve_binding_relation(
                     &anti.binding.relation,
+                    owner_module(name),
+                    &all_relations,
+                )?;
+                if path_exists(&dependencies, &target, name) {
+                    return Err(RelationalLowerError::UnstratifiedNegation {
+                        relation: name.clone(),
+                        negated_target: target,
+                    });
+                }
+            }
+            if let Some(optional) = &derived.query.optional {
+                let target = resolve_binding_relation(
+                    &optional.binding.relation,
                     owner_module(name),
                     &all_relations,
                 )?;
@@ -731,8 +807,20 @@ pub fn lower_relations(program: &LinkedProgram) -> Result<RelationDag, Relationa
 
     // 5. Lower into Operator DAG
     let mut dag = RelationDag::new();
+    dag.relation_dependencies = dependencies;
+    dag.relation_checks = program
+        .rel_derived
+        .iter()
+        .filter_map(|(name, relation)| {
+            relation
+                .check
+                .as_ref()
+                .map(|check| (name.to_string(), check.clone()))
+        })
+        .collect();
 
     for rel_name in order {
+        enter_relation(&rel_name);
         let source = &all_relations[&rel_name];
         match source {
             RelationSource::Input(input_decl) => {
@@ -890,6 +978,7 @@ pub fn lower_relations(program: &LinkedProgram) -> Result<RelationDag, Relationa
             .insert(rel_name.clone(), schemas[op.0].clone());
     }
     for (qname, decl) in &program.decides {
+        enter_relation(&qname.to_string());
         if let Some(source) =
             resolve_decide_source_relation(&decl.list, &qname.module, &dag.relation_outputs)
         {
@@ -1124,7 +1213,7 @@ pub fn derive_decide_binding_names(
 
 enum RelationSource {
     Input(ast::RelInputDecl),
-    Derived(ast::RelDerivedDecl),
+    Derived(Box<ast::RelDerivedDecl>),
     Decision(ast::DecideDecl),
 }
 
@@ -1394,6 +1483,10 @@ fn lower_derived_query(
         return Ok(current);
     }
 
+    if query.optional.is_some() || query.otherwise.is_some() {
+        return lower_optional_query(query, rel_name, all_relations, program, dag);
+    }
+
     let owner = owner_module(rel_name);
     let mut aliases = BTreeSet::new();
     for binding in &query.from {
@@ -1419,6 +1512,12 @@ fn lower_derived_query(
     }
     if let Some(anti) = &mut query.not_exists {
         qualify_query_expr(&mut anti.predicate, owner, program)?;
+    }
+    if let Some(optional) = &mut query.optional {
+        qualify_query_expr(&mut optional.predicate, owner, program)?;
+    }
+    if let Some(otherwise) = &mut query.otherwise {
+        qualify_query_expr(otherwise, owner, program)?;
     }
     for key in &mut query.group_by {
         qualify_query_expr(key, owner, program)?;
@@ -1493,20 +1592,43 @@ fn lower_derived_query(
             .as_ref()
             .map(split_and_predicates)
             .unwrap_or_default();
-        if predicates.len() != 1 {
-            return Err(RelationalLowerError::UnsupportedExpression(
-                "count_or_zero() requires exactly one correlated equality predicate".into(),
-            ));
-        }
-        let (left_key, right_key) =
-            match_equijoin_predicate(&predicates[0], &bindings, &right_binding.var).ok_or_else(
-                || {
-                    RelationalLowerError::UnsupportedExpression(
-                        "count_or_zero() requires an equality from the parent key to the child"
+        let mut parent_child_key = None;
+        let mut child_filters = Vec::new();
+        for predicate in predicates {
+            if let Some((left_key, right_key)) =
+                match_equijoin_predicate(&predicate, &bindings, &right_binding.var)
+            {
+                if parent_child_key.is_some() {
+                    return Err(RelationalLowerError::UnsupportedExpression(
+                        "count_or_zero() supports one parent-child equality plus child-local filters"
                             .into(),
-                    )
-                },
-            )?;
+                    ));
+                }
+                validate_equijoin_key_pair(
+                    rel_name, &left_key, &right_key, &bindings, dag, &schemas, program,
+                )?;
+                parent_child_key = Some((left_key, right_key));
+            } else {
+                // The supported extra predicates must depend only on the child
+                // binding. This lowers as an indexed child filter before the
+                // existing ParentCount operator.
+                validate_binding_fields(
+                    &predicate,
+                    std::slice::from_ref(right_binding),
+                    owner,
+                    all_relations,
+                    dag,
+                    &schemas,
+                    program,
+                )?;
+                child_filters.push(predicate);
+            }
+        }
+        let (left_key, right_key) = parent_child_key.ok_or_else(|| {
+            RelationalLowerError::UnsupportedExpression(
+                "count_or_zero() requires an equality from the parent key to the child".into(),
+            )
+        })?;
         match &all_relations[&left_rel] {
             RelationSource::Input(decl)
                 if decl.key_fields.len() == 1 && decl.key_fields[0] == left_key.field => {}
@@ -1558,6 +1680,14 @@ fn lower_derived_query(
             return Err(RelationalLowerError::UnsupportedExpression(
                 "count_or_zero() requires parent-key and count_or_zero() projections".into(),
             ));
+        };
+        let right = if child_filters.is_empty() {
+            right
+        } else {
+            dag.add_node(OperatorNode::Filter {
+                input: right,
+                predicate: combine_predicates(child_filters),
+            })
         };
         return Ok(dag.add_node(OperatorNode::ParentCount {
             left,
@@ -1660,22 +1790,35 @@ fn lower_derived_query(
         });
         let mut bindings = var_to_relation.clone();
         bindings.insert(anti.binding.var.clone(), next_rel.clone());
-        let (left_key, right_key) =
-            match_equijoin_predicate(&anti.predicate, &bindings, &anti.binding.var).ok_or_else(
-                || {
-                    RelationalLowerError::UnsupportedExpression(
-                        "not exists currently requires one correlated equality predicate".into(),
-                    )
-                },
+        let predicates = split_and_predicates(&anti.predicate);
+        let mut left_keys = Vec::with_capacity(predicates.len());
+        let mut right_keys = Vec::with_capacity(predicates.len());
+        for predicate in predicates {
+            let (left_key, right_key) =
+                match_equijoin_predicate(&predicate, &bindings, &anti.binding.var).ok_or_else(
+                    || {
+                        RelationalLowerError::UnsupportedExpression(
+                            "not exists requires a conjunction of correlated equality predicates"
+                                .into(),
+                        )
+                    },
+                )?;
+            validate_equijoin_key_pair(
+                rel_name, &left_key, &right_key, &bindings, dag, &schemas, program,
             )?;
-        validate_equijoin_key_pair(
-            rel_name, &left_key, &right_key, &bindings, dag, &schemas, program,
-        )?;
+            left_keys.push(left_key);
+            right_keys.push(right_key);
+        }
+        if left_keys.is_empty() {
+            return Err(RelationalLowerError::UnsupportedExpression(
+                "not exists requires at least one correlated equality predicate".into(),
+            ));
+        }
         current_op = dag.add_node(OperatorNode::AntiJoin {
             left: current_op,
             right: right_op,
-            left_keys: vec![left_key],
-            right_keys: vec![right_key],
+            left_keys,
+            right_keys,
         });
     }
 
@@ -1908,6 +2051,235 @@ fn lower_derived_query(
     current_op = dag.add_node(OperatorNode::Distinct { input: current_op });
 
     Ok(current_op)
+}
+
+fn lower_optional_query(
+    query: &ast::RelQuery,
+    rel_name: &str,
+    all_relations: &BTreeMap<String, RelationSource>,
+    program: &LinkedProgram,
+    dag: &mut RelationDag,
+) -> Result<OperatorId, RelationalLowerError> {
+    let (Some(optional), Some(otherwise)) = (&query.optional, &query.otherwise) else {
+        return Err(RelationalLowerError::UnsupportedExpression(
+            "optional join requires both an optional source and an 'otherwise' projection".into(),
+        ));
+    };
+    if query.from.len() != 1
+        || query.where_clause.is_some()
+        || query.not_exists.is_some()
+        || !query.group_by.is_empty()
+    {
+        return Err(RelationalLowerError::UnsupportedExpression(
+            "optional joins currently require one left source and do not allow where, not exists, or group by".into(),
+        ));
+    }
+    let owner = owner_module(rel_name);
+    let left_binding = &query.from[0];
+    let right_binding = &optional.binding;
+    if left_binding.var == right_binding.var {
+        return Err(RelationalLowerError::UnsupportedExpression(
+            "optional join bindings must have distinct aliases".into(),
+        ));
+    }
+    let left_rel = resolve_binding_relation(&left_binding.relation, owner, all_relations)?;
+    let right_rel = resolve_binding_relation(&right_binding.relation, owner, all_relations)?;
+    let left_input = *dag
+        .relation_outputs
+        .get(&left_rel)
+        .ok_or_else(|| RelationalLowerError::UnknownRelation(left_rel.clone()))?;
+    let right_input = *dag
+        .relation_outputs
+        .get(&right_rel)
+        .ok_or_else(|| RelationalLowerError::UnknownRelation(right_rel.clone()))?;
+    let left = dag.add_node(OperatorNode::Bind {
+        input: left_input,
+        alias: left_binding.var.clone(),
+    });
+    let right = dag.add_node(OperatorNode::Bind {
+        input: right_input,
+        alias: right_binding.var.clone(),
+    });
+
+    let mut matched = query.select.clone();
+    let mut missing = otherwise.clone();
+    let mut predicate = optional.predicate.clone();
+    qualify_query_expr(&mut matched, owner, program)?;
+    qualify_query_expr(&mut missing, owner, program)?;
+    qualify_query_expr(&mut predicate, owner, program)?;
+    let bindings = vec![left_binding.clone(), right_binding.clone()];
+    let binding_types = query_binding_types(&bindings, owner, all_relations, dag, program)?;
+    for expr in [&matched, &missing, &predicate] {
+        crate::world_type::validate_string_ops(expr, &binding_types, owner, program)
+            .map_err(RelationalLowerError::UnsupportedExpression)?;
+    }
+    let schemas = decision_field_schemas(dag, program);
+    // Projection fields are checked below by the strict expression checker,
+    // which understands pattern-local records and lexical alias shadowing.
+    // The ordinary row-binding walk treats every `p.field` as a source alias.
+    validate_binding_fields(
+        &predicate,
+        &bindings,
+        owner,
+        all_relations,
+        dag,
+        &schemas,
+        program,
+    )?;
+
+    let predicates = split_and_predicates(&predicate);
+    if predicates.is_empty() {
+        return Err(RelationalLowerError::UnsupportedExpression(
+            "optional join requires at least one indexed equality predicate".into(),
+        ));
+    }
+    let relation_bindings = BTreeMap::from([
+        (left_binding.var.clone(), left_rel.clone()),
+        (right_binding.var.clone(), right_rel.clone()),
+    ]);
+    let mut left_keys = Vec::new();
+    let mut right_keys = Vec::new();
+    for pred in predicates {
+        let (left_key, right_key) =
+            match_equijoin_predicate(&pred, &relation_bindings, &right_binding.var).ok_or_else(
+                || {
+                    RelationalLowerError::UnsupportedExpression(
+                        "optional join supports only equality predicates between the two bindings"
+                            .into(),
+                    )
+                },
+            )?;
+        validate_equijoin_key_pair(
+            rel_name,
+            &left_key,
+            &right_key,
+            &relation_bindings,
+            dag,
+            &schemas,
+            program,
+        )?;
+        for key in [&left_key, &right_key] {
+            let relation = relation_bindings.get(&key.binding).ok_or_else(|| {
+                RelationalLowerError::UnsupportedExpression(format!(
+                    "optional join key has unknown binding '{}'",
+                    key.binding
+                ))
+            })?;
+            let relation_operator = dag
+                .relation_outputs
+                .get(relation)
+                .ok_or_else(|| RelationalLowerError::UnknownRelation(relation.clone()))?;
+            let key_schema = schemas
+                .get(relation_operator.0)
+                .ok_or_else(|| RelationalLowerError::UnknownRelation(relation.clone()))?;
+            let field_chain: Vec<_> = key.field.split('.').collect();
+            let key_ty = resolve_field_chain_type(
+                &key.binding,
+                relation,
+                key_schema,
+                &field_chain,
+                program,
+            )?;
+            if type_contains_any(&key_ty) {
+                return Err(RelationalLowerError::UnsupportedExpression(format!(
+                    "optional join key '{}.{}' has an unresolved type",
+                    key.binding, key.field
+                )));
+            }
+        }
+        left_keys.push(left_key);
+        right_keys.push(right_key);
+    }
+
+    let matched_projection = record_projection(&matched, "matched")?;
+    let missing_projection = record_projection(&missing, "otherwise")?;
+    for (_, expr) in matched_projection {
+        crate::world_type::validate_constructor_calls(expr, &binding_types, owner, program)
+            .map_err(RelationalLowerError::UnsupportedExpression)?;
+    }
+    let matched_types =
+        project_field_types(matched_projection, &binding_types, "matched", program)?;
+    let left_types = query_binding_types(
+        std::slice::from_ref(left_binding),
+        owner,
+        all_relations,
+        dag,
+        program,
+    )?;
+    let missing_types = project_field_types(missing_projection, &left_types, "otherwise", program)?;
+    for (_, expr) in missing_projection {
+        crate::world_type::validate_constructor_calls(expr, &left_types, owner, program)
+            .map_err(RelationalLowerError::UnsupportedExpression)?;
+    }
+    if matched_types != missing_types {
+        return Err(RelationalLowerError::UnsupportedExpression(
+            "matched and otherwise projections must have identical field names and types".into(),
+        ));
+    }
+
+    let matched_join = dag.add_node(OperatorNode::EquiJoin {
+        left,
+        right,
+        left_keys: left_keys.clone(),
+        right_keys: right_keys.clone(),
+    });
+    let matched_project = dag.add_node(OperatorNode::Project {
+        input: matched_join,
+        projections: matched_projection.clone(),
+    });
+    let missing_join = dag.add_node(OperatorNode::AntiJoin {
+        left,
+        right,
+        left_keys,
+        right_keys,
+    });
+    let missing_project = dag.add_node(OperatorNode::Project {
+        input: missing_join,
+        projections: missing_projection.clone(),
+    });
+    Ok(dag.add_node(OperatorNode::UnionDistinct {
+        sources: vec![matched_project, missing_project],
+    }))
+}
+
+fn record_projection<'a>(
+    expr: &'a Expr,
+    branch: &str,
+) -> Result<&'a Vec<(String, Expr)>, RelationalLowerError> {
+    match expr {
+        Expr::AnonRecord(fields) if !fields.is_empty() => Ok(fields),
+        _ => Err(RelationalLowerError::UnsupportedExpression(format!(
+            "optional join {branch} projection must be a nonempty record"
+        ))),
+    }
+}
+
+fn project_field_types(
+    projections: &[(String, Expr)],
+    input: &BTreeMap<String, ast::Ty>,
+    branch: &str,
+    program: &LinkedProgram,
+) -> Result<BTreeMap<String, ast::Ty>, RelationalLowerError> {
+    let mut fields = BTreeMap::new();
+    for (name, expr) in projections {
+        if fields.contains_key(name) {
+            return Err(RelationalLowerError::UnsupportedExpression(format!(
+                "optional join {branch} projection repeats field '{name}'"
+            )));
+        }
+        let ty = crate::world_type::infer(expr, input, "", program).ok_or_else(|| {
+            RelationalLowerError::UnsupportedExpression(format!(
+                "optional join {branch} projection field '{name}' has an unresolved type"
+            ))
+        })?;
+        if type_contains_any(&ty) {
+            return Err(RelationalLowerError::UnsupportedExpression(format!(
+                "optional join {branch} projection field '{name}' has an unresolved type"
+            )));
+        }
+        fields.insert(name.clone(), ty);
+    }
+    Ok(fields)
 }
 
 fn resolve_binding_relation(

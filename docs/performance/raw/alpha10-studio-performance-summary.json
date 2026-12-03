@@ -1,0 +1,125 @@
+{
+  "schema": "brix.alpha10.studio-summary@1",
+  "cells": [
+    {
+      "progressions": 1000000,
+      "case": "alpha.9",
+      "repetitions": 5,
+      "load_median_seconds": 18.3,
+      "load_range_seconds": [
+        12.6,
+        43.9
+      ],
+      "disk_median_mb": 217.0,
+      "disk_range_mb": [
+        217.0,
+        217.0
+      ],
+      "commit_median_ms_across_runs": 110.0,
+      "commit_median_ms_across_runs_range": [
+        93.0,
+        134.0
+      ],
+      "load_target_met": false,
+      "disk_target_met": true,
+      "reported_result_counts": {
+        "music::shared_progressions": "897",
+        "music::motif_via_both": "598",
+        "music::motif_suggested": "598",
+        "music::key_changes": "0",
+        "music::transitions": "261",
+        "goal_decisions": "300"
+      }
+    },
+    {
+      "progressions": 1000000,
+      "case": "alpha.10 optional + ordinal prejoin + factored pair witnesses + compact storage",
+      "repetitions": 5,
+      "load_median_seconds": 6.310960208,
+      "load_range_seconds": [
+        6.068996208,
+        6.710027
+      ],
+      "disk_median_mb": 135.473842,
+      "disk_range_mb": [
+        135.473842,
+        135.473842
+      ],
+      "commit_median_ms_across_runs": 58.977000000000004,
+      "commit_median_ms_across_runs_range": [
+        57.44125,
+        66.696917
+      ],
+      "load_target_met": true,
+      "disk_target_met": true,
+      "reported_result_counts": {
+        "music::shared_progressions": "897",
+        "music::motif_via_both": "598",
+        "music::motif_suggested": "598",
+        "music::key_changes": "0",
+        "music::transitions": "261",
+        "goal_decisions": "300"
+      }
+    },
+    {
+      "progressions": 40,
+      "case": "alpha.9",
+      "repetitions": 5,
+      "load_median_seconds": 86.4,
+      "load_range_seconds": [
+        76.4,
+        87.5
+      ],
+      "disk_median_mb": 873.0,
+      "disk_range_mb": [
+        873.0,
+        873.0
+      ],
+      "commit_median_ms_across_runs": 87.0,
+      "commit_median_ms_across_runs_range": [
+        78.0,
+        141.0
+      ],
+      "load_target_met": false,
+      "disk_target_met": false,
+      "reported_result_counts": {
+        "music::shared_progressions": "111011",
+        "music::motif_via_both": "42454",
+        "music::motif_suggested": "3600",
+        "music::key_changes": "0",
+        "music::transitions": "261",
+        "goal_decisions": "300"
+      }
+    },
+    {
+      "progressions": 40,
+      "case": "alpha.10 optional + ordinal prejoin + factored pair witnesses + compact storage",
+      "repetitions": 5,
+      "load_median_seconds": 18.272690416,
+      "load_range_seconds": [
+        16.90873975,
+        21.566096584
+      ],
+      "disk_median_mb": 282.930313,
+      "disk_range_mb": [
+        282.930313,
+        282.930313
+      ],
+      "commit_median_ms_across_runs": 70.335625,
+      "commit_median_ms_across_runs_range": [
+        66.937042,
+        82.301125
+      ],
+      "load_target_met": false,
+      "disk_target_met": true,
+      "reported_result_counts": {
+        "music::shared_progressions": "111011",
+        "music::motif_via_both": "42454",
+        "music::motif_suggested": "3600",
+        "music::key_changes": "0",
+        "music::transitions": "261",
+        "goal_decisions": "300"
+      }
+    }
+  ]
+}

@@ -9,6 +9,7 @@ pub mod batch;
 pub mod chunk_policy;
 pub mod codec;
 pub mod compact_deriv;
+pub mod cost_profile;
 pub mod decision_codec;
 pub mod decision_evidence;
 pub mod error;
@@ -42,6 +43,10 @@ pub use chunk_policy::{
     DEFAULT_APPLY_HYDRATED_BYTES, MIN_CHUNK_OPS,
 };
 pub use codec::{encode_secondary_key, extract_indexed_field, TupleRecord, TUPLE_MAGIC_V1};
+pub use cost_profile::{
+    CommitCostProfileV1, OperatorCostV1, RelationCostV1, COST_PROFILE_SCHEMA_V1,
+    MAX_COST_ATTRIBUTION_WALK_STEPS, MAX_COST_PROFILE_OPERATORS, MAX_COST_PROFILE_RELATIONS,
+};
 pub use error::{CrashPoint, WorldError};
 pub use manifest::{RelationDecl, WorldManifest, WORLD_PROFILE, WORLD_SCHEMA};
 pub use network::{

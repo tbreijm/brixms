@@ -90,6 +90,31 @@ pub struct RelInputDecl {
 pub struct RelDerivedDecl {
     pub name: String,
     pub query: RelQuery,
+    pub check: Option<RelCheck>,
+}
+
+/// An empty-relation expectation attached to a derived declaration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelCheck {
+    pub severity: CheckSeverity,
+    pub message: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckSeverity {
+    Error,
+    Warning,
+    Info,
+}
+
+impl CheckSeverity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warning => "warning",
+            Self::Info => "info",
+        }
+    }
 }
 
 /// Read-only named query. This additive declaration has its own identity and
@@ -140,7 +165,7 @@ pub fn is_reserved_context_dimension_name(name: &str) -> bool {
 }
 
 /// A relational query in a `rel derived` declaration.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RelQuery {
     /// `union a, b key ...`: the sources in `from` are merged without a
     /// projection. Keys must be disjoint at each committed batch boundary.
@@ -152,13 +177,45 @@ pub struct RelQuery {
     pub where_clause: Option<Expr>,
     /// Optional correlated anti-join introduced by `where not exists ...`.
     pub not_exists: Option<RelNotExists>,
+    /// Optional equality-joined right source. This is an additive alpha.10
+    /// query feature; `None` preserves the alpha.9 debug/interface identity.
+    pub optional: Option<Box<RelOptionalJoin>>,
+    /// Explicit projection used exactly when the optional source has no match.
+    pub otherwise: Option<Box<Expr>>,
     pub group_by: Vec<Expr>,
+}
+
+impl std::fmt::Debug for RelQuery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut debug = f.debug_struct("RelQuery");
+        debug
+            .field("union_keys", &self.union_keys)
+            .field("union_distinct", &self.union_distinct)
+            .field("select", &self.select)
+            .field("from", &self.from)
+            .field("where_clause", &self.where_clause)
+            .field("not_exists", &self.not_exists);
+        debug.field("group_by", &self.group_by);
+        if self.optional.is_some() || self.otherwise.is_some() {
+            debug
+                .field("optional", &self.optional)
+                .field("otherwise", &self.otherwise);
+        }
+        debug.finish()
+    }
 }
 
 /// A single correlated `not exists` source. This first version admits one
 /// equality correlation predicate and relies on stratification validation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RelNotExists {
+    pub binding: RelBinding,
+    pub predicate: Expr,
+}
+
+/// One optional equality source, introduced by `optional VAR in REL on EQ`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelOptionalJoin {
     pub binding: RelBinding,
     pub predicate: Expr,
 }

@@ -249,3 +249,90 @@ verifier. The lower evaluator's `TrustedRuntimeEvidenceProvider` interface is an
 explicit host trust boundary: an embedding that implements its own provider is
 responsible for its authority checks. Untrusted Brix inputs cannot implement a
 provider. The retired lower-level prototype constructors always fail closed.
+
+## Compiler inspection and declared checks
+
+`brix describe <main.brix> --json` emits `brix.describe@1` from the linked
+program and relational compiler. It works before a world exists. The
+`modules` array contains each module's logical name, source path and imports.
+The `declarations` array contains the qualified name, kind (`input`, `derived`
+or `check`), export flag, typed fields, input key fields, attached line comment,
+source file and one-based line, and direct `depends_on` and `used_by` names.
+A check also carries its severity and message. Relational decision outputs
+appear as derived relations.
+
+`--world <dir>` pins the description to an existing world's source digest and
+includes its current revision and each materialized relation's typed row
+count. A declaration outside that world's execution closure has a null
+`row_count`. After editing the program, run `describe` without `--world`
+to inspect the new source.
+
+`brix check <main.brix> --json` validates relative imports and the linked
+relational program without opening a world or reading its data. Relative
+module names resolve from the entry file's directory and then each
+`--package-path`. For example, `use tasks::inventory` resolves to
+`tasks/inventory.brix`. Source diagnostics for relational programs appear
+in `errors[]` with `file`, one-based `line` and `column`, `code` and
+`message`.
+
+A declared check is a named derived relation whose expected row count is zero.
+Use the same query body as an ordinary derived relation.
+
+```brix
+rel input tasks: { id: Str, stage: Int } key id
+rel check missing_stage severity error message "Tasks must have a stage" =
+  select { id: t.id } from t in tasks where t.stage == 0
+```
+
+`brix world checks <dir> --json` emits `brix.world.checks@1` for the
+current revision. Every check returns pass or fail, the typed row count and up
+to five example rows. Severity (`error`, `warning` or `info`) is display
+metadata. Any failed check gives exit status 1. Checks are observables, so
+batches can record facts that cause a check to fail. The caller owns any
+policy about which failures it accepts. Pass an emitted handle to
+`brix world explain <dir> <handle> --json` for the check details and dependency
+names. A handle is pinned to the current revision when issued.
+
+### Synthetic CLI timings
+
+A release build on an Apple M1 Pro used nine modules, 2,000 input rows,
+48 ordinary derived views, one declared check and one host-scoped named query.
+The median of nine fresh-process samples was 8.5 ms for checking an edited
+source, 8.2 ms for describing it without a world, 9.2 ms for opening the world
+and running the scoped query, and 14.4 ms for describing with row counts.
+The scoped query read one input partition through the existing host policy.
+These timings qualify the synthetic fixture. The plan workload still needs
+its own measurement. See the [raw timings](performance/raw/alpha11-plan-tooling.json).
+
+## SQLite input bindings
+
+`brix world sync <dir> --bindings <file.json> --json` reads one SQLite
+snapshot and reconciles the world's input relations in one atomic batch.
+The path to the database is relative to the bindings file. Use a binding
+for each materialized input relation and specify column aliases only where
+the names differ.
+
+```json
+{
+  "schema": "brix.sqlite-bindings@1",
+  "database": "plan.sqlite",
+  "relations": {
+    "main::tasks": { "table": "tasks", "columns": { "id": "task_id" } }
+  }
+}
+```
+
+The SQLite reader uses Python 3 and its standard-library `sqlite3` module.
+It opens the database read-only. V1 supports Brix `Str`, `Int` and `Bool`
+from compatible SQLite columns, with booleans stored as integer zero or one.
+Schema checks report missing tables, missing columns and incompatible
+declared types. Row checks also reject incompatible values, including nulls,
+and sync rejects duplicate primary keys before committing. The snapshot
+reader accepts up to 64 MiB of encoded row data.
+
+Each binding defines the full contents of that relation. A successful sync
+upserts changed rows and removes rows absent from the source snapshot. It
+keeps the existing physical world key for a matching declared primary key.
+Reapplying the same snapshot with no differences leaves the revision
+unchanged. If the world changes while validation is underway, retry against
+the new HEAD.

@@ -51,11 +51,21 @@ pub fn execute_check_with_context(
         Ok(p) => p,
         Err(code) => return code,
     };
-    let resolved_module =
-        match pipeline::stage_resolve_imports("check", &parsed.module, package_paths, json) {
+    let has_world_relational_items = parsed
+        .module
+        .items
+        .iter()
+        .any(super::world_program::is_relational_item)
+        || super::world_program::is_local_import_root(file, package_paths, &parsed.module.items);
+    let resolved_module = if has_world_relational_items {
+        parsed.module.clone()
+    } else {
+        match pipeline::stage_resolve_imports("check", &file_display, &parsed, package_paths, json)
+        {
             Ok(m) => m,
             Err(code) => return code,
-        };
+        }
+    };
 
     // Determine if the module is in the finite-decision profile fragment.
     let has_finite_decision_items = resolved_module
@@ -350,40 +360,12 @@ pub fn execute_check_with_context(
     let mut human_lines = Vec::new();
     let mut bindings_json = Vec::new();
 
-    let has_world_relational_items = parsed.module.items.iter().any(|item| match item {
-        Item::RelInput(_) | Item::RelDerived(_) | Item::Query(_) => true,
-        Item::Export(inner) => matches!(
-            inner.as_ref(),
-            Item::RelInput(_) | Item::RelDerived(_) | Item::Query(_)
-        ),
-        _ => false,
-    });
     if has_world_relational_items {
-        let world_check: Result<(), String> = (|| {
-            let (root_name, sources) =
-                crate::commands::world::load_program_and_sources(file, package_paths)
-                    .map_err(|e| e.to_string())?;
-            let loader = |name: &str| sources.get(name).cloned();
-            let graph = brix_lower::module_graph::ModuleGraph::load(
-                &root_name,
-                &loader,
-                brix_lower::module_graph::ModuleLoaderLimits::default(),
-            )
-            .map_err(|e| e.to_string())?;
-            let linked = graph.link().map_err(|e| e.to_string())?;
-            brix_lower::relation_dag::admit_named_queries_v1(&linked)
-                .map_err(|e| format!("named query admission failed: {e}"))?;
-            brix_kb::world::network::WorldNetwork::from_program_with_collect_ordering(
-                &linked,
-                brix_kb::world::CollectOrdering::TypedKeyV1,
-            )
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-        })();
-        if let Err(msg) = world_check {
-            had_error = true;
-            diagnostics.push(msg.clone());
-            human_lines.push(format!("  {msg}"));
+        let world_check = super::world_program::WorldProgram::load(file, package_paths)
+            .and_then(|source| source.admit(&source.link()?));
+        if let Err(error) = world_check {
+            super::world_program::emit_error("check", BRIX_CLI_SCHEMA, error, json);
+            return EXIT_REJECTED_OR_UNKNOWN;
         }
     }
 

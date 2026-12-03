@@ -46,6 +46,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Format
         run: cargo fmt --all --check
+      - name: Build and capture workflow regressions
+        run: python3 -m unittest discover -s scripts -p 'test_*.py'
       - name: Trusted-boundary dependency policy
         run: |
           python3 scripts/check_tcb_dependencies.py --check

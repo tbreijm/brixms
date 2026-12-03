@@ -18,7 +18,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0-alpha.9"
+version = "0.1.0-alpha.11"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/tbreijm/brixms"
@@ -59,6 +59,19 @@ unsafe_code = "deny"
 [workspace.lints.clippy]
 # Escalate the determinism-relevant lints; lanes tighten further per crate.
 disallowed_types = "deny"
+
+[profile.dev]
+# Keep useful backtraces without retaining full type/variable debug information.
+# `test` inherits these settings, so builds and tests use the same artifact flags.
+debug = "line-tables-only"
+incremental = false
+
+# Opt in when inspecting variables in a debugger. Keep this separate from the
+# routine cache rather than repeatedly changing CARGO_PROFILE_DEV_* flags.
+[profile.dev-debug]
+inherits = "dev"
+debug = "full"
+incremental = true
 
 [profile.release]
 # Reproducibility: keep codegen deterministic across machines (G3).
