@@ -293,6 +293,17 @@ policy about which failures it accepts. Pass an emitted handle to
 `brix world explain <dir> <handle> --json` for the check details and dependency
 names. A handle is pinned to the current revision when issued.
 
+### Synthetic CLI timings
+
+A release build on an Apple M1 Pro used nine modules, 2,000 input rows,
+48 ordinary derived views, one declared check and one host-scoped named query.
+The median of nine fresh-process samples was 8.5 ms for checking an edited
+source, 8.2 ms for describing it without a world, 9.2 ms for opening the world
+and running the scoped query, and 14.4 ms for describing with row counts.
+The scoped query read one input partition through the existing host policy.
+These timings qualify the synthetic fixture. The plan workload still needs
+its own measurement. See the [raw timings](performance/raw/alpha11-plan-tooling.json).
+
 ## SQLite input bindings
 
 `brix world sync <dir> --bindings <file.json> --json` reads one SQLite

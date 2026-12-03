@@ -1,0 +1,104 @@
+{
+  "fixture": {
+    "modules": 9,
+    "input_rows": 2000,
+    "caption": "40 ordinary root views, eight imported views, one check, one scoped query"
+  },
+  "binary_sha256": "72f2b33697aa6cfeb7b2c8849a03f39136f30aee18950619f8d15cfe582937e7",
+  "duration": "Fresh-process subprocess wall time, includes world open for query and describe_world",
+  "warmups_ms": {
+    "check_edit": 214.38808273524046,
+    "describe_edit": 8.181124925613403,
+    "query_named": 11.973666958510876,
+    "describe_world": 15.912000089883804
+  },
+  "samples_ms": {
+    "check_edit": [
+      8.507290855050087,
+      7.762500084936619,
+      8.520166389644146,
+      8.633916266262531,
+      8.573249913752079,
+      8.511125110089779,
+      8.333999663591385,
+      8.513916283845901,
+      8.397583849728107
+    ],
+    "describe_edit": [
+      8.212791755795479,
+      8.235709741711617,
+      7.634708657860756,
+      8.28512478619814,
+      7.9748742282390594,
+      8.089042268693447,
+      8.214792236685753,
+      8.113333955407143,
+      8.394374512135983
+    ],
+    "query_named": [
+      9.146084077656269,
+      9.131708182394505,
+      8.46866611391306,
+      9.20433271676302,
+      9.24262497574091,
+      9.626000188291073,
+      9.356041438877583,
+      9.225415997207165,
+      9.18020773679018
+    ],
+    "describe_world": [
+      13.449499383568764,
+      14.362875372171402,
+      13.798082247376442,
+      14.399625360965729,
+      14.392041601240635,
+      14.478125609457493,
+      14.458582736551762,
+      14.621082693338394,
+      14.655208215117455
+    ]
+  },
+  "summary": {
+    "check_edit": {
+      "median_ms": 8.511125110089779,
+      "min_ms": 7.762500084936619,
+      "max_ms": 8.633916266262531
+    },
+    "describe_edit": {
+      "median_ms": 8.212791755795479,
+      "min_ms": 7.634708657860756,
+      "max_ms": 8.394374512135983
+    },
+    "query_named": {
+      "median_ms": 9.20433271676302,
+      "min_ms": 8.46866611391306,
+      "max_ms": 9.626000188291073
+    },
+    "describe_world": {
+      "median_ms": 14.399625360965729,
+      "min_ms": 13.449499383568764,
+      "max_ms": 14.655208215117455
+    }
+  },
+  "source_commit": "2bdb9786918914c9334232ba82cff38d8c7b138f",
+  "captured_utc": "2026-12-03T06:37:12.321698+01:00",
+  "machine": "Apple M1 Pro, macOS 15.6.1, rustc 1.96.1",
+  "fixture_source_sha256": {
+    "edit.brix": "e8edfd9dde5a7a828d1e61e4379126e468c0f5f0bc90f0d29c6eb2531ad68d11",
+    "main.brix": "f8de331de4c8ef903adc9ad51bef29236254b761b14b3f62a396f90c377c5732",
+    "tasks_0.brix": "9874d971b13aaf0122a5ee144fa7b28c430500444edeea9b5bb67a3b2e21479c",
+    "tasks_1.brix": "4a053a87e41dd04e42e91445501bc05c9b4a6fcf3637c22eb49fb1c3a5f246fa",
+    "tasks_2.brix": "6aa2145b545f3658cda6e47647474b7a255efeb9cf6f776dc8dac21ef5ff24d3",
+    "tasks_3.brix": "52bd260d05446c42f1f3047867034ebff75208f7c3e462d11fc238f69b81cd8b",
+    "tasks_4.brix": "467dd72bb9e89e3991838a728882382dba826e4ea22e0d84baa9c4531bbb1c25",
+    "tasks_5.brix": "b3b2ca31e6c12d0a58c828ac0383f81d58768978dd420766120ab93a2b2b3855",
+    "tasks_6.brix": "e933e733f9a7c7a64a4ef92cfe309a83ed96cb6f631fa4082b6c94d847159359",
+    "tasks_7.brix": "588996e085cf060a79a5328befdb6427e3daf101558af915f54823a099c629f8"
+  },
+  "commands": [
+    "brix check edit.brix --json",
+    "brix describe edit.brix --json",
+    "brix world query-named world stage_tasks --host-scope host.json --args '{\"selected\":2}' --json",
+    "brix describe main.brix --world world --json"
+  ]
+}
