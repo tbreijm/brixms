@@ -413,7 +413,9 @@ pub fn lower_l3_plan(
             // Imports are resolved before lowering, so a `use` reaching here
             // means the caller skipped resolution — refused rather than
             // silently ignored.
-            ast::Item::Use(path) => return Err(L3LowerError::UnresolvedImport(path.clone())),
+            ast::Item::Use(path) | ast::Item::UseWorld(path) => {
+                return Err(L3LowerError::UnresolvedImport(path.clone()))
+            }
             ast::Item::Witness { name, .. } => {
                 return Err(L3LowerError::WitnessItemNotAllowed(name.clone()))
             }

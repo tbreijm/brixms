@@ -1,7 +1,8 @@
 use std::{
     fs,
+    io::Write,
     path::PathBuf,
-    process::Command,
+    process::{Command, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
 };
 
@@ -134,7 +135,7 @@ fn describe_and_checks_follow_the_compiler_and_the_current_revision() {
     );
     fixture.run(&["world", "batch", "world", "batch.json"], 0);
     let head = fs::read(fixture.0.join("world/HEAD")).unwrap();
-    let result = fixture.run(&["world", "checks", "world"], 1);
+    let result = fixture.run(&["world", "checks", "world"], 0);
     let failed = &result["checks"][0];
     assert_eq!(failed["status"], "fail");
     assert_eq!(failed["row_count"], 8);
@@ -352,7 +353,7 @@ fn sqlite_sync_validates_before_reconciling_the_world() {
     assert_eq!(good["revision"], 1);
     assert_eq!(good["upserts"], 2);
     assert_eq!(
-        fixture.run(&["world", "checks", "world"], 1)["checks"][0]["row_count"],
+        fixture.run(&["world", "checks", "world"], 0)["checks"][0]["row_count"],
         1
     );
     assert_eq!(fixture.run(&args, 0)["revision"], 1);
@@ -370,6 +371,381 @@ fn sqlite_sync_validates_before_reconciling_the_world() {
     assert_eq!(fixed["removes"], 1);
     assert_eq!(
         fixture.run(&["world", "checks", "world"], 0)["checks"][0]["row_count"],
+        0
+    );
+}
+
+fn write_batch(fixture: &Fixture, name: &str, base: u64, operations: Value) {
+    fixture.write(
+        name,
+        &json!({
+            "schema": "brix.world.batch@1", "expected_base_revision": base,
+            "idempotency_key": name, "operations": operations,
+        })
+        .to_string(),
+    );
+}
+
+fn query_many(fixture: &Fixture, requests: Value, exit: i32) -> Vec<Value> {
+    let binary = std::env::var_os("CARGO_BIN_EXE_brix")
+        .or_else(|| std::env::var_os("NEXTEST_BIN_EXE_brix"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_brix")));
+    let mut child = Command::new(binary)
+        .current_dir(&fixture.0)
+        .args(["world", "query-many", "world", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(requests.to_string().as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(exit),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn multi_view_reads_page_typed_rows_and_isolate_item_errors() {
+    let fixture = Fixture::new();
+    fixture.write_model();
+    fixture.run(&["world", "init", "world", "main.brix"], 0);
+    write_batch(
+        &fixture,
+        "seed.json",
+        0,
+        json!([
+            {"op":"upsert","relation":"leg::stock::rows","key":"one","tuple":{"id":"one","n":-2,"valid":true}},
+            {"op":"upsert","relation":"leg::stock::rows","key":"two","tuple":{"id":"two","n":5,"valid":false}}
+        ]),
+    );
+    fixture.run(&["world", "batch", "world", "seed.json"], 0);
+    let response = query_many(
+        &fixture,
+        json!([
+            {"relation":"main::visible","limit":1},
+            {"relation":"missing"},
+            {"relation":"leg::stock::rows","count_only":true},
+            "main::bad",
+        ]),
+        1,
+    );
+    assert_eq!(response.len(), 4);
+    assert_eq!(
+        response[0]["revision_digest"],
+        response[3]["revision_digest"]
+    );
+    assert_eq!(response[0]["row_count"], 2);
+    assert_eq!(response[0]["count"], 1);
+    assert_eq!(response[1]["ok"], false);
+    assert_eq!(response[2]["row_count"], 2);
+    assert_eq!(response[2]["entries"], json!([]));
+    assert_eq!(
+        response[3]["entries"][0]["tuple"],
+        json!({"id":"one", "n":-2})
+    );
+    let cursor = &response[0]["next_cursor"];
+    let continued = query_many(
+        &fixture,
+        json!([
+            {"relation":"main::visible","limit":1,"cursor":cursor},
+            {"relation":"main::bad","cursor":cursor},
+        ]),
+        1,
+    );
+    assert_eq!(continued[1]["ok"], false);
+    assert_eq!(continued[0]["has_more"], false);
+    let normal = fixture.run(&["world", "query", "world", "main::visible", "--typed"], 0);
+    let entries = normal["entries"].as_array().unwrap();
+    let first = &response[0]["entries"][0];
+    let last = &continued[0]["entries"][0];
+    assert_ne!(first, last);
+    assert!(entries.contains(first) && entries.contains(last));
+}
+
+#[test]
+fn scope_and_batch_preview_find_issues_before_commit() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "leg/stock.brix",
+        r#"export rel input rows: { id: Str, n: Int } key id
+    constraint nonnegative where allowed(n) message "n must be nonnegative"
+fn allowed(n: Int): Bool = n >= 0
+rel input orphan: { id: Str } key id
+rel check too_big severity error message "n is too big" = select { id: a.id } from a in rows where a.n > 3
+"#,
+    );
+    fixture.write(
+        "main.brix",
+        "use leg::stock\nrel input other: { id: Str } key id\n",
+    );
+    let pruned = fixture.run(&["check", "main.brix", "--deny-pruned-inputs"], 1);
+    assert_eq!(
+        pruned["pruned_inputs"][0]["qualified_name"],
+        "leg::stock::orphan"
+    );
+    assert_eq!(pruned["pruned_inputs"][0]["line"], 4);
+    let init = fixture.run(
+        &[
+            "world",
+            "init",
+            "world",
+            "main.brix",
+            "--modules",
+            "leg::stock",
+        ],
+        0,
+    );
+    assert_eq!(
+        init["relations"],
+        json!(["leg::stock::orphan", "leg::stock::rows"])
+    );
+    let head_path = fixture.0.join("world/HEAD");
+    let head = fs::read(&head_path).unwrap();
+    write_batch(
+        &fixture,
+        "negative.json",
+        0,
+        json!([
+            {"op":"upsert","relation":"leg::stock::rows","key":"item","tuple":{"id":"item","n":-1}}
+        ]),
+    );
+    let bad = fixture.run(&["world", "batch", "world", "negative.json"], 1);
+    assert_eq!(bad["status"], "input-constraint");
+    assert_eq!(bad["constraint"], "nonnegative");
+    write_batch(
+        &fixture,
+        "oversize.json",
+        0,
+        json!([
+            {"op":"upsert","relation":"leg::stock::rows","key":"item","tuple":{"id":"item","n":4}},
+            {"op":"upsert","relation":"main::other","key":"item","tuple":{"id":"item"}}
+        ]),
+    );
+    let preview = fixture.run(
+        &[
+            "world",
+            "check-batch",
+            "world",
+            "oversize.json",
+            "--check",
+            "leg::stock::too_big",
+            "--skip-unknown-relations",
+        ],
+        1,
+    );
+    assert_eq!(preview["checks"][0]["row_count"], 1);
+    assert_eq!(preview["skipped_relations"]["main::other"], 1);
+    assert_eq!(fs::read(&head_path).unwrap(), head);
+    assert_eq!(
+        fixture.run(&["world", "checks", "world"], 0)["checks"][0]["row_count"],
+        0
+    );
+    fixture.run(
+        &[
+            "world",
+            "batch",
+            "world",
+            "oversize.json",
+            "--skip-unknown-relations",
+        ],
+        0,
+    );
+    assert_eq!(
+        fixture.run(&["world", "checks", "world"], 1)["checks"][0]["row_count"],
+        1
+    );
+}
+
+#[test]
+fn sqlite_sync_matches_typed_batch_values_and_delta_sync_is_revision_bound() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "main.brix",
+        r#"
+config Stage = Draft | Done
+config MaybeId = None | Some(Str)
+rel input rows: { id: Str, amount: F64, stage: Stage, parent: MaybeId } key id
+"#,
+    );
+    fixture.run(&["world", "init", "world", "main.brix"], 0);
+    let stage = json!({"type":"sum","nominal":"main::Stage","variant":"Done","args":[]});
+    let none = json!({"type":"sum","nominal":"main::MaybeId","variant":"None","args":[]});
+    write_batch(
+        &fixture,
+        "seed.json",
+        0,
+        json!([
+            {"op":"upsert","relation":"main::rows","key":"seed","tuple":{"id":"seed","amount":2.5,"stage":stage,"parent":none}}
+        ]),
+    );
+    fixture.run(&["world", "batch", "world", "seed.json"], 0);
+    sqlite(
+        &fixture,
+        r#"CREATE TABLE facts (id TEXT, amount REAL, stage TEXT, parent TEXT);
+        INSERT INTO facts VALUES ('seed', 2.5, '{"variant":"Done","nominal":"main::Stage","type":"sum","args":[]}', NULL);"#,
+    );
+    fixture.write(
+        "bindings.json",
+        &json!({
+            "schema":"brix.sqlite-bindings@1","database":"inputs.sqlite",
+            "relations":{"main::rows":{"table":"facts"}},
+        })
+        .to_string(),
+    );
+    let unchanged = fixture.run(
+        &["world", "sync", "world", "--bindings", "bindings.json"],
+        0,
+    );
+    assert_eq!(unchanged["revision"], 1);
+    assert_eq!(unchanged["upserts"], 0);
+    write_batch(
+        &fixture,
+        "delta.json",
+        1,
+        json!([
+            {"op":"remove","relation":"main::rows","key":"seed"}
+        ]),
+    );
+    assert_eq!(
+        fixture.run(
+            &[
+                "world",
+                "sync",
+                "world",
+                "--changes",
+                "delta.json",
+                "--since-revision",
+                "1"
+            ],
+            0
+        )["revision"],
+        2
+    );
+    write_batch(&fixture, "stale.json", 1, json!([]));
+    assert_eq!(
+        fixture.run(
+            &[
+                "world",
+                "sync",
+                "world",
+                "--changes",
+                "stale.json",
+                "--since-revision",
+                "1"
+            ],
+            1
+        )["errors"][0]["code"],
+        "stale-base-revision"
+    );
+}
+
+#[test]
+fn existence_filters_keep_left_rows_until_the_last_right_match_is_removed() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "main.brix",
+        r#"
+rel input lefts: { id: Str, audit: Bool, rule: Str } key id
+rel input rights: { id: Str, owner: Str } key id
+rel derived matched = select { id: l.id, rule: l.rule } from l in lefts
+    where (not l.audit or l.rule == "include") and exists r in rights where l.id == r.owner
+rel derived absent = select { id: l.id } from l in lefts
+    where !l.audit and not exists r in rights where l.id == r.owner
+"#,
+    );
+    fixture.run(&["world", "init", "world", "main.brix"], 0);
+    write_batch(
+        &fixture,
+        "seed.json",
+        0,
+        json!([
+            {"op":"upsert","relation":"main::lefts","key":"item","tuple":{"id":"item","audit":false,"rule":"ok"}},
+            {"op":"upsert","relation":"main::rights","key":"one","tuple":{"id":"one","owner":"item"}},
+            {"op":"upsert","relation":"main::rights","key":"two","tuple":{"id":"two","owner":"item"}}
+        ]),
+    );
+    fixture.run(&["world", "batch", "world", "seed.json"], 0);
+    let response = query_many(&fixture, json!(["matched", "absent"]), 0);
+    assert_eq!(response[0]["row_count"], 1);
+    assert_eq!(
+        response[0]["entries"][0]["tuple"],
+        json!({"id":"item","rule":"ok"})
+    );
+    assert_eq!(response[1]["row_count"], 0);
+    for (revision, name, matched) in [(1, "one", 1), (2, "two", 0)] {
+        write_batch(
+            &fixture,
+            name,
+            revision,
+            json!([
+                {"op":"remove","relation":"main::rights","key":name}
+            ]),
+        );
+        fixture.run(&["world", "batch", "world", name], 0);
+        let response = query_many(&fixture, json!(["matched", "absent"]), 0);
+        assert_eq!(response[0]["row_count"], matched);
+        assert_eq!(response[1]["row_count"], 1 - matched);
+    }
+}
+
+#[test]
+fn projected_unions_and_cross_joins_support_grouped_having() {
+    let fixture = Fixture::new();
+    fixture.write("main.brix", r#"
+rel input reports: { id: Str, risk: Int } key id
+rel input notices: { name: Str, value: Int } key name
+rel input scopes: { scope: Str } key scope
+rel derived findings = union
+    reports as { id: left.id, risk: left.risk },
+    notices as { id: right.name, risk: right.value } key id
+rel derived summary = select { scope: s.scope, n: count(), high: count_if(f.risk > 3), risk: sum(f.risk) }
+    from s in scopes cross join f in findings group by s.scope having n > 1
+"#);
+    fixture.run(&["world", "init", "world", "main.brix"], 0);
+    write_batch(
+        &fixture,
+        "seed.json",
+        0,
+        json!([
+            {"op":"upsert","relation":"main::reports","key":"report","tuple":{"id":"report","risk":5}},
+            {"op":"upsert","relation":"main::notices","key":"notice","tuple":{"name":"notice","value":2}},
+            {"op":"upsert","relation":"main::scopes","key":"global","tuple":{"scope":"global"}}
+        ]),
+    );
+    fixture.run(&["world", "batch", "world", "seed.json"], 0);
+    fixture.run(&["world", "open-check", "world", "--verify-state"], 0);
+    let response = query_many(&fixture, json!(["findings", "summary"]), 0);
+    assert_eq!(response[0]["row_count"], 2);
+    assert_eq!(
+        response[1]["entries"][0]["tuple"],
+        json!({"scope":"global","n":2,"high":1,"risk":7})
+    );
+    write_batch(
+        &fixture,
+        "retract.json",
+        1,
+        json!([
+            {"op":"remove","relation":"main::reports","key":"report"}
+        ]),
+    );
+    fixture.run(&["world", "batch", "world", "retract.json"], 0);
+    assert_eq!(
+        query_many(&fixture, json!(["summary"]), 0)[0]["row_count"],
         0
     );
 }

@@ -38,6 +38,20 @@ impl TupleRecord {
         self.get(field).and_then(|b| std::str::from_utf8(b).ok())
     }
 
+    /// Convert a batch's JSON field map to the on-disk input field encoding.
+    pub fn from_batch_fields(fields: &serde_json::Map<String, serde_json::Value>) -> Self {
+        use serde_json::Value;
+        let mut record = Self::new();
+        for (name, value) in fields {
+            match value {
+                Value::String(value) => record.set_str(name, value),
+                Value::Null => record.set_str(name, ""),
+                other => record.set_str(name, &other.to_string()),
+            }
+        }
+        record
+    }
+
     /// Encode to canonical `brix.tuple@1` format.
     pub fn to_tuple(&self) -> WorldTuple {
         let mut w = CanonWriter::new();

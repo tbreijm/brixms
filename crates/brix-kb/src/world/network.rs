@@ -1722,13 +1722,16 @@ impl GroupAccumulator {
             }
             let Some(value) = value else { continue };
             match projection {
-                GroupProjection::SumInt(_) => {
-                    let Value::Int(value) = value else {
-                        return Err(WorldError::NetworkError(
-                            "grouped Int sum received non-Int".into(),
-                        ));
+                GroupProjection::SumInt(_) | GroupProjection::CountIf(_) => {
+                    let amount = match (projection, value) {
+                        (GroupProjection::SumInt(_), Value::Int(value)) => i128::from(*value),
+                        (GroupProjection::CountIf(_), Value::Bool(value)) => i128::from(*value),
+                        _ => {
+                            return Err(WorldError::NetworkError(
+                                "invalid value for grouped Int aggregate".into(),
+                            ))
+                        }
                     };
-                    let amount = i128::from(*value);
                     self.int_sums[idx] = if is_ins {
                         self.int_sums[idx].checked_add(amount)
                     } else {
@@ -1793,7 +1796,7 @@ impl GroupAccumulator {
                 GroupProjection::Key(_) | GroupProjection::Count => {
                     values.push(Value::Null);
                 }
-                GroupProjection::SumInt(_) => {
+                GroupProjection::SumInt(_) | GroupProjection::CountIf(_) => {
                     values.push(WideSigned::from_i128(self.int_sums[idx]).stored());
                 }
                 GroupProjection::SumDecimal(_) => {
@@ -1856,7 +1859,7 @@ impl GroupAccumulator {
                         ));
                     }
                 }
-                GroupProjection::SumInt(_) => {
+                GroupProjection::SumInt(_) | GroupProjection::CountIf(_) => {
                     let w = WideSigned::restored(val)?;
                     accum.int_sums[idx] = w.to_i128().ok_or_else(|| {
                         WorldError::NetworkError("stored Int aggregate out of range".into())
@@ -2592,6 +2595,72 @@ impl BatchCtx {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct InputConstraint {
+    name: String,
+    message: String,
+    predicate: CompiledWorldExpr,
+}
+
+pub(crate) type InputConstraints = BTreeMap<String, Vec<InputConstraint>>;
+
+pub(crate) fn compile_input_constraints(
+    program: &LinkedProgram,
+    dag: &RelationDag,
+    env: &CompiledProgramEnv,
+) -> Result<InputConstraints, WorldError> {
+    let mut constraints = BTreeMap::new();
+    for (relation, input) in &program.rel_inputs {
+        if input.constraints.is_empty() {
+            continue;
+        }
+        let relation = relation.to_string();
+        let fields = dag.relation_schemas[&relation].keys().cloned().collect();
+        let mut compiled = Vec::new();
+        for constraint in &input.constraints {
+            let predicate = env
+                .compile_expr(&constraint.predicate, &fields)
+                .map_err(|error| {
+                    WorldError::NetworkError(format!(
+                        "input constraint '{relation}::{}': {error}",
+                        constraint.name,
+                    ))
+                })?;
+            compiled.push(InputConstraint {
+                name: constraint.name.clone(),
+                message: constraint.message.clone(),
+                predicate,
+            });
+        }
+        constraints.insert(relation, compiled);
+    }
+    Ok(constraints)
+}
+
+pub(crate) fn validate_input_constraints(
+    constraints: &[InputConstraint],
+    relation: &str,
+    key: &WorldKey,
+    bindings: &BTreeMap<String, brix_lower::l3_v2::L3ValueV2>,
+) -> Result<(), WorldError> {
+    use brix_lower::l3_v2::L3ValueV2;
+    for constraint in constraints {
+        let message = match constraint.predicate.eval_with_budget(bindings, None) {
+            Ok((L3ValueV2::Bool(true), _)) => continue,
+            Ok((L3ValueV2::Bool(false), _)) => constraint.message.clone(),
+            Ok(_) => "constraint returned a non-boolean value".into(),
+            Err(error) => format!("constraint evaluation failed: {error}"),
+        };
+        return Err(WorldError::InputConstraint {
+            relation: relation.into(),
+            key: key.clone(),
+            constraint: constraint.name.clone(),
+            message,
+        });
+    }
+    Ok(())
+}
+
 /// The maintained operator network running bounded incremental evaluations (ADR-0046 §3.5, §3.7).
 #[derive(Clone, Debug)]
 pub struct WorldNetwork {
@@ -2614,6 +2683,7 @@ pub struct WorldNetwork {
     pub candidate_frontier: CandidateFrontier,
     pub functions: Arc<BTreeMap<String, ast::Callable>>,
     pub program_env: Option<Arc<CompiledProgramEnv>>,
+    input_constraints: Arc<InputConstraints>,
     pub current_revision: u64,
     pub scheduling_quantum: usize,
     /// Collect tie ordering pinned by the world's execution profile.
@@ -2889,6 +2959,7 @@ impl WorldNetwork {
             candidate_frontier: CandidateFrontier::default(),
             functions: Arc::new(BTreeMap::new()),
             program_env: None,
+            input_constraints: Arc::default(),
             current_revision: 0,
             scheduling_quantum: DEFAULT_SCHEDULING_QUANTUM,
             collect_ordering: CollectOrdering::LegacyV1,
@@ -3313,6 +3384,15 @@ impl WorldNetwork {
     /// fails closed on a missing or corrupt root node. The header's operator set must match
     /// this program exactly. The network then holds no base copy (see [`BaseLookup`]).
     pub fn restore_state(&mut self, header: &NetworkStateHeader) -> Result<(), WorldError> {
+        self.install_root_references(header)?;
+        self.probe_roots()
+    }
+
+    /// Install verified header references for a read-only view session.
+    pub(super) fn install_root_references(
+        &mut self,
+        header: &NetworkStateHeader,
+    ) -> Result<(), WorldError> {
         let mismatch = |m: String| WorldError::ValidityMismatch(m);
 
         let mut expect: BTreeMap<OperatorId, &'static str> = BTreeMap::new();
@@ -3439,7 +3519,7 @@ impl WorldNetwork {
         self.decision_tree = SMap::from_sub_root(header.decision);
         self.base_resident = false;
 
-        self.probe_roots()
+        Ok(())
     }
 
     /// Touch the first path of every non-empty persisted root, so a missing or corrupt
@@ -3763,6 +3843,11 @@ impl WorldNetwork {
 
         let mut network = Self::new(dag);
         network.collect_ordering = ordering;
+        network.input_constraints = Arc::new(compile_input_constraints(
+            program,
+            &network.dag,
+            &program_env,
+        )?);
         for (idx, node) in network.dag.nodes.iter().enumerate() {
             match node {
                 OperatorNode::Filter { input, predicate } => {
@@ -3813,6 +3898,7 @@ impl WorldNetwork {
                         .map(|(_, projection)| {
                             let expr = match projection {
                                 GroupProjection::SumInt(expr)
+                                | GroupProjection::CountIf(expr)
                                 | GroupProjection::SumDecimal(expr)
                                 | GroupProjection::Min(expr)
                                 | GroupProjection::Max(expr)
@@ -4301,6 +4387,14 @@ impl WorldNetwork {
                             let derivation = Derivation::base(relation, key);
                             let intermediate =
                                 scan_intermediate(relation, Some(key), schema, tuple, schemas)?;
+                            if let Some(constraints) = self.input_constraints.get(relation) {
+                                validate_input_constraints(
+                                    constraints,
+                                    relation,
+                                    key,
+                                    &scalar_bindings(&intermediate)?,
+                                )?;
+                            }
 
                             // If old record existed at key, retract it first
                             if let Some(old_inter) = old_inter {
@@ -5922,27 +6016,7 @@ impl WorldNetwork {
         relation: &str,
         limit: usize,
     ) -> Result<Vec<BTreeMap<String, serde_json::Value>>, WorldError> {
-        fn keys<I: SupportItem>(
-            supports: &SupportIndex<IntermediateTuple, I>,
-            limit: usize,
-            state: &StateStore,
-        ) -> Result<Vec<IntermediateTuple>, WorldError> {
-            let (rows, _) = supports.outer.page(None, limit, state)?;
-            Ok(rows.into_iter().map(|(row, _)| row).collect())
-        }
-        let rows = match self.derived_relations.get(relation) {
-            Some(DerivedRel::Counted(supports)) => keys(supports, limit, &self.state)?,
-            Some(DerivedRel::DistinctOutput(operator)) => {
-                match self.operator_states.get(&operator.0) {
-                    Some(
-                        OperatorState::Distinct { supports, .. }
-                        | OperatorState::UnionDistinct { supports, .. },
-                    ) => keys(supports, limit, &self.state)?,
-                    _ => return Err(WorldError::NetworkError("missing derived row index".into())),
-                }
-            }
-            None => return Err(WorldError::UnknownRelation(relation.to_owned())),
-        };
+        let (rows, _) = self.derived_rows_page(relation, None, limit)?;
         Ok(rows
             .into_iter()
             .map(|row| {
@@ -5952,6 +6026,50 @@ impl WorldNetwork {
                     .collect()
             })
             .collect())
+    }
+
+    /// One page of distinct typed rows in persisted trie order.
+    pub(crate) fn derived_rows_page(
+        &self,
+        relation: &str,
+        cursor: Option<&PageCursor<IntermediateTuple>>,
+        limit: usize,
+    ) -> Result<
+        (
+            Vec<IntermediateTuple>,
+            Option<PageCursor<IntermediateTuple>>,
+        ),
+        WorldError,
+    > {
+        fn page<I: SupportItem>(
+            supports: &SupportIndex<IntermediateTuple, I>,
+            cursor: Option<&PageCursor<IntermediateTuple>>,
+            limit: usize,
+            state: &StateStore,
+        ) -> Result<
+            (
+                Vec<IntermediateTuple>,
+                Option<PageCursor<IntermediateTuple>>,
+            ),
+            WorldError,
+        > {
+            let (rows, next) = supports.outer.page(cursor, limit, state)?;
+            Ok((rows.into_iter().map(|(row, _)| row).collect(), next))
+        }
+        let _scope = self.state.trace_scope("query");
+        match self.derived_relations.get(relation) {
+            Some(DerivedRel::Counted(supports)) => page(supports, cursor, limit, &self.state),
+            Some(DerivedRel::DistinctOutput(operator)) => {
+                match self.operator_states.get(&operator.0) {
+                    Some(
+                        OperatorState::Distinct { supports, .. }
+                        | OperatorState::UnionDistinct { supports, .. },
+                    ) => page(supports, cursor, limit, &self.state),
+                    _ => Err(WorldError::NetworkError("missing derived row index".into())),
+                }
+            }
+            None => Err(WorldError::UnknownRelation(relation.to_owned())),
+        }
     }
 
     /// Retrieve all derived tuples produced for a relation, in `TupleRecord` order.
@@ -6658,7 +6776,7 @@ fn build_grouped_tuple(
             GroupProjection::Count => {
                 tuple.insert(name, Value::Int(count as i64));
             }
-            GroupProjection::SumInt(_) => {
+            GroupProjection::SumInt(_) | GroupProjection::CountIf(_) => {
                 tuple.insert(
                     name,
                     Value::Int(i64::try_from(state.int_sums[idx]).map_err(|_| {

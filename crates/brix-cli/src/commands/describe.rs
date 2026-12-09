@@ -22,11 +22,13 @@ pub fn execute(file: &Path, world: Option<&Path>, package_paths: &[PathBuf], jso
                 crate::json::emit_result_json(&result);
             } else {
                 for relation in result["declarations"].as_array().into_iter().flatten() {
-                    println!(
-                        "{} {}",
-                        relation["kind"].as_str().unwrap_or_default(),
-                        relation["qualified_name"].as_str().unwrap_or_default()
-                    );
+                    let kind = relation["kind"].as_str().unwrap_or_default();
+                    let name = relation["qualified_name"].as_str().unwrap_or_default();
+                    if let Some(severity) = relation["severity"].as_str() {
+                        println!("{kind} {name} ({severity})");
+                    } else {
+                        println!("{kind} {name}");
+                    }
                 }
             }
             EXIT_SUCCESS

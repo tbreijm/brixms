@@ -998,6 +998,9 @@ fn infer_inner_with_callsite(
             }
         }
         Expr::Call { func, args } => {
+            if let Some(builtin) = crate::world_expr::TextBuiltin::from_name(func) {
+                return Some(builtin.result_type());
+            }
             match func.as_str() {
                 "len" => return scalar("Int"),
                 "all" | "any" => return scalar("Bool"),

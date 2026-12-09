@@ -39,10 +39,13 @@ fn alpha9_query_debug_shape_is_unchanged_when_optional_join_is_absent() {
             relation: "left".into(),
         }],
         where_clause: None,
-        not_exists: None,
+        exists: None,
         optional: None,
         otherwise: None,
         group_by: vec![],
+        cross_joins: vec![],
+        having: None,
+        union_projections: vec![],
     };
     assert_eq!(
         format!("{query:?}"),

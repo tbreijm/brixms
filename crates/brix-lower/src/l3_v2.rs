@@ -1265,7 +1265,7 @@ pub fn lower_l3_plan_v2(module: &ast::Module, profile: &str) -> Result<L3PlanV2,
             ast::Item::Show(_) => return Err(L3V2LowerError::ItemNotAllowed("show".to_string())),
             // Imports are resolved before lowering; one arriving here means
             // resolution was skipped.
-            ast::Item::Use(path) => {
+            ast::Item::Use(path) | ast::Item::UseWorld(path) => {
                 return Err(L3V2LowerError::ItemNotAllowed(format!("use {path}")))
             }
             ast::Item::Witness { name, .. } => {
@@ -3843,6 +3843,17 @@ fn eval_internal_body(
             Err(EvalFault::NoMatchingArm)
         }
         L3ExprV2::Call { func, args } => {
+            if let Some(builtin) = crate::world_expr::TextBuiltin::from_internal_name(func) {
+                let args = args
+                    .iter()
+                    .map(|argument| eval_internal(argument, env, budget, current_func))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let result = builtin.evaluate(&args)?;
+                if let Some(budget) = budget.as_mut() {
+                    budget.charge_value(&result, 0)?;
+                }
+                return Ok(result);
+            }
             // Borrow def directly without cloning from functions map.
             let def = match env.functions.get(func) {
                 Some(d) => d,

@@ -42,6 +42,7 @@ pub struct FieldRef {
 pub enum GroupProjection {
     Key(usize),
     Count,
+    CountIf(Expr),
     SumInt(Expr),
     SumDecimal(Expr),
     Min(Expr),
@@ -270,7 +271,7 @@ pub fn lower_named_query_v1(
         .any(|binding| param_names.contains(&binding.var))
         || declaration
             .query
-            .not_exists
+            .exists
             .as_ref()
             .is_some_and(|anti| param_names.contains(&anti.binding.var))
         || declaration
@@ -366,7 +367,7 @@ fn prune_query_relations(
                 visiting,
             )?;
         }
-        if let Some(anti) = &source.query.not_exists {
+        if let Some(anti) = &source.query.exists {
             visit(
                 program,
                 &anti.binding.relation,
@@ -403,7 +404,7 @@ fn prune_query_relations(
             &mut visiting,
         )?;
     }
-    if let Some(anti) = &query.not_exists {
+    if let Some(anti) = &query.exists {
         visit(
             program,
             &anti.binding.relation,
@@ -437,7 +438,7 @@ fn substitute_query_parameters(query: &mut ast::RelQuery, args: &BTreeMap<String
     if let Some(expr) = &mut query.where_clause {
         substitute_expr(expr, args, &mut scope);
     }
-    if let Some(anti) = &mut query.not_exists {
+    if let Some(anti) = &mut query.exists {
         substitute_expr(&mut anti.predicate, args, &mut scope);
     }
     if let Some(optional) = &mut query.optional {
@@ -448,6 +449,15 @@ fn substitute_query_parameters(query: &mut ast::RelQuery, args: &BTreeMap<String
     }
     for expr in &mut query.group_by {
         substitute_expr(expr, args, &mut scope);
+    }
+    if let Some(having) = &mut query.having {
+        // Selected output names take precedence over query parameters here.
+        if let Expr::AnonRecord(fields) = &query.select {
+            scope.extend(fields.iter().map(|(name, _)| name.clone()));
+        } else {
+            scope.insert("value".into());
+        }
+        substitute_expr(having, args, &mut scope);
     }
 }
 
@@ -734,7 +744,7 @@ fn lower_relations_impl(
                     )?;
                     deps.push(dep);
                 }
-                if let Some(anti) = &derived.query.not_exists {
+                if let Some(anti) = &derived.query.exists {
                     deps.push(resolve_binding_relation(
                         &anti.binding.relation,
                         owner_module(name),
@@ -773,7 +783,12 @@ fn lower_relations_impl(
             if let Some(w) = &derived.query.where_clause {
                 check_negation(name, w, &dependencies)?;
             }
-            if let Some(anti) = &derived.query.not_exists {
+            if let Some(anti) = derived
+                .query
+                .exists
+                .as_ref()
+                .filter(|exists| exists.negated)
+            {
                 let target = resolve_binding_relation(
                     &anti.binding.relation,
                     owner_module(name),
@@ -977,6 +992,31 @@ fn lower_relations_impl(
         dag.relation_schemas
             .insert(rel_name.clone(), schemas[op.0].clone());
     }
+    for (name, input) in &program.rel_inputs {
+        if input.constraints.is_empty() {
+            continue;
+        }
+        let relation = name.to_string();
+        enter_relation(&relation);
+        let fields = &dag.relation_schemas[&relation];
+        for constraint in &input.constraints {
+            crate::world_type::validate_string_ops(
+                &constraint.predicate,
+                fields,
+                &name.module,
+                program,
+            )
+            .map_err(RelationalLowerError::UnsupportedExpression)?;
+            if crate::world_type::infer(&constraint.predicate, fields, &name.module, program)
+                != Some(ast::Ty::Named("Bool".into()))
+            {
+                return Err(RelationalLowerError::UnsupportedExpression(format!(
+                    "input constraint '{relation}::{}' must return Bool",
+                    constraint.name,
+                )));
+            }
+        }
+    }
     for (qname, decl) in &program.decides {
         enter_relation(&qname.to_string());
         if let Some(source) =
@@ -1134,9 +1174,9 @@ pub fn decision_field_schemas(
             } => projections
                 .iter()
                 .filter_map(|(k, p)| match p {
-                    GroupProjection::Count | GroupProjection::SumInt(_) => {
-                        Some((k.clone(), ast::Ty::Named("Int".into())))
-                    }
+                    GroupProjection::Count
+                    | GroupProjection::CountIf(_)
+                    | GroupProjection::SumInt(_) => Some((k.clone(), ast::Ty::Named("Int".into()))),
                     GroupProjection::SumDecimal(_) => {
                         Some((k.clone(), ast::Ty::Named("Decimal".into())))
                     }
@@ -1435,12 +1475,55 @@ fn lower_derived_query(
         }
         let owner = owner_module(rel_name);
         let mut sources = Vec::with_capacity(query.from.len());
-        for binding in &query.from {
+        for (index, binding) in query.from.iter().enumerate() {
             let src_name = resolve_binding_relation(&binding.relation, owner, all_relations)?;
-            let src_op = *dag
+            let mut src_op = *dag
                 .relation_outputs
                 .get(&src_name)
                 .ok_or_else(|| RelationalLowerError::UnknownRelation(src_name.clone()))?;
+            if let Some(projection) = query.union_projections.get(index).and_then(Option::as_ref) {
+                let mut projection = projection.clone();
+                qualify_query_expr(&mut projection, owner, program)?;
+                let bindings = std::slice::from_ref(binding);
+                let schemas = decision_field_schemas(dag, program);
+                let types = query_binding_types(bindings, owner, all_relations, dag, program)?;
+                crate::world_type::validate_string_ops(&projection, &types, owner, program)
+                    .map_err(RelationalLowerError::UnsupportedExpression)?;
+                validate_binding_fields(
+                    &projection,
+                    bindings,
+                    owner,
+                    all_relations,
+                    dag,
+                    &schemas,
+                    program,
+                )?;
+                let Expr::AnonRecord(fields) = projection else {
+                    return Err(RelationalLowerError::UnsupportedExpression(
+                        "union 'as' requires a record projection".into(),
+                    ));
+                };
+                if fields.is_empty()
+                    || fields
+                        .iter()
+                        .map(|(name, _)| name)
+                        .collect::<BTreeSet<_>>()
+                        .len()
+                        != fields.len()
+                {
+                    return Err(RelationalLowerError::UnsupportedExpression(
+                        "union projection requires nonempty, unique output fields".into(),
+                    ));
+                }
+                let bound = dag.add_node(OperatorNode::Bind {
+                    input: src_op,
+                    alias: binding.var.clone(),
+                });
+                src_op = dag.add_node(OperatorNode::Project {
+                    input: bound,
+                    projections: fields,
+                });
+            }
             sources.push((src_name, src_op));
         }
         let schemas = decision_field_schemas(dag, program);
@@ -1484,6 +1567,11 @@ fn lower_derived_query(
     }
 
     if query.optional.is_some() || query.otherwise.is_some() {
+        if query.having.is_some() || !query.cross_joins.is_empty() {
+            return Err(RelationalLowerError::UnsupportedExpression(
+                "optional join cannot be combined with having or cross join".into(),
+            ));
+        }
         return lower_optional_query(query, rel_name, all_relations, program, dag);
     }
 
@@ -1497,7 +1585,7 @@ fn lower_derived_query(
             )));
         }
     }
-    if let Some(anti) = &query.not_exists {
+    if let Some(anti) = &query.exists {
         if aliases.contains(&anti.binding.var) {
             return Err(RelationalLowerError::UnsupportedExpression(format!(
                 "not exists binding '{}' duplicates an outer query binding",
@@ -1510,7 +1598,7 @@ fn lower_derived_query(
     if let Some(predicate) = &mut query.where_clause {
         qualify_query_expr(predicate, owner, program)?;
     }
-    if let Some(anti) = &mut query.not_exists {
+    if let Some(anti) = &mut query.exists {
         qualify_query_expr(&mut anti.predicate, owner, program)?;
     }
     if let Some(optional) = &mut query.optional {
@@ -1521,6 +1609,9 @@ fn lower_derived_query(
     }
     for key in &mut query.group_by {
         qualify_query_expr(key, owner, program)?;
+    }
+    if let Some(having) = &mut query.having {
+        qualify_query_expr(having, owner, program)?;
     }
     let schemas = decision_field_schemas(dag, program);
     let query_types = query_binding_types(&query.from, owner, all_relations, dag, program)?;
@@ -1540,7 +1631,7 @@ fn lower_derived_query(
             program,
         )?;
     }
-    if let Some(anti) = &query.not_exists {
+    if let Some(anti) = &query.exists {
         let mut bindings = query.from.clone();
         bindings.push(anti.binding.clone());
         let anti_types = query_binding_types(&bindings, owner, all_relations, dag, program)?;
@@ -1557,7 +1648,11 @@ fn lower_derived_query(
         )?;
     }
     if expr_contains_count_or_zero(&query.select) {
-        if query.from.len() != 2 || query.group_by.len() != 1 || query.not_exists.is_some() {
+        if query.from.len() != 2
+            || query.group_by.len() != 1
+            || query.exists.is_some()
+            || !query.cross_joins.is_empty()
+        {
             return Err(RelationalLowerError::UnsupportedExpression(
                 "count_or_zero() requires one parent source, one child source, and one parent key"
                     .into(),
@@ -1689,14 +1784,15 @@ fn lower_derived_query(
                 predicate: combine_predicates(child_filters),
             })
         };
-        return Ok(dag.add_node(OperatorNode::ParentCount {
+        let parent_count = dag.add_node(OperatorNode::ParentCount {
             left,
             right,
             left_key,
             right_key,
             output_key,
             output_count,
-        }));
+        });
+        return lower_having(dag, program, owner, parent_count, query.having);
     }
     // 1. Resolve and bind input relations
     let mut current_op: OperatorId;
@@ -1731,6 +1827,17 @@ fn lower_derived_query(
             input: next_op,
             alias: binding.var.clone(),
         });
+
+        if query.cross_joins.contains(&binding.var) {
+            current_op = dag.add_node(OperatorNode::EquiJoin {
+                left: current_op,
+                right: next_op,
+                left_keys: Vec::new(),
+                right_keys: Vec::new(),
+            });
+            var_to_relation.insert(binding.var.clone(), next_rel);
+            continue;
+        }
 
         // Find equijoin predicate matching current relation(s) and next relation
         let mut left_keys = Vec::new();
@@ -1778,7 +1885,7 @@ fn lower_derived_query(
         split_predicates = remaining_predicates;
     }
 
-    if let Some(anti) = &query.not_exists {
+    if let Some(anti) = &query.exists {
         let next_rel = resolve_binding_relation(&anti.binding.relation, owner, all_relations)?;
         let next_op = *dag
             .relation_outputs
@@ -1798,7 +1905,7 @@ fn lower_derived_query(
                 match_equijoin_predicate(&predicate, &bindings, &anti.binding.var).ok_or_else(
                     || {
                         RelationalLowerError::UnsupportedExpression(
-                            "not exists requires a conjunction of correlated equality predicates"
+                            "exists requires a conjunction of correlated equality predicates"
                                 .into(),
                         )
                     },
@@ -1811,15 +1918,27 @@ fn lower_derived_query(
         }
         if left_keys.is_empty() {
             return Err(RelationalLowerError::UnsupportedExpression(
-                "not exists requires at least one correlated equality predicate".into(),
+                "exists requires at least one correlated equality predicate".into(),
             ));
         }
-        current_op = dag.add_node(OperatorNode::AntiJoin {
+        let absent = dag.add_node(OperatorNode::AntiJoin {
             left: current_op,
             right: right_op,
-            left_keys,
+            left_keys: left_keys.clone(),
             right_keys,
         });
+        current_op = if anti.negated {
+            absent
+        } else {
+            // Filtering the left by the absence result preserves one left row
+            // and its provenance regardless of the number of right witnesses.
+            dag.add_node(OperatorNode::AntiJoin {
+                left: current_op,
+                right: absent,
+                left_keys: left_keys.clone(),
+                right_keys: left_keys,
+            })
+        };
     }
 
     // 3. Selection Filter for remaining predicates
@@ -1857,6 +1976,16 @@ fn lower_derived_query(
             let projection = match &expression {
                 Expr::Call { func, args } if func == "count" && args.is_empty() => {
                     GroupProjection::Count
+                }
+                Expr::Call { func, args } if func == "count_if" && args.len() == 1 => {
+                    let schemas = decision_field_schemas(dag, program);
+                    let ty = expr_ty_for_aggregate(&args[0], &schemas[current_op.0], program);
+                    if ty != Some(ast::Ty::Named("Bool".into())) {
+                        return Err(RelationalLowerError::UnsupportedExpression(
+                            "count_if() requires a Bool predicate".into(),
+                        ));
+                    }
+                    GroupProjection::CountIf(args[0].clone())
                 }
                 Expr::Call { func, args } if func == "sum" && args.len() == 1 => {
                     let ty = expr_ty_for_aggregate(
@@ -2040,7 +2169,13 @@ fn lower_derived_query(
             group_keys: query.group_by.clone(),
             projections: grouped_projections,
         });
+        current_op = lower_having(dag, program, owner, current_op, query.having)?;
     } else {
+        if query.having.is_some() {
+            return Err(RelationalLowerError::UnsupportedExpression(
+                "having requires a grouped or aggregate projection".into(),
+            ));
+        }
         current_op = dag.add_node(OperatorNode::Project {
             input: current_op,
             projections,
@@ -2051,6 +2186,29 @@ fn lower_derived_query(
     current_op = dag.add_node(OperatorNode::Distinct { input: current_op });
 
     Ok(current_op)
+}
+
+fn lower_having(
+    dag: &mut RelationDag,
+    program: &LinkedProgram,
+    owner: &str,
+    input: OperatorId,
+    predicate: Option<Expr>,
+) -> Result<OperatorId, RelationalLowerError> {
+    let Some(predicate) = predicate else {
+        return Ok(input);
+    };
+    let schema = &decision_field_schemas(dag, program)[input.0];
+    crate::world_type::validate_string_ops(&predicate, schema, owner, program)
+        .map_err(RelationalLowerError::UnsupportedExpression)?;
+    if crate::world_type::infer(&predicate, schema, owner, program)
+        != Some(ast::Ty::Named("Bool".into()))
+    {
+        return Err(RelationalLowerError::UnsupportedExpression(
+            "having must return Bool using the grouped output fields".into(),
+        ));
+    }
+    Ok(dag.add_node(OperatorNode::Filter { input, predicate }))
 }
 
 fn lower_optional_query(
@@ -2067,7 +2225,7 @@ fn lower_optional_query(
     };
     if query.from.len() != 1
         || query.where_clause.is_some()
-        || query.not_exists.is_some()
+        || query.exists.is_some()
         || !query.group_by.is_empty()
     {
         return Err(RelationalLowerError::UnsupportedExpression(
@@ -2814,7 +2972,7 @@ fn expr_contains_aggregate(expr: &Expr) -> bool {
     match expr {
         Expr::CollectTake { .. } => true,
         Expr::Call { func, .. }
-            if ["count", "sum", "min", "max", "collect"].contains(&func.as_str()) =>
+            if ["count", "count_if", "sum", "min", "max", "collect"].contains(&func.as_str()) =>
         {
             true
         }

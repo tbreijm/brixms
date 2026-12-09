@@ -239,6 +239,20 @@ impl QueryCursor {
         }
     }
 
+    pub(super) const DERIVED_TRIE_ORDER: &str = "derived-trie";
+
+    pub(super) fn new_derived_trie(
+        world_id: &str,
+        revision: Digest,
+        relation: &str,
+        hash: [u8; 32],
+        key: WorldKey,
+    ) -> Self {
+        let mut cursor = Self::new_hamt(world_id, revision, relation, hash, key);
+        cursor.ordering = Self::DERIVED_TRIE_ORDER.into();
+        cursor
+    }
+
     pub fn new_offset(
         world_id: impl Into<String>,
         revision: Digest,
@@ -359,7 +373,7 @@ impl QueryCursor {
             let kind = reader.read_uint().map_err(|_| invalid())?;
             let position = match kind {
                 0 => {
-                    if ordering != "canonical" {
+                    if ordering != "canonical" && ordering != Self::DERIVED_TRIE_ORDER {
                         return Err(invalid());
                     }
                     let hash: [u8; 32] = reader

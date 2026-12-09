@@ -8,7 +8,10 @@ use std::{
 };
 
 use brix_canon::CanonWriter;
-use brix_kb::world::{TupleRecord, WorldBatch, WorldBatchOp, WorldKey, WorldSession, WorldTuple};
+use brix_kb::world::{
+    TupleRecord, Value as WorldValue, WorldBatch, WorldBatchOp, WorldKey, WorldSession,
+};
+use brix_lower::l3_v2::{L3Schema, L3SchemaBody};
 use brix_syntax::ast::Ty;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -36,7 +39,41 @@ struct Table {
 }
 
 pub(super) fn execute(dir: &Path, bindings_file: &Path, json_out: bool) -> u8 {
-    let report = sync(dir, bindings_file).unwrap_or_else(|errors| {
+    emit(sync(dir, bindings_file), json_out)
+}
+
+pub(super) fn execute_changes(dir: &Path, path: &Path, since_revision: u64, json_out: bool) -> u8 {
+    emit(sync_changes(dir, path, since_revision), json_out)
+}
+
+fn sync_changes(dir: &Path, path: &Path, since_revision: u64) -> Result<Value, Errors> {
+    let batch =
+        super::world::read_batch_file(path).map_err(|error| fail("invalid-changes", error))?;
+    if batch.expected_base_revision != since_revision {
+        return Err(fail(
+            "base-revision-mismatch",
+            "--since-revision differs from the batch base",
+        ));
+    }
+    let mut writer = WorldSession::open(dir).map_err(|error| fail("world-open", error))?;
+    let receipt = writer.apply_batch(batch).map_err(|error| {
+        let code = if matches!(error, brix_kb::world::WorldError::StaleBaseRevision { .. }) {
+            "stale-base-revision"
+        } else {
+            "world-commit"
+        };
+        fail(code, error)
+    })?;
+    Ok(json!({
+        "schema": RESULT_SCHEMA, "command": "world sync", "ok": true,
+        "revision": receipt.revision_seq, "revision_digest": receipt.revision_digest.to_hex(),
+        "changed_keys_count": receipt.changed_keys_count,
+        "is_idempotent_replay": receipt.is_idempotent_replay,
+    }))
+}
+
+fn emit(report: Result<Value, Errors>, json_out: bool) -> u8 {
+    let report = report.unwrap_or_else(|errors| {
         json!({
             "schema": RESULT_SCHEMA, "command": "world sync", "ok": false, "errors": errors,
         })
@@ -74,6 +111,8 @@ fn sync(dir: &Path, bindings_file: &Path) -> Result<Value, Errors> {
     let program = session
         .load_linked_program()
         .map_err(|error| fail("world-program", error))?;
+    let env = brix_lower::world_expr::CompiledProgramEnv::from_linked_program(&program)
+        .map_err(|error| fail("world-program", error))?;
     let dag = brix_lower::relation_dag::lower_relations(&program)
         .map_err(|error| fail("world-program", error))?;
     let mut tables = BTreeMap::new();
@@ -101,22 +140,22 @@ fn sync(dir: &Path, bindings_file: &Path) -> Result<Value, Errors> {
         }
         let mut fields = BTreeMap::new();
         for (field, ty) in schema {
-            let Ty::Named(expected) = ty else {
-                errors.push(
-                    json!({"code": "unsupported-field-type", "relation": relation, "field": field}),
-                );
-                continue;
+            let expected = match ty {
+                Ty::Named(name)
+                    if matches!(name.as_str(), "Str" | "Int" | "Bool" | "F64" | "Decimal") =>
+                {
+                    name.as_str()
+                }
+                _ => "Structured",
             };
-            if !matches!(expected.as_str(), "Str" | "Int" | "Bool") {
-                errors.push(
-                    json!({"code": "unsupported-field-type", "relation": relation,
-                    "field": field, "type": expected}),
-                );
-                continue;
-            }
+            let nullable = none_value(ty, &env.schemas).is_some();
             fields.insert(
                 field,
-                (binding.columns.get(field).unwrap_or(field), expected),
+                (
+                    binding.columns.get(field).unwrap_or(field),
+                    expected,
+                    nullable,
+                ),
             );
         }
         tables.insert(relation, json!({"table": binding.table, "fields": fields}));
@@ -149,18 +188,32 @@ fn sync(dir: &Path, bindings_file: &Path) -> Result<Value, Errors> {
                     format!("snapshot reader omitted {relation}"),
                 )
             })?;
-        let mut existing = existing_rows(&session, relation, &decl.key_fields)?;
+        let schema = &dag.relation_schemas[relation];
+        let mut existing =
+            existing_rows(&session, relation, &decl.key_fields, schema, &env.schemas)?;
         let physical_keys: BTreeSet<_> = existing.values().map(|(key, _)| key.clone()).collect();
         let mut primary_keys = BTreeSet::new();
         for row in input {
-            let record = to_record(row, relation)?;
-            let primary = primary_key(&record, &decl.key_fields, relation)?;
+            let mut fields = row
+                .as_object()
+                .cloned()
+                .ok_or_else(|| fail("sqlite-reader", format!("invalid {relation} row")))?;
+            for (field, value) in &mut fields {
+                if value.is_null() {
+                    if let Some(none) = none_value(&schema[field], &env.schemas) {
+                        *value = none;
+                    }
+                }
+            }
+            let record = TupleRecord::from_batch_fields(&fields);
+            let canonical = canonical_record(&record, relation, schema, &env.schemas)?;
+            let primary = primary_key(&canonical, &decl.key_fields, relation)?;
             if !primary_keys.insert(primary.clone()) {
                 return Err(vec![json!({"code": "duplicate-key", "relation": relation})]);
             }
             let tuple = record.to_tuple();
             let key = if let Some((key, prior)) = existing.remove(&primary) {
-                if prior == tuple {
+                if prior == canonical {
                     continue;
                 }
                 key
@@ -241,7 +294,9 @@ fn existing_rows(
     session: &WorldSession,
     relation: &str,
     key_fields: &[String],
-) -> Result<BTreeMap<WorldKey, (WorldKey, WorldTuple)>, Errors> {
+    schema: &BTreeMap<String, Ty>,
+    nominal: &BTreeMap<String, L3Schema>,
+) -> Result<BTreeMap<WorldKey, (WorldKey, TupleRecord)>, Errors> {
     let mut existing = BTreeMap::new();
     let mut cursor = None;
     loop {
@@ -251,8 +306,9 @@ fn existing_rows(
         for (key, tuple) in page.entries {
             let record =
                 TupleRecord::from_tuple(&tuple).map_err(|error| fail("world-read", error))?;
+            let record = canonical_record(&record, relation, schema, nominal)?;
             let primary = primary_key(&record, key_fields, relation)?;
-            if existing.insert(primary, (key, tuple)).is_some() {
+            if existing.insert(primary, (key, record)).is_some() {
                 return Err(vec![
                     json!({"code": "duplicate-world-key", "relation": relation}),
                 ]);
@@ -273,39 +329,51 @@ fn primary_key(
     let parts: Vec<_> = fields
         .iter()
         .map(|field| {
-            record.get_str(field).ok_or_else(|| {
+            record.get(field).ok_or_else(|| {
                 vec![json!({"code": "missing-key-field", "relation": relation, "field": field})]
             })
         })
         .collect::<Result<_, _>>()?;
     if let [part] = parts.as_slice() {
-        return Ok(WorldKey::from_str(part));
+        return Ok(WorldKey::new(part.to_vec()));
     }
     let mut key = CanonWriter::new();
-    key.write_list(
-        parts
-            .iter()
-            .map(|part| WorldKey::from_str(part).as_bytes().to_vec()),
-    );
+    key.write_list(parts.iter().map(|part| part.to_vec()));
     Ok(WorldKey::new(key.finish()))
 }
 
-fn to_record(row: &Value, relation: &str) -> Result<TupleRecord, Errors> {
-    let object = row
-        .as_object()
-        .ok_or_else(|| fail("sqlite-reader", format!("invalid {relation} row")))?;
-    let mut record = TupleRecord::new();
-    for (field, value) in object {
-        match value {
-            Value::String(value) => record.set_str(field, value),
-            Value::Number(_) | Value::Bool(_) => record.set_str(field, &value.to_string()),
-            _ => {
-                return Err(fail(
-                    "sqlite-reader",
-                    format!("invalid {relation}.{field} value"),
-                ))
-            }
-        }
+fn canonical_record(
+    record: &TupleRecord,
+    relation: &str,
+    schema: &BTreeMap<String, Ty>,
+    nominal: &BTreeMap<String, L3Schema>,
+) -> Result<TupleRecord, Errors> {
+    let mut canonical = TupleRecord::new();
+    for (field, ty) in schema {
+        let bytes = record
+            .get(field)
+            .ok_or_else(|| fail("row-type", format!("missing {relation}.{field}")))?;
+        let typed = WorldValue::from_typed_bytes_with_schemas(bytes, ty, nominal)
+            .map_err(|error| fail("row-type", format!("{relation}.{field}: {error}")))?;
+        canonical.set(field, typed.to_bytes());
     }
-    Ok(record)
+    Ok(canonical)
+}
+
+fn none_value(ty: &Ty, nominal: &BTreeMap<String, L3Schema>) -> Option<Value> {
+    let Ty::Named(name) = ty else { return None };
+    let L3SchemaBody::Sum(variants) = &nominal.get(name)?.body else {
+        return None;
+    };
+    if variants.len() != 2
+        || !variants
+            .iter()
+            .any(|(name, args)| name == "None" && args.is_empty())
+        || !variants
+            .iter()
+            .any(|(name, args)| name == "Some" && args.len() == 1)
+    {
+        return None;
+    }
+    Some(json!({"type": "sum", "nominal": name, "variant": "None", "args": []}))
 }

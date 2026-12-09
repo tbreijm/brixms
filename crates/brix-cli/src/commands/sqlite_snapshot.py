@@ -1,6 +1,7 @@
 """Read one typed SQLite snapshot for the Rust world sync command."""
 
 import json
+import math
 from pathlib import Path
 import sqlite3
 from string import ascii_lowercase, ascii_uppercase
@@ -21,7 +22,29 @@ def column_accepts(declared, expected):
         return "INT" in declared
     if expected == "Bool":
         return "INT" in declared or declared in ("BOOL", "BOOLEAN")
+    if expected == "F64":
+        return any(part in declared for part in ("REAL", "FLOA", "DOUB", "INT"))
     return any(part in declared for part in ("CHAR", "CLOB", "TEXT"))
+
+
+def convert(value, expected, nullable):
+    if value is None and nullable:
+        return None
+    if expected in ("Str", "Decimal") and isinstance(value, str):
+        return value
+    if expected == "Int" and isinstance(value, int):
+        return value
+    if expected == "Bool" and isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if expected == "F64" and isinstance(value, (int, float)):
+        converted = float(value)
+        if math.isfinite(converted) and converted == value:
+            return repr(converted)
+    if expected == "Structured" and isinstance(value, str):
+        converted = json.loads(value)
+        if isinstance(converted, (list, dict)):
+            return value
+    raise ValueError("unexpected SQLite storage class or field encoding")
 
 
 def read_snapshot(database, relations):
@@ -51,7 +74,7 @@ def read_snapshot(database, relations):
             fields = list(request["fields"])
             field_sources = []
             for field in fields:
-                source, expected = request["fields"][field]
+                source, expected, _ = request["fields"][field]
                 column = columns.get(source.translate(IDENTIFIER_FOLD))
                 if column is None:
                     errors.append({
@@ -79,13 +102,10 @@ def read_snapshot(database, relations):
             for number, row in enumerate(connection.execute(query), start=1):
                 converted = {}
                 for field, value in zip(fields, row):
-                    source, expected = relations[relation]["fields"][field]
-                    valid = (
-                        (expected == "Str" and isinstance(value, str))
-                        or (expected == "Int" and isinstance(value, int))
-                        or (expected == "Bool" and isinstance(value, int) and value in (0, 1))
-                    )
-                    if not valid:
+                    source, expected, nullable = relations[relation]["fields"][field]
+                    try:
+                        converted[field] = convert(value, expected, nullable)
+                    except (ValueError, OverflowError):
                         errors.append({
                             "code": "row-type", "relation": relation, "table": table,
                             "column": source, "field": field, "row": number,
@@ -93,10 +113,8 @@ def read_snapshot(database, relations):
                         })
                         if len(errors) == 25:
                             return {"errors": errors}
-                    else:
-                        converted[field] = bool(value) if expected == "Bool" else value
                 if len(converted) == len(fields):
-                    encoded = json.dumps(converted, separators=(",", ":"), ensure_ascii=True)
+                    encoded = json.dumps(converted, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
                     bytes_read += len(encoded) + 1
                     if bytes_read > 64 * 1024 * 1024:
                         return {"errors": [{"code": "snapshot-too-large", "limit_bytes": 64 * 1024 * 1024}]}

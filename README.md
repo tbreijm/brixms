@@ -91,7 +91,8 @@ BRIX
 
 An empty world passes this check. On a populated world, `world checks` returns
 each check's severity, pass or fail state, count, sample rows, and a
-revision-bound handle. Any failed check gives a nonzero exit status. Pass the
+revision-bound handle. Failed `error` checks give a nonzero exit status.
+`warning`, `report`, and `info` findings are included in the output. Pass the
 handle to `brix world explain DIR HANDLE --json` for the check details and
 dependencies.
 
@@ -100,6 +101,36 @@ or use `brix world sync DIR --bindings bindings.json --json`. A
 [SQLite binding file](./docs/world-profile.md#sqlite-input-bindings) maps Brix
 inputs to tables and columns. Sync validates the schema and data before it
 commits. This command uses Python 3's standard-library SQLite module.
+
+Read several relations at one revision with `world query-many`:
+
+```bash
+printf '%s\n' '["tasks::tasks", {"relation":"tasks::missing_stage","count_only":true}]' |
+  ./brix world query-many "$MODEL_DIR/world" --json
+```
+
+The command writes one typed result per request, including the exact row count.
+Set `limit` to choose a page size and pass the result's `next_cursor` to resume
+at the same revision. Multi-view pages use persisted trie order. A result for
+an invalid item contains an error, and the command processes the rest of the
+list.
+
+Use `brix check --deny-pruned-inputs PROGRAM` to catch inputs outside the world
+program. For a smaller test world, pass `--modules tasks` to `world init` and
+`--skip-unknown-relations` to `world batch` or `world check-batch`. The latter
+evaluates the proposed state without committing. Repeat `--check NAME` to
+choose which checks to evaluate. Use a qualified check name.
+
+An input can declare a pure constraint using its row fields:
+
+```brix
+rel input tasks: { id: Str, stage: Int } key id
+  constraint stage_range where stage >= 0 message "stage must be nonnegative"
+```
+
+For data changes already known to the caller, use
+`brix world sync DIR --changes BATCH.json --since-revision N`. The file uses
+the ordinary batch envelope, and its base revision must match `N`.
 
 ## Run and explain decisions
 

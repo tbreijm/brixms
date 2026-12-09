@@ -32,6 +32,8 @@ pub enum Item {
     /// parser's business: the surface records what was asked for, and a loader
     /// decides what that names on disk.
     Use(String),
+    /// A module import whose declarations seed a persistent world closure.
+    UseWorld(String),
     /// `config Name = <body>` — a configuration family (algebraic).
     Config(ConfigDecl),
     /// `regime Name { gen … }` — a realization regime bundling generators.
@@ -83,6 +85,14 @@ pub struct RelInputDecl {
     pub name: String,
     pub ty: Ty,
     pub key_fields: Vec<String>,
+    pub constraints: Vec<RelInputConstraint>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelInputConstraint {
+    pub name: String,
+    pub predicate: Expr,
+    pub message: String,
 }
 
 /// `rel derived NAME = select ... from ... [where ...] [group by ...]` (ADR-0046).
@@ -104,6 +114,7 @@ pub struct RelCheck {
 pub enum CheckSeverity {
     Error,
     Warning,
+    Report,
     Info,
 }
 
@@ -112,6 +123,7 @@ impl CheckSeverity {
         match self {
             Self::Error => "error",
             Self::Warning => "warning",
+            Self::Report => "report",
             Self::Info => "info",
         }
     }
@@ -175,14 +187,20 @@ pub struct RelQuery {
     pub select: Expr,
     pub from: Vec<RelBinding>,
     pub where_clause: Option<Expr>,
-    /// Optional correlated anti-join introduced by `where not exists ...`.
-    pub not_exists: Option<RelNotExists>,
+    /// Optional correlated existence predicate.
+    pub exists: Option<RelExists>,
     /// Optional equality-joined right source. This is an additive alpha.10
     /// query feature; `None` preserves the alpha.9 debug/interface identity.
     pub optional: Option<Box<RelOptionalJoin>>,
     /// Explicit projection used exactly when the optional source has no match.
     pub otherwise: Option<Box<Expr>>,
     pub group_by: Vec<Expr>,
+    /// Source bindings introduced by an explicit `cross join`.
+    pub cross_joins: Vec<String>,
+    /// Filter over the grouped projection's output fields.
+    pub having: Option<Expr>,
+    /// Projection per union source, applied before checking shape and key.
+    pub union_projections: Vec<Option<Expr>>,
 }
 
 impl std::fmt::Debug for RelQuery {
@@ -194,23 +212,47 @@ impl std::fmt::Debug for RelQuery {
             .field("select", &self.select)
             .field("from", &self.from)
             .field("where_clause", &self.where_clause)
-            .field("not_exists", &self.not_exists);
+            .field("not_exists", &self.exists);
         debug.field("group_by", &self.group_by);
         if self.optional.is_some() || self.otherwise.is_some() {
             debug
                 .field("optional", &self.optional)
                 .field("otherwise", &self.otherwise);
         }
+        if !self.cross_joins.is_empty() {
+            debug.field("cross_joins", &self.cross_joins);
+        }
+        if self.having.is_some() {
+            debug.field("having", &self.having);
+        }
+        if !self.union_projections.is_empty() {
+            debug.field("union_projections", &self.union_projections);
+        }
         debug.finish()
     }
 }
 
-/// A single correlated `not exists` source. This first version admits one
-/// equality correlation predicate and relies on stratification validation.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RelNotExists {
+/// A correlated existence predicate with equality keys.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RelExists {
+    pub negated: bool,
     pub binding: RelBinding,
     pub predicate: Expr,
+}
+
+impl std::fmt::Debug for RelExists {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Keep the debug shape used by existing named-query fingerprints.
+        let name = if self.negated {
+            "RelNotExists"
+        } else {
+            "RelExists"
+        };
+        f.debug_struct(name)
+            .field("binding", &self.binding)
+            .field("predicate", &self.predicate)
+            .finish()
+    }
 }
 
 /// One optional equality source, introduced by `optional VAR in REL on EQ`.

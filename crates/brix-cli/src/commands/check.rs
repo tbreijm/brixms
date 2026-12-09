@@ -24,12 +24,20 @@ pub fn execute_check(
     json: bool,
     package_paths: &[PathBuf],
     input_paths: &[PathBuf],
+    deny_pruned_inputs: bool,
 ) -> u8 {
     let invocation = match crate::request_evidence::InvocationEvidenceContext::from_environment() {
         Ok(context) => context,
         Err(message) => return pipeline::invocation_evidence_error("check", message, json),
     };
-    execute_check_with_context(file, json, package_paths, input_paths, &invocation)
+    execute_check_with_context(
+        file,
+        json,
+        package_paths,
+        input_paths,
+        deny_pruned_inputs,
+        &invocation,
+    )
 }
 
 /// Execute check under an explicitly snapshotted evidence context. Server
@@ -39,6 +47,7 @@ pub fn execute_check_with_context(
     json: bool,
     package_paths: &[PathBuf],
     input_paths: &[PathBuf],
+    deny_pruned_inputs: bool,
     invocation: &crate::request_evidence::InvocationEvidenceContext,
 ) -> u8 {
     let file_display = file.display().to_string();
@@ -360,13 +369,41 @@ pub fn execute_check_with_context(
     let mut human_lines = Vec::new();
     let mut bindings_json = Vec::new();
 
+    let mut pruned_inputs = Vec::new();
     if has_world_relational_items {
-        let world_check = super::world_program::WorldProgram::load(file, package_paths)
-            .and_then(|source| source.admit(&source.link()?));
-        if let Err(error) = world_check {
-            super::world_program::emit_error("check", BRIX_CLI_SCHEMA, error, json);
-            return EXIT_REJECTED_OR_UNKNOWN;
+        let world_check =
+            super::world_program::WorldProgram::load(file, package_paths).and_then(|source| {
+                source.admit(&source.link()?)?;
+                let linked = source
+                    .graph
+                    .link()
+                    .map_err(|error| source.diagnostic("module-link", error.to_string(), None))?;
+                Ok(source.pruned_inputs(linked.rel_inputs.keys()))
+            });
+        match world_check {
+            Ok(inputs) => pruned_inputs = inputs,
+            Err(error) => {
+                super::world_program::emit_error("check", BRIX_CLI_SCHEMA, error, json);
+                return EXIT_REJECTED_OR_UNKNOWN;
+            }
         }
+        for input in &pruned_inputs {
+            let severity = if deny_pruned_inputs {
+                "error"
+            } else {
+                "warning"
+            };
+            let message = format!(
+                "{}:{}:{}: {severity}: pruned-input: '{}' is outside the runtime program",
+                input.file.display(),
+                input.line,
+                input.column,
+                input.qualified_name,
+            );
+            human_lines.push(message.clone());
+            diagnostics.push(message);
+        }
+        had_error |= deny_pruned_inputs && !pruned_inputs.is_empty();
     }
 
     human_lines.extend(evidence_lines);
@@ -461,6 +498,10 @@ pub fn execute_check_with_context(
             commits: None,
             entity_decisions: None,
         };
+        let mut res = serde_json::to_value(res).expect("check result serializes");
+        if has_world_relational_items {
+            res["pruned_inputs"] = serde_json::json!(pruned_inputs);
+        }
         crate::json::emit_result_json(&res);
     } else {
         for line in human_lines {

@@ -1188,6 +1188,23 @@ pub fn canonicalize_input_shards(
 // Strict, Bounded Duplicate-Rejecting JSON Parser
 // ---------------------------------------------------------------------------
 
+/// Extract a string from a bounded JSON document, verifying the complete input.
+pub(crate) fn json_string_at_path(text: &str, path: &[&str]) -> Result<String, String> {
+    let limits = InputLimits::default();
+    if path.len() > limits.max_depth {
+        return Err("path exceeds JSON nesting limit".into());
+    }
+    let mut parser = StrictJsonParser::new(text, &limits);
+    let value = parser
+        .read_path_string(Some(path))
+        .map_err(|error| error.to_string())?;
+    parser.skip_whitespace();
+    if parser.pos != text.len() {
+        return Err("trailing bytes in JSON document".into());
+    }
+    value.ok_or_else(|| "path does not identify a JSON string".into())
+}
+
 struct StrictJsonParser<'a> {
     text: &'a str,
     bytes: &'a [u8],
@@ -1247,6 +1264,75 @@ impl<'a> StrictJsonParser<'a> {
 
     fn leave_depth(&mut self) {
         self.depth = self.depth.saturating_sub(1);
+    }
+
+    fn read_path_string(
+        &mut self,
+        path: Option<&[&str]>,
+    ) -> Result<Option<String>, InputDecodeError> {
+        self.skip_whitespace();
+        let kind = self.peek();
+        if kind == Some(b'"') {
+            let text = self.parse_string(self.limits.max_string_value_bytes)?;
+            return Ok(path.filter(|path| path.is_empty()).map(|_| text));
+        }
+        let (close, is_object) = match kind {
+            Some(b'{') => (b'}', true),
+            Some(b'[') => (b']', false),
+            _ => {
+                self.skip_any_value()?;
+                return Ok(None);
+            }
+        };
+        self.enter_depth()?;
+        self.pos += 1;
+        self.skip_whitespace();
+        if self.peek() == Some(close) {
+            self.pos += 1;
+            self.leave_depth();
+            return Ok(None);
+        }
+
+        let mut keys = BTreeSet::new();
+        let mut result = None;
+        let mut index = 0usize;
+        loop {
+            let matching = if is_object {
+                let key = self.parse_string(self.limits.max_string_value_bytes)?;
+                self.consume(b':', "JSON object field")?;
+                let matching = path
+                    .and_then(|path| path.first())
+                    .is_some_and(|part| *part == key);
+                if !keys.insert(key) {
+                    return Err(InputDecodeError::SyntaxError {
+                        message: "duplicate JSON object key".into(),
+                        offset: self.pos,
+                    });
+                }
+                matching
+            } else {
+                path.and_then(|path| path.first()).is_some_and(|part| {
+                    part.parse::<usize>() == Ok(index) && *part == index.to_string()
+                })
+            };
+            let subpath = if matching {
+                path.map(|path| &path[1..])
+            } else {
+                None
+            };
+            let value = self.read_path_string(subpath)?;
+            if matching {
+                result = value;
+            }
+            index += 1;
+            self.skip_whitespace();
+            if self.peek() == Some(close) {
+                self.pos += 1;
+                self.leave_depth();
+                return Ok(result);
+            }
+            self.consume(b',', "JSON member separator")?;
+        }
     }
 
     fn skip_whitespace(&mut self) {

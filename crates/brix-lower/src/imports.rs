@@ -217,6 +217,6 @@ fn declared_name(item: &Item) -> Option<String> {
         Item::Query(q) => Some(q.name.clone()),
         Item::Newtype(n) => Some(n.name.clone()),
         Item::TypeDef(t) => Some(t.name.clone()),
-        Item::Assume(_) | Item::Show(_) | Item::Use(_) => None,
+        Item::Assume(_) | Item::Show(_) | Item::Use(_) | Item::UseWorld(_) => None,
     }
 }

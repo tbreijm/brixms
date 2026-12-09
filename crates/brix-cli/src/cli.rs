@@ -30,6 +30,7 @@ pub enum Command {
     },
     Check {
         file: PathBuf,
+        deny_pruned_inputs: bool,
         input_paths: Vec<PathBuf>,
         json: bool,
         package_paths: Vec<PathBuf>,
@@ -102,12 +103,26 @@ pub enum Command {
 /// A `brix world` sub-operation and its arguments (ADR-0046 P5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorldOp {
+    QueryMany {
+        dir: PathBuf,
+    },
     Checks {
         dir: PathBuf,
+    },
+    CheckBatch {
+        dir: PathBuf,
+        batch_file: PathBuf,
+        checks: Vec<String>,
+        skip_unknown_relations: bool,
     },
     Sync {
         dir: PathBuf,
         bindings: PathBuf,
+    },
+    SyncChanges {
+        dir: PathBuf,
+        changes: PathBuf,
+        since_revision: u64,
     },
     NamedQuery {
         dir: PathBuf,
@@ -122,12 +137,14 @@ pub enum WorldOp {
         dir: PathBuf,
         program: PathBuf,
         package_paths: Vec<PathBuf>,
+        modules: Vec<String>,
     },
     Batch {
         dir: PathBuf,
         batch_file: PathBuf,
         replay: bool,
         profile: bool,
+        skip_unknown_relations: bool,
     },
     Query {
         dir: PathBuf,
@@ -522,6 +539,7 @@ fn parse_check_args(args: &[String], json: bool) -> Result<Command, CliUsageErro
     let mut positionals = Vec::new();
     let mut package_paths = Vec::new();
     let mut input_paths = Vec::new();
+    let mut deny_pruned_inputs = false;
     let mut i = 0;
 
     while i < args.len() {
@@ -530,6 +548,8 @@ fn parse_check_args(args: &[String], json: bool) -> Result<Command, CliUsageErro
             || try_parse_input_flag(arg, args, &mut i, &mut input_paths, "check", json)?
         {
             // Handled
+        } else if arg == "--deny-pruned-inputs" {
+            deny_pruned_inputs = true;
         } else if arg == "--package-path" {
             i += 1;
             if i >= args.len() {
@@ -571,6 +591,7 @@ fn parse_check_args(args: &[String], json: bool) -> Result<Command, CliUsageErro
 
     Ok(Command::Check {
         file: positionals.remove(0),
+        deny_pruned_inputs,
         input_paths,
         json,
         package_paths,
@@ -1603,7 +1624,7 @@ fn parse_rev(raw: &str, cmd_name: &str, json: bool) -> Result<u64, CliUsageError
 pub fn parse_world_args(args: &[String], json: bool) -> Result<Command, CliUsageError> {
     if args.is_empty() {
         return Err(CliUsageError::usage(
-            "missing sub-command for 'brix world'\nUsage: brix world <init|batch|checks|sync|query|query-named|decide|show|explain|audit|verify|import-kb|open-check|gc> ...".to_string(),
+            "missing sub-command for 'brix world'\nUsage: brix world <init|batch|checks|check-batch|sync|query|query-many|query-named|decide|show|explain|audit|verify|import-kb|open-check|gc> ...".to_string(),
             json,
             Some("world".to_string()),
         ));
@@ -1613,7 +1634,15 @@ pub fn parse_world_args(args: &[String], json: bool) -> Result<Command, CliUsage
     let op = match sub.as_str() {
         "init" => parse_world_init_args(rest, json)?,
         "batch" => parse_world_batch_args(rest, json)?,
+        "check-batch" => parse_world_check_batch_args(rest, json)?,
         "query" => parse_world_query_args(rest, json)?,
+        "query-many" => {
+            let paths: Vec<_> = rest.iter().filter(|arg| arg.as_str() != "--json").collect();
+            match paths.as_slice() {
+                [dir] if !dir.starts_with('-') => WorldOp::QueryMany { dir: PathBuf::from(dir) },
+                _ => return Err(CliUsageError::usage("usage: brix world query-many DIR --json", json, Some("world query-many".into()))),
+            }
+        }
         "query-named" => parse_world_named_query_args(rest, json)?,
         "sync" => parse_world_sync_args(rest, json)?,
         "checks" => {
@@ -1636,7 +1665,7 @@ pub fn parse_world_args(args: &[String], json: bool) -> Result<Command, CliUsage
         other => {
             return Err(CliUsageError::usage(
                 format!(
-                    "unknown 'brix world' sub-command: '{other}'\nUsage: brix world <init|batch|checks|sync|query|query-named|decide|show|explain|audit|verify|evidence|verify-evidence|import-kb|open-check|gc> ..."
+                    "unknown 'brix world' sub-command: '{other}'\nUsage: brix world <init|batch|checks|check-batch|sync|query|query-many|query-named|decide|show|explain|audit|verify|evidence|verify-evidence|import-kb|open-check|gc> ..."
                 ),
                 json,
                 Some("world".to_string()),
@@ -1649,23 +1678,30 @@ pub fn parse_world_args(args: &[String], json: bool) -> Result<Command, CliUsage
 fn parse_world_sync_args(args: &[String], json: bool) -> Result<WorldOp, CliUsageError> {
     let fail = || {
         CliUsageError::usage(
-            "usage: brix world sync DIR --bindings FILE [--json]",
-            json,
-            Some("world sync".into()),
-        )
+        "usage: brix world sync DIR (--bindings FILE | --changes FILE --since-revision N) [--json]",
+        json,
+        Some("world sync".into()),
+    )
     };
     let mut args = args.iter();
     let mut dir = None;
     let mut bindings = None;
+    let mut changes = None;
+    let mut since_revision = None;
     while let Some(arg) = args.next() {
+        let path = |value: Option<&String>| {
+            value
+                .filter(|value| !value.starts_with('-'))
+                .map(PathBuf::from)
+                .ok_or_else(fail)
+        };
         match arg.as_str() {
             "--json" => {}
-            "--bindings" if bindings.is_none() => {
-                let value = args
-                    .next()
-                    .filter(|arg| !arg.starts_with('-'))
-                    .ok_or_else(fail)?;
-                bindings = Some(PathBuf::from(value));
+            "--bindings" if bindings.is_none() => bindings = Some(path(args.next())?),
+            "--changes" if changes.is_none() => changes = Some(path(args.next())?),
+            "--since-revision" if since_revision.is_none() => {
+                let value = args.next().ok_or_else(fail)?;
+                since_revision = Some(parse_rev(value, "world sync", json)?);
             }
             filename if !filename.starts_with('-') && dir.is_none() => {
                 dir = Some(PathBuf::from(filename));
@@ -1673,20 +1709,48 @@ fn parse_world_sync_args(args: &[String], json: bool) -> Result<WorldOp, CliUsag
             _ => return Err(fail()),
         }
     }
-    Ok(WorldOp::Sync {
-        dir: dir.ok_or_else(fail)?,
-        bindings: bindings.ok_or_else(fail)?,
-    })
+    let dir = dir.ok_or_else(fail)?;
+    match (bindings, changes, since_revision) {
+        (Some(bindings), None, None) => Ok(WorldOp::Sync { dir, bindings }),
+        (None, Some(changes), Some(since_revision)) => Ok(WorldOp::SyncChanges {
+            dir,
+            changes,
+            since_revision,
+        }),
+        _ => Err(fail()),
+    }
 }
 
 fn parse_world_init_args(args: &[String], json: bool) -> Result<WorldOp, CliUsageError> {
     let cmd_name = "world init";
     let mut positionals = Vec::new();
     let mut package_paths = Vec::new();
+    let mut modules = Vec::new();
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
-        if arg == "--json"
+        if arg == "--modules" || arg == "--closure" {
+            i += 1;
+            let value = args
+                .get(i)
+                .filter(|value| !value.starts_with('-'))
+                .ok_or_else(|| {
+                    CliUsageError::usage("missing module name", json, Some(cmd_name.into()))
+                })?;
+            let names: Vec<_> = if arg == "--closure" {
+                vec![value.as_str()]
+            } else {
+                value.split(',').map(str::trim).collect()
+            };
+            if names.iter().any(|name| name.is_empty()) {
+                return Err(CliUsageError::usage(
+                    "empty module name",
+                    json,
+                    Some(cmd_name.into()),
+                ));
+            }
+            modules.extend(names.into_iter().map(str::to_owned));
+        } else if arg == "--json"
             || try_parse_package_path_flag(arg, args, &mut i, &mut package_paths, cmd_name, json)?
         {
             // Handled
@@ -1721,6 +1785,44 @@ fn parse_world_init_args(args: &[String], json: bool) -> Result<WorldOp, CliUsag
         dir,
         program,
         package_paths,
+        modules,
+    })
+}
+
+fn parse_world_check_batch_args(args: &[String], json: bool) -> Result<WorldOp, CliUsageError> {
+    let fail = || {
+        CliUsageError::usage(
+        "usage: brix world check-batch DIR BATCH [--check NAME] [--skip-unknown-relations] [--json]",
+        json,
+        Some("world check-batch".into()),
+    )
+    };
+    let mut args = args.iter();
+    let mut paths = Vec::new();
+    let mut checks = Vec::new();
+    let mut skip_unknown_relations = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--json" => {}
+            "--skip-unknown-relations" => skip_unknown_relations = true,
+            "--check" => checks.push(
+                args.next()
+                    .filter(|value| !value.starts_with('-'))
+                    .ok_or_else(fail)?
+                    .clone(),
+            ),
+            path if !path.starts_with('-') => paths.push(path),
+            _ => return Err(fail()),
+        }
+    }
+    let [dir, batch_file] = paths.as_slice() else {
+        return Err(fail());
+    };
+    Ok(WorldOp::CheckBatch {
+        dir: PathBuf::from(dir),
+        batch_file: PathBuf::from(batch_file),
+        checks,
+        skip_unknown_relations,
     })
 }
 
@@ -1729,6 +1831,7 @@ fn parse_world_batch_args(args: &[String], json: bool) -> Result<WorldOp, CliUsa
     let mut positionals = Vec::new();
     let mut replay = false;
     let mut profile = false;
+    let mut skip_unknown_relations = false;
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
@@ -1738,6 +1841,8 @@ fn parse_world_batch_args(args: &[String], json: bool) -> Result<WorldOp, CliUsa
             replay = true;
         } else if arg == "--profile" {
             profile = true;
+        } else if arg == "--skip-unknown-relations" {
+            skip_unknown_relations = true;
         } else if arg.starts_with('-') {
             return Err(CliUsageError::usage(
                 format!("unknown option: '{arg}'"),
@@ -1770,6 +1875,7 @@ fn parse_world_batch_args(args: &[String], json: bool) -> Result<WorldOp, CliUsa
         batch_file,
         replay,
         profile,
+        skip_unknown_relations,
     })
 }
 
@@ -3086,7 +3192,7 @@ Commands:
       Verify the whole knowledge base: every revision's digest, parent chain,
       recomputed program/snapshot identities, and a fresh replay of its result.
 
-  world <init|batch|checks|sync|query|query-named|decide|show|explain|audit|verify|import-kb|open-check|gc> <dir> ... [--json]
+  world <init|batch|checks|check-batch|sync|query|query-many|query-named|decide|show|explain|audit|verify|import-kb|open-check|gc> <dir> ... [--json]
       The persistent world runtime (ADR-0046): facts, operator state and decisions in a
       content-addressed store; opening restores state without replaying facts and a
       commit costs time proportional to the change. 'open-check' reports how a world
@@ -3094,6 +3200,7 @@ Commands:
       reclaims storage no retained revision references; 'import-kb' converts a 'brix kb'.
       See the README for a walkthrough.
 
+  world query-many <dir> --json   Read JSON requests from stdin, emit one result per line
   world query-named <dir> <name> --host-scope <host-policy.json>
       [--args <JSON-object>] [--rev <N>] [--limit <N>] [--cursor <token>] [--json]
       Run a declared read with typed parameters, a pinned revision and host-owned scope.
@@ -3102,10 +3209,17 @@ Commands:
   world checks <dir> [--json]
       Report declared empty-relation checks with row counts, samples and explain handles.
 
-  world sync <dir> --bindings <file.json> [--json]
-      Validate a SQLite snapshot and reconcile all inputs in one world revision.
+  world check-batch <dir> <batch.json> [--check NAME] [--skip-unknown-relations]
+      Evaluate a proposed batch and report checks without committing.
 
-  world batch <dir> <batch.json> [--profile] [--json]
+  world init <dir> <program.brix> [--modules MODULE,...] [--json]
+      Initialize a world with the selected modules and their dependencies.
+
+  world sync <dir> --bindings <file.json> [--json]
+  world sync <dir> --changes <batch.json> --since-revision N [--json]
+      Reconcile a SQLite snapshot or apply a revision-bound changes file.
+
+  world batch <dir> <batch.json> [--profile] [--skip-unknown-relations] [--json]
       Apply one atomic batch. --profile includes bounded operator/view costs and
       whole-commit I/O observations; cached replays report no fresh work.
 
@@ -3213,6 +3327,7 @@ mod tests {
         assert_eq!(
             cmd,
             Command::Check {
+                deny_pruned_inputs: false,
                 file: PathBuf::from("program.brix"),
                 json: false,
                 package_paths: vec![],
@@ -3225,6 +3340,7 @@ mod tests {
         assert_eq!(
             cmd,
             Command::Check {
+                deny_pruned_inputs: false,
                 file: PathBuf::from("program.brix"),
                 json: true,
                 package_paths: vec![],
@@ -3237,6 +3353,7 @@ mod tests {
         assert_eq!(
             cmd,
             Command::Check {
+                deny_pruned_inputs: false,
                 file: PathBuf::from("program.brix"),
                 json: true,
                 package_paths: vec![],
@@ -3256,6 +3373,7 @@ mod tests {
         assert_eq!(
             cmd,
             Command::Check {
+                deny_pruned_inputs: false,
                 file: PathBuf::from("program.brix"),
                 json: false,
                 package_paths: vec![PathBuf::from("/dir1"), PathBuf::from("/dir2")],
@@ -3275,6 +3393,7 @@ mod tests {
         assert_eq!(
             cmd,
             Command::Check {
+                deny_pruned_inputs: false,
                 file: PathBuf::from("program.brix"),
                 json: false,
                 package_paths: vec![],

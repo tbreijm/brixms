@@ -33,6 +33,130 @@ pub struct PreparedWorldBindings {
     schemas: Arc<BTreeMap<String, L3Schema>>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum TextBuiltin {
+    StartsWith,
+    Split,
+    Replace,
+    EnumToString,
+    JsonGetStr,
+}
+
+impl TextBuiltin {
+    const ALL: [Self; 5] = [
+        Self::StartsWith,
+        Self::Split,
+        Self::Replace,
+        Self::EnumToString,
+        Self::JsonGetStr,
+    ];
+    pub(crate) const MAX_BYTES: usize = 1024 * 1024;
+    pub(crate) const MAX_PARTS: usize = 1024;
+
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|builtin| builtin.surface_name() == name)
+    }
+
+    pub(crate) fn from_internal_name(name: &str) -> Option<Self> {
+        Self::from_name(name.strip_prefix("@brix.world.")?)
+    }
+
+    fn surface_name(self) -> &'static str {
+        match self {
+            Self::StartsWith => "starts_with",
+            Self::Split => "split",
+            Self::Replace => "replace",
+            Self::EnumToString => "enum_to_string",
+            Self::JsonGetStr => "json_get_str",
+        }
+    }
+
+    fn internal_name(self) -> String {
+        format!("@brix.world.{}", self.surface_name())
+    }
+
+    fn arity(self) -> usize {
+        match self {
+            Self::Replace => 3,
+            Self::EnumToString => 1,
+            Self::StartsWith | Self::Split | Self::JsonGetStr => 2,
+        }
+    }
+
+    pub(crate) fn result_type(self) -> ast::Ty {
+        match self {
+            Self::StartsWith => ast::Ty::Named("Bool".into()),
+            Self::Split => ast::Ty::App("List".into(), vec![ast::Ty::Named("Str".into())]),
+            Self::Replace | Self::EnumToString | Self::JsonGetStr => ast::Ty::Named("Str".into()),
+        }
+    }
+
+    pub(crate) fn evaluate(self, args: &[L3ValueV2]) -> Result<L3ValueV2, l3_v2::EvalFault> {
+        use l3_v2::EvalFault;
+        use L3ValueV2::{Bool, Ctor, List, Str};
+        let shape = || EvalFault::OperandShape("world text builtin argument type mismatch");
+        if args
+            .iter()
+            .any(|arg| matches!(arg, Str(value) if value.len() > Self::MAX_BYTES))
+        {
+            return Err(Self::resource_limit(
+                Self::MAX_BYTES,
+                "world text input bytes",
+            ));
+        }
+        Ok(match (self, args) {
+            (Self::StartsWith, [Str(text), Str(prefix)]) => Bool(text.starts_with(prefix)),
+            (Self::Split, [Str(text), Str(separator)]) if !separator.is_empty() => {
+                let mut values = Vec::new();
+                for part in text.split(separator) {
+                    if values.len() == Self::MAX_PARTS {
+                        return Err(Self::resource_limit(Self::MAX_PARTS, "split result items"));
+                    }
+                    values.push(Str(part.into()));
+                }
+                List(values.into())
+            }
+            (Self::Replace, [Str(text), Str(needle), Str(replacement)]) if !needle.is_empty() => {
+                let occurrences = text.matches(needle).count();
+                let result_len = text.len() - needle.len() * occurrences
+                    + replacement.len().saturating_mul(occurrences);
+                if result_len > Self::MAX_BYTES {
+                    return Err(Self::resource_limit(
+                        Self::MAX_BYTES,
+                        "replace result bytes",
+                    ));
+                }
+                Str(text.replace(needle, replacement))
+            }
+            (Self::EnumToString, [Ctor { variant, .. }]) => Str(variant.clone()),
+            (Self::JsonGetStr, [Str(text), List(path)]) => {
+                if path.len() > Self::MAX_PARTS {
+                    return Err(Self::resource_limit(Self::MAX_PARTS, "JSON path segments"));
+                }
+                let path = path
+                    .iter()
+                    .map(|value| match value {
+                        Str(segment) => Ok(segment.as_str()),
+                        _ => Err(shape()),
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                Str(crate::input::json_string_at_path(text, &path)
+                    .map_err(|detail| EvalFault::Numeric(format!("json_get_str: {detail}")))?)
+            }
+            _ => return Err(shape()),
+        })
+    }
+
+    fn resource_limit(limit: usize, subject: &str) -> l3_v2::EvalFault {
+        l3_v2::EvalFault::ResourceExhausted {
+            limit,
+            detail: subject.into(),
+        }
+    }
+}
+
 /// Rewrite `and` (`ast::BinOp::And`) to logical `&&` (`ast::BinOp::AndAnd`)
 /// throughout an expression tree.
 ///
@@ -66,7 +190,9 @@ fn normalize_world_and(expr: &ast::Expr) -> ast::Expr {
             limit: Box::new(normalize_world_and(limit)),
         },
         Expr::Call { func, args } => Expr::Call {
-            func: func.clone(),
+            func: TextBuiltin::from_name(func)
+                .map(TextBuiltin::internal_name)
+                .unwrap_or_else(|| func.clone()),
             args: args.iter().map(normalize_world_and).collect(),
         },
         Expr::Bin { op, lhs, rhs } => {
@@ -303,6 +429,11 @@ impl CompiledProgramEnv {
         let arities: BTreeMap<String, usize> = helpers
             .iter()
             .map(|(name, f)| (name.clone(), f.params.len()))
+            .chain(
+                TextBuiltin::ALL
+                    .into_iter()
+                    .map(|builtin| (builtin.internal_name(), builtin.arity())),
+            )
             .collect();
         let arities_arc = Arc::new(arities);
         let (nullary, variants_of, ambiguous_ctors) = build_constructor_tables(&schemas);

@@ -1906,7 +1906,7 @@ pub fn lower_finite_decision_plan(
                     "witness {name}"
                 )));
             }
-            ast::Item::Use(path) => {
+            ast::Item::Use(path) | ast::Item::UseWorld(path) => {
                 return Err(FiniteDecisionLowerError::UnresolvedImport(path.clone()));
             }
             ast::Item::Export(_) => {

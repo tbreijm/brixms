@@ -108,6 +108,7 @@ struct Parser {
     /// recursive expression rule and decremented on exit, so the bound tracks
     /// live stack rather than total rule applications.
     depth: usize,
+    relational_filter: bool,
     /// Sidecar per-item source info, recorded as each top-level item is
     /// parsed (see [`Self::parse_module`]). Never consulted by parsing itself
     /// — purely an additional recording alongside it.
@@ -121,6 +122,7 @@ impl Parser {
             pos: 0,
             limits,
             depth: 0,
+            relational_filter: false,
             item_source: Vec::new(),
         }
     }
@@ -225,6 +227,16 @@ impl Parser {
                 other, context
             ))),
         }
+    }
+
+    fn expect_field_name(&mut self, context: &str) -> Result<String, ParseError> {
+        let name = match self.peek() {
+            TokenKind::Audit => "audit",
+            TokenKind::Rule => "rule",
+            _ => return self.expect_ident(context).map(|(name, _)| name),
+        };
+        self.advance();
+        Ok(name.into())
     }
 
     fn expect_contextual_ident(&mut self, expected: &str, context: &str) -> Result<(), ParseError> {
@@ -367,7 +379,17 @@ impl Parser {
         match self.peek() {
             TokenKind::Use => {
                 self.advance();
-                self.parse_use_path().map(Item::Use)
+                let path = self.parse_use_path()?;
+                if self.check(&TokenKind::For) {
+                    self.advance();
+                    if !matches!(self.peek(), TokenKind::Ident(word) if word == "world") {
+                        return Err(self.error("expected 'world' after 'for' in import"));
+                    }
+                    self.advance();
+                    Ok(Item::UseWorld(path))
+                } else {
+                    Ok(Item::Use(path))
+                }
             }
             TokenKind::Config => {
                 self.advance();
@@ -431,7 +453,7 @@ impl Parser {
                 if matches!(inner, Item::Export(_)) {
                     return Err(self.error("redundant 'export' modifier"));
                 }
-                if matches!(inner, Item::Use(_)) {
+                if matches!(inner, Item::Use(_) | Item::UseWorld(_)) {
                     return Err(self.error("'export' cannot be applied to 'use'"));
                 }
                 Ok(Item::Export(Box::new(inner)))
@@ -483,19 +505,81 @@ impl Parser {
         let key_fields = if self.check(&TokenKind::OpenParen) {
             self.advance();
             let fields = self.parse_comma_separated(TokenKind::CloseParen, |p| {
-                p.expect_ident("key field name").map(|(s, _)| s)
+                p.expect_field_name("key field name")
             })?;
             self.consume(TokenKind::CloseParen, "rel input key list ')'")?;
             fields
         } else {
-            let field = self.expect_ident("key field name")?.0;
+            let field = self.expect_field_name("key field name")?;
             vec![field]
         };
+        let mut constraints = Vec::<RelInputConstraint>::new();
+        while matches!(self.peek(), TokenKind::Ident(word) if word == "constraint") {
+            self.advance();
+            let name = self.expect_ident("input constraint name")?.0;
+            if constraints.iter().any(|constraint| constraint.name == name) {
+                return Err(self.error(format!("duplicate input constraint '{name}'")));
+            }
+            self.consume(TokenKind::Where, "input constraint 'where'")?;
+            let predicate = self.parse_expr()?;
+            if !matches!(self.peek(), TokenKind::Ident(word) if word == "message") {
+                return Err(self.error("expected 'message' after input constraint predicate"));
+            }
+            self.advance();
+            let TokenKind::Str(message) = self.peek() else {
+                return Err(self.error("expected an input constraint message string"));
+            };
+            let message = message.clone();
+            self.advance();
+            constraints.push(RelInputConstraint {
+                name,
+                predicate,
+                message,
+            });
+        }
         Ok(RelInputDecl {
             name,
             ty,
             key_fields,
+            constraints,
         })
+    }
+
+    fn parse_rel_sources(&mut self) -> Result<(Vec<RelBinding>, Vec<String>), ParseError> {
+        let mut sources = Vec::new();
+        let mut cross_joins = Vec::new();
+        let mut cross = false;
+        loop {
+            let var = self.expect_ident("relation binding variable")?.0;
+            let relation = if self.check(&TokenKind::In) {
+                self.advance();
+                self.parse_qualified_name("relation name")?
+            } else {
+                var.clone()
+            };
+            if cross {
+                cross_joins.push(var.clone());
+            }
+            sources.push(RelBinding { var, relation });
+            cross = matches!(self.peek(), TokenKind::Ident(word) if word == "cross");
+            if cross {
+                self.advance();
+                self.expect_contextual_ident("join", "cross join")?;
+            } else if self.check(&TokenKind::Comma) {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        Ok((sources, cross_joins))
+    }
+
+    fn parse_having(&mut self) -> Result<Option<Expr>, ParseError> {
+        if matches!(self.peek(), TokenKind::Ident(word) if word == "having") {
+            self.advance();
+            return self.parse_relational_filter(false).map(Some);
+        }
+        Ok(None)
     }
 
     fn parse_rel_derived_decl(
@@ -517,13 +601,27 @@ impl Parser {
             } else {
                 false
             };
-            let first = self.parse_qualified_name("union left relation")?;
-            self.consume(TokenKind::Comma, "union ','")?;
-            let second = self.parse_qualified_name("union right relation")?;
-            let mut sources = vec![first, second];
-            while self.check(&TokenKind::Comma) {
-                self.advance();
+            let mut sources = Vec::new();
+            let mut union_projections = Vec::new();
+            loop {
                 sources.push(self.parse_qualified_name("union source relation")?);
+                let projection = if matches!(self.peek(), TokenKind::Ident(word) if word == "as") {
+                    self.advance();
+                    Some(self.parse_expr()?)
+                } else {
+                    None
+                };
+                union_projections.push(projection);
+                if !self.check(&TokenKind::Comma) {
+                    break;
+                }
+                self.advance();
+            }
+            if sources.len() < 2 {
+                return Err(self.error("union requires at least two source relations"));
+            }
+            if union_projections.iter().all(Option::is_none) {
+                union_projections.clear();
             }
             let union_keys = if union_distinct {
                 if self.check(&TokenKind::Key) {
@@ -537,12 +635,12 @@ impl Parser {
                 let keys = if self.check(&TokenKind::OpenParen) {
                     self.advance();
                     let keys = self.parse_comma_separated(TokenKind::CloseParen, |p| {
-                        p.expect_ident("union key field").map(|(s, _)| s)
+                        p.expect_field_name("union key field")
                     })?;
                     self.consume(TokenKind::CloseParen, "union key ')'")?;
                     keys
                 } else {
-                    vec![self.expect_ident("union key field")?.0]
+                    vec![self.expect_field_name("union key field")?]
                 };
                 if keys.is_empty() {
                     return Err(self.error("union key list cannot be empty"));
@@ -570,32 +668,20 @@ impl Parser {
                     select: Expr::AnonRecord(Vec::new()),
                     from,
                     where_clause: None,
-                    not_exists: None,
+                    exists: None,
                     optional: None,
                     otherwise: None,
                     group_by: Vec::new(),
+                    cross_joins: Vec::new(),
+                    having: None,
+                    union_projections,
                 },
             });
         }
         self.consume(TokenKind::Select, "rel derived 'select'")?;
         let select = self.parse_expr()?;
         self.consume(TokenKind::From, "rel derived 'from'")?;
-        let mut from = Vec::new();
-        loop {
-            let var = self.expect_ident("relation binding variable")?.0;
-            let relation = if self.check(&TokenKind::In) {
-                self.advance();
-                self.parse_qualified_name("relation name")?
-            } else {
-                var.clone()
-            };
-            from.push(RelBinding { var, relation });
-            if self.check(&TokenKind::Comma) {
-                self.advance();
-            } else {
-                break;
-            }
-        }
+        let (from, cross_joins) = self.parse_rel_sources()?;
         let optional = if matches!(self.peek(), TokenKind::Ident(word) if word == "optional") {
             self.advance();
             let var = self.expect_ident("optional relation binding")?.0;
@@ -616,34 +702,30 @@ impl Parser {
         } else {
             None
         };
-        let mut not_exists = None;
+        let mut exists = None;
         let where_clause = if self.check(&TokenKind::Where) {
             self.advance();
-            let filter = if self.check(&TokenKind::Not) {
+            let filter = if self.starts_existence() {
                 None
             } else {
-                self.enter()?;
-                let filter = self.parse_expr_bp_before_absence(true);
-                self.leave();
-                Some(filter?)
+                Some(self.parse_relational_filter(true)?)
             };
-            if self.check(&TokenKind::AmpAmp)
-                && self
-                    .tokens
-                    .get(self.pos + 1)
-                    .is_some_and(|t| t.kind == TokenKind::Not)
-            {
+            if self.starts_existence_conjunct() {
                 self.advance();
             }
-            if self.check(&TokenKind::Not) {
-                self.advance();
-                self.consume(TokenKind::Exists, "not exists")?;
+            if self.starts_existence() {
+                let negated = self.check(&TokenKind::Not);
+                if negated {
+                    self.advance();
+                }
+                self.consume(TokenKind::Exists, "correlated exists")?;
                 let var = self.expect_ident("not-exists binding variable")?.0;
                 self.consume(TokenKind::In, "not-exists 'in'")?;
                 let relation = self.parse_qualified_name("not-exists relation name")?;
                 self.consume(TokenKind::Where, "not-exists 'where'")?;
-                let predicate = self.parse_expr()?;
-                not_exists = Some(RelNotExists {
+                let predicate = self.parse_relational_filter(false)?;
+                exists = Some(RelExists {
+                    negated,
                     binding: RelBinding { var, relation },
                     predicate,
                 });
@@ -668,6 +750,7 @@ impl Parser {
         } else {
             Vec::new()
         };
+        let having = self.parse_having()?;
         Ok(RelDerivedDecl {
             name,
             check,
@@ -677,10 +760,13 @@ impl Parser {
                 select,
                 from,
                 where_clause,
-                not_exists,
+                exists,
                 optional,
                 otherwise,
                 group_by,
+                cross_joins,
+                having,
+                union_projections: Vec::new(),
             },
         })
     }
@@ -693,8 +779,13 @@ impl Parser {
         let severity = match self.peek() {
             TokenKind::Ident(word) if word == "error" => CheckSeverity::Error,
             TokenKind::Ident(word) if word == "warning" => CheckSeverity::Warning,
+            TokenKind::Ident(word) if word == "report" => CheckSeverity::Report,
             TokenKind::Ident(word) if word == "info" => CheckSeverity::Info,
-            _ => return Err(self.error("expected check severity 'error', 'warning', or 'info'")),
+            _ => {
+                return Err(
+                    self.error("expected check severity 'error', 'warning', 'report', or 'info'")
+                )
+            }
         };
         self.advance();
         if !matches!(self.peek(), TokenKind::Ident(word) if word == "message") {
@@ -735,50 +826,31 @@ impl Parser {
         self.consume(TokenKind::Select, "named query 'select'")?;
         let select = self.parse_expr()?;
         self.consume(TokenKind::From, "named query 'from'")?;
-        let mut from = Vec::new();
-        loop {
-            let var = self.expect_ident("relation binding variable")?.0;
-            let relation = if self.check(&TokenKind::In) {
-                self.advance();
-                self.parse_qualified_name("relation name")?
-            } else {
-                var.clone()
-            };
-            from.push(RelBinding { var, relation });
-            if self.check(&TokenKind::Comma) {
-                self.advance();
-            } else {
-                break;
-            }
-        }
-        let mut not_exists = None;
+        let (from, cross_joins) = self.parse_rel_sources()?;
+        let mut exists = None;
         let where_clause = if self.check(&TokenKind::Where) {
             self.advance();
-            let filter = if self.check(&TokenKind::Not) {
+            let filter = if self.starts_existence() {
                 None
             } else {
-                self.enter()?;
-                let filter = self.parse_expr_bp_before_absence(true);
-                self.leave();
-                Some(filter?)
+                Some(self.parse_relational_filter(true)?)
             };
-            if self.check(&TokenKind::AmpAmp)
-                && self
-                    .tokens
-                    .get(self.pos + 1)
-                    .is_some_and(|t| t.kind == TokenKind::Not)
-            {
+            if self.starts_existence_conjunct() {
                 self.advance();
             }
-            if self.check(&TokenKind::Not) {
-                self.advance();
-                self.consume(TokenKind::Exists, "not exists")?;
+            if self.starts_existence() {
+                let negated = self.check(&TokenKind::Not);
+                if negated {
+                    self.advance();
+                }
+                self.consume(TokenKind::Exists, "correlated exists")?;
                 let var = self.expect_ident("not-exists binding variable")?.0;
                 self.consume(TokenKind::In, "not-exists 'in'")?;
                 let relation = self.parse_qualified_name("not-exists relation name")?;
                 self.consume(TokenKind::Where, "not-exists 'where'")?;
-                let predicate = self.parse_expr()?;
-                not_exists = Some(RelNotExists {
+                let predicate = self.parse_relational_filter(false)?;
+                exists = Some(RelExists {
+                    negated,
                     binding: RelBinding { var, relation },
                     predicate,
                 });
@@ -803,10 +875,11 @@ impl Parser {
         } else {
             Vec::new()
         };
+        let having = self.parse_having()?;
         let relation_bindings: std::collections::BTreeSet<&str> = from
             .iter()
             .map(|binding| binding.var.as_str())
-            .chain(not_exists.iter().map(|anti| anti.binding.var.as_str()))
+            .chain(exists.iter().map(|anti| anti.binding.var.as_str()))
             .collect();
         for param in &params {
             if relation_bindings.contains(param.name.as_str()) {
@@ -831,10 +904,13 @@ impl Parser {
                 select,
                 from,
                 where_clause,
-                not_exists,
+                exists,
                 optional: None,
                 otherwise: None,
                 group_by,
+                cross_joins,
+                having,
+                union_projections: Vec::new(),
             },
         })
     }
@@ -914,7 +990,7 @@ impl Parser {
     }
 
     fn parse_field_decl(&mut self) -> Result<FieldDecl, ParseError> {
-        let name = self.expect_ident("field name")?.0;
+        let name = self.expect_field_name("field name")?;
         self.consume(TokenKind::Colon, "field ':'")?;
         let ty = self.parse_ty()?;
         Ok(FieldDecl { name, ty })
@@ -1548,6 +1624,26 @@ impl Parser {
         self.parse_expr_bp_before_absence(false)
     }
 
+    fn starts_existence_at(&self, index: usize) -> bool {
+        match self.tokens.get(index).map(|token| &token.kind) {
+            Some(TokenKind::Exists) => true,
+            Some(TokenKind::Not) => self
+                .tokens
+                .get(index + 1)
+                .is_some_and(|token| token.kind == TokenKind::Exists),
+            _ => false,
+        }
+    }
+
+    fn starts_existence(&self) -> bool {
+        self.starts_existence_at(self.pos)
+    }
+
+    fn starts_existence_conjunct(&self) -> bool {
+        matches!(self.peek(), TokenKind::AmpAmp | TokenKind::And)
+            && self.starts_existence_at(self.pos + 1)
+    }
+
     // A correlated absence predicate is a top-level query conjunct, not a
     // general expression. Nested expressions retain the ordinary grammar.
     fn parse_expr_bp_before_absence(&mut self, stop_at_absence: bool) -> Result<Expr, ParseError> {
@@ -1560,24 +1656,24 @@ impl Parser {
         let mut operators: Vec<(u8, BinOp, bool)> = Vec::new();
 
         loop {
-            if stop_at_absence
-                && self.check(&TokenKind::AmpAmp)
-                && self
-                    .tokens
-                    .get(self.pos + 1)
-                    .is_some_and(|t| t.kind == TokenKind::Not)
-            {
+            if stop_at_absence && self.starts_existence_conjunct() {
                 if operators
                     .iter()
                     .any(|(_, op, _)| matches!(op, BinOp::OrOr | BinOp::Then | BinOp::And))
                 {
-                    return Err(self.error("not exists must be a top-level conjunct; parenthesize the preceding filter"));
+                    return Err(self.error(
+                        "exists must be a top-level conjunct; parenthesize the preceding filter",
+                    ));
                 }
                 break;
             }
             let (binding_power, op, is_comparison) = match self.peek() {
                 TokenKind::Then => (1, BinOp::Then, false),
+                TokenKind::And if self.relational_filter => (5, BinOp::AndAnd, false),
                 TokenKind::And => (1, BinOp::And, false),
+                TokenKind::Ident(word) if self.relational_filter && word == "or" => {
+                    (3, BinOp::OrOr, false)
+                }
                 TokenKind::PipePipe => (3, BinOp::OrOr, false),
                 TokenKind::AmpAmp => (5, BinOp::AndAnd, false),
                 TokenKind::Lt => (7, BinOp::Lt, true),
@@ -1652,8 +1748,22 @@ impl Parser {
         out
     }
 
+    fn parse_relational_filter(&mut self, stop_at_existence: bool) -> Result<Expr, ParseError> {
+        self.enter()?;
+        let previous = std::mem::replace(&mut self.relational_filter, true);
+        let filter = self.parse_expr_bp_before_absence(stop_at_existence);
+        self.relational_filter = previous;
+        self.leave();
+        filter
+    }
+
     fn parse_expr_prefix(&mut self) -> Result<Expr, ParseError> {
         match self.peek() {
+            TokenKind::Not if self.relational_filter => {
+                self.advance();
+                let inner = self.parse_prefix_operand()?;
+                Ok(Expr::Not(Box::new(inner)))
+            }
             TokenKind::Bang => {
                 self.advance();
                 let inner = self.parse_prefix_operand()?;
@@ -1716,7 +1826,7 @@ impl Parser {
         loop {
             if self.check(&TokenKind::Dot) {
                 self.advance();
-                let field_name = self.expect_ident("field access after '.'")?.0;
+                let field_name = self.expect_field_name("field access after '.'")?;
                 if field_name == "take" && self.check(&TokenKind::OpenParen) {
                     self.advance();
                     let limit = self.parse_expr()?;
@@ -1774,7 +1884,7 @@ impl Parser {
     fn parse_anon_record_expr(&mut self) -> Result<Expr, ParseError> {
         self.advance();
         let fields = self.parse_comma_separated(TokenKind::CloseBrace, |p| {
-            let fname = p.expect_ident("anonymous record field name")?.0;
+            let fname = p.expect_field_name("anonymous record field name")?;
             p.consume(TokenKind::Colon, "':' in anonymous record")?;
             let fexpr = p.parse_expr()?;
             Ok((fname, fexpr))
@@ -1877,7 +1987,7 @@ impl Parser {
         if is_record {
             self.advance(); // consume '{'
             let fields = self.parse_comma_separated(TokenKind::CloseBrace, |p| {
-                let fname = p.expect_ident("record field name")?.0;
+                let fname = p.expect_field_name("record field name")?;
                 p.consume(TokenKind::Colon, "':' in record literal")?;
                 let fexpr = p.parse_expr()?;
                 Ok((fname, fexpr))

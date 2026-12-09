@@ -1130,6 +1130,18 @@ fn build_grouped_row(
             GroupProjection::Count => {
                 row.insert(name.clone(), Value::Int(entries.len() as i64));
             }
+            GroupProjection::CountIf(_) => {
+                let count = entries
+                    .iter()
+                    .filter(|(aggregates, _, _)| aggregates[idx] == Some(Value::Bool(true)))
+                    .count();
+                row.insert(
+                    name.clone(),
+                    Value::Int(i64::try_from(count).map_err(|_| {
+                        WorldError::NetworkError("reference grouped count_if overflow".into())
+                    })?),
+                );
+            }
             GroupProjection::SumInt(_) => {
                 let mut sum = 0i128;
                 for (agg, _, _) in entries {
@@ -1637,6 +1649,7 @@ pub struct ReferenceProgram {
     pub compiled_operators: Vec<CompiledOperator>,
     pub program_env: Option<Arc<CompiledProgramEnv>>,
     pub collect_ordering: CollectOrdering,
+    input_constraints: super::network::InputConstraints,
 }
 
 /// Resolve a [`LinkedProgram`] into a [`ReferenceProgram`]. Independently re-implements the
@@ -1779,6 +1792,7 @@ pub fn from_program_with_collect_ordering(
                     .map(|(_, projection)| {
                         let expr = match projection {
                             GroupProjection::SumInt(expr)
+                            | GroupProjection::CountIf(expr)
                             | GroupProjection::SumDecimal(expr)
                             | GroupProjection::Min(expr)
                             | GroupProjection::Max(expr)
@@ -1898,8 +1912,10 @@ pub fn from_program_with_collect_ordering(
         functions.insert(callable.name.clone(), callable.clone());
     }
 
+    let input_constraints = super::network::compile_input_constraints(program, &dag, &program_env)?;
     Ok(ReferenceProgram {
         dag,
+        input_constraints,
         decides,
         functions,
         compiled_operators,
@@ -2147,6 +2163,14 @@ fn evaluate_once_with_budget(
                                     other => other,
                                 })?,
                         );
+                    }
+                    if let Some(constraints) = program.input_constraints.get(relation) {
+                        super::network::validate_input_constraints(
+                            constraints,
+                            relation,
+                            key,
+                            &scalar_bindings(&row)?,
+                        )?;
                     }
                     let declared_key = source_key_fields
                         .iter()

@@ -467,7 +467,7 @@ impl ModuleGraph {
         // Extract direct imports
         let mut direct_imports = Vec::new();
         for item in &parsed.items {
-            if let Item::Use(path) = item {
+            if let Item::Use(path) | Item::UseWorld(path) = item {
                 if !direct_imports.contains(path) {
                     direct_imports.push(path.clone());
                 }
@@ -707,6 +707,27 @@ impl ModuleGraph {
             .map(|(name, _)| name.clone())
             .collect();
 
+        let world_roots: BTreeSet<_> = root
+            .ast
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::UseWorld(module) => Some(module.as_str()),
+                _ => None,
+            })
+            .collect();
+        reachable_symbols.extend(
+            all_configs
+                .keys()
+                .chain(all_functions.keys())
+                .chain(all_rel_inputs.keys())
+                .chain(all_rel_derived.keys())
+                .chain(all_rules.keys())
+                .chain(all_decides.keys())
+                .filter(|name| world_roots.contains(name.module.as_str()))
+                .cloned(),
+        );
+
         // Initialize seeds from root module
         for item in &root.ast.items {
             let decl = match item {
@@ -810,6 +831,9 @@ impl ModuleGraph {
                 }
                 if let Some(input) = all_rel_inputs.get(&q) {
                     trace_ty_deps(&input.ty, &q.module, &mut deps, &all_configs);
+                    for constraint in &input.constraints {
+                        trace_expr_deps(&constraint.predicate, &q.module, &mut deps, &all_configs);
+                    }
                 }
                 if let Some(rule) = all_rules.get(&q) {
                     trace_callable_deps(rule, &q.module, &mut deps, &all_configs);
@@ -1157,7 +1181,7 @@ fn trace_rel_query_deps(
     if let Some(w) = &query.where_clause {
         trace_expr_deps(w, current_module, reachable, all_configs);
     }
-    if let Some(anti) = &query.not_exists {
+    if let Some(anti) = &query.exists {
         reachable.insert(QualifiedName::relation_reference(
             current_module,
             &anti.binding.relation,
@@ -1174,7 +1198,12 @@ fn trace_rel_query_deps(
     if let Some(otherwise) = &query.otherwise {
         trace_expr_deps(otherwise, current_module, reachable, all_configs);
     }
-    for g in &query.group_by {
+    for g in query
+        .group_by
+        .iter()
+        .chain(query.having.iter())
+        .chain(query.union_projections.iter().flatten())
+    {
         trace_expr_deps(g, current_module, reachable, all_configs);
     }
 }
@@ -1616,7 +1645,40 @@ impl NominalResolver<'_> {
                     &f.params.iter().map(|p| p.name.clone()).collect(),
                 )?;
             }
-            Item::RelInput(input) => self.ty(&mut input.ty)?,
+            Item::RelInput(input) => {
+                self.ty(&mut input.ty)?;
+                let fields = match &input.ty {
+                    ast::Ty::Record(fields) => Some(fields),
+                    ast::Ty::Named(name) => name.rsplit_once("::").and_then(|(module, name)| {
+                        self.graph.modules.get(module).and_then(|module| {
+                            module.ast.items.iter().find_map(|item| {
+                                let item = match item {
+                                    Item::Export(inner) => inner.as_ref(),
+                                    other => other,
+                                };
+                                match item {
+                                    Item::Config(config) if config.name == name => {
+                                        match &config.body {
+                                            ast::ConfigBody::Record(fields) => Some(fields),
+                                            _ => None,
+                                        }
+                                    }
+                                    _ => None,
+                                }
+                            })
+                        })
+                    }),
+                    _ => None,
+                };
+                let names = fields
+                    .into_iter()
+                    .flatten()
+                    .map(|field| field.name.clone())
+                    .collect();
+                for constraint in &mut input.constraints {
+                    self.expr(&mut constraint.predicate, &names)?;
+                }
+            }
             Item::Input(input) => self.ty(&mut input.ty)?,
             Item::RelDerived(derived) => {
                 let mut bound: BTreeSet<String> =
@@ -1643,7 +1705,7 @@ impl NominalResolver<'_> {
                 let mut bound: BTreeSet<String> =
                     query.params.iter().map(|p| p.name.clone()).collect();
                 bound.extend(query.query.from.iter().map(|b| b.var.clone()));
-                if let Some(anti) = &query.query.not_exists {
+                if let Some(anti) = &query.query.exists {
                     bound.insert(anti.binding.var.clone());
                 }
                 if let Some(optional) = &query.query.optional {
@@ -1656,7 +1718,7 @@ impl NominalResolver<'_> {
                 if let Some(value) = &mut query.query.where_clause {
                     self.expr(value, &bound)?;
                 }
-                if let Some(anti) = &mut query.query.not_exists {
+                if let Some(anti) = &mut query.query.exists {
                     self.expr(&mut anti.predicate, &bound)?;
                 }
                 if let Some(optional) = &mut query.query.optional {
@@ -1737,7 +1799,12 @@ fn trace_item_deps(
             trace_callable_deps(callable, module, deps, all_configs)
         }
         Item::Config(config) => trace_config_deps(config, module, deps, all_configs),
-        Item::RelInput(input) => trace_ty_deps(&input.ty, module, deps, all_configs),
+        Item::RelInput(input) => {
+            trace_ty_deps(&input.ty, module, deps, all_configs);
+            for constraint in &input.constraints {
+                trace_expr_deps(&constraint.predicate, module, deps, all_configs);
+            }
+        }
         Item::RelDerived(derived) => {
             trace_rel_query_deps(&derived.query, module, deps, all_configs)
         }

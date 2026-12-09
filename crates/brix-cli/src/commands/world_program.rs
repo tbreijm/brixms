@@ -73,6 +73,14 @@ pub struct WorldProgram {
     pub paths: BTreeMap<String, PathBuf>,
 }
 
+#[derive(serde::Serialize)]
+pub struct PrunedInput {
+    pub qualified_name: String,
+    pub file: PathBuf,
+    pub line: usize,
+    pub column: usize,
+}
+
 impl WorldProgram {
     pub fn load(file: &Path, package_paths: &[PathBuf]) -> Result<Self, SourceError> {
         let root_name = file.file_stem().and_then(|s| s.to_str()).unwrap_or("root");
@@ -211,6 +219,70 @@ impl WorldProgram {
         )
     }
 
+    pub fn world_sources(
+        &self,
+        modules: &[String],
+    ) -> Result<(String, BTreeMap<String, String>), SourceError> {
+        let mut sources: BTreeMap<_, _> = self
+            .graph
+            .modules
+            .iter()
+            .map(|(name, module)| (name.clone(), module.source.clone()))
+            .collect();
+        if modules.is_empty() {
+            return Ok((self.graph.root_module.clone(), sources));
+        }
+        let modules: std::collections::BTreeSet<_> = modules.iter().collect();
+        for module in &modules {
+            if !sources.contains_key(*module) {
+                return Err(self.diagnostic(
+                    "module-not-found",
+                    format!("world module '{module}' is outside the source closure",),
+                    None,
+                ));
+            }
+        }
+        let mut root = "__brix_world_scope".to_owned();
+        while sources.contains_key(&root) {
+            root.push('_');
+        }
+        let source = modules
+            .into_iter()
+            .map(|module| format!("use {module} for world\n"))
+            .collect::<String>();
+        sources.insert(root.clone(), source);
+        Ok((root, sources))
+    }
+
+    pub fn pruned_inputs(
+        &self,
+        retained: impl IntoIterator<Item = impl ToString>,
+    ) -> Vec<PrunedInput> {
+        let retained: std::collections::BTreeSet<_> =
+            retained.into_iter().map(|name| name.to_string()).collect();
+        let mut pruned = Vec::new();
+        for (module, parsed) in &self.graph.modules {
+            for (item, info) in parsed.ast.items.iter().zip(&parsed.source_map.items) {
+                let item = match item {
+                    Item::Export(inner) => inner.as_ref(),
+                    other => other,
+                };
+                if let Item::RelInput(input) = item {
+                    let qualified_name = format!("{module}::{}", input.name);
+                    if !retained.contains(&qualified_name) {
+                        pruned.push(PrunedInput {
+                            qualified_name,
+                            file: self.paths[module].clone(),
+                            line: info.span.start_line,
+                            column: info.span.start_col,
+                        });
+                    }
+                }
+            }
+        }
+        pruned
+    }
+
     pub fn admit(&self, program: &LinkedProgram) -> Result<(), SourceError> {
         WorldNetwork::from_program_with_collect_ordering(program, CollectOrdering::TypedKeyV1)
             .map_err(|error| {
@@ -279,7 +351,7 @@ fn import_location(path: &Path, name: &str) -> Option<(PathBuf, usize, usize)> {
 
 pub fn is_relational_item(item: &Item) -> bool {
     match item {
-        Item::RelInput(_) | Item::RelDerived(_) | Item::Query(_) => true,
+        Item::UseWorld(_) | Item::RelInput(_) | Item::RelDerived(_) | Item::Query(_) => true,
         Item::Export(inner) => is_relational_item(inner),
         _ => false,
     }

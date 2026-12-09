@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use super::batch::{WorldBatch, WorldBatchOp};
@@ -95,10 +95,86 @@ fn link_closure(
     Ok((linked, graph_manifest, closure))
 }
 
+#[derive(Clone)]
+struct CachedViewProgram {
+    sources: Arc<BTreeMap<String, String>>,
+    root: String,
+    digest: Digest,
+    ordering: CollectOrdering,
+    network: WorldNetwork,
+}
+
+// One immutable, empty template per process. Persisted state and world paths
+// are attached to a clone only after the current revision is verified.
+static VIEW_PROGRAM_CACHE: Mutex<Option<CachedViewProgram>> = Mutex::new(None);
+
+fn compile_view_program(
+    root: &str,
+    sources: BTreeMap<String, String>,
+    digest: Digest,
+    ordering: CollectOrdering,
+) -> Result<WorldNetwork, WorldError> {
+    if let Some(hit) = VIEW_PROGRAM_CACHE
+        .lock()
+        .ok()
+        .and_then(|cache| cache.clone())
+    {
+        if hit.root == root
+            && hit.digest == digest
+            && hit.ordering == ordering
+            && hit.sources.as_ref() == &sources
+        {
+            return Ok(hit.network);
+        }
+    }
+
+    let (linked, manifest, closure) = link_closure(root, &sources)?;
+    verify_bound_closure(&manifest, closure.len(), sources.len(), digest)?;
+    admit_linked_queries(&linked)?;
+    let network = WorldNetwork::from_program_with_collect_ordering(&linked, ordering)?;
+    if let Ok(mut cache) = VIEW_PROGRAM_CACHE.lock() {
+        *cache = Some(CachedViewProgram {
+            sources: Arc::new(sources),
+            root: root.into(),
+            digest,
+            ordering,
+            network: network.clone(),
+        });
+    }
+    Ok(network)
+}
+
+fn verify_bound_closure(
+    manifest: &ProgramGraphManifest,
+    closure_len: usize,
+    sources_len: usize,
+    digest: Digest,
+) -> Result<(), WorldError> {
+    if closure_len != sources_len {
+        return Err(WorldError::InvalidSchema(
+            "program source map contains modules outside the transitive closure".into(),
+        ));
+    }
+    if digest != manifest.transitive_manifest_digest {
+        return Err(WorldError::InvalidSchema(
+            "program closure digest does not match world manifest".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn admit_linked_queries(linked: &LinkedProgram) -> Result<(), WorldError> {
+    brix_lower::relation_dag::admit_named_queries_v1(linked).map_err(|error| {
+        WorldError::InvalidSchema(format!("named query admission failed: {error}"))
+    })?;
+    Ok(())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SessionAccess {
     Writer,
     Inspect,
+    Views,
     Scoped,
 }
 
@@ -494,7 +570,7 @@ fn scoped_query_input_relations(
             for binding in &derived.query.from {
                 visit(program, &binding.relation, &qname.module, inputs, seen)?;
             }
-            if let Some(anti) = &derived.query.not_exists {
+            if let Some(anti) = &derived.query.exists {
                 visit(program, &anti.binding.relation, &qname.module, inputs, seen)?;
             }
             if let Some(optional) = &derived.query.optional {
@@ -523,7 +599,7 @@ fn scoped_query_input_relations(
             &mut seen,
         )?;
     }
-    if let Some(anti) = &query.query.not_exists {
+    if let Some(anti) = &query.query.exists {
         visit(
             program,
             &anti.binding.relation,
@@ -1288,6 +1364,7 @@ pub struct WorldSession {
     pub relations: BTreeMap<String, TrieMap<WorldKey, WorldTuple>>,
     pub secondary_indexes: BTreeMap<String, TrieMap<WorldKey, WorldTuple>>,
     pub idempotency: IdempotencyIndex,
+    deferred_idempotency: bool,
     /// The GC generation marker (`objects/GC_EPOCH`) this session's store handle and caches
     /// were built under; compared under the writer lock before anything is written (see
     /// [`Self::sync_gc_epoch`]).
@@ -1405,6 +1482,7 @@ impl WorldSession {
             relations,
             secondary_indexes,
             idempotency: IdempotencyIndex::empty(),
+            deferred_idempotency: false,
             gc_epoch,
             checkpoint_autowrite: true,
             read_only: false,
@@ -1477,6 +1555,20 @@ impl WorldSession {
         )
     }
 
+    /// Open a read-only session for relation pages and counts. Persisted
+    /// output indexes are checked as their nodes are read.
+    pub fn open_for_views(root: &Path) -> Result<Self, WorldError> {
+        Self::open_with_options(
+            root,
+            OpenPolicy {
+                force_replay: false,
+                refresh_after_replay: false,
+            },
+            SessionAccess::Views,
+            None,
+        )
+    }
+
     /// Open under an explicit [`OpenPolicy`].
     pub fn open_with_policy(root: &Path, policy: OpenPolicy) -> Result<Self, WorldError> {
         Self::open_with_options(root, policy, SessionAccess::Writer, None)
@@ -1518,10 +1610,14 @@ impl WorldSession {
         // Read the GC marker before the store is built: a collection in between is then seen
         // (the marker differs) rather than silently baked into this session's caches.
         let gc_epoch = super::gc::read_gc_epoch(&paths);
-        if read_only {
-            preflight_read_only_store(&root)?;
-        }
-        let node_store = FileNodeStore::new(&root)?;
+        let node_store = if access == SessionAccess::Views {
+            FileNodeStore::open_read_only_lazy(&root)?
+        } else {
+            if read_only {
+                preflight_read_only_store(&root)?;
+            }
+            FileNodeStore::new(&root)?
+        };
         configure_node_store_caches(&node_store, manifest_node_cache_budget(&manifest));
 
         // Read current revision record
@@ -1584,12 +1680,17 @@ impl WorldSession {
         }
 
         // The idempotency index: the persisted trie (plus the receipts after it), else a scan.
-        let idempotency = IdempotencyIndex::load(
-            &paths,
-            &node_store,
-            current_revision,
-            current_rev.revision_digest,
-        );
+        let deferred_idempotency = access == SessionAccess::Views;
+        let idempotency = if deferred_idempotency {
+            IdempotencyIndex::empty()
+        } else {
+            IdempotencyIndex::load(
+                &paths,
+                &node_store,
+                current_revision,
+                current_rev.revision_digest,
+            )
+        };
 
         // Restore persisted checkpoint pins
         let mut pins = PinRegistry::default();
@@ -1613,6 +1714,7 @@ impl WorldSession {
             relations,
             secondary_indexes,
             idempotency,
+            deferred_idempotency,
             gc_epoch,
             checkpoint_autowrite: policy.refresh_after_replay,
             read_only,
@@ -1665,13 +1767,6 @@ impl WorldSession {
                     "unsupported program closure schema".into(),
                 ));
             }
-            let (linked, graph_manifest, closure_sources) = link_closure(root_mod, &sources)?;
-            let closure_digest = graph_manifest.transitive_manifest_digest;
-            if closure_sources.len() != sources.len() {
-                return Err(WorldError::InvalidSchema(
-                    "program source map contains modules outside the transitive closure".into(),
-                ));
-            }
             let pinned = val
                 .get("program_manifest_digest")
                 .and_then(|x| x.as_str())
@@ -1679,33 +1774,43 @@ impl WorldSession {
                     WorldError::Json("program closure missing program_manifest_digest".into())
                 })?;
             let pinned = parse_digest(pinned, "program_manifest_digest")?;
-            if pinned != closure_digest || pinned != session.manifest.program_digest {
+            if pinned != session.manifest.program_digest {
                 return Err(WorldError::InvalidSchema(
                     "program closure digest does not match world manifest".into(),
                 ));
             }
-            if let Some(expected) = expected_program.filter(|_| current_revision > 0) {
-                // Every stored module is reachable and the exact source bytes
-                // are authenticated above. Extra, unreachable caller modules
-                // are allowed, as when saving the closure at genesis.
-                if expected.root_module != root_mod
-                    || sources
-                        .iter()
-                        .any(|(name, source)| expected.sources.get(name) != Some(source))
-                {
-                    return Err(WorldError::InvalidSchema(
-                        "program differs from the program this world is bound to".into(),
-                    ));
+            let scoped_program = if access != SessionAccess::Views {
+                let (linked, graph_manifest, closure_sources) = link_closure(root_mod, &sources)?;
+                verify_bound_closure(
+                    &graph_manifest,
+                    closure_sources.len(),
+                    sources.len(),
+                    pinned,
+                )?;
+                if let Some(expected) = expected_program.filter(|_| current_revision > 0) {
+                    if expected.root_module != root_mod
+                        || closure_sources
+                            .iter()
+                            .any(|(name, source)| expected.sources.get(name) != Some(source))
+                    {
+                        return Err(WorldError::InvalidSchema(
+                            "program differs from the program this world is bound to".into(),
+                        ));
+                    }
+                    if current_rev.program_digest != Some(pinned) {
+                        return Err(WorldError::InvalidSchema(
+                            "stored program is not bound to the current revision".into(),
+                        ));
+                    }
                 }
-                if current_rev.program_digest != Some(pinned) {
-                    return Err(WorldError::InvalidSchema(
-                        "stored program is not bound to the current revision".into(),
-                    ));
-                }
-            }
-            brix_lower::relation_dag::admit_named_queries_v1(&linked).map_err(|error| {
-                WorldError::InvalidSchema(format!("named query admission failed: {error}"))
-            })?;
+                admit_linked_queries(&linked)?;
+                Some(ScopedProgram {
+                    program: linked,
+                    manifest: graph_manifest,
+                })
+            } else {
+                None
+            };
 
             // Additive field (ADR-0046 P6 §1.1, decided 2026-10-04): a
             // `program.json` written before `exec_profile` existed simply
@@ -1715,10 +1820,7 @@ impl WorldSession {
                 session.exec_profile = Some(ExecProfileV1::from_json(profile_val)?);
             }
             if access == SessionAccess::Scoped {
-                session.scoped_program = Some(ScopedProgram {
-                    program: linked,
-                    manifest: graph_manifest,
-                });
+                session.scoped_program = scoped_program;
             } else {
                 let ordering = session
                     .exec_profile
@@ -1726,7 +1828,12 @@ impl WorldSession {
                     .map(ExecProfileV1::collect_ordering)
                     .transpose()?
                     .unwrap_or(CollectOrdering::LegacyV1);
-                let network = WorldNetwork::from_program_with_collect_ordering(&linked, ordering)?;
+                let network = if access == SessionAccess::Views {
+                    compile_view_program(root_mod, sources, pinned, ordering)?
+                } else {
+                    let linked = scoped_program.expect("linked above").program;
+                    WorldNetwork::from_program_with_collect_ordering(&linked, ordering)?
+                };
                 validate_program_relations(&session.manifest, &network)?;
                 pending_network = Some(network);
             }
@@ -1753,9 +1860,16 @@ impl WorldSession {
             }
         }
         if let Some(network) = pending_network {
-            session.install_network(network, &current_rev, policy)?;
+            session.install_network(
+                network,
+                &current_rev,
+                policy,
+                access == SessionAccess::Views,
+            )?;
         }
-        if access != SessionAccess::Scoped && current_rev.decision_delta_digest.is_some() {
+        if matches!(access, SessionAccess::Writer | SessionAccess::Inspect)
+            && current_rev.decision_delta_digest.is_some()
+        {
             session.decision_delta(current_revision)?;
         }
         if access != SessionAccess::Scoped {
@@ -1868,7 +1982,22 @@ impl WorldSession {
         &self,
         idempotency_key: &str,
     ) -> Result<Option<CommittedBatchInfo>, WorldError> {
-        match self.idempotency.get(idempotency_key, &self.node_store) {
+        let deferred;
+        let index = if self.deferred_idempotency {
+            let digest = self.current_revision_digest.ok_or_else(|| {
+                WorldError::CorruptedHead("current revision digest missing".into())
+            })?;
+            deferred = IdempotencyIndex::load(
+                &self.paths,
+                &self.node_store,
+                self.current_revision,
+                digest,
+            );
+            &deferred
+        } else {
+            &self.idempotency
+        };
+        match index.get(idempotency_key, &self.node_store) {
             Ok(found) => Ok(found),
             // A cache: damage is answered from the receipts, never an error.
             Err(_) => {
@@ -2044,6 +2173,7 @@ impl WorldSession {
         rev: &WorldRevision,
         root: Digest,
         source: &'static str,
+        lazy_roots: bool,
     ) -> Result<Option<&'static str>, WorldError> {
         let store = StateStore::from_file(
             self.node_store.clone(),
@@ -2065,7 +2195,11 @@ impl WorldSession {
                     ));
                 }
                 network.attach_state_store(store);
-                network.restore_state(&header)?;
+                if lazy_roots {
+                    network.install_root_references(&header)?;
+                } else {
+                    network.restore_state(&header)?;
+                }
                 network.current_revision = self.current_revision;
                 self.open_mode = OpenMode::Restored;
                 self.replay_reason = None;
@@ -2083,13 +2217,20 @@ impl WorldSession {
         mut network: WorldNetwork,
         rev: &WorldRevision,
         policy: OpenPolicy,
+        lazy_roots: bool,
     ) -> Result<(), WorldError> {
         let reason: &'static str = if policy.force_replay {
             "forced"
         } else {
             let reason = match rev.network_state_root {
                 Some(root) => {
-                    match self.restore_from_header(&mut network, rev, root, "revision")? {
+                    match self.restore_from_header(
+                        &mut network,
+                        rev,
+                        root,
+                        "revision",
+                        lazy_roots,
+                    )? {
                         None => {
                             self.network = Some(network);
                             return Ok(());
@@ -2112,7 +2253,7 @@ impl WorldSession {
                 if c.revision_digest == rev.revision_digest && c.validity_key_digest == key_digest {
                     let root = c.network_state_root;
                     if self
-                        .restore_from_header(&mut network, rev, root, "sidecar")?
+                        .restore_from_header(&mut network, rev, root, "sidecar", lazy_roots)?
                         .is_none()
                     {
                         self.network = Some(network);
@@ -2309,6 +2450,38 @@ impl WorldSession {
             cursor,
             limit,
         )
+    }
+
+    /// Evaluate a batch over the current snapshot without publishing it.
+    pub fn preview_batch(&self, batch: &WorldBatch) -> Result<WorldNetwork, WorldError> {
+        if batch.expected_base_revision != self.current_revision {
+            return Err(WorldError::StaleBaseRevision {
+                expected: batch.expected_base_revision,
+                current: self.current_revision,
+            });
+        }
+        let mut network = self
+            .network
+            .clone()
+            .ok_or_else(|| WorldError::InvalidSchema("world has no executable program".into()))?;
+        let ops = batch.validate_and_normalize()?;
+        for op in &ops {
+            if !self.manifest.relations.contains_key(op.relation()) {
+                return Err(WorldError::UnknownRelation(op.relation().to_owned()));
+            }
+        }
+        brix_lower::l3_v2::with_eval_stack(|| {
+            let lookup = |relation: &str, key: &WorldKey| self.get(relation, key);
+            network.apply_ops_staged_view(
+                &ops,
+                &super::network::NetworkLimits::default(),
+                Some(&lookup),
+            )
+        })
+        .ok_or_else(|| {
+            WorldError::NetworkError("could not run batch preview evaluator".into())
+        })??;
+        Ok(network)
     }
 
     /// Apply a transactional mutation batch.
@@ -3134,6 +3307,79 @@ impl WorldSession {
             .get(relation)
             .map(TrieMap::len)
             .or_else(|| self.network.as_ref()?.derived_row_count(relation))
+    }
+
+    /// Read bounded pages from a derived relation's typed output index.
+    ///
+    /// The order is deterministic for the pinned revision and differs from the
+    /// legacy tuple-record order exposed by `query_derived_page`.
+    pub fn query_derived_trie_page(
+        &self,
+        relation: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<QueryPage, WorldError> {
+        use super::state_codec::StateCodec;
+        use super::state_store::PageCursor;
+
+        let revision = self
+            .current_revision_digest
+            .ok_or_else(|| WorldError::CorruptedHead("current revision digest missing".into()))?;
+        let network = self
+            .network
+            .as_ref()
+            .ok_or_else(|| WorldError::UnknownRelation(relation.to_owned()))?;
+        if limit == 0 {
+            return Err(WorldError::InvalidSchema(
+                "query page limit must be positive".into(),
+            ));
+        }
+        let position = cursor
+            .map(|token| {
+                let cursor = QueryCursor::from_token(token)?;
+                if cursor.kind != QueryCursorKind::Versioned
+                    || cursor.world_id != self.manifest.world_id
+                    || cursor.revision != revision
+                    || cursor.relation != relation
+                    || cursor.ordering != QueryCursor::DERIVED_TRIE_ORDER
+                {
+                    return Err(WorldError::InvalidCursor(
+                        "query cursor scope mismatch".into(),
+                    ));
+                }
+                let QueryCursorPosition::Hamt { hash, key } = cursor.position else {
+                    return Err(WorldError::InvalidCursor("expected trie cursor".into()));
+                };
+                let key = super::network::IntermediateTuple::state_from_bytes(key.as_bytes())
+                    .map_err(|error| WorldError::InvalidCursor(error.to_string()))?;
+                Ok(PageCursor { hash, key })
+            })
+            .transpose()?;
+
+        let (rows, next) = network.derived_rows_page(relation, position.as_ref(), limit)?;
+        let entries = rows
+            .into_iter()
+            .map(|row| {
+                let key = super::network::distinct_row_output_key(&row);
+                (key, row.to_tuple_record().to_tuple())
+            })
+            .collect();
+        let next_cursor = next.map(|cursor| {
+            QueryCursor::new_derived_trie(
+                &self.manifest.world_id,
+                revision,
+                relation,
+                cursor.hash,
+                WorldKey::new(cursor.key.state_bytes()),
+            )
+            .to_token()
+        });
+        Ok(QueryPage {
+            relation: relation.into(),
+            entries,
+            has_more: next_cursor.is_some(),
+            next_cursor,
+        })
     }
 
     /// Retrieve derived tuples for a relation from the active operator network.

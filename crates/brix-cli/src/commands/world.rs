@@ -41,7 +41,25 @@ pub const WORLD_JSON_SCHEMA: &str = "brix.cli.world-result@1";
 /// Main entry point for `brix world` subcommand execution.
 pub fn execute_world(op: &WorldOp, json_out: bool) -> u8 {
     match op {
+        WorldOp::QueryMany { dir } => super::world_query_many::execute(dir),
+        WorldOp::CheckBatch {
+            dir,
+            batch_file,
+            checks,
+            skip_unknown_relations,
+        } => super::world_checks::execute_batch(
+            dir,
+            batch_file,
+            checks,
+            *skip_unknown_relations,
+            json_out,
+        ),
         WorldOp::Checks { dir } => super::world_checks::execute(dir, json_out),
+        WorldOp::SyncChanges {
+            dir,
+            changes,
+            since_revision,
+        } => super::world_sync::execute_changes(dir, changes, *since_revision, json_out),
         WorldOp::Sync { dir, bindings } => super::world_sync::execute(dir, bindings, json_out),
         WorldOp::NamedQuery {
             dir,
@@ -65,13 +83,22 @@ pub fn execute_world(op: &WorldOp, json_out: bool) -> u8 {
             dir,
             program,
             package_paths,
-        } => execute_init(dir, program, package_paths, json_out),
+            modules,
+        } => execute_init(dir, program, package_paths, modules, json_out),
         WorldOp::Batch {
             dir,
             batch_file,
             replay,
             profile,
-        } => execute_batch(dir, batch_file, *replay, *profile, json_out),
+            skip_unknown_relations,
+        } => execute_batch(
+            dir,
+            batch_file,
+            *replay,
+            *profile,
+            *skip_unknown_relations,
+            json_out,
+        ),
         WorldOp::Query {
             dir,
             relation,
@@ -192,7 +219,13 @@ pub fn execute_world(op: &WorldOp, json_out: bool) -> u8 {
     }
 }
 
-fn execute_init(dir: &Path, program: &Path, package_paths: &[PathBuf], json_out: bool) -> u8 {
+fn execute_init(
+    dir: &Path,
+    program: &Path,
+    package_paths: &[PathBuf],
+    modules: &[String],
+    json_out: bool,
+) -> u8 {
     let source = match super::world_program::WorldProgram::load(program, package_paths) {
         Ok(source) => source,
         Err(error) => {
@@ -204,18 +237,22 @@ fn execute_init(dir: &Path, program: &Path, package_paths: &[PathBuf], json_out:
             return print_world_error("world init", &error, json_out);
         }
     };
-    let sources = source
-        .graph
-        .modules
-        .into_iter()
-        .map(|(module, loaded)| (module, loaded.source))
-        .collect();
-    let session =
-        match WorldSession::from_program_with_sources(dir, &source.graph.root_module, &sources) {
-            Ok(s) => s,
-            Err(e) => return print_world_error("world init", &e, json_out),
-        };
+    let (root_module, sources) = match source.world_sources(modules) {
+        Ok(bound) => bound,
+        Err(error) => {
+            return print_world_error(
+                "world init",
+                &WorldError::NetworkError(error.message),
+                json_out,
+            )
+        }
+    };
+    let session = match WorldSession::from_program_with_sources(dir, &root_module, &sources) {
+        Ok(session) => session,
+        Err(error) => return print_world_error("world init", &error, json_out),
+    };
 
+    let pruned_inputs = source.pruned_inputs(session.manifest().relations.keys());
     if json_out {
         let relations: Vec<String> = session.manifest.relations.keys().cloned().collect();
         let res = json!({
@@ -229,6 +266,7 @@ fn execute_init(dir: &Path, program: &Path, package_paths: &[PathBuf], json_out:
             "world_digest": session.manifest().digest().to_hex(),
             "program_digest": session.manifest().program_digest.to_hex(),
             "relations": relations,
+            "pruned_inputs": pruned_inputs,
             "exec_profile": session.exec_profile.as_ref().map(|p| p.to_json()),
         });
         crate::json::emit_result_json(&res);
@@ -265,36 +303,29 @@ fn execute_init(dir: &Path, program: &Path, package_paths: &[PathBuf], json_out:
     EXIT_SUCCESS
 }
 
-fn execute_batch(dir: &Path, batch_file: &Path, replay: bool, profile: bool, json_out: bool) -> u8 {
+fn execute_batch(
+    dir: &Path,
+    batch_file: &Path,
+    replay: bool,
+    profile: bool,
+    skip_unknown_relations: bool,
+    json_out: bool,
+) -> u8 {
     let mut session = match open_session(dir, replay) {
         Ok(s) => s,
         Err(e) => return print_world_error("world batch", &e, json_out),
     };
 
-    let bytes = match fs::read(batch_file) {
-        Ok(b) => b,
-        Err(e) => {
-            let err = WorldError::Io(std::io::Error::new(
-                e.kind(),
-                format!("failed to read batch file '{}': {e}", batch_file.display()),
-            ));
-            return print_world_error("world batch", &err, json_out);
-        }
+    let mut batch = match read_batch_file(batch_file) {
+        Ok(batch) => batch,
+        Err(error) => return print_world_error("world batch", &error, json_out),
     };
 
-    let batch_val: serde_json::Value = match serde_json::from_slice(&bytes) {
-        Ok(v) => v,
-        Err(e) => {
-            let err = WorldError::Json(format!("invalid batch JSON: {e}"));
-            return print_world_error("world batch", &err, json_out);
-        }
+    let skipped = if skip_unknown_relations {
+        skip_unknown_batch_relations(&session, &mut batch)
+    } else {
+        BTreeMap::new()
     };
-
-    let batch = match WorldBatch::from_json(&batch_val) {
-        Ok(b) => b,
-        Err(e) => return print_world_error("world batch", &e, json_out),
-    };
-
     let receipt = match session.apply_batch(batch) {
         Ok(r) => r,
         Err(e) => return print_world_error("world batch", &e, json_out),
@@ -319,6 +350,9 @@ fn execute_batch(dir: &Path, batch_file: &Path, replay: bool, profile: bool, jso
             "objects_written": receipt.objects_written,
             "decision_root": decision_root,
         });
+        if skip_unknown_relations {
+            res["skipped_relations"] = json!(skipped);
+        }
         if profile {
             res["cost_profile"] = if receipt.is_idempotent_replay {
                 serde_json::Value::Null
@@ -369,7 +403,44 @@ fn execute_batch(dir: &Path, batch_file: &Path, replay: bool, profile: bool, jso
             }
         }
     }
+    if !json_out {
+        for (relation, count) in skipped {
+            eprintln!("Skipped {count} operations for unknown relation '{relation}'");
+        }
+    }
     EXIT_SUCCESS
+}
+
+pub(super) fn read_batch_file(path: &Path) -> Result<WorldBatch, WorldError> {
+    let bytes = fs::read(path).map_err(|error| {
+        WorldError::Io(std::io::Error::new(
+            error.kind(),
+            format!("failed to read batch file '{}': {error}", path.display()),
+        ))
+    })?;
+    let value = serde_json::from_slice(&bytes)
+        .map_err(|error| WorldError::Json(format!("invalid batch JSON: {error}")))?;
+    WorldBatch::from_json(&value)
+}
+
+pub(super) fn skip_unknown_batch_relations(
+    session: &WorldSession,
+    batch: &mut WorldBatch,
+) -> BTreeMap<String, usize> {
+    let mut skipped = BTreeMap::new();
+    batch.operations.retain(|operation| {
+        let relation = operation.relation();
+        let known = session.manifest().relations.contains_key(relation)
+            || session
+                .network
+                .as_ref()
+                .is_some_and(|network| network.derived_relations.contains_key(relation));
+        if !known {
+            *skipped.entry(relation.to_owned()).or_default() += 1;
+        }
+        known
+    });
+    skipped
 }
 
 fn commit_metrics_json(profile: &brix_kb::world::CommitProfile) -> serde_json::Value {
@@ -514,91 +585,10 @@ fn execute_query(
         Err(e) => return print_world_error("world query", &e, json_out),
     };
 
-    let empty_schemas = BTreeMap::new();
-    let rel_schema = if typed {
-        if session.manifest.program_required {
-            let net = session.network.as_ref().ok_or_else(|| {
-                WorldError::InvalidSchema(
-                    "executable world is missing initialized operator network".into(),
-                )
-            });
-            let net = match net {
-                Ok(n) => n,
-                Err(e) => return print_world_error("world query", &e, json_out),
-            };
-            let schema_opt = net.dag.relation_schemas.get(&page.relation).or_else(|| {
-                net.dag
-                    .relation_schemas
-                    .iter()
-                    .find(|(k, _)| k.ends_with(&format!("::{}", page.relation)))
-                    .map(|(_, v)| v)
-            });
-            match schema_opt {
-                Some(s) => Some((
-                    s,
-                    net.program_env
-                        .as_ref()
-                        .map(|env| &*env.schemas)
-                        .unwrap_or(&empty_schemas),
-                )),
-                None => {
-                    let err = WorldError::InvalidSchema(format!(
-                        "missing schema for relation '{}'",
-                        page.relation
-                    ));
-                    return print_world_error("world query", &err, json_out);
-                }
-            }
-        } else {
-            None
-        }
-    } else {
-        None
+    let entries_json = match query_entries_json(&session, &page, typed) {
+        Ok(entries) => entries,
+        Err(error) => return print_world_error("world query", &error, json_out),
     };
-
-    let mut entries_json = Vec::with_capacity(page.entries.len());
-    for (k, t) in &page.entries {
-        let key_str = std::str::from_utf8(k.as_bytes())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|_| k.to_hex());
-        let rec = match TupleRecord::from_tuple(t) {
-            Ok(r) => r,
-            Err(e) => {
-                if typed && session.manifest.program_required {
-                    return print_world_error("world query", &e, json_out);
-                } else {
-                    entries_json.push(json!({ "key": key_str, "tuple": t.to_hex() }));
-                    continue;
-                }
-            }
-        };
-        let mut fields = serde_json::Map::new();
-        for (fname, fbytes) in &rec.fields {
-            let val = if let Some((field_schemas, nominal_schemas)) = rel_schema {
-                let field_ty = match field_schemas.get(fname) {
-                    Some(ty) => ty,
-                    None => {
-                        let err = WorldError::InvalidSchema(format!(
-                            "missing schema for field '{fname}' in relation '{}'",
-                            page.relation
-                        ));
-                        return print_world_error("world query", &err, json_out);
-                    }
-                };
-                match Value::from_typed_bytes_with_schemas(fbytes, field_ty, nominal_schemas) {
-                    Ok(v) => v.to_query_json(),
-                    Err(e) => return print_world_error("world query", &e, json_out),
-                }
-            } else {
-                let s = std::str::from_utf8(fbytes)
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|_| WorldKey::new(fbytes.clone()).to_hex());
-                serde_json::Value::String(s)
-            };
-            fields.insert(fname.clone(), val);
-        }
-        entries_json.push(json!({ "key": key_str, "tuple": fields }));
-    }
 
     if json_out {
         let mut res = json!({
@@ -650,6 +640,81 @@ fn execute_query(
         }
     }
     EXIT_SUCCESS
+}
+
+pub(super) fn query_entries_json(
+    session: &WorldSession,
+    page: &brix_kb::world::QueryPage,
+    typed: bool,
+) -> Result<Vec<serde_json::Value>, WorldError> {
+    let empty_schemas = BTreeMap::new();
+    let schema = if typed && session.manifest.program_required {
+        let net = session.network.as_ref().ok_or_else(|| {
+            WorldError::InvalidSchema(
+                "executable world is missing initialized operator network".into(),
+            )
+        })?;
+        let fields = net
+            .dag
+            .relation_schemas
+            .get(&page.relation)
+            .or_else(|| {
+                net.dag
+                    .relation_schemas
+                    .iter()
+                    .find(|(name, _)| name.ends_with(&format!("::{}", page.relation)))
+                    .map(|(_, fields)| fields)
+            })
+            .ok_or_else(|| {
+                WorldError::InvalidSchema(format!(
+                    "missing schema for relation '{}'",
+                    page.relation,
+                ))
+            })?;
+        let nominal = net
+            .program_env
+            .as_ref()
+            .map(|env| &*env.schemas)
+            .unwrap_or(&empty_schemas);
+        Some((fields, nominal))
+    } else {
+        None
+    };
+
+    let mut entries = Vec::with_capacity(page.entries.len());
+    for (key, tuple) in &page.entries {
+        let key = std::str::from_utf8(key.as_bytes())
+            .map(str::to_owned)
+            .unwrap_or_else(|_| key.to_hex());
+        let record = match TupleRecord::from_tuple(tuple) {
+            Ok(record) => record,
+            Err(error) if schema.is_some() => return Err(error),
+            Err(_) => {
+                entries.push(json!({ "key": key, "tuple": tuple.to_hex() }));
+                continue;
+            }
+        };
+        let mut fields = serde_json::Map::new();
+        for (name, bytes) in record.fields {
+            let value = if let Some((field_schemas, nominal_schemas)) = schema {
+                let ty = field_schemas.get(&name).ok_or_else(|| {
+                    WorldError::InvalidSchema(format!(
+                        "missing schema for field '{name}' in relation '{}'",
+                        page.relation,
+                    ))
+                })?;
+                Value::from_typed_bytes_with_schemas(&bytes, ty, nominal_schemas)?.to_query_json()
+            } else {
+                serde_json::Value::String(
+                    String::from_utf8(bytes)
+                        .unwrap_or_else(|error| WorldKey::new(error.into_bytes()).to_hex()),
+                )
+            };
+            fields.insert(name, value);
+        }
+        entries.push(json!({ "key": key, "tuple": fields }));
+    }
+    Ok(entries)
 }
 
 fn execute_decide(
@@ -1204,6 +1269,7 @@ pub(super) fn print_world_error(cmd: &str, err: &WorldError, json_out: bool) -> 
         WorldError::BatchConflict { .. } | WorldError::IdempotencyConflict { .. } => {
             ("batch-conflict", EXIT_REJECTED_OR_UNKNOWN)
         }
+        WorldError::InputConstraint { .. } => ("input-constraint", EXIT_REJECTED_OR_UNKNOWN),
         WorldError::StaleBaseRevision { .. } => ("stale-base-revision", EXIT_REJECTED_OR_UNKNOWN),
         WorldError::RevisionDigestMismatch { .. } => {
             ("revision-digest-mismatch", EXIT_REJECTED_OR_UNKNOWN)
@@ -1229,13 +1295,24 @@ pub(super) fn print_world_error(cmd: &str, err: &WorldError, json_out: bool) -> 
     };
 
     if json_out {
-        let res = json!({
+        let mut res = json!({
             "schema": WORLD_JSON_SCHEMA,
             "command": cmd,
             "ok": false,
             "status": status,
             "errors": [err.to_string()],
         });
+        if let WorldError::InputConstraint {
+            relation,
+            key,
+            constraint,
+            ..
+        } = err
+        {
+            res["relation"] = json!(relation);
+            res["key"] = json!(key.to_hex());
+            res["constraint"] = json!(constraint);
+        }
         crate::json::emit_result_json(&res);
     } else {
         eprintln!("brix {cmd}: {status}: {err}");

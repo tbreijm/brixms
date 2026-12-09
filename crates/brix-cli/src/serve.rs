@@ -99,6 +99,7 @@ const SUPPORTED_METHODS: &[&str] = &[
     "world.init",
     "world.batch",
     "world.query",
+    "world.query-many",
     "world.query-named",
     "world.decisions",
     "world.explain",
@@ -640,6 +641,7 @@ fn dispatch_program_method(
                 true,
                 &package_paths,
                 &input_paths,
+                optional_bool_field(params, "deny_pruned_inputs"),
                 invocation,
             )
         }),
@@ -859,6 +861,16 @@ fn dispatch_world(op_name: &str, params: &Value) -> Result<(u8, Value), Dispatch
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let op = match op_name {
+        "query-many" => {
+            let requests = params
+                .get("requests")
+                .and_then(Value::as_array)
+                .ok_or_else(|| ("invalid-params", "'requests': expected an array".into()))?;
+            return Ok(crate::commands::world_query_many::serve(
+                &dir,
+                requests.clone(),
+            ));
+        }
         "open-check" => WorldOp::OpenCheck {
             dir,
             verify_state: params
@@ -890,6 +902,7 @@ fn dispatch_world(op_name: &str, params: &Value) -> Result<(u8, Value), Dispatch
                 dir,
                 program,
                 package_paths,
+                modules: str_array_field(params, "modules")?,
             }
         }
         "batch" => {
@@ -951,6 +964,7 @@ fn dispatch_world(op_name: &str, params: &Value) -> Result<(u8, Value), Dispatch
                 dir,
                 batch_file,
                 replay,
+                skip_unknown_relations: optional_bool_field(params, "skip_unknown_relations"),
                 profile: match params.get("profile") {
                     None => false,
                     Some(Value::Bool(value)) => *value,

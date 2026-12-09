@@ -112,20 +112,7 @@ impl WorldBatchOp {
                             WorldTuple::from_str(tuple_hex)
                         }
                     }
-                    JsonValue::Object(map) => {
-                        let mut rec = TupleRecord::new();
-                        for (k, val) in map {
-                            let s = match val {
-                                JsonValue::String(s) => s.clone(),
-                                JsonValue::Number(n) => n.to_string(),
-                                JsonValue::Bool(b) => b.to_string(),
-                                JsonValue::Null => String::new(),
-                                _ => val.to_string(),
-                            };
-                            rec.set_str(k, &s);
-                        }
-                        rec.to_tuple()
-                    }
+                    JsonValue::Object(map) => TupleRecord::from_batch_fields(map).to_tuple(),
                     _ => {
                         return Err(WorldError::Json(
                             "upsert op 'tuple' must be string or object".to_string(),

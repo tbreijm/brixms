@@ -386,6 +386,7 @@ impl Pending {
 #[derive(Debug)]
 struct State {
     packs: Vec<PackRef>,
+    unopened_packs: Vec<PathBuf>,
     /// Bounded LRU of open idx files, most recent last: (pack number, file).
     idx_files: Vec<(usize, File)>,
     /// Bounded cache of open pack files (positional reads, no shared offset).
@@ -510,9 +511,13 @@ impl State {
 
     /// Locate a published node: fanout range, then binary search by positional
     /// reads. Every hit is bounds-checked against the owning pack.
-    fn find(&mut self, digest: &Digest) -> io::Result<Option<LocatedPackEntry>> {
+    fn find(
+        &mut self,
+        digest: &Digest,
+        start_index: usize,
+    ) -> io::Result<Option<LocatedPackEntry>> {
         let first = digest.as_bytes()[0] as usize;
-        for n in (0..self.packs.len()).rev() {
+        for n in (start_index..self.packs.len()).rev() {
             let pack = &self.packs[n];
             let lo = if first == 0 {
                 0
@@ -640,6 +645,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             packs: Vec::new(),
+            unopened_packs: Vec::new(),
             idx_files: Vec::new(),
             pack_files: Vec::new(),
             #[allow(clippy::disallowed_types)]
@@ -668,6 +674,7 @@ impl Default for State {
 #[derive(Clone, Debug)]
 pub struct FileNodeStore {
     objects_dir: PathBuf,
+    read_only: bool,
     state: Arc<Mutex<State>>,
     failed: Arc<AtomicBool>,
     /// Set when the latched failure was damage (checksum/format), not an OS I/O error.
@@ -794,11 +801,24 @@ fn encode_entry(digest: &Digest, entry: &Entry) -> [u8; 80] {
 
 impl FileNodeStore {
     pub fn new(root_dir: impl AsRef<Path>) -> io::Result<Self> {
-        let objects_dir = root_dir.as_ref().join("objects");
-        fs::create_dir_all(&objects_dir)?;
+        Self::open(root_dir.as_ref(), false)
+    }
+
+    /// Open an existing store with deferred pack/index validation. This handle
+    /// does not repair indexes or write packs.
+    pub fn open_read_only_lazy(root_dir: impl AsRef<Path>) -> io::Result<Self> {
+        Self::open(root_dir.as_ref(), true)
+    }
+
+    fn open(root_dir: &Path, read_only: bool) -> io::Result<Self> {
+        let objects_dir = root_dir.join("objects");
+        if !read_only {
+            fs::create_dir_all(&objects_dir)?;
+        }
         let writer_format = read_writer_format(&objects_dir)?;
         let store = Self {
             objects_dir,
+            read_only,
             state: Arc::new(Mutex::new(State::default())),
             failed: Arc::new(AtomicBool::new(false)),
             corrupt: Arc::new(AtomicBool::new(false)),
@@ -831,12 +851,33 @@ impl FileNodeStore {
             }
         }
         packs.sort();
-        for path in packs {
-            let pack = store.open_pack(&path)?;
-            state.packs.push(pack);
+        if read_only {
+            state.unopened_packs = packs;
+        } else {
+            for path in packs {
+                state.packs.push(store.open_pack(&path)?);
+            }
         }
         drop(state);
         Ok(store)
+    }
+
+    fn find_published(
+        &self,
+        state: &mut State,
+        digest: &Digest,
+    ) -> io::Result<Option<LocatedPackEntry>> {
+        if let Some(entry) = state.find(digest, 0)? {
+            return Ok(Some(entry));
+        }
+        while let Some(path) = state.unopened_packs.pop() {
+            let index = state.packs.len();
+            state.packs.push(self.open_pack(&path)?);
+            if let Some(entry) = state.find(digest, index)? {
+                return Ok(Some(entry));
+            }
+        }
+        Ok(None)
     }
 
     /// Opt in to compact v2 packs for future writes. Existing packs remain readable
@@ -844,6 +885,7 @@ impl FileNodeStore {
     /// A pending pack prevents a mode switch so it can never be published with a
     /// different framing than the one it started with.
     pub fn enable_compact_storage(&mut self) -> io::Result<()> {
+        self.require_writable()?;
         let mut state = self
             .state
             .lock()
@@ -1097,6 +1139,7 @@ impl FileNodeStore {
         let idx_path = path.with_extension("idx");
         let fanout = match self.read_idx_header(&idx_path, count, &chain, format) {
             Ok(fanout) => fanout,
+            Err(error) if self.read_only => return Err(error),
             Err(_) => {
                 let (mut entries, chain, _, _) = self.scan_pack(path)?;
                 let tmp = self.write_idx_tmp(&idx_path, &mut entries, &chain, format)?;
@@ -1247,6 +1290,7 @@ impl FileNodeStore {
     /// Audit: re-derive every idx from its pack (O(total nodes)) and require
     /// byte equality. Never called on the open or lookup paths.
     pub fn verify_indexes(&self) -> io::Result<()> {
+        self.require_writable()?;
         let state = self
             .state
             .lock()
@@ -1345,7 +1389,7 @@ impl FileNodeStore {
             if state.known.contains(digest) {
                 return Ok(true);
             }
-            if state.find(digest)?.is_some() {
+            if self.find_published(&mut state, digest)?.is_some() {
                 if state.known.len() >= KNOWN_CAP {
                     state.known.clear();
                 }
@@ -1398,6 +1442,16 @@ impl FileNodeStore {
         })
     }
 
+    fn require_writable(&self) -> io::Result<()> {
+        if self.read_only {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "read-only pack store",
+            ));
+        }
+        Ok(())
+    }
+
     fn check(&self) -> io::Result<()> {
         if self.failed.load(Ordering::SeqCst) {
             Err(io::Error::other("node I/O failed in FileNodeStore"))
@@ -1415,7 +1469,14 @@ impl FileNodeStore {
     /// Diagnostic traversal; never used by point reads, writes, or publication.
     pub fn node_count(&self) -> usize {
         let state = self.state.lock().expect("poisoned pack index");
-        let mut count = state.packs.iter().map(|p| p.count as usize).sum::<usize>()
+        let unopened = state
+            .unopened_packs
+            .iter()
+            .filter_map(|path| self.open_pack(path).ok())
+            .map(|pack| pack.count as usize)
+            .sum::<usize>();
+        let mut count = unopened
+            + state.packs.iter().map(|p| p.count as usize).sum::<usize>()
             + state.pending.as_ref().map_or(0, |p| p.entries.len());
         if let Ok(dirs) = fs::read_dir(&self.objects_dir) {
             for dir in dirs.flatten() {
@@ -1463,6 +1524,7 @@ impl FileNodeStore {
     }
 
     pub fn flush(&self) -> io::Result<()> {
+        self.require_writable()?;
         self.latch((|| {
             let mut state = self
                 .state
@@ -1745,7 +1807,9 @@ impl FileNodeStore {
                         .lock()
                         .map_err(|_| invalid("poisoned pack index"))?;
                     self.check()?;
-                    if let Some((path, entry, format, blocks)) = state.find(digest)? {
+                    if let Some((path, entry, format, blocks)) =
+                        self.find_published(&mut state, digest)?
+                    {
                         Some((
                             state.pack_file(&path)?,
                             path.as_ref().clone(),
@@ -1819,6 +1883,9 @@ impl FileNodeStore {
     /// Append a node. With `check_existing` the node is skipped when already stored; callers
     /// that have just established absence (via `contains`) pass `false` to avoid a second probe.
     fn put_node_impl(&mut self, digest: Digest, bytes: Vec<u8>, check_existing: bool) {
+        if self.latch(self.require_writable()).is_err() {
+            return;
+        }
         let _ = self.latch((|| {
             let mut state = self
                 .state
@@ -1826,7 +1893,7 @@ impl FileNodeStore {
                 .map_err(|_| invalid("poisoned pack index"))?;
             self.check()?;
             if check_existing
-                && (state.find(&digest)?.is_some()
+                && (state.find(&digest, 0)?.is_some()
                     || state
                         .pending
                         .as_ref()

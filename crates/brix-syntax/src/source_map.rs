@@ -93,7 +93,7 @@ impl SourceMap {
 /// index [`SourceMap::items`].
 pub(crate) fn item_kind_name(item: &Item) -> (&'static str, Option<String>) {
     match item {
-        Item::Use(_) => ("use", None),
+        Item::Use(_) | Item::UseWorld(_) => ("use", None),
         Item::Config(c) => ("config", Some(c.name.clone())),
         Item::Regime(r) => ("regime", Some(r.name.clone())),
         Item::Rule(c) => ("rule", Some(c.name.clone())),

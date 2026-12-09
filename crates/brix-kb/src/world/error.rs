@@ -103,6 +103,12 @@ pub enum WorldError {
         key: WorldKey,
         reason: String,
     },
+    InputConstraint {
+        relation: String,
+        key: WorldKey,
+        constraint: String,
+        message: String,
+    },
     /// Target relation is not declared in the world manifest.
     UnknownRelation(String),
     /// Schema or contract validation failure.
@@ -194,6 +200,17 @@ impl fmt::Display for WorldError {
                 write!(
                     f,
                     "stale base revision: expected {expected}, current HEAD is {current}"
+                )
+            }
+            Self::InputConstraint {
+                relation,
+                key,
+                constraint,
+                message,
+            } => {
+                write!(
+                    f,
+                    "input constraint '{constraint}' at {relation}[{key}]: {message}"
                 )
             }
             Self::BatchConflict {
