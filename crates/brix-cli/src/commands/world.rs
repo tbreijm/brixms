@@ -412,15 +412,13 @@ fn execute_batch(
 }
 
 pub(super) fn read_batch_file(path: &Path) -> Result<WorldBatch, WorldError> {
-    let bytes = fs::read(path).map_err(|error| {
+    let file = fs::File::open(path).map_err(|error| {
         WorldError::Io(std::io::Error::new(
             error.kind(),
             format!("failed to read batch file '{}': {error}", path.display()),
         ))
     })?;
-    let value = serde_json::from_slice(&bytes)
-        .map_err(|error| WorldError::Json(format!("invalid batch JSON: {error}")))?;
-    WorldBatch::from_json(&value)
+    brix_kb::world::batch::read_batch_json(std::io::BufReader::new(file))
 }
 
 pub(super) fn skip_unknown_batch_relations(

@@ -13,6 +13,7 @@ brix-canon = { workspace = true }
 brix-semantic = { workspace = true }
 soc-core = { path = "../soc-core" }
 serde_json = { workspace = true }
+serde = { workspace = true }
 
 [dev-dependencies]
 brix-canon = { workspace = true }

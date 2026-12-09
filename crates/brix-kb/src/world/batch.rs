@@ -1,6 +1,6 @@
 //! Transactional batch mutation envelope schema `brix.world.batch@1` (ADR-0046 §3.6, P3).
 
-use brix_canon::{CanonWriter, Canonical, Digest, Domain};
+use brix_canon::{CanonWriter, Canonical, Digest, DigestHasher, Domain};
 use serde_json::{json, Value as JsonValue};
 use std::collections::BTreeMap;
 
@@ -161,10 +161,14 @@ impl WorldBatch {
         w.write_uint(self.expected_base_revision);
         w.write_str(&self.idempotency_key);
         w.write_uint(self.operations.len() as u64);
+        let mut hasher = DigestHasher::new(Domain::Value);
+        hasher.update(w.bytes());
         for op in &self.operations {
-            op.canon_write(&mut w);
+            let mut op_writer = CanonWriter::new();
+            op.canon_write(&mut op_writer);
+            hasher.update(op_writer.bytes());
         }
-        w.digest(Domain::Value)
+        hasher.finish()
     }
 
     /// Normalize operations deterministically and reject conflicting duplicate operations
@@ -265,5 +269,154 @@ impl WorldBatch {
             idempotency_key,
             operations,
         })
+    }
+}
+
+/// Parse an envelope without retaining a second JSON tree for all operations.
+/// The result and operation order match `WorldBatch::from_json`.
+pub fn read_batch_json(reader: impl std::io::Read) -> Result<WorldBatch, WorldError> {
+    use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+    use std::fmt;
+
+    struct Operations(Option<Vec<Result<WorldBatchOp, WorldError>>>);
+    impl<'de> Deserialize<'de> for Operations {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct OpsVisitor;
+            impl<'de> Visitor<'de> for OpsVisitor {
+                type Value = Operations;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("any JSON value")
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    let mut ops = Vec::new();
+                    while let Some(value) = seq.next_element::<JsonValue>()? {
+                        ops.push(WorldBatchOp::from_json(&value));
+                    }
+                    Ok(Operations(Some(ops)))
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                    Ok(Operations(None))
+                }
+                fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                    Ok(Operations(None))
+                }
+                fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                    Ok(Operations(None))
+                }
+                fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                    Ok(Operations(None))
+                }
+                fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                    Ok(Operations(None))
+                }
+                fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                    Ok(Operations(None))
+                }
+                fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(Operations(None))
+                }
+            }
+            d.deserialize_any(OpsVisitor)
+        }
+    }
+    struct Envelope(JsonValue, Option<Vec<Result<WorldBatchOp, WorldError>>>);
+    impl<'de> Deserialize<'de> for Envelope {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct EnvelopeVisitor;
+            impl<'de> Visitor<'de> for EnvelopeVisitor {
+                type Value = Envelope;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("a batch object")
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut fields = serde_json::Map::new();
+                    let mut ops = None;
+                    while let Some(key) = map.next_key::<String>()? {
+                        if key == "operations" {
+                            ops = map.next_value::<Operations>()?.0;
+                        } else if matches!(
+                            key.as_str(),
+                            "schema" | "expected_base_revision" | "idempotency_key"
+                        ) {
+                            let value = map.next_value::<JsonValue>()?;
+                            fields.insert(key, value);
+                        } else {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                    if ops.is_some() {
+                        fields.insert("operations".into(), json!([]));
+                    }
+                    Ok(Envelope(JsonValue::Object(fields), ops))
+                }
+            }
+            d.deserialize_map(EnvelopeVisitor)
+        }
+    }
+    let mut deserializer = serde_json::Deserializer::from_reader(reader);
+    let Envelope(fields, ops) = Envelope::deserialize(&mut deserializer)
+        .map_err(|e| WorldError::Json(format!("invalid batch JSON: {e}")))?;
+    deserializer
+        .end()
+        .map_err(|e| WorldError::Json(format!("invalid batch JSON: {e}")))?;
+    let mut batch = WorldBatch::from_json(&fields)?;
+    batch.operations = ops
+        .expect("validated operations")
+        .into_iter()
+        .collect::<Result<_, _>>()?;
+    Ok(batch)
+}
+
+#[cfg(test)]
+mod streaming_tests {
+    use super::*;
+
+    #[test]
+    fn streaming_matches_value_parser_and_canonical_digest() {
+        let inputs = [
+            r#"{"schema":"brix.world.batch@1","expected_base_revision":0,"idempotency_key":"é","operations":[{"op":"upsert","relation":"r","key":"ab","tuple":{"x":1}},{"op":"remove","relation":"r","key":"key"},{"op":"remove","relation":"r","key":"key"}]}"#,
+            r#"{"operations":[{"op":"bad"}],"operations":[],"schema":"brix.world.batch@1","expected_base_revision":1,"idempotency_key":"x"}"#,
+        ];
+        for input in inputs {
+            let value: JsonValue = serde_json::from_str(input).unwrap();
+            let expected = WorldBatch::from_json(&value).unwrap();
+            let actual = read_batch_json(input.as_bytes()).unwrap();
+            assert_eq!(actual, expected);
+            let mut w = CanonWriter::new();
+            w.write_tag(BATCH_TAG);
+            w.write_ident(&expected.schema);
+            w.write_uint(expected.expected_base_revision);
+            w.write_str(&expected.idempotency_key);
+            w.write_uint(expected.operations.len() as u64);
+            for op in &expected.operations {
+                op.canon_write(&mut w);
+            }
+            assert_eq!(actual.digest(), w.digest(Domain::Value));
+            assert_eq!(
+                actual.validate_and_normalize().unwrap(),
+                expected.validate_and_normalize().unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn streaming_preserves_validation_precedence_and_conflicts() {
+        for input in [
+            r#"{"schema":"bad","operations":[{"op":"bad"}]}"#,
+            r#"{"schema":"brix.world.batch@1","expected_base_revision":0,"idempotency_key":"x","operations":[{"op":"bad"}]}"#,
+            r#"{"schema":"brix.world.batch@1","expected_base_revision":0,"idempotency_key":"x","operations":null}"#,
+        ] {
+            let value: JsonValue = serde_json::from_str(input).unwrap();
+            assert_eq!(
+                read_batch_json(input.as_bytes()).unwrap_err().to_string(),
+                WorldBatch::from_json(&value).unwrap_err().to_string()
+            );
+        }
+        let input = r#"{"schema":"brix.world.batch@1","expected_base_revision":0,"idempotency_key":"x","operations":[{"op":"remove","relation":"r","key":"k"},{"op":"upsert","relation":"r","key":"k","tuple":"x"}]}"#;
+        assert!(read_batch_json(input.as_bytes())
+            .unwrap()
+            .validate_and_normalize()
+            .is_err());
     }
 }

@@ -103,6 +103,31 @@ impl Domain {
     }
 }
 
+/// Incremental domain-separated digest for canonical byte streams.
+pub struct DigestHasher(blake3::Hasher);
+
+impl DigestHasher {
+    /// Start a digest in the same domain as [`Digest::of`].
+    pub fn new(domain: Domain) -> Self {
+        let mut h = blake3::Hasher::new();
+        h.update(CANON_VERSION.as_bytes());
+        h.update(b":");
+        h.update(domain.tag().as_bytes());
+        h.update(b":");
+        Self(h)
+    }
+
+    /// Add the next bytes of the canonical payload.
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    /// Finish the digest.
+    pub fn finish(self) -> Digest {
+        Digest(*self.0.finalize().as_bytes())
+    }
+}
+
 /// A 256-bit canonical digest. Ordering is byte-lexicographic, which is the
 /// canonical order used everywhere iteration order can be observed.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
