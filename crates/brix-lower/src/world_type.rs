@@ -546,6 +546,13 @@ fn validate_string_ops_inner(
                     check(arg, fields, analysis, next)?;
                 }
             }
+            if let Some(builtin) = crate::world_expr::TextBuiltin::from_name(func) {
+                let types = args
+                    .iter()
+                    .map(|arg| infer_string_shape(arg, fields, module, program, &mut Vec::new()))
+                    .collect::<Vec<_>>();
+                builtin.check_argument_types(&types, program)?;
+            }
             let default_module = effective_module(module, program);
             let (owner, local) = func.rsplit_once("::").unwrap_or((default_module, func));
             let q = QualifiedName::new(owner, local);

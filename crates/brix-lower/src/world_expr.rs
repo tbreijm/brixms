@@ -85,6 +85,47 @@ impl TextBuiltin {
         }
     }
 
+    pub(crate) fn check_argument_types(
+        self,
+        args: &[Option<ast::Ty>],
+        program: &crate::module_graph::LinkedProgram,
+    ) -> Result<(), String> {
+        if args.len() != self.arity() {
+            return Err(format!(
+                "{} expects {} arguments",
+                self.surface_name(),
+                self.arity()
+            ));
+        }
+        let str_type = ast::Ty::Named("Str".into());
+        for (index, actual) in args.iter().enumerate() {
+            let Some(actual) = actual else { continue };
+            let valid = match (self, index) {
+                (Self::JsonGetStr, 1) => {
+                    *actual == ast::Ty::App("List".into(), vec![str_type.clone()])
+                }
+                (Self::EnumToString, _) => {
+                    let ast::Ty::Named(name) = actual else {
+                        return Err("enum_to_string requires a nominal sum".into());
+                    };
+                    program.available_configs.iter().any(|(qualified, config)| {
+                        qualified.to_string() == *name
+                            && matches!(config.body, ast::ConfigBody::Sum(_))
+                    })
+                }
+                _ => *actual == str_type,
+            };
+            if !valid {
+                return Err(format!(
+                    "{} argument {} has invalid type {actual:?}",
+                    self.surface_name(),
+                    index + 1
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn result_type(self) -> ast::Ty {
         match self {
             Self::StartsWith => ast::Ty::Named("Bool".into()),

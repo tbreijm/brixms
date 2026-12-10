@@ -2641,14 +2641,15 @@ pub(crate) fn validate_input_constraints(
     constraints: &[InputConstraint],
     relation: &str,
     key: &WorldKey,
-    bindings: &BTreeMap<String, brix_lower::l3_v2::L3ValueV2>,
+    mut evaluate: impl FnMut(&CompiledWorldExpr) -> Result<brix_lower::l3_v2::L3ValueV2, WorldError>,
 ) -> Result<(), WorldError> {
     use brix_lower::l3_v2::L3ValueV2;
     for constraint in constraints {
-        let message = match constraint.predicate.eval_with_budget(bindings, None) {
-            Ok((L3ValueV2::Bool(true), _)) => continue,
-            Ok((L3ValueV2::Bool(false), _)) => constraint.message.clone(),
+        let message = match evaluate(&constraint.predicate) {
+            Ok(L3ValueV2::Bool(true)) => continue,
+            Ok(L3ValueV2::Bool(false)) => constraint.message.clone(),
             Ok(_) => "constraint returned a non-boolean value".into(),
+            Err(WorldError::BudgetExhausted) => return Err(WorldError::BudgetExhausted),
             Err(error) => format!("constraint evaluation failed: {error}"),
         };
         return Err(WorldError::InputConstraint {
@@ -4388,11 +4389,22 @@ impl WorldNetwork {
                             let intermediate =
                                 scan_intermediate(relation, Some(key), schema, tuple, schemas)?;
                             if let Some(constraints) = self.input_constraints.get(relation) {
+                                let bindings = scalar_bindings(&intermediate)?;
                                 validate_input_constraints(
                                     constraints,
                                     relation,
                                     key,
-                                    &scalar_bindings(&intermediate)?,
+                                    |predicate| {
+                                        diagnostics.expressions_evaluated += 1;
+                                        total_expressions += 1;
+                                        if limits
+                                            .max_expressions
+                                            .is_some_and(|max| total_expressions > max)
+                                        {
+                                            return Err(WorldError::BudgetExhausted);
+                                        }
+                                        predicate.eval(&bindings).map_err(WorldError::NetworkError)
+                                    },
                                 )?;
                             }
 

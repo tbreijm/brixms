@@ -749,3 +749,61 @@ rel derived summary = select { scope: s.scope, n: count(), high: count_if(f.risk
         0
     );
 }
+
+#[test]
+fn string_and_json_path_helpers_evaluate_inside_the_world() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "main.brix",
+        r#"
+config Stage = Draft | Done
+rel input paths: { id: Str, json: Str, stage: Stage } key id
+fn normalize(path: Str): Str = replace(path, "[", ".")
+rel derived paths_normalized = select {
+    id: p.id,
+    path: normalize(json_get_str(p.json, ["outer", "0", "a.b"])),
+    enum_name: enum_to_string(p.stage),
+    parts: split(p.id, ".")
+} from p in paths where starts_with(p.id, "api.")
+"#,
+    );
+    fixture.run(&["world", "init", "world", "main.brix"], 0);
+    write_batch(
+        &fixture,
+        "seed.json",
+        0,
+        json!([
+            {"op":"upsert","relation":"main::paths","key":"api.foo","tuple":{
+                "id":"api.foo", "json":r#"{"outer":[{"a.b":"errors[a.b]"}]}"#,
+                "stage":{"type":"sum","nominal":"main::Stage","variant":"Done","args":[]}
+            }}
+        ]),
+    );
+    fixture.run(&["world", "batch", "world", "seed.json"], 0);
+    let response = query_many(&fixture, json!(["paths_normalized"]), 0);
+    let row = &response[0]["entries"][0]["tuple"];
+    assert_eq!(row["path"], "errors.a.b]");
+    assert_eq!(row["enum_name"], "Done");
+    assert_eq!(row["parts"]["items"][1]["value"], "foo");
+
+    write_batch(
+        &fixture,
+        "invalid.json",
+        1,
+        json!([
+            {"op":"upsert","relation":"main::paths","key":"api.foo","tuple":{
+                "id":"api.foo", "json":r#"{"outer":[{"a.b":"first","a.b":"second"}]}"#,
+                "stage":{"type":"sum","nominal":"main::Stage","variant":"Done","args":[]}
+            }}
+        ]),
+    );
+    let failure = fixture.run(&["world", "batch", "world", "invalid.json"], 1);
+    assert!(failure["errors"][0]
+        .as_str()
+        .unwrap()
+        .contains("duplicate JSON object key"));
+    assert_eq!(
+        query_many(&fixture, json!(["paths_normalized"]), 0)[0]["revision"],
+        1
+    );
+}

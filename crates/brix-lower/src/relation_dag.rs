@@ -1724,15 +1724,22 @@ fn lower_derived_query(
                 "count_or_zero() requires an equality from the parent key to the child".into(),
             )
         })?;
-        match &all_relations[&left_rel] {
-            RelationSource::Input(decl)
-                if decl.key_fields.len() == 1 && decl.key_fields[0] == left_key.field => {}
-            _ => {
-                return Err(RelationalLowerError::UnsupportedExpression(
-                    "count_or_zero() parent correlation must use the complete single-field key of an input relation"
-                        .into(),
-                ))
+        let parent_key = match &dag.nodes[left_input.0] {
+            OperatorNode::Scan { key_fields, .. }
+            | OperatorNode::DisjointUnion { key_fields, .. } => {
+                key_fields.as_slice() == [left_key.field.as_str()]
             }
+            OperatorNode::Distinct { .. } | OperatorNode::UnionDistinct { .. } => {
+                schemas[left_input.0].len() == 1
+                    && schemas[left_input.0].contains_key(&left_key.field)
+            }
+            _ => false,
+        };
+        if !parent_key {
+            return Err(RelationalLowerError::UnsupportedExpression(
+                "count_or_zero() parent correlation must use the complete single-field relation key"
+                    .into(),
+            ));
         }
         if query.group_by[0]
             != Expr::Field(

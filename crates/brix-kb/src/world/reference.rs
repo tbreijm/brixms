@@ -2165,11 +2165,20 @@ fn evaluate_once_with_budget(
                         );
                     }
                     if let Some(constraints) = program.input_constraints.get(relation) {
+                        let bindings = scalar_bindings(&row)?;
                         super::network::validate_input_constraints(
                             constraints,
                             relation,
                             key,
-                            &scalar_bindings(&row)?,
+                            |predicate| {
+                                eval_compiled_with_budget(
+                                    predicate,
+                                    &bindings,
+                                    meter,
+                                    work_offset,
+                                    max_work,
+                                )
+                            },
                         )?;
                     }
                     let declared_key = source_key_fields

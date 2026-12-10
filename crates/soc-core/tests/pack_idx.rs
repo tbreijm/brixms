@@ -320,3 +320,30 @@ fn open_cost_is_flat_between_10k_and_1m_nodes() {
         "open of 1M-node store took {large_time:?}"
     );
 }
+
+#[test]
+fn lazy_read_only_open_defers_unneeded_index_validation_without_repairing() {
+    let dir = TestDir::new("lazy-open");
+    let mut store = FileNodeStore::new(dir.path()).unwrap();
+    store.put_node(dig(1), b"old".to_vec());
+    store.flush().unwrap();
+    let older_index = dir.with_ext("idx").remove(0);
+    store.enable_compact_storage().unwrap();
+    store.put_node(dig(2), b"new".to_vec());
+    store.flush().unwrap();
+    drop(store);
+    fs::remove_file(&older_index).unwrap();
+
+    let lazy = FileNodeStore::open_read_only_lazy(dir.path()).unwrap();
+    assert_eq!(lazy.get_node(&dig(2)).unwrap(), Some(b"new".to_vec()));
+    assert!(lazy.get_node(&dig(1)).is_err());
+    assert!(!older_index.exists());
+    assert_eq!(
+        FileNodeStore::new(dir.path())
+            .unwrap()
+            .get_node(&dig(1))
+            .unwrap(),
+        Some(b"old".to_vec()),
+    );
+    assert!(older_index.exists());
+}
