@@ -151,6 +151,7 @@ pub enum WorldOp {
         replay: bool,
         profile: bool,
         skip_unknown_relations: bool,
+        chunk_operations: Option<usize>,
     },
     Query {
         dir: PathBuf,
@@ -1872,6 +1873,7 @@ fn parse_world_batch_args(args: &[String], json: bool) -> Result<WorldOp, CliUsa
     let mut replay = false;
     let mut profile = false;
     let mut skip_unknown_relations = false;
+    let mut chunk_operations = None;
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
@@ -1883,6 +1885,20 @@ fn parse_world_batch_args(args: &[String], json: bool) -> Result<WorldOp, CliUsa
             profile = true;
         } else if arg == "--skip-unknown-relations" {
             skip_unknown_relations = true;
+        } else if arg == "--chunk-operations" {
+            i += 1;
+            let value = args
+                .get(i)
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|v| *v > 0)
+                .ok_or_else(|| {
+                    CliUsageError::usage(
+                        "--chunk-operations requires a positive integer",
+                        json,
+                        Some(cmd_name.into()),
+                    )
+                })?;
+            chunk_operations = Some(value);
         } else if arg.starts_with('-') {
             return Err(CliUsageError::usage(
                 format!("unknown option: '{arg}'"),
@@ -1916,6 +1932,7 @@ fn parse_world_batch_args(args: &[String], json: bool) -> Result<WorldOp, CliUsa
         replay,
         profile,
         skip_unknown_relations,
+        chunk_operations,
     })
 }
 
@@ -3283,9 +3300,11 @@ Commands:
   world sync <dir> --changes <batch.json> --since-revision N [--json]
       Reconcile a SQLite snapshot or apply a revision-bound changes file.
 
-  world batch <dir> <batch.json> [--profile] [--skip-unknown-relations] [--json]
-      Apply one atomic batch. --profile includes bounded operator/view costs and
-      whole-commit I/O observations; cached replays report no fresh work.
+  world batch <dir> <batch.json> [--profile] [--skip-unknown-relations] [--chunk-operations N] [--json]
+      The default mode applies one atomic batch. --profile includes bounded
+      operator/view costs and whole-commit I/O observations for fresh commits.
+      --chunk-operations commits up to N operations per revision. Earlier
+      revisions endure after a failure. Retry with the same input and options.
 
   serve --stdio [--trusted-host]
       Run a long-running JSON-lines protocol (schema 'brix.serve@1') over

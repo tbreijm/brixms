@@ -102,6 +102,21 @@ or use `brix world sync DIR --bindings bindings.json --json`. A
 inputs to tables and columns. Sync validates the schema and data before it
 commits. This command uses Python 3's standard-library SQLite module.
 
+For large inputs, `brix world batch DIR batch.json --chunk-operations N` opts
+into independent commits of at most `N` input operations each. Earlier
+revisions remain durable if a later commit fails. The command applies repeated
+keys across chunks in input order and checks conflicts within each chunk.
+Before committing, it spools and validates the input, including a check for
+duplicate envelope fields. The spool uses disk space proportional to the JSON
+file. Peak memory also depends on row size, world state, indexes, and evaluation.
+
+Retry with the exact same input bytes, chunk size, base revision, and
+`--skip-unknown-relations` setting to reuse completed chunks. Concurrent
+commits can prevent the remaining chunks from applying. JSON output reports
+attempted, committed, and reused chunks, the skipped operation count, and the
+last completed revision, including on failure. The default batch mode applies
+one atomic commit and supports `--profile`.
+
 Read several relations at one revision with `world query-many`:
 
 ```bash

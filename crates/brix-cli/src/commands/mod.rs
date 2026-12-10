@@ -10,6 +10,7 @@ pub mod verify;
 pub mod why;
 pub mod world;
 mod world_checks;
+mod world_chunked;
 pub mod world_program;
 pub(crate) mod world_query_many;
 mod world_sync;

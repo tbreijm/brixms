@@ -963,6 +963,7 @@ fn dispatch_world(op_name: &str, params: &Value) -> Result<(u8, Value), Dispatch
             WorldOp::Batch {
                 dir,
                 batch_file,
+                chunk_operations: None,
                 replay,
                 skip_unknown_relations: optional_bool_field(params, "skip_unknown_relations"),
                 profile: match params.get("profile") {

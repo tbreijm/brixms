@@ -115,6 +115,52 @@ fn source_bound_reopen_checks_the_complete_reachable_source() {
 }
 
 #[test]
+fn writer_reopen_reuses_authenticated_compiled_view_and_checks_sources() {
+    let dir = test_dir("writer_view_cache");
+    let source_map = BTreeMap::from([(
+        "root".to_owned(),
+        format!("{SOURCE}\n// writer-cache-regression"),
+    )]);
+    let mut created = WorldSession::from_program_with_sources(&dir, "root", &source_map).unwrap();
+    created
+        .apply_batch(WorldBatch::new(0, "seed", Vec::new()))
+        .unwrap();
+    drop(created);
+
+    // The per-open result identifies reuse directly; this assertion does not depend on global
+    // compiler counters, so other parallel tests cannot make it pass spuriously.
+    let first_reopen = WorldSession::from_program_with_sources(&dir, "root", &source_map).unwrap();
+    drop(first_reopen);
+    let reopened = WorldSession::from_program_with_sources(&dir, "root", &source_map).unwrap();
+    assert!(reopened.program_cache_hit);
+    assert_eq!(reopened.open_mode.as_str(), "restored");
+    drop(reopened);
+
+    let mut changed = source_map.clone();
+    changed
+        .get_mut("root")
+        .unwrap()
+        .push_str("\n// changed source bytes");
+    assert!(matches!(
+        WorldSession::from_program_with_sources(&dir, "root", &changed),
+        Err(WorldError::InvalidSchema(_))
+    ));
+
+    // A cached template cannot authenticate edits to the on-disk source artifact. Leave the
+    // stored digest untouched and confirm a plain writer open still rejects the mismatch.
+    let program_path = dir.join("program.json");
+    let mut artifact: serde_json::Value =
+        serde_json::from_slice(&fs::read(&program_path).unwrap()).unwrap();
+    artifact["sources"]["root"] = format!("{SOURCE}\n// altered artifact bytes").into();
+    fs::write(&program_path, serde_json::to_vec(&artifact).unwrap()).unwrap();
+    assert!(matches!(
+        WorldSession::open(&dir),
+        Err(WorldError::InvalidSchema(_))
+    ));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn executable_world_fails_closed_for_missing_or_tampered_closure() {
     let dir = test_dir("tampered");
     let source_map = sources();

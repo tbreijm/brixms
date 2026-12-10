@@ -104,37 +104,48 @@ struct CachedViewProgram {
     network: WorldNetwork,
 }
 
-// One immutable, empty template per process. Persisted state and world paths
-// are attached to a clone only after the current revision is verified.
-static VIEW_PROGRAM_CACHE: Mutex<Option<CachedViewProgram>> = Mutex::new(None);
+// Immutable empty templates are process-local. Persisted state and world paths are attached
+// only after the caller verifies its own revision.
+static VIEW_PROGRAM_CACHE: Mutex<Vec<CachedViewProgram>> = Mutex::new(Vec::new());
+const MAX_CACHED_VIEW_PROGRAMS: usize = 8;
 
 fn compile_view_program(
     root: &str,
-    sources: BTreeMap<String, String>,
+    sources: Arc<BTreeMap<String, String>>,
     digest: Digest,
     ordering: CollectOrdering,
+    expected: Option<SourceProgram<'_>>,
+    current_rev: &WorldRevision,
 ) -> Result<(WorldNetwork, bool), WorldError> {
-    if let Some(hit) = VIEW_PROGRAM_CACHE
-        .lock()
-        .ok()
-        .and_then(|cache| cache.clone())
-    {
-        if hit.root == root
-            && hit.digest == digest
-            && hit.ordering == ordering
-            && hit.sources.as_ref() == &sources
-        {
-            return Ok((hit.network, true));
-        }
+    if let Some(hit) = VIEW_PROGRAM_CACHE.lock().ok().and_then(|cache| {
+        cache
+            .iter()
+            .find(|hit| {
+                hit.root == root
+                    && hit.digest == digest
+                    && hit.ordering == ordering
+                    && hit.sources.as_ref() == sources.as_ref()
+            })
+            .cloned()
+    }) {
+        check_expected_program(expected, current_rev, root, hit.sources.as_ref(), digest)?;
+        return Ok((hit.network, true));
     }
 
-    let (linked, manifest, closure) = link_closure(root, &sources)?;
+    let (linked, manifest, closure) = link_closure(root, sources.as_ref())?;
     verify_bound_closure(&manifest, closure.len(), sources.len(), digest)?;
+    check_expected_program(expected, current_rev, root, sources.as_ref(), digest)?;
     admit_linked_queries(&linked)?;
     let network = WorldNetwork::from_program_with_collect_ordering(&linked, ordering)?;
     if let Ok(mut cache) = VIEW_PROGRAM_CACHE.lock() {
-        *cache = Some(CachedViewProgram {
-            sources: Arc::new(sources),
+        cache.retain(|entry| {
+            !(entry.root == root && entry.digest == digest && entry.ordering == ordering)
+        });
+        if cache.len() >= MAX_CACHED_VIEW_PROGRAMS {
+            cache.remove(0);
+        }
+        cache.push(CachedViewProgram {
+            sources: sources.clone(),
             root: root.into(),
             digest,
             ordering,
@@ -159,6 +170,35 @@ fn verify_bound_closure(
         return Err(WorldError::InvalidSchema(
             "program closure digest does not match world manifest".into(),
         ));
+    }
+    Ok(())
+}
+
+fn check_expected_program(
+    expected: Option<SourceProgram<'_>>,
+    current_rev: &WorldRevision,
+    root_module: &str,
+    closure_sources: &BTreeMap<String, String>,
+    digest: Digest,
+) -> Result<(), WorldError> {
+    if let Some(expected) = expected.filter(|_| current_rev.seq > 0) {
+        // The persisted artifact has already been checked as an exact transitive closure.
+        // As before, caller-provided unrelated entries are harmless; every persisted source
+        // byte must, however, be present and identical in the caller's expected map.
+        if expected.root_module != root_module
+            || closure_sources
+                .iter()
+                .any(|(name, source)| expected.sources.get(name) != Some(source))
+        {
+            return Err(WorldError::InvalidSchema(
+                "program differs from the program this world is bound to".into(),
+            ));
+        }
+        if current_rev.program_digest != Some(digest) {
+            return Err(WorldError::InvalidSchema(
+                "stored program is not bound to the current revision".into(),
+            ));
+        }
     }
     Ok(())
 }
@@ -1410,6 +1450,8 @@ pub struct WorldSession {
     /// Wall-clock milliseconds `open` took.
     pub open_ms: u64,
     pub view_open_stats: Option<ViewOpenStats>,
+    /// Whether this open reused an authenticated process-local compiled view template.
+    pub program_cache_hit: bool,
     /// Committed batches applied on top of the persisted network state at open. Every
     /// commit persists its own state, so this is `0` today; a replay rebuilds the network
     /// from the resident base facts, not from batches, and also reports `0` (see
@@ -1511,6 +1553,7 @@ impl WorldSession {
             replay_reason: None,
             open_ms: 0,
             view_open_stats: None,
+            program_cache_hit: false,
             tail_batches: 0,
             network_state_root: None,
             state_source: None,
@@ -1753,6 +1796,7 @@ impl WorldSession {
             replay_reason: None,
             open_ms: 0,
             view_open_stats: None,
+            program_cache_hit: false,
             tail_batches: 0,
             network_state_root: current_rev.network_state_root,
             state_source: None,
@@ -1805,39 +1849,6 @@ impl WorldSession {
                     "program closure digest does not match world manifest".into(),
                 ));
             }
-            let scoped_program = if access != SessionAccess::Views {
-                let (linked, graph_manifest, closure_sources) = link_closure(root_mod, &sources)?;
-                verify_bound_closure(
-                    &graph_manifest,
-                    closure_sources.len(),
-                    sources.len(),
-                    pinned,
-                )?;
-                if let Some(expected) = expected_program.filter(|_| current_revision > 0) {
-                    if expected.root_module != root_mod
-                        || closure_sources
-                            .iter()
-                            .any(|(name, source)| expected.sources.get(name) != Some(source))
-                    {
-                        return Err(WorldError::InvalidSchema(
-                            "program differs from the program this world is bound to".into(),
-                        ));
-                    }
-                    if current_rev.program_digest != Some(pinned) {
-                        return Err(WorldError::InvalidSchema(
-                            "stored program is not bound to the current revision".into(),
-                        ));
-                    }
-                }
-                admit_linked_queries(&linked)?;
-                Some(ScopedProgram {
-                    program: linked,
-                    manifest: graph_manifest,
-                })
-            } else {
-                None
-            };
-
             // Additive field (ADR-0046 P6 §1.1, decided 2026-10-04): a
             // `program.json` written before `exec_profile` existed simply
             // lacks the key, and decodes as `None` here, not a default-valued
@@ -1845,25 +1856,44 @@ impl WorldSession {
             if let Some(profile_val) = val.get("exec_profile") {
                 session.exec_profile = Some(ExecProfileV1::from_json(profile_val)?);
             }
+            let ordering = session
+                .exec_profile
+                .as_ref()
+                .map(ExecProfileV1::collect_ordering)
+                .transpose()?
+                .unwrap_or(CollectOrdering::LegacyV1);
             if access == SessionAccess::Scoped {
-                session.scoped_program = scoped_program;
+                let (linked, graph_manifest, closure_sources) = link_closure(root_mod, &sources)?;
+                verify_bound_closure(
+                    &graph_manifest,
+                    closure_sources.len(),
+                    sources.len(),
+                    pinned,
+                )?;
+                check_expected_program(
+                    expected_program,
+                    &current_rev,
+                    root_mod,
+                    &closure_sources,
+                    pinned,
+                )?;
+                admit_linked_queries(&linked)?;
+                session.scoped_program = Some(ScopedProgram {
+                    program: linked,
+                    manifest: graph_manifest,
+                });
             } else {
-                let ordering = session
-                    .exec_profile
-                    .as_ref()
-                    .map(ExecProfileV1::collect_ordering)
-                    .transpose()?
-                    .unwrap_or(CollectOrdering::LegacyV1);
-                let network = if access == SessionAccess::Views {
-                    let (network, cache_hit) =
-                        compile_view_program(root_mod, sources, pinned, ordering)?;
-                    compiled_program = !cache_hit;
-                    program_cache_hit = cache_hit;
-                    network
-                } else {
-                    let linked = scoped_program.expect("linked above").program;
-                    WorldNetwork::from_program_with_collect_ordering(&linked, ordering)?
-                };
+                let (network, cache_hit) = compile_view_program(
+                    root_mod,
+                    Arc::new(sources),
+                    pinned,
+                    ordering,
+                    expected_program,
+                    &current_rev,
+                )?;
+                compiled_program = !cache_hit;
+                program_cache_hit = cache_hit;
+                session.program_cache_hit = cache_hit;
                 validate_program_relations(&session.manifest, &network)?;
                 pending_network = Some(network);
             }

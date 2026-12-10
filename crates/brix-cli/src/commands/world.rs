@@ -97,14 +97,29 @@ pub fn execute_world(op: &WorldOp, json_out: bool) -> u8 {
             replay,
             profile,
             skip_unknown_relations,
-        } => execute_batch(
-            dir,
-            batch_file,
-            *replay,
-            *profile,
-            *skip_unknown_relations,
-            json_out,
-        ),
+            chunk_operations,
+        } => {
+            if let Some(size) = chunk_operations {
+                super::world_chunked::execute(
+                    dir,
+                    batch_file,
+                    *replay,
+                    *profile,
+                    *skip_unknown_relations,
+                    *size,
+                    json_out,
+                )
+            } else {
+                execute_batch(
+                    dir,
+                    batch_file,
+                    *replay,
+                    *profile,
+                    *skip_unknown_relations,
+                    json_out,
+                )
+            }
+        }
         WorldOp::Query {
             dir,
             relation,
@@ -1112,7 +1127,7 @@ fn classify_network_error(msg: &str) -> (&'static str, u8) {
 }
 
 /// Open a world, restoring by default or forcing a replay of the base facts (`--replay`).
-fn open_session(dir: &Path, replay: bool) -> Result<WorldSession, WorldError> {
+pub(super) fn open_session(dir: &Path, replay: bool) -> Result<WorldSession, WorldError> {
     if replay {
         WorldSession::open_replay(dir)
     } else {
