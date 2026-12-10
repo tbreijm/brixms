@@ -136,13 +136,9 @@ pub struct Digest([u8; 32]);
 impl Digest {
     /// Compute `blake3(CANON_VERSION ++ ":" ++ domain.tag() ++ ":" ++ payload)`.
     pub fn of(domain: Domain, payload: &[u8]) -> Self {
-        let mut h = blake3::Hasher::new();
-        h.update(CANON_VERSION.as_bytes());
-        h.update(b":");
-        h.update(domain.tag().as_bytes());
-        h.update(b":");
-        h.update(payload);
-        Digest(*h.finalize().as_bytes())
+        let mut hasher = DigestHasher::new(domain);
+        hasher.update(payload);
+        hasher.finish()
     }
 
     /// Raw 32 bytes.
@@ -237,6 +233,11 @@ impl CanonWriter {
     /// Borrow the bytes written so far.
     pub fn bytes(&self) -> &[u8] {
         &self.buf
+    }
+
+    /// Reset the canonical payload while retaining its allocation.
+    pub fn clear(&mut self) {
+        self.buf.clear();
     }
 
     /// Digest the bytes written so far in `domain`.

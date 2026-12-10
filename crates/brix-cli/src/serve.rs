@@ -1000,6 +1000,17 @@ fn dispatch_world(op_name: &str, params: &Value) -> Result<(u8, Value), Dispatch
                 rev,
                 expect_digest,
                 typed,
+                as_of: params
+                    .get("as_of")
+                    .map(|value| {
+                        value.as_i64().ok_or_else(|| {
+                            (
+                                "invalid-params",
+                                "'as_of': expected signed UTC epoch seconds".into(),
+                            )
+                        })
+                    })
+                    .transpose()?,
                 replay,
             }
         }

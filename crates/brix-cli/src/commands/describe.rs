@@ -137,10 +137,16 @@ fn describe(
                 "depends_on": depends_on, "used_by": reverse,
             });
             if let Item::RelDerived(rel) = item {
+                if rel.internal {
+                    entry["internal"] = json!(true);
+                }
                 if let Some(check) = &rel.check {
                     entry["severity"] = json!(check.severity.as_str());
                     entry["message"] = json!(check.message);
                 }
+            }
+            if let Some(interval) = dag.relation_valid_time.get(&qualified) {
+                entry["valid_time"] = json!({"from": interval.from, "until": interval.until});
             }
             if let Some(session) = &world {
                 entry["row_count"] = json!(session.relation_row_count(&qualified));

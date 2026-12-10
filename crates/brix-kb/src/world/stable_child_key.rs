@@ -674,6 +674,7 @@ pub fn validate_stable_identity_path(dag: &RelationDag, op: OperatorId) -> Resul
             .max(visit(dag, *right, depth + 1, memo, visiting, work)?),
             OperatorNode::DisjointUnion { .. }
             | OperatorNode::GroupedCount { .. }
+            | OperatorNode::Reachability { .. }
             | OperatorNode::UnionDistinct { .. } => {
                 relation_for_operator(dag, op)?;
                 0

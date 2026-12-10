@@ -164,9 +164,9 @@ impl WorldBatch {
         let mut hasher = DigestHasher::new(Domain::Value);
         hasher.update(w.bytes());
         for op in &self.operations {
-            let mut op_writer = CanonWriter::new();
-            op.canon_write(&mut op_writer);
-            hasher.update(op_writer.bytes());
+            w.clear();
+            op.canon_write(&mut w);
+            hasher.update(w.bytes());
         }
         hasher.finish()
     }
@@ -175,48 +175,52 @@ impl WorldBatch {
     /// (ADR-0046 §3.6: "Normalize operations deterministically; reject conflicting
     /// duplicate operations rather than taking transport order as an implicit override.")
     pub fn validate_and_normalize(&self) -> Result<Vec<WorldBatchOp>, WorldError> {
+        let keep = self.normalized_mask()?;
+        Ok(self
+            .operations
+            .iter()
+            .zip(keep)
+            .filter(|(_, keep)| *keep)
+            .map(|(operation, _)| operation.clone())
+            .collect())
+    }
+
+    /// Take the normalized operations without cloning their payloads.
+    pub(crate) fn take_normalized_operations(&mut self) -> Result<Vec<WorldBatchOp>, WorldError> {
+        let mask = self.normalized_mask()?;
+        let mut operations = std::mem::take(&mut self.operations);
+        let mut keep = mask.into_iter();
+        operations.retain(|_| keep.next().expect("one mask entry per operation"));
+        Ok(operations)
+    }
+
+    fn normalized_mask(&self) -> Result<Vec<bool>, WorldError> {
         let mut seen: BTreeMap<(&str, &WorldKey), &WorldBatchOp> = BTreeMap::new();
-        let mut normalized = Vec::with_capacity(self.operations.len());
-
-        for op in &self.operations {
-            let rel_key = (op.relation(), op.key());
-            if let Some(existing) = seen.get(&rel_key) {
-                match (existing, op) {
-                    (
-                        WorldBatchOp::Upsert { tuple: t1, .. },
-                        WorldBatchOp::Upsert { tuple: t2, .. },
-                    ) => {
-                        if t1 != t2 {
-                            return Err(WorldError::BatchConflict {
-                                relation: op.relation().to_string(),
-                                key: op.key().clone(),
-                                reason: "conflicting duplicate upsert with differing tuple values"
-                                    .to_string(),
-                            });
-                        }
-                        // Identical duplicate upsert is idempotent; skip redundant copy
-                        continue;
-                    }
-                    (WorldBatchOp::Remove { .. }, WorldBatchOp::Remove { .. }) => {
-                        // Identical duplicate remove is idempotent; skip redundant copy
-                        continue;
-                    }
-                    _ => {
-                        return Err(WorldError::BatchConflict {
-                            relation: op.relation().to_string(),
-                            key: op.key().clone(),
-                            reason: "contradictory operations (upsert and remove in same batch)"
-                                .to_string(),
-                        });
-                    }
-                }
-            } else {
-                seen.insert(rel_key, op);
-                normalized.push(op.clone());
+        let mut keep = Vec::with_capacity(self.operations.len());
+        for operation in &self.operations {
+            let relation_key = (operation.relation(), operation.key());
+            let Some(previous) = seen.get(&relation_key) else {
+                seen.insert(relation_key, operation);
+                keep.push(true);
+                continue;
+            };
+            if *previous == operation {
+                keep.push(false);
+                continue;
             }
+            let reason = match (previous, operation) {
+                (WorldBatchOp::Upsert { .. }, WorldBatchOp::Upsert { .. }) => {
+                    "conflicting duplicate upsert with differing tuple values"
+                }
+                _ => "contradictory operations (upsert and remove in same batch)",
+            };
+            return Err(WorldError::BatchConflict {
+                relation: operation.relation().into(),
+                key: operation.key().clone(),
+                reason: reason.into(),
+            });
         }
-
-        Ok(normalized)
+        Ok(keep)
     }
 
     pub fn to_json(&self) -> JsonValue {

@@ -86,6 +86,8 @@ pub struct RelInputDecl {
     pub ty: Ty,
     pub key_fields: Vec<String>,
     pub constraints: Vec<RelInputConstraint>,
+    /// Optional valid-time interval fields, declared with `valid from FIELD [until FIELD]`.
+    pub valid_time: Option<ValidTime>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,6 +103,16 @@ pub struct RelDerivedDecl {
     pub name: String,
     pub query: RelQuery,
     pub check: Option<RelCheck>,
+    /// Readable by direct imports without listing the view in the module's exports.
+    pub internal: bool,
+    /// Optional valid-time interval fields, declared with `valid from FIELD [until FIELD]`.
+    pub valid_time: Option<ValidTime>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidTime {
+    pub from: String,
+    pub until: Option<String>,
 }
 
 /// An empty-relation expectation attached to a derived declaration.
@@ -201,6 +213,7 @@ pub struct RelQuery {
     pub having: Option<Expr>,
     /// Projection per union source, applied before checking shape and key.
     pub union_projections: Vec<Option<Expr>>,
+    pub closure: Option<RelClosure>,
 }
 
 impl std::fmt::Debug for RelQuery {
@@ -228,8 +241,18 @@ impl std::fmt::Debug for RelQuery {
         if !self.union_projections.is_empty() {
             debug.field("union_projections", &self.union_projections);
         }
+        if self.closure.is_some() {
+            debug.field("closure", &self.closure);
+        }
         debug.finish()
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelClosure {
+    pub from: String,
+    pub to: String,
+    pub witness: bool,
 }
 
 /// A correlated existence predicate with equality keys.

@@ -3843,6 +3843,24 @@ fn eval_internal_body(
             Err(EvalFault::NoMatchingArm)
         }
         L3ExprV2::Call { func, args } => {
+            if matches!(
+                func.as_str(),
+                crate::world_expr::SUM_INT_IF | crate::world_expr::SUM_DECIMAL_IF
+            ) {
+                let [predicate, value] = args.as_slice() else {
+                    return Err(EvalFault::OperandShape("conditional sum arity mismatch"));
+                };
+                return match eval_internal(predicate, env, budget, current_func)? {
+                    L3ValueV2::Bool(true) => eval_internal(value, env, budget, current_func),
+                    L3ValueV2::Bool(false) if func == crate::world_expr::SUM_INT_IF => {
+                        Ok(L3ValueV2::Int(0))
+                    }
+                    L3ValueV2::Bool(false) => Ok(L3ValueV2::Decimal(brix_canon::Decimal::ZERO)),
+                    _ => Err(EvalFault::OperandShape(
+                        "conditional sum predicate must be Bool",
+                    )),
+                };
+            }
             if let Some(builtin) = crate::world_expr::TextBuiltin::from_internal_name(func) {
                 let args = args
                     .iter()

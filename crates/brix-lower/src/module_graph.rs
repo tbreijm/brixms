@@ -683,7 +683,11 @@ impl ModuleGraph {
                                 symbol: dep.name,
                             });
                         }
-                        if !exported_symbols.contains(&dep) {
+                        if !exported_symbols.contains(&dep)
+                            && !all_rel_derived
+                                .get(&dep)
+                                .is_some_and(|relation| relation.internal)
+                        {
                             return Err(ModuleLinkError::NonExportedAccess {
                                 module: dep.module,
                                 symbol: dep.name,
@@ -858,6 +862,9 @@ impl ModuleGraph {
                     if dep.module != q.module
                         && dep.module != self.root_module
                         && !exported_symbols.contains(&dep)
+                        && !all_rel_derived
+                            .get(&dep)
+                            .is_some_and(|relation| relation.internal)
                         && (all_functions.contains_key(&dep)
                             || all_configs.contains_key(&dep)
                             || all_rel_inputs.contains_key(&dep)

@@ -133,6 +133,11 @@ pub enum WorldOp {
         limit: Option<usize>,
         cursor: Option<String>,
     },
+    UpgradeDryRun {
+        dir: PathBuf,
+        program: PathBuf,
+        package_paths: Vec<PathBuf>,
+    },
     Init {
         dir: PathBuf,
         program: PathBuf,
@@ -154,6 +159,7 @@ pub enum WorldOp {
         rev: Option<u64>,
         expect_digest: Option<String>,
         typed: bool,
+        as_of: Option<i64>,
         replay: bool,
     },
     Decide {
@@ -1624,7 +1630,7 @@ fn parse_rev(raw: &str, cmd_name: &str, json: bool) -> Result<u64, CliUsageError
 pub fn parse_world_args(args: &[String], json: bool) -> Result<Command, CliUsageError> {
     if args.is_empty() {
         return Err(CliUsageError::usage(
-            "missing sub-command for 'brix world'\nUsage: brix world <init|batch|checks|check-batch|sync|query|query-many|query-named|decide|show|explain|audit|verify|import-kb|open-check|gc> ...".to_string(),
+            "missing sub-command for 'brix world'\nUsage: brix world <init|batch|checks|check-batch|sync|upgrade|query|query-many|query-named|decide|show|explain|audit|verify|import-kb|open-check|gc> ...".to_string(),
             json,
             Some("world".to_string()),
         ));
@@ -1633,6 +1639,7 @@ pub fn parse_world_args(args: &[String], json: bool) -> Result<Command, CliUsage
     let rest = &args[1..];
     let op = match sub.as_str() {
         "init" => parse_world_init_args(rest, json)?,
+        "upgrade" => parse_world_upgrade_args(rest, json)?,
         "batch" => parse_world_batch_args(rest, json)?,
         "check-batch" => parse_world_check_batch_args(rest, json)?,
         "query" => parse_world_query_args(rest, json)?,
@@ -1665,7 +1672,7 @@ pub fn parse_world_args(args: &[String], json: bool) -> Result<Command, CliUsage
         other => {
             return Err(CliUsageError::usage(
                 format!(
-                    "unknown 'brix world' sub-command: '{other}'\nUsage: brix world <init|batch|checks|check-batch|sync|query|query-many|query-named|decide|show|explain|audit|verify|evidence|verify-evidence|import-kb|open-check|gc> ..."
+                    "unknown 'brix world' sub-command: '{other}'\nUsage: brix world <init|batch|checks|check-batch|sync|upgrade|query|query-many|query-named|decide|show|explain|audit|verify|evidence|verify-evidence|import-kb|open-check|gc> ..."
                 ),
                 json,
                 Some("world".to_string()),
@@ -1719,6 +1726,43 @@ fn parse_world_sync_args(args: &[String], json: bool) -> Result<WorldOp, CliUsag
         }),
         _ => Err(fail()),
     }
+}
+
+fn parse_world_upgrade_args(args: &[String], json: bool) -> Result<WorldOp, CliUsageError> {
+    let command = "world upgrade";
+    if !args.iter().any(|arg| arg == "--dry-run") {
+        return Err(CliUsageError::usage(
+            "usage: brix world upgrade DIR PROGRAM --dry-run [--package-path DIR] [--json]",
+            json,
+            Some(command.into()),
+        ));
+    }
+    let args: Vec<_> = args
+        .iter()
+        .filter(|arg| arg.as_str() != "--dry-run")
+        .cloned()
+        .collect();
+    let WorldOp::Init {
+        dir,
+        program,
+        package_paths,
+        modules,
+    } = parse_world_init_args(&args, json)?
+    else {
+        unreachable!("world init parser returns init");
+    };
+    if !modules.is_empty() {
+        return Err(CliUsageError::usage(
+            "use a program entrypoint for upgrade planning",
+            json,
+            Some(command.into()),
+        ));
+    }
+    Ok(WorldOp::UpgradeDryRun {
+        dir,
+        program,
+        package_paths,
+    })
 }
 
 fn parse_world_init_args(args: &[String], json: bool) -> Result<WorldOp, CliUsageError> {
@@ -1953,6 +1997,7 @@ fn parse_world_query_args(args: &[String], json: bool) -> Result<WorldOp, CliUsa
     let mut rev = None;
     let mut expect_digest = None;
     let mut typed = false;
+    let mut as_of = None;
     let mut replay = false;
     let mut i = 0;
     while i < args.len() {
@@ -1963,6 +2008,24 @@ fn parse_world_query_args(args: &[String], json: bool) -> Result<WorldOp, CliUsa
             replay = true;
         } else if arg == "--typed" {
             typed = true;
+        } else if arg == "--as-of" || arg.starts_with("--as-of=") {
+            let value = if let Some(value) = arg.strip_prefix("--as-of=") {
+                Some(value)
+            } else {
+                i += 1;
+                args.get(i).map(String::as_str)
+            };
+            as_of = Some(
+                value
+                    .and_then(|value| value.parse::<i64>().ok())
+                    .ok_or_else(|| {
+                        CliUsageError::usage(
+                            "expected signed UTC epoch seconds for '--as-of'",
+                            json,
+                            Some(cmd_name.into()),
+                        )
+                    })?,
+            );
         } else if arg == "--cursor" {
             i += 1;
             if i >= args.len() {
@@ -2083,6 +2146,7 @@ fn parse_world_query_args(args: &[String], json: bool) -> Result<WorldOp, CliUsa
         rev,
         expect_digest,
         typed,
+        as_of,
         replay,
     })
 }
@@ -3192,7 +3256,7 @@ Commands:
       Verify the whole knowledge base: every revision's digest, parent chain,
       recomputed program/snapshot identities, and a fresh replay of its result.
 
-  world <init|batch|checks|check-batch|sync|query|query-many|query-named|decide|show|explain|audit|verify|import-kb|open-check|gc> <dir> ... [--json]
+  world <init|batch|checks|check-batch|sync|upgrade|query|query-many|query-named|decide|show|explain|audit|verify|import-kb|open-check|gc> <dir> ... [--json]
       The persistent world runtime (ADR-0046): facts, operator state and decisions in a
       content-addressed store; opening restores state without replaying facts and a
       commit costs time proportional to the change. 'open-check' reports how a world
@@ -3200,6 +3264,7 @@ Commands:
       reclaims storage no retained revision references; 'import-kb' converts a 'brix kb'.
       See the README for a walkthrough.
 
+  world query <dir> <relation> [--typed] [--as-of SECONDS] [--rev N] [--json]
   world query-many <dir> --json   Read JSON requests from stdin, emit one result per line
   world query-named <dir> <name> --host-scope <host-policy.json>
       [--args <JSON-object>] [--rev <N>] [--limit <N>] [--cursor <token>] [--json]
@@ -3211,6 +3276,9 @@ Commands:
 
   world check-batch <dir> <batch.json> [--check NAME] [--skip-unknown-relations]
       Evaluate a proposed batch and report checks without committing.
+
+  world upgrade <dir> <program.brix> --dry-run [--json]
+      Inspect program compatibility and affected operators.
 
   world init <dir> <program.brix> [--modules MODULE,...] [--json]
       Initialize a world with the selected modules and their dependencies.

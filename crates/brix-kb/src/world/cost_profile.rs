@@ -316,7 +316,9 @@ fn node_inputs(node: &OperatorNode) -> Vec<OperatorId> {
         | OperatorNode::ParentCount { left, right, .. }
         | OperatorNode::DisjointUnion { left, right, .. } => vec![*left, *right],
         OperatorNode::UnionDistinct { sources } => sources.clone(),
-        OperatorNode::GroupedCount { input, .. } => vec![*input],
+        OperatorNode::GroupedCount { input, .. } | OperatorNode::Reachability { input, .. } => {
+            vec![*input]
+        }
     }
 }
 
@@ -334,6 +336,7 @@ fn operator_kind(node: &OperatorNode) -> &'static str {
         OperatorNode::UnionDistinct { .. } => "union_distinct",
         OperatorNode::Distinct { .. } => "distinct",
         OperatorNode::GroupedCount { .. } => "grouped_count",
+        OperatorNode::Reachability { .. } => "reachability",
     }
 }
 

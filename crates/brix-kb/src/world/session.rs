@@ -113,7 +113,7 @@ fn compile_view_program(
     sources: BTreeMap<String, String>,
     digest: Digest,
     ordering: CollectOrdering,
-) -> Result<WorldNetwork, WorldError> {
+) -> Result<(WorldNetwork, bool), WorldError> {
     if let Some(hit) = VIEW_PROGRAM_CACHE
         .lock()
         .ok()
@@ -124,7 +124,7 @@ fn compile_view_program(
             && hit.ordering == ordering
             && hit.sources.as_ref() == &sources
         {
-            return Ok(hit.network);
+            return Ok((hit.network, true));
         }
     }
 
@@ -141,7 +141,7 @@ fn compile_view_program(
             network: network.clone(),
         });
     }
-    Ok(network)
+    Ok((network, false))
 }
 
 fn verify_bound_closure(
@@ -1332,6 +1332,16 @@ const CHECKPOINT_REFRESH_TAIL: u64 = 32;
 /// Entries of a checkpoint read spot-checked against the persisted decision trie.
 const CHECKPOINT_PROBES: usize = 64;
 
+/// Work performed by a read-only view session before its first request.
+#[derive(Clone, Debug)]
+pub struct ViewOpenStats {
+    pub compiled_program: bool,
+    pub program_cache_hit: bool,
+    pub pack_indexes_opened: usize,
+    pub node_reads: u64,
+    pub elapsed_ms: u64,
+}
+
 /// Operational choices for [`WorldSession::open_with_policy`]. They never change what a
 /// session computes, only how much work open does and leaves behind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1398,6 +1408,7 @@ pub struct WorldSession {
     pub replay_reason: Option<&'static str>,
     /// Wall-clock milliseconds `open` took.
     pub open_ms: u64,
+    pub view_open_stats: Option<ViewOpenStats>,
     /// Committed batches applied on top of the persisted network state at open. Every
     /// commit persists its own state, so this is `0` today; a replay rebuilds the network
     /// from the resident base facts, not from batches, and also reports `0` (see
@@ -1497,6 +1508,7 @@ impl WorldSession {
             open_mode: OpenMode::NoNetwork,
             replay_reason: None,
             open_ms: 0,
+            view_open_stats: None,
             tail_batches: 0,
             network_state_root: None,
             state_source: None,
@@ -1729,6 +1741,7 @@ impl WorldSession {
             open_mode: OpenMode::NoNetwork,
             replay_reason: None,
             open_ms: 0,
+            view_open_stats: None,
             tail_batches: 0,
             network_state_root: current_rev.network_state_root,
             state_source: None,
@@ -1737,6 +1750,8 @@ impl WorldSession {
         };
         let mut pending_network: Option<WorldNetwork> = None;
 
+        let mut compiled_program = false;
+        let mut program_cache_hit = false;
         let program_file = session.paths.root.join("program.json");
         if session.manifest.program_required && !program_file.exists() {
             return Err(WorldError::InvalidSchema(
@@ -1829,7 +1844,11 @@ impl WorldSession {
                     .transpose()?
                     .unwrap_or(CollectOrdering::LegacyV1);
                 let network = if access == SessionAccess::Views {
-                    compile_view_program(root_mod, sources, pinned, ordering)?
+                    let (network, cache_hit) =
+                        compile_view_program(root_mod, sources, pinned, ordering)?;
+                    compiled_program = !cache_hit;
+                    program_cache_hit = cache_hit;
+                    network
                 } else {
                     let linked = scoped_program.expect("linked above").program;
                     WorldNetwork::from_program_with_collect_ordering(&linked, ordering)?
@@ -1891,6 +1910,15 @@ impl WorldSession {
             let _ = session.persist_idempotency_index();
         }
         session.open_ms = started.elapsed().as_millis() as u64;
+        if access == SessionAccess::Views {
+            session.view_open_stats = Some(ViewOpenStats {
+                compiled_program,
+                program_cache_hit,
+                pack_indexes_opened: session.node_store.opened_pack_indexes(),
+                node_reads: session.node_store.io_stats().reads,
+                elapsed_ms: session.open_ms,
+            });
+        }
         Ok(session)
     }
 
@@ -2492,7 +2520,7 @@ impl WorldSession {
     /// Apply a transactional mutation batch with explicit execution resource bounds.
     pub fn apply_batch_bounded(
         &mut self,
-        batch: WorldBatch,
+        mut batch: WorldBatch,
         limits: Option<&super::network::NetworkLimits>,
     ) -> Result<RevisionReceipt, WorldError> {
         if self.read_only {
@@ -2552,7 +2580,7 @@ impl WorldSession {
         }
 
         // 3. Normalize operations and reject conflicting duplicate operations
-        let normalized_ops = batch.validate_and_normalize()?;
+        let normalized_ops = batch.take_normalized_operations()?;
 
         let mut chunk_run = ChunkRun::single();
         let mut operator_work = 0;
@@ -3382,6 +3410,200 @@ impl WorldSession {
         })
     }
 
+    /// Query the rows whose declared validity interval contains `as_of` UTC
+    /// epoch seconds. The exact filtered count is computed in the same scan.
+    pub fn query_as_of(
+        &self,
+        sequence: u64,
+        relation: &str,
+        as_of: i64,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<(QueryPage, usize), WorldError> {
+        let network = self
+            .network
+            .as_ref()
+            .ok_or_else(|| WorldError::UnknownRelation(relation.to_owned()))?;
+        let validity = network
+            .dag
+            .relation_valid_time
+            .get(relation)
+            .ok_or_else(|| {
+                WorldError::InvalidSchema(format!(
+                    "relation '{relation}' has no declared validity interval"
+                ))
+            })?;
+        let snapshot = self.pin_revision(sequence)?;
+        let digest = snapshot.revision_digest();
+        let scoped_relation = format!("as-of/{as_of}/{relation}");
+        let offset = if let Some(token) = cursor {
+            let cursor = QueryCursor::from_token(token)?;
+            match cursor.position {
+                QueryCursorPosition::Offset(offset)
+                    if cursor.kind == QueryCursorKind::Versioned
+                        && cursor.world_id == self.manifest.world_id
+                        && cursor.revision == digest
+                        && cursor.relation == scoped_relation =>
+                {
+                    offset
+                }
+                _ => {
+                    return Err(WorldError::InvalidCursor(
+                        "as-of cursor scope mismatch".into(),
+                    ))
+                }
+            }
+        } else {
+            0
+        };
+
+        let schemas = &network.dag.relation_schemas[relation];
+        let empty_nominal = BTreeMap::new();
+        let nominal = network
+            .program_env
+            .as_ref()
+            .map(|env| &*env.schemas)
+            .unwrap_or(&empty_nominal);
+        let mut matched = 0usize;
+        let mut entries = Vec::new();
+        let mut consider = |key, tuple: WorldTuple| -> Result<(), WorldError> {
+            let record = TupleRecord::from_tuple(&tuple)?;
+            let field = |name: &str| {
+                let bytes = record.get(name).ok_or_else(|| {
+                    WorldError::InvalidSchema(
+                        format!("missing validity field '{relation}.{name}'",),
+                    )
+                })?;
+                Value::from_typed_bytes_with_schemas(bytes, &schemas[name], nominal)
+            };
+            let Value::Int(from) = field(&validity.from)? else {
+                return Err(WorldError::InvalidSchema("invalid valid-from value".into()));
+            };
+            let until = match validity.until.as_deref() {
+                None => None,
+                Some(name) => match field(name)? {
+                    Value::Int(until) => Some(until),
+                    Value::Variant { variant, args, .. }
+                        if variant == "None" && args.is_empty() =>
+                    {
+                        None
+                    }
+                    Value::Variant { variant, args, .. } if variant == "Some" => {
+                        let [Value::Int(until)] = args.as_slice() else {
+                            return Err(WorldError::InvalidSchema(
+                                "invalid valid-to payload".into(),
+                            ));
+                        };
+                        Some(*until)
+                    }
+                    _ => return Err(WorldError::InvalidSchema("invalid valid-to value".into())),
+                },
+            };
+            if until.is_some_and(|until| until < from) {
+                return Err(WorldError::InvalidSchema(format!(
+                    "invalid validity interval in '{relation}' at key {key}"
+                )));
+            }
+            if from <= as_of && until.is_none_or(|until| as_of < until) {
+                if matched >= offset && entries.len() < limit {
+                    entries.push((key, tuple));
+                }
+                matched += 1;
+            }
+            Ok(())
+        };
+
+        if snapshot.relations.contains_key(relation) {
+            let mut raw_cursor = None;
+            loop {
+                let raw = snapshot.query_page(relation, raw_cursor.as_deref(), 512)?;
+                for (key, tuple) in raw.entries {
+                    consider(key, tuple)?;
+                }
+                let Some(next) = raw.next_cursor else { break };
+                raw_cursor = Some(next);
+            }
+        } else {
+            let historical;
+            let source = if sequence == self.current_revision {
+                network
+            } else {
+                historical = self.network_at_snapshot(&snapshot, network)?;
+                &historical
+            };
+            let mut raw_cursor = None;
+            loop {
+                let (rows, next) = source.derived_rows_page(relation, raw_cursor.as_ref(), 512)?;
+                for row in rows {
+                    let key = super::network::distinct_row_output_key(&row);
+                    consider(key, row.to_tuple_record().to_tuple())?;
+                }
+                if next.is_none() {
+                    break;
+                }
+                raw_cursor = next;
+            }
+        }
+        let next_offset = offset.saturating_add(entries.len());
+        let next_cursor = (limit > 0 && next_offset < matched).then(|| {
+            QueryCursor::new_offset(
+                &self.manifest.world_id,
+                digest,
+                scoped_relation,
+                next_offset,
+            )
+            .to_token()
+        });
+        Ok((
+            QueryPage {
+                relation: relation.into(),
+                entries,
+                has_more: next_cursor.is_some(),
+                next_cursor,
+            },
+            matched,
+        ))
+    }
+
+    fn network_at_snapshot(
+        &self,
+        snapshot: &WorldSnapshot,
+        active: &WorldNetwork,
+    ) -> Result<WorldNetwork, WorldError> {
+        let mut network = active.clear_data();
+        if let Some(root) = snapshot.revision.network_state_root {
+            let store = StateStore::from_file(
+                self.node_store.clone(),
+                state_cache_share(self.node_cache_budget()),
+            );
+            if let Loaded::Header(header) =
+                NetworkStateHeader::load(&store, &root, &self.validity_key_for(active))?
+            {
+                network.attach_state_store(store);
+                network.install_root_references(&header)?;
+                return Ok(network);
+            }
+        }
+        let mut ops = Vec::new();
+        for (relation, trie) in &snapshot.relations {
+            if !network.base_relations.contains_key(relation) {
+                continue;
+            }
+            let (entries, _) = trie.iter_page_with_store(None, usize::MAX, &snapshot.node_store)?;
+            ops.extend(
+                entries
+                    .into_iter()
+                    .map(|(key, tuple)| WorldBatchOp::Upsert {
+                        relation: relation.clone(),
+                        key,
+                        tuple,
+                    }),
+            );
+        }
+        network.apply_ops(&ops)?;
+        Ok(network)
+    }
+
     /// Retrieve derived tuples for a relation from the active operator network.
     ///
     /// `Ok(None)` if there is no network or `relation` is not derived; `Err` if persisted
@@ -3513,24 +3735,7 @@ impl WorldSession {
         let Some(network) = self.network.as_ref() else {
             return Ok(None);
         };
-        let mut historical = network.clear_data();
-        let mut ops = Vec::new();
-        for (rel, trie) in &snapshot.relations {
-            if !network.base_relations.contains_key(rel) {
-                continue;
-            }
-            let (entries, _) = trie.iter_page_with_store(None, usize::MAX, &snapshot.node_store)?;
-            ops.extend(
-                entries
-                    .into_iter()
-                    .map(|(key, tuple)| WorldBatchOp::Upsert {
-                        relation: rel.clone(),
-                        key,
-                        tuple,
-                    }),
-            );
-        }
-        historical.apply_ops(&ops)?;
+        let historical = self.network_at_snapshot(&snapshot, network)?;
         if let Some(rows) = historical.get_derived_tuples(relation)? {
             return Ok(Some(rows));
         }
@@ -3558,24 +3763,7 @@ impl WorldSession {
         let Some(network) = self.network.as_ref() else {
             return Ok(None);
         };
-        let mut historical = network.clear_data();
-        let mut ops = Vec::new();
-        for (rel, trie) in &snapshot.relations {
-            if !network.base_relations.contains_key(rel) {
-                continue;
-            }
-            let (entries, _) = trie.iter_page_with_store(None, usize::MAX, &snapshot.node_store)?;
-            ops.extend(
-                entries
-                    .into_iter()
-                    .map(|(key, tuple)| WorldBatchOp::Upsert {
-                        relation: rel.clone(),
-                        key,
-                        tuple,
-                    }),
-            );
-        }
-        historical.apply_ops(&ops)?;
+        let historical = self.network_at_snapshot(&snapshot, network)?;
         if let Some(rows) = historical.get_derived_entries(relation)? {
             return Ok(Some(rows));
         }

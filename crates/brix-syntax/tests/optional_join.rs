@@ -46,6 +46,7 @@ fn alpha9_query_debug_shape_is_unchanged_when_optional_join_is_absent() {
         cross_joins: vec![],
         having: None,
         union_projections: vec![],
+        closure: None,
     };
     assert_eq!(
         format!("{query:?}"),

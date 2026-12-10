@@ -13,6 +13,7 @@ mod world_checks;
 pub mod world_program;
 pub(crate) mod world_query_many;
 mod world_sync;
+mod world_upgrade;
 
 use std::path::PathBuf;
 

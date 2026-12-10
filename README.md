@@ -132,6 +132,26 @@ For data changes already known to the caller, use
 `brix world sync DIR --changes BATCH.json --since-revision N`. The file uses
 the ordinary batch envelope, and its base revision must match `N`.
 
+Declare an interval with `valid from FIELD` or `valid from FIELD until FIELD`
+on an input or a view. Endpoints are UTC epoch seconds. The end may be a
+`None | Some(Int)` sum. Query the relation with `--as-of SECONDS` or
+`"as_of": SECONDS` in a query-many request. A row is in force at its start and
+expires at its end.
+
+Derive positive-length reachability with
+`rel derived routes = closure edges from source to target witness`. The two
+edge fields must have the same `Str` or `Int` type. The result has `source` and
+`target` fields. The optional `witness` adds a shortest `path`, with ties
+resolved by canonical key order. Cycles can make a node reachable from itself.
+
+Use `brix world upgrade DIR PROGRAM --dry-run` to compare a proposed program
+with a populated world. Inspect changed output relations, incompatible input
+fields and keys, and inputs whose constraints require revalidation.
+
+The [norm citations example](./examples/world-norms.brix) checks references
+from rules to a clause catalog. [Plan workflow measurements](./docs/performance/alpha12-plan.md)
+record timings for multi-view reads and peak memory for batch transport.
+
 ## Run and explain decisions
 
 The [shipping policy](./examples/shipping.brix) declares three candidates and

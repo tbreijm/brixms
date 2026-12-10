@@ -1,0 +1,14 @@
+// A clause catalog can hold references to standards, statutes, or internal norms.
+rel input clauses: { authority: Str, edition: Str, clause: Str, text_digest: Str }
+    key (authority, edition, clause)
+rel input rules: { id: Str, description: Str } key id
+rel input citations: { rule: Str, authority: Str, edition: Str, clause: Str }
+    key (rule, authority, edition, clause)
+
+rel check unresolved_clause severity error message "A citation references an unknown clause" =
+    select { rule: c.rule, authority: c.authority, edition: c.edition, clause: c.clause }
+    from c in citations where not exists n in clauses
+    where c.authority == n.authority and c.edition == n.edition and c.clause == n.clause
+
+rel check unresolved_rule severity error message "A citation references an unknown rule" =
+    select { rule: c.rule } from c in citations where not exists r in rules where c.rule == r.id

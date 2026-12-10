@@ -1628,6 +1628,7 @@ pub enum CompiledOperator {
     EquiJoin,
     AntiJoin,
     ParentCount,
+    Reachability,
     DisjointUnion,
     Distinct,
     GroupedCount {
@@ -1772,6 +1773,9 @@ pub fn from_program_with_collect_ordering(
             }
             OperatorNode::Distinct { .. } | OperatorNode::UnionDistinct { .. } => {
                 compiled_operators.push(CompiledOperator::Distinct)
+            }
+            OperatorNode::Reachability { .. } => {
+                compiled_operators.push(CompiledOperator::Reachability)
             }
             OperatorNode::GroupedCount {
                 input,
@@ -1954,7 +1958,7 @@ fn reference_has_stable_identity_path(
             reference_has_stable_identity_path(dag, *left, seen)
         }
         Some(OperatorNode::Distinct { .. } | OperatorNode::UnionDistinct { .. }) => true,
-        Some(OperatorNode::GroupedCount { .. }) => true,
+        Some(OperatorNode::GroupedCount { .. } | OperatorNode::Reachability { .. }) => true,
         None => false,
     }
 }
@@ -2483,6 +2487,88 @@ fn evaluate_once_with_budget(
                         EvaluatedRow { values, provenance }
                     })
                     .collect()
+            }
+            OperatorNode::Reachability {
+                input,
+                from,
+                to,
+                witness,
+            } => {
+                let relation = output_relation_for_operator(dag, idx)?;
+                let mut graph: BTreeMap<Value, BTreeSet<Value>> = BTreeMap::new();
+                for edge in &operator_outputs[input.0] {
+                    let source = edge.values.get(from).ok_or_else(|| {
+                        WorldError::NetworkError("reference closure is missing source field".into())
+                    })?;
+                    let target = edge.values.get(to).ok_or_else(|| {
+                        WorldError::NetworkError("reference closure is missing target field".into())
+                    })?;
+                    graph
+                        .entry(source.clone())
+                        .or_default()
+                        .insert(target.clone());
+                    meter.rows_evaluated += 1;
+                    charge_work(meter, work_offset, max_work)?;
+                }
+                let mut out = Vec::new();
+                for source in graph.keys() {
+                    let mut paths = BTreeMap::<Value, Vec<Value>>::new();
+                    let mut layer = vec![(source.clone(), vec![source.clone()])];
+                    while !layer.is_empty() {
+                        let mut candidates = Vec::new();
+                        for (vertex, path) in &layer {
+                            for target in graph.get(vertex).into_iter().flatten() {
+                                meter.rows_evaluated += 1;
+                                charge_work(meter, work_offset, max_work)?;
+                                let mut extended = Vec::new();
+                                if *witness {
+                                    extended.clone_from(path);
+                                    extended.push(target.clone());
+                                }
+                                candidates.push((target.clone(), extended));
+                            }
+                        }
+                        candidates.sort_by_cached_key(|(_, path)| {
+                            path.iter()
+                                .map(|value| {
+                                    let mut writer = CanonWriter::new();
+                                    value.canon_write(&mut writer);
+                                    writer.finish()
+                                })
+                                .collect::<Vec<_>>()
+                        });
+                        layer.clear();
+                        for (target, path) in candidates {
+                            if paths.contains_key(&target) {
+                                continue;
+                            }
+                            if *witness && path.len() > 1024 {
+                                return Err(WorldError::NetworkError(
+                                    "closure witness exceeds 1024 vertices".into(),
+                                ));
+                            }
+                            if &target != source {
+                                layer.push((target.clone(), path.clone()));
+                            }
+                            paths.insert(target, path);
+                        }
+                    }
+                    for (target, path) in paths {
+                        let key = [source.clone(), target.clone()];
+                        let mut values = BTreeMap::from([
+                            ("source".into(), source.clone()),
+                            ("target".into(), target),
+                        ]);
+                        if *witness {
+                            values.insert("path".into(), Value::List(path));
+                        }
+                        out.push(EvaluatedRow {
+                            values,
+                            provenance: Provenance::group_key(relation, &key),
+                        });
+                    }
+                }
+                out
             }
             OperatorNode::GroupedCount {
                 input,

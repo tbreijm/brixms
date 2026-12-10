@@ -26,17 +26,18 @@ impl Fixture {
         fs::write(self.0.join(name), body).unwrap();
     }
 
-    fn run(&self, args: &[&str], code: i32) -> Value {
+    fn command(&self) -> Command {
         let binary = std::env::var_os("CARGO_BIN_EXE_brix")
             .or_else(|| std::env::var_os("NEXTEST_BIN_EXE_brix"))
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_brix")));
-        let output = Command::new(binary)
-            .current_dir(&self.0)
-            .args(args)
-            .arg("--json")
-            .output()
-            .unwrap();
+        let mut command = Command::new(binary);
+        command.current_dir(&self.0);
+        command
+    }
+
+    fn run(&self, args: &[&str], code: i32) -> Value {
+        let output = self.command().args(args).arg("--json").output().unwrap();
         assert_eq!(
             output.status.code(),
             Some(code),
@@ -387,12 +388,8 @@ fn write_batch(fixture: &Fixture, name: &str, base: u64, operations: Value) {
 }
 
 fn query_many(fixture: &Fixture, requests: Value, exit: i32) -> Vec<Value> {
-    let binary = std::env::var_os("CARGO_BIN_EXE_brix")
-        .or_else(|| std::env::var_os("NEXTEST_BIN_EXE_brix"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_brix")));
-    let mut child = Command::new(binary)
-        .current_dir(&fixture.0)
+    let mut child = fixture
+        .command()
         .args(["world", "query-many", "world", "--json"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -713,7 +710,8 @@ rel input scopes: { scope: Str } key scope
 rel derived findings = union
     reports as { id: left.id, risk: left.risk },
     notices as { id: right.name, risk: right.value } key id
-rel derived summary = select { scope: s.scope, n: count(), high: count_if(f.risk > 3), risk: sum(f.risk) }
+rel derived summary = select { scope: s.scope, n: count(), high: count_if(f.risk > 3), risk: sum(f.risk),
+    high_risk: sum_if(f.risk, f.risk > 3) }
     from s in scopes cross join f in findings group by s.scope having n > 1
 "#);
     fixture.run(&["world", "init", "world", "main.brix"], 0);
@@ -733,7 +731,7 @@ rel derived summary = select { scope: s.scope, n: count(), high: count_if(f.risk
     assert_eq!(response[0]["row_count"], 2);
     assert_eq!(
         response[1]["entries"][0]["tuple"],
-        json!({"scope":"global","n":2,"high":1,"risk":7})
+        json!({"scope":"global","n":2,"high":1,"risk":7,"high_risk":5})
     );
     write_batch(
         &fixture,
@@ -806,4 +804,282 @@ rel derived paths_normalized = select {
         query_many(&fixture, json!(["paths_normalized"]), 0)[0]["revision"],
         1
     );
+}
+
+#[test]
+fn valid_time_queries_use_half_open_intervals_at_the_selected_revision() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "main.brix",
+        r#"
+config End = None | Some(Int)
+rel input policies: { id: Str, starts: Int, ends: End } key id valid from starts until ends
+rel derived active = select { id: p.id, starts: p.starts, ends: p.ends }
+    from p in policies valid from starts until ends
+rel derived all_policies = select { id: p.id } from p in policies
+"#,
+    );
+    fixture.run(&["world", "init", "world", "main.brix"], 0);
+    let earlier = json!({"type":"sum","nominal":"main::End","variant":"Some",
+                         "args":[{"type":"int","value":"20"}]});
+    let open = json!({"type":"sum","nominal":"main::End","variant":"None","args":[]});
+    write_batch(
+        &fixture,
+        "seed.json",
+        0,
+        json!([
+            {"op":"upsert","relation":"main::policies","key":"old","tuple":{"id":"old","starts":10,"ends":earlier}},
+            {"op":"upsert","relation":"main::policies","key":"new","tuple":{"id":"new","starts":20,"ends":open}},
+            {"op":"upsert","relation":"main::policies","key":"always","tuple":{"id":"always","starts":0,"ends":open}}
+        ]),
+    );
+    fixture.run(&["world", "batch", "world", "seed.json"], 0);
+    let current = query_many(
+        &fixture,
+        json!([
+            {"relation":"policies","as_of":9,"count_only":true},
+            {"relation":"active","as_of":20,"limit":1},
+            {"relation":"all_policies","as_of":20},
+        ]),
+        1,
+    );
+    assert_eq!(current[0]["row_count"], 1);
+    assert_eq!(current[0]["entries"], json!([]));
+    assert_eq!(current[1]["row_count"], 2);
+    assert_eq!(current[2]["ok"], false);
+    let cursor = current[1]["next_cursor"].as_str().unwrap();
+    let expected = fixture.run(
+        &[
+            "world", "query", "world", "active", "--as-of", "20", "--limit", "1", "--cursor",
+            cursor,
+        ],
+        0,
+    );
+    assert_ne!(expected["entries"][0], current[1]["entries"][0]);
+    assert_eq!(expected["has_more"], false);
+    assert_eq!(
+        fixture.run(
+            &["world", "query", "world", "active", "--as-of", "19", "--cursor", cursor],
+            1
+        )["status"],
+        "invalid-cursor"
+    );
+    write_batch(
+        &fixture,
+        "remove.json",
+        1,
+        json!([
+            {"op":"remove","relation":"main::policies","key":"always"}
+        ]),
+    );
+    fixture.run(&["world", "batch", "world", "remove.json"], 0);
+    assert_eq!(
+        fixture.run(&["world", "query", "world", "active", "--as-of", "20"], 0)["row_count"],
+        1
+    );
+    let historical = fixture.run(
+        &[
+            "world", "query", "world", "active", "--as-of", "20", "--rev", "1", "--limit", "1",
+            "--cursor", cursor,
+        ],
+        0,
+    );
+    assert_eq!(historical["entries"], expected["entries"]);
+}
+
+#[test]
+fn positive_length_closure_updates_witnesses_and_cycles_across_commits() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "main.brix",
+        r#"
+rel input edges: { id: Str, src: Str, dst: Str } key id
+rel derived reachable = closure edges from src to dst witness
+rel derived has_route = select { target: r.target } from r in reachable where r.source == "a"
+"#,
+    );
+    let init = fixture.run(&["world", "init", "world", "main.brix"], 0);
+    write_batch(
+        &fixture,
+        "seed.json",
+        0,
+        json!([
+            {"op":"upsert","relation":"main::edges","key":"ac","tuple":{"id":"ac","src":"a","dst":"c"}},
+            {"op":"upsert","relation":"main::edges","key":"ab","tuple":{"id":"ab","src":"a","dst":"b"}},
+            {"op":"upsert","relation":"main::edges","key":"bd","tuple":{"id":"bd","src":"b","dst":"d"}},
+            {"op":"upsert","relation":"main::edges","key":"cd","tuple":{"id":"cd","src":"c","dst":"d"}},
+            {"op":"upsert","relation":"main::edges","key":"da","tuple":{"id":"da","src":"d","dst":"a"}}
+        ]),
+    );
+    fixture.run(&["world", "batch", "world", "seed.json"], 0);
+    let response = query_many(&fixture, json!(["reachable", "has_route"]), 0);
+    let path = |response: &[Value], source: &str, target: &str| {
+        response[0]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["tuple"]["source"] == source && row["tuple"]["target"] == target)
+            .map(|row| {
+                row["tuple"]["path"]["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|part| part["value"].as_str().unwrap().to_owned())
+                    .collect::<Vec<_>>()
+            })
+    };
+    assert_eq!(path(&response, "a", "d").unwrap(), ["a", "b", "d"]);
+    assert_eq!(path(&response, "a", "a").unwrap(), ["a", "b", "d", "a"]);
+    assert_eq!(response[1]["row_count"], 4);
+    fixture.run(&["world", "open-check", "world", "--verify-state"], 0);
+    write_batch(
+        &fixture,
+        "remove.json",
+        1,
+        json!([
+            {"op":"remove","relation":"main::edges","key":"ab"}
+        ]),
+    );
+    fixture.run(&["world", "batch", "world", "remove.json"], 0);
+    let changed = query_many(&fixture, json!(["reachable", "has_route"]), 0);
+    assert_eq!(path(&changed, "a", "d").unwrap(), ["a", "c", "d"]);
+    assert_eq!(path(&changed, "a", "a").unwrap(), ["a", "c", "d", "a"]);
+    assert!(path(&changed, "a", "b").is_none());
+    assert_eq!(changed[1]["row_count"], 3);
+    fixture.run(&["world", "open-check", "world", "--verify-state"], 0);
+    let audit = fixture.run(&["world", "audit", "world", "--out", "audit.brix"], 0);
+    fixture.run(
+        &[
+            "world",
+            "verify",
+            "--expect-head",
+            audit["head_digest"].as_str().unwrap(),
+            "--expect-program",
+            init["program_digest"].as_str().unwrap(),
+            "audit.brix",
+        ],
+        0,
+    );
+}
+
+#[test]
+fn upgrade_dry_run_locates_compatible_output_changes_and_nominal_input_breaks() {
+    let fixture = Fixture::new();
+    let before = r#"
+config Stage = Draft | Done
+rel input rows: { id: Str, state: Stage } key id
+rel derived kept = select { name: r.id } from r in rows
+rel derived removed = select { name: r.id } from r in rows
+rel derived changed = select { name: r.id } from r in rows
+"#;
+    let after = r#"
+config Stage = Draft | Done
+rel input rows: { id: Str, state: Stage } key id
+rel derived added = select { name: r.id } from r in rows
+rel derived kept = select { name: r.id } from r in rows
+rel derived changed = select { name: r.id } from r in rows where r.id == "one"
+"#;
+    fixture.write("main.brix", before);
+    fixture.run(&["world", "init", "world", "main.brix"], 0);
+    write_batch(
+        &fixture,
+        "seed.json",
+        0,
+        json!([
+            {"op":"upsert","relation":"main::rows","key":"one","tuple":{
+                "id":"one","state":{"type":"sum","nominal":"main::Stage","variant":"Done","args":[]}
+            }}
+        ]),
+    );
+    fixture.run(&["world", "batch", "world", "seed.json"], 0);
+    let path = fixture.0.join("world/HEAD");
+    let head = fs::read(&path).unwrap();
+    fixture.write("main.brix", after);
+    let args = ["world", "upgrade", "world", "main.brix", "--dry-run"];
+    let result = fixture.run(&args, 0);
+    assert_eq!(result["unchanged"], json!(["main::kept", "main::rows"]));
+    assert_eq!(result["added"], json!(["main::added"]));
+    assert_eq!(result["removed"], json!(["main::removed"]));
+    assert_eq!(result["changed"], json!(["main::changed"]));
+    fixture.write(
+        "main.brix",
+        &after.replace("Draft | Done", "Draft | Done | Deferred"),
+    );
+    let rejected = fixture.run(&args, 1);
+    assert_eq!(
+        rejected["incompatible_inputs"],
+        json!([
+            {"relation":"main::rows","field":"state","reason":"field-type-changed"}
+        ])
+    );
+    assert_eq!(fs::read(path).unwrap(), head);
+}
+
+#[test]
+fn internal_relations_are_readable_by_direct_imports_without_being_exported() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "leg/stock.brix",
+        r#"
+rel input rows: {id: Str} key id
+rel internal derived helper = select {id: r.id} from r in rows
+"#,
+    );
+    fixture.write(
+        "main.brix",
+        r#"
+use leg::stock
+rel derived report = select {id: h.id} from h in leg::stock::helper
+"#,
+    );
+    let described = fixture.run(&["describe", "main.brix"], 0);
+    let helper = declaration(&described, "leg::stock::helper");
+    assert_eq!(helper["exported"], false);
+    assert_eq!(helper["internal"], true);
+    let world = fixture.run(&["world", "init", "world", "main.brix"], 0);
+    assert_eq!(world["relations"], json!(["leg::stock::rows"]));
+}
+
+#[test]
+fn serve_multi_view_reads_reuse_the_compiled_template_across_requests() {
+    let fixture = Fixture::new();
+    fixture.write_model();
+    fixture.run(&["world", "init", "world", "main.brix"], 0);
+    let mut child = fixture
+        .command()
+        .args(["serve", "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    for id in 1..=2 {
+        writeln!(
+            input,
+            "{}",
+            json!({
+                "id": id, "method": "world.query-many",
+                "params": {"dir": "world", "requests": [
+                    {"relation": "main::visible", "count_only": true},
+                    "main::bad"
+                ]}
+            })
+        )
+        .unwrap();
+    }
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let lines: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    let first = &lines[0]["result"]["results"][0];
+    let second = &lines[1]["result"]["results"][0];
+    assert_eq!(first["open"]["compiled_program"], true);
+    assert_eq!(second["open"]["program_cache_hit"], true);
+    assert_eq!(first["revision_digest"], second["revision_digest"]);
+    assert_eq!(second["row_count"], 0);
 }

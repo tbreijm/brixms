@@ -456,6 +456,9 @@ impl Parser {
                 if matches!(inner, Item::Use(_) | Item::UseWorld(_)) {
                     return Err(self.error("'export' cannot be applied to 'use'"));
                 }
+                if matches!(&inner, Item::RelDerived(rel) if rel.internal) {
+                    return Err(self.error("'export' cannot be applied to an internal relation"));
+                }
                 Ok(Item::Export(Box::new(inner)))
             }
             TokenKind::Rel => {
@@ -466,11 +469,18 @@ impl Parser {
                 } else if matches!(self.peek(), TokenKind::Ident(s) if s == "derived") {
                     self.advance();
                     self.parse_rel_derived_decl(false).map(Item::RelDerived)
+                } else if matches!(self.peek(), TokenKind::Ident(s) if s == "internal") {
+                    self.advance();
+                    self.expect_contextual_ident("derived", "internal relation")?;
+                    let mut relation = self.parse_rel_derived_decl(false)?;
+                    relation.internal = true;
+                    Ok(Item::RelDerived(relation))
                 } else if matches!(self.peek(), TokenKind::Ident(s) if s == "check") {
                     self.advance();
                     self.parse_rel_derived_decl(true).map(Item::RelDerived)
                 } else {
-                    Err(self.error("Expected 'input', 'derived', or 'check' after 'rel'"))
+                    Err(self
+                        .error("Expected 'input', 'derived', 'internal', or 'check' after 'rel'"))
                 }
             }
             // `newtype`, `type`, and `assume` are contextual item introducers
@@ -537,12 +547,33 @@ impl Parser {
                 message,
             });
         }
+        let valid_time = self.parse_valid_time_decl()?;
         Ok(RelInputDecl {
             name,
             ty,
             key_fields,
             constraints,
+            valid_time,
         })
+    }
+
+    fn parse_valid_time_decl(&mut self) -> Result<Option<ValidTime>, ParseError> {
+        if !matches!(self.peek(), TokenKind::Ident(word) if word == "valid") {
+            return Ok(None);
+        }
+        self.advance();
+        self.consume(TokenKind::From, "valid-time 'from'")?;
+        let from = self.expect_field_name("valid-from field")?;
+        let until = if matches!(self.peek(), TokenKind::Ident(word) if word == "until") {
+            self.advance();
+            Some(self.expect_field_name("valid-to field")?)
+        } else {
+            None
+        };
+        if until.as_ref() == Some(&from) {
+            return Err(self.error("valid-from and valid-to fields must differ"));
+        }
+        Ok(Some(ValidTime { from, until }))
     }
 
     fn parse_rel_sources(&mut self) -> Result<(Vec<RelBinding>, Vec<String>), ParseError> {
@@ -593,6 +624,42 @@ impl Parser {
             None
         };
         self.consume(TokenKind::Equals, "rel derived '='")?;
+        if matches!(self.peek(), TokenKind::Ident(word) if word == "closure") {
+            self.advance();
+            let relation = self.parse_qualified_name("closure edge relation")?;
+            self.consume(TokenKind::From, "closure 'from'")?;
+            let from = self.expect_field_name("closure source field")?;
+            self.expect_contextual_ident("to", "closure 'to'")?;
+            let to = self.expect_field_name("closure target field")?;
+            let witness = self.check(&TokenKind::Witness);
+            if witness {
+                self.advance();
+            }
+            return Ok(RelDerivedDecl {
+                name,
+                check,
+                internal: false,
+                valid_time: self.parse_valid_time_decl()?,
+                query: RelQuery {
+                    union_keys: None,
+                    union_distinct: false,
+                    select: Expr::Bool(true),
+                    from: vec![RelBinding {
+                        var: "edges".into(),
+                        relation,
+                    }],
+                    where_clause: None,
+                    exists: None,
+                    optional: None,
+                    otherwise: None,
+                    group_by: Vec::new(),
+                    cross_joins: Vec::new(),
+                    having: None,
+                    union_projections: Vec::new(),
+                    closure: Some(RelClosure { from, to, witness }),
+                },
+            });
+        }
         if matches!(self.peek(), TokenKind::Ident(s) if s == "union") {
             self.advance();
             let union_distinct = if matches!(self.peek(), TokenKind::Ident(s) if s == "distinct") {
@@ -662,6 +729,8 @@ impl Parser {
             return Ok(RelDerivedDecl {
                 name,
                 check,
+                internal: false,
+                valid_time: self.parse_valid_time_decl()?,
                 query: RelQuery {
                     union_keys,
                     union_distinct,
@@ -675,6 +744,7 @@ impl Parser {
                     cross_joins: Vec::new(),
                     having: None,
                     union_projections,
+                    closure: None,
                 },
             });
         }
@@ -751,9 +821,12 @@ impl Parser {
             Vec::new()
         };
         let having = self.parse_having()?;
+        let valid_time = self.parse_valid_time_decl()?;
         Ok(RelDerivedDecl {
             name,
             check,
+            internal: false,
+            valid_time,
             query: RelQuery {
                 union_keys: None,
                 union_distinct: false,
@@ -767,6 +840,7 @@ impl Parser {
                 cross_joins,
                 having,
                 union_projections: Vec::new(),
+                closure: None,
             },
         })
     }
@@ -911,6 +985,7 @@ impl Parser {
                 cross_joins,
                 having,
                 union_projections: Vec::new(),
+                closure: None,
             },
         })
     }
@@ -1481,10 +1556,16 @@ impl Parser {
             self.advance();
             // `{ x: Int | P }` is a refinement. `{ a: Int, b: Str }` stays a
             // record. The split is the token after the first field's type.
-            let first_name = self.expect_ident("field or refinement binder")?.0;
+            let keyword_field = matches!(self.peek(), TokenKind::Audit | TokenKind::Rule);
+            let first_name = self.expect_field_name("field or refinement binder")?;
             self.consume(TokenKind::Colon, "':' in type")?;
             let first_ty = self.parse_ty()?;
             if self.check(&TokenKind::Pipe) {
+                if keyword_field {
+                    return Err(self.error(format!(
+                        "reserved word '{first_name}' cannot name a refinement binder"
+                    )));
+                }
                 self.advance();
                 let predicate = self.parse_expr()?;
                 self.consume(TokenKind::CloseBrace, "refinement type '}'")?;

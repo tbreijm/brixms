@@ -752,6 +752,90 @@ fn indexed_side_rows(
     Ok(rows)
 }
 
+fn reach_neighbors(
+    side: &JoinSide,
+    vertex: &Value,
+    target_field: &str,
+    store: &StateStore,
+    charge: &mut impl FnMut(u64) -> Result<(), WorldError>,
+) -> Result<Vec<Value>, WorldError> {
+    let Some(bucket) = side.read(&ValueList(vec![vertex.clone()]), store)? else {
+        return Ok(Vec::new());
+    };
+    charge(bucket.len() as u64)?;
+    let mut neighbors = BTreeSet::new();
+    let mut cursor = None;
+    loop {
+        let (page, next) = bucket.page(cursor.as_ref(), 128, store)?;
+        for (_, edge) in page {
+            let neighbor = edge.tuple.get(target_field).ok_or_else(|| {
+                WorldError::NetworkError(format!("missing closure field '{target_field}'"))
+            })?;
+            neighbors.insert((neighbor.to_canon_bytes(), neighbor.clone()));
+        }
+        let Some(next) = next else { break };
+        cursor = Some(next);
+    }
+    Ok(neighbors.into_iter().map(|(_, value)| value).collect())
+}
+
+/// Traverse in breadth-first order, breaking ties by canonical key bytes.
+/// The source is reachable from itself only through an edge or cycle.
+fn reach_paths(
+    side: &JoinSide,
+    source: &Value,
+    target_field: &str,
+    store: &StateStore,
+    witness: bool,
+    charge: &mut impl FnMut(u64) -> Result<(), WorldError>,
+) -> Result<BTreeMap<Value, Vec<Value>>, WorldError> {
+    use std::collections::VecDeque;
+    let mut queue = VecDeque::from([source.clone()]);
+    let mut paths = BTreeMap::<Value, Vec<Value>>::new();
+    while let Some(vertex) = queue.pop_front() {
+        charge(1)?;
+        for neighbor in reach_neighbors(side, &vertex, target_field, store, charge)? {
+            if paths.contains_key(&neighbor) {
+                continue;
+            }
+            let mut path = Vec::new();
+            if witness {
+                path = if &vertex == source {
+                    vec![source.clone()]
+                } else {
+                    paths[&vertex].clone()
+                };
+                if path.len() == 1024 {
+                    return Err(WorldError::NetworkError(
+                        "closure witness exceeds 1024 vertices".into(),
+                    ));
+                }
+                path.push(neighbor.clone());
+            }
+            if &neighbor != source {
+                queue.push_back(neighbor.clone());
+            }
+            paths.insert(neighbor, path);
+        }
+    }
+    Ok(paths)
+}
+
+fn reach_tuple(
+    source: &Value,
+    target: &Value,
+    path: Vec<Value>,
+    witness: bool,
+) -> IntermediateTuple {
+    let mut tuple = IntermediateTuple::new();
+    tuple.insert("source", source.clone());
+    tuple.insert("target", target.clone());
+    if witness {
+        tuple.insert("path", Value::List(path));
+    }
+    tuple
+}
+
 fn tuple_index_key(
     tuple: &IntermediateTuple,
     fields: &[FieldRef],
@@ -2528,6 +2612,14 @@ pub enum OperatorState {
         sources: Vec<OperatorId>,
         supports: DistinctSupports,
     },
+    Reachability {
+        input: OperatorId,
+        from: String,
+        to: String,
+        witness: bool,
+        left_side: JoinSide,
+        right_side: JoinSide,
+    },
     GroupedCount {
         input: OperatorId,
         group_keys: Vec<ast::Expr>,
@@ -2901,6 +2993,25 @@ impl WorldNetwork {
                         },
                     );
                 }
+                OperatorNode::Reachability {
+                    input,
+                    from,
+                    to,
+                    witness,
+                } => {
+                    downstream.entry(*input).or_default().push(op_id);
+                    operator_states.insert(
+                        idx,
+                        OperatorState::Reachability {
+                            input: *input,
+                            from: from.clone(),
+                            to: to.clone(),
+                            witness: *witness,
+                            left_side: JoinSide::default(),
+                            right_side: JoinSide::default(),
+                        },
+                    );
+                }
                 OperatorNode::GroupedCount {
                     input,
                     group_keys,
@@ -3007,6 +3118,11 @@ impl WorldNetwork {
                     right_side,
                     ..
                 }
+                | OperatorState::Reachability {
+                    left_side,
+                    right_side,
+                    ..
+                }
                 | OperatorState::DisjointUnion {
                     left_side,
                     right_side,
@@ -3099,6 +3215,26 @@ impl WorldNetwork {
                             right: *right,
                             left_keys: left_keys.clone(),
                             right_keys: right_keys.clone(),
+                            left_side: left_side.dehydrated(&self.state)?,
+                            right_side: right_side.dehydrated(&self.state)?,
+                        },
+                    );
+                }
+                OperatorState::Reachability {
+                    input,
+                    from,
+                    to,
+                    witness,
+                    left_side,
+                    right_side,
+                } => {
+                    out.operator_states.insert(
+                        *idx,
+                        OperatorState::Reachability {
+                            input: *input,
+                            from: from.clone(),
+                            to: to.clone(),
+                            witness: *witness,
                             left_side: left_side.dehydrated(&self.state)?,
                             right_side: right_side.dehydrated(&self.state)?,
                         },
@@ -3333,6 +3469,11 @@ impl WorldNetwork {
                     right_side,
                     ..
                 }
+                | OperatorState::Reachability {
+                    left_side,
+                    right_side,
+                    ..
+                }
                 | OperatorState::EquiJoin {
                     left_side,
                     right_side,
@@ -3399,7 +3540,9 @@ impl WorldNetwork {
         let mut expect: BTreeMap<OperatorId, &'static str> = BTreeMap::new();
         for (idx, state) in self.operator_states.iter() {
             match state {
-                OperatorState::DisjointUnion { .. } | OperatorState::EquiJoin { .. } => {
+                OperatorState::DisjointUnion { .. }
+                | OperatorState::EquiJoin { .. }
+                | OperatorState::Reachability { .. } => {
                     expect.insert(OperatorId(*idx), "join");
                 }
                 OperatorState::AntiJoin { .. } => {
@@ -3451,6 +3594,11 @@ impl WorldNetwork {
                 (
                     Some(
                         OperatorState::DisjointUnion {
+                            left_side,
+                            right_side,
+                            ..
+                        }
+                        | OperatorState::Reachability {
                             left_side,
                             right_side,
                             ..
@@ -3538,6 +3686,11 @@ impl WorldNetwork {
                     right_side.outer.page(None, 1, store)?;
                 }
                 OperatorState::AntiJoin {
+                    left_side,
+                    right_side,
+                    ..
+                }
+                | OperatorState::Reachability {
                     left_side,
                     right_side,
                     ..
@@ -3692,6 +3845,20 @@ impl WorldNetwork {
                     right: *right,
                     left_keys: left_keys.clone(),
                     right_keys: right_keys.clone(),
+                    left_side: JoinSide::default(),
+                    right_side: JoinSide::default(),
+                },
+                OperatorState::Reachability {
+                    input,
+                    from,
+                    to,
+                    witness,
+                    ..
+                } => OperatorState::Reachability {
+                    input: *input,
+                    from: from.clone(),
+                    to: to.clone(),
+                    witness: *witness,
                     left_side: JoinSide::default(),
                     right_side: JoinSide::default(),
                 },
@@ -4493,6 +4660,7 @@ impl WorldNetwork {
             let is_group_operator = matches!(
                 self.dag.nodes[op_idx],
                 OperatorNode::GroupedCount { .. }
+                    | OperatorNode::Reachability { .. }
                     | OperatorNode::ParentCount { .. }
                     | OperatorNode::DisjointUnion { .. }
             );
@@ -4502,6 +4670,8 @@ impl WorldNetwork {
             }
             let mut work_in_slice: usize = 0;
             let mut out_deltas = Vec::new();
+            let mut reach_before = None;
+            let mut changed_sources = BTreeSet::new();
             let mut union_before: BTreeMap<ValueList, Option<IntermediateTuple>> = BTreeMap::new();
             let mut grouped_before: BTreeMap<Vec<Value>, Option<IntermediateTuple>> =
                 BTreeMap::new();
@@ -5122,6 +5292,38 @@ impl WorldNetwork {
                         }
                         _ => unreachable!(),
                     },
+                    OperatorState::Reachability {
+                        from,
+                        to,
+                        left_side,
+                        right_side,
+                        ..
+                    } => {
+                        let OperatorWorkItem::Delta(delta) = item else {
+                            unreachable!()
+                        };
+                        let get_vertex = |field: &str| {
+                            delta.tuple().get(field).cloned().ok_or_else(|| {
+                                WorldError::NetworkError(format!("missing closure field '{field}'"))
+                            })
+                        };
+                        let source = get_vertex(from)?;
+                        let target = get_vertex(to)?;
+                        reach_before.get_or_insert_with(|| (left_side.clone(), right_side.clone()));
+                        changed_sources.insert(source.clone());
+                        indexed_side_apply(
+                            left_side,
+                            ValueList(vec![source]),
+                            &delta,
+                            &self.state,
+                        )?;
+                        indexed_side_apply(
+                            right_side,
+                            ValueList(vec![target]),
+                            &delta,
+                            &self.state,
+                        )?;
+                    }
                     OperatorState::GroupedCount {
                         group_keys,
                         compiled_group_keys,
@@ -5503,6 +5705,79 @@ impl WorldNetwork {
                         }
                         if let Some(tuple) = new_tuple {
                             out_deltas.push(TupleDelta::Insert { tuple, derivation });
+                        }
+                    }
+                }
+            }
+
+            if let (
+                Some((old_forward, old_reverse)),
+                Some(OperatorState::Reachability {
+                    from,
+                    to,
+                    witness,
+                    left_side,
+                    right_side,
+                    ..
+                }),
+            ) = (reach_before, self.operator_states.get(&op_idx))
+            {
+                let mut charge = |steps| {
+                    charge_aggregate_tree_work(
+                        op_id,
+                        steps,
+                        &mut total_work,
+                        &mut diagnostics,
+                        limits,
+                    )
+                };
+                let mut impacted = changed_sources.clone();
+                for vertex in &changed_sources {
+                    impacted.extend(
+                        reach_paths(&old_reverse, vertex, from, &self.state, false, &mut charge)?
+                            .into_keys(),
+                    );
+                    impacted.extend(
+                        reach_paths(right_side, vertex, from, &self.state, false, &mut charge)?
+                            .into_keys(),
+                    );
+                }
+                for source in impacted {
+                    let before = reach_paths(
+                        &old_forward,
+                        &source,
+                        to,
+                        &self.state,
+                        *witness,
+                        &mut charge,
+                    )?;
+                    let after =
+                        reach_paths(left_side, &source, to, &self.state, *witness, &mut charge)?;
+                    let targets: BTreeSet<_> = before.keys().chain(after.keys()).cloned().collect();
+                    for target in targets {
+                        let old = before.get(&target);
+                        let new = after.get(&target);
+                        if old == new {
+                            continue;
+                        }
+                        let derivation =
+                            Derivation::group(op_id, vec![source.clone(), target.clone()]);
+                        if let Some(path) = old {
+                            out_deltas.push(TupleDelta::Retract {
+                                tuple: reach_tuple(&source, &target, path.clone(), *witness),
+                                derivation: derivation.clone(),
+                            });
+                        }
+                        if let Some(path) = new {
+                            out_deltas.push(TupleDelta::Insert {
+                                tuple: reach_tuple(&source, &target, path.clone(), *witness),
+                                derivation,
+                            });
+                        }
+                        if limits.max_queued_deltas.is_some_and(|max| {
+                            out_deltas.len().saturating_add(queued_work_count) > max
+                        }) {
+                            return Err(WorldError::BudgetExhausted);
                         }
                     }
                 }
@@ -6724,7 +6999,8 @@ fn has_pending_ancestor(
         | OperatorNode::Filter { input, .. }
         | OperatorNode::Project { input, .. }
         | OperatorNode::Distinct { input }
-        | OperatorNode::GroupedCount { input, .. } => pending.push(*input),
+        | OperatorNode::GroupedCount { input, .. }
+        | OperatorNode::Reachability { input, .. } => pending.push(*input),
         OperatorNode::EquiJoin { left, right, .. }
         | OperatorNode::AntiJoin { left, right, .. }
         | OperatorNode::DisjointUnion { left, right, .. }
@@ -6750,7 +7026,8 @@ fn has_pending_ancestor(
             | OperatorNode::Filter { input, .. }
             | OperatorNode::Project { input, .. }
             | OperatorNode::Distinct { input }
-            | OperatorNode::GroupedCount { input, .. } => pending.push(*input),
+            | OperatorNode::GroupedCount { input, .. }
+            | OperatorNode::Reachability { input, .. } => pending.push(*input),
             OperatorNode::EquiJoin { left, right, .. }
             | OperatorNode::AntiJoin { left, right, .. }
             | OperatorNode::DisjointUnion { left, right, .. }

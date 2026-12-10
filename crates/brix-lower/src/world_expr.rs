@@ -33,6 +33,11 @@ pub struct PreparedWorldBindings {
     schemas: Arc<BTreeMap<String, L3Schema>>,
 }
 
+// These internal call names are synthesized by grouped aggregate lowering.
+// They cannot be named by a source expression.
+pub(crate) const SUM_INT_IF: &str = "@brix.world.sum_int_if";
+pub(crate) const SUM_DECIMAL_IF: &str = "@brix.world.sum_decimal_if";
+
 #[derive(Clone, Copy)]
 pub(crate) enum TextBuiltin {
     StartsWith,
@@ -470,6 +475,7 @@ impl CompiledProgramEnv {
         let arities: BTreeMap<String, usize> = helpers
             .iter()
             .map(|(name, f)| (name.clone(), f.params.len()))
+            .chain([(SUM_INT_IF.to_owned(), 2), (SUM_DECIMAL_IF.to_owned(), 2)])
             .chain(
                 TextBuiltin::ALL
                     .into_iter()

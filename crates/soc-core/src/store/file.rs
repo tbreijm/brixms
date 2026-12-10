@@ -1307,6 +1307,11 @@ impl FileNodeStore {
         Ok(())
     }
 
+    /// Number of pack indexes opened by this handle and its clones.
+    pub fn opened_pack_indexes(&self) -> usize {
+        self.state.lock().expect("poisoned pack index").packs.len()
+    }
+
     pub fn io_stats(&self) -> StoreIoStats {
         StoreIoStats {
             reads: self.io.reads.load(Ordering::Relaxed),

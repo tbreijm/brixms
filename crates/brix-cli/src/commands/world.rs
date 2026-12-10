@@ -79,6 +79,11 @@ pub fn execute_world(op: &WorldOp, json_out: bool) -> u8 {
             cursor.as_deref(),
             json_out,
         ),
+        WorldOp::UpgradeDryRun {
+            dir,
+            program,
+            package_paths,
+        } => super::world_upgrade::execute(dir, program, package_paths, json_out),
         WorldOp::Init {
             dir,
             program,
@@ -107,6 +112,7 @@ pub fn execute_world(op: &WorldOp, json_out: bool) -> u8 {
             rev,
             expect_digest,
             typed,
+            as_of,
             replay,
         } => execute_query(
             dir,
@@ -116,6 +122,7 @@ pub fn execute_world(op: &WorldOp, json_out: bool) -> u8 {
             *rev,
             expect_digest.as_deref(),
             *typed,
+            *as_of,
             *replay,
             json_out,
         ),
@@ -461,6 +468,7 @@ fn execute_query(
     rev: Option<u64>,
     expect_digest: Option<&str>,
     typed: bool,
+    as_of: Option<i64>,
     replay: bool,
     json_out: bool,
 ) -> u8 {
@@ -510,7 +518,22 @@ fn execute_query(
         }
     }
 
-    let page = if let Some(r) = rev {
+    let mut filtered_count = None;
+    let page = if let Some(as_of) = as_of {
+        if limit == 0 {
+            return print_world_error(
+                "world query",
+                &WorldError::InvalidSchema("query page limit must be positive".into()),
+                json_out,
+            );
+        }
+        super::world_query_many::resolve_relation(&session, relation).and_then(|resolved| {
+            let (page, count) =
+                session.query_as_of(target_rev_seq, resolved, as_of, cursor, limit)?;
+            filtered_count = Some(count);
+            Ok(page)
+        })
+    } else if let Some(r) = rev {
         let snapshot = match session.pin_revision(r) {
             Ok(s) => s,
             Err(e) => return print_world_error("world query", &e, json_out),
@@ -583,7 +606,7 @@ fn execute_query(
         Err(e) => return print_world_error("world query", &e, json_out),
     };
 
-    let entries_json = match query_entries_json(&session, &page, typed) {
+    let entries_json = match query_entries_json(&session, &page, typed || as_of.is_some()) {
         Ok(entries) => entries,
         Err(error) => return print_world_error("world query", &error, json_out),
     };
@@ -603,6 +626,10 @@ fn execute_query(
             "next_cursor": page.next_cursor,
             "entries": entries_json,
         });
+        if let Some(as_of) = as_of {
+            res["as_of"] = json!(as_of);
+            res["row_count"] = json!(filtered_count);
+        }
         add_open_info(&mut res, &session);
         crate::json::emit_result_json(&res);
     } else {

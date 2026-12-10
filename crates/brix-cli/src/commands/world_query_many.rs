@@ -26,6 +26,7 @@ struct PageRequest {
     relation: String,
     limit: Option<usize>,
     cursor: Option<String>,
+    as_of: Option<i64>,
     #[serde(default)]
     count_only: bool,
 }
@@ -37,6 +38,7 @@ impl From<Request> for PageRequest {
                 relation,
                 limit: None,
                 cursor: None,
+                as_of: None,
                 count_only: false,
             },
             Request::Page(page) => page,
@@ -123,6 +125,18 @@ fn response(session: &WorldSession, index: usize, request: Value) -> Value {
         },
         Err(error) => json!({ "ok": false, "error": format!("invalid request: {error}") }),
     };
+    if index == 0 {
+        if let Some(stats) = &session.view_open_stats {
+            result["open"] = json!({
+                "compiled_program": stats.compiled_program,
+                "program_cache_hit": stats.program_cache_hit,
+                "pack_indexes_opened": stats.pack_indexes_opened,
+                "node_reads": stats.node_reads,
+                "elapsed_ms": stats.elapsed_ms,
+                "mode": session.open_mode.as_str(),
+            });
+        }
+    }
     result["schema"] = json!(SCHEMA);
     result["command"] = json!(COMMAND);
     result["index"] = json!(index);
@@ -144,12 +158,27 @@ fn query(session: &WorldSession, request: PageRequest) -> Result<Value, WorldErr
             "limit must be in 1..={MAX_PAGE_ROWS}"
         )));
     }
+    if request.count_only && request.cursor.is_some() {
+        return Err(WorldError::InvalidCursor(
+            "count_only does not accept a cursor".into(),
+        ));
+    }
+    if let Some(as_of) = request.as_of {
+        let (page, row_count) = session.query_as_of(
+            session.current_revision(),
+            relation,
+            as_of,
+            request.cursor.as_deref(),
+            if request.count_only { 0 } else { limit },
+        )?;
+        let entries = query_entries_json(session, &page, true)?;
+        return Ok(json!({
+            "ok": true, "relation": relation, "row_count": row_count, "as_of": as_of,
+            "count": entries.len(), "entries": entries,
+            "has_more": page.has_more, "next_cursor": page.next_cursor,
+        }));
+    }
     if request.count_only {
-        if request.cursor.is_some() {
-            return Err(WorldError::InvalidCursor(
-                "count_only does not accept a cursor".into(),
-            ));
-        }
         return Ok(json!({
             "ok": true, "relation": relation, "row_count": row_count,
             "count": 0, "entries": [], "has_more": false, "next_cursor": null,
@@ -169,7 +198,10 @@ fn query(session: &WorldSession, request: PageRequest) -> Result<Value, WorldErr
     }))
 }
 
-fn resolve_relation<'a>(session: &'a WorldSession, relation: &str) -> Result<&'a str, WorldError> {
+pub(super) fn resolve_relation<'a>(
+    session: &'a WorldSession,
+    relation: &str,
+) -> Result<&'a str, WorldError> {
     let names = || {
         session.manifest().relations.keys().chain(
             session

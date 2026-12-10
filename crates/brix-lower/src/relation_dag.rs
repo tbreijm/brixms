@@ -122,6 +122,13 @@ pub enum OperatorNode {
     UnionDistinct { sources: Vec<OperatorId> },
     /// Distinct / set semantics.
     Distinct { input: OperatorId },
+    /// Positive-length reachability, optionally with a deterministic shortest path.
+    Reachability {
+        input: OperatorId,
+        from: String,
+        to: String,
+        witness: bool,
+    },
     /// Grouped count aggregation.
     GroupedCount {
         input: OperatorId,
@@ -142,6 +149,7 @@ pub struct RelationDag {
     pub relation_dependencies: BTreeMap<String, Vec<String>>,
     /// Declared expectations on derived relations, keyed by qualified name.
     pub relation_checks: BTreeMap<String, ast::RelCheck>,
+    pub relation_valid_time: BTreeMap<String, ast::ValidTime>,
 }
 
 /// Typed data supplied to a named query. This is intentionally a scalar-only
@@ -310,6 +318,8 @@ pub fn lower_named_query_v1(
             name: local,
             query,
             check: None,
+            internal: false,
+            valid_time: None,
         },
     );
     let dag = lower_relations(&ephemeral)?;
@@ -571,6 +581,7 @@ impl RelationDag {
             relation_schemas: BTreeMap::new(),
             relation_dependencies: BTreeMap::new(),
             relation_checks: BTreeMap::new(),
+            relation_valid_time: BTreeMap::new(),
         }
     }
 
@@ -992,6 +1003,56 @@ fn lower_relations_impl(
         dag.relation_schemas
             .insert(rel_name.clone(), schemas[op.0].clone());
     }
+    let int = ast::Ty::Named("Int".into());
+    let validity = program
+        .rel_inputs
+        .iter()
+        .filter_map(|(name, input)| input.valid_time.as_ref().map(|validity| (name, validity)))
+        .chain(program.rel_derived.iter().filter_map(|(name, derived)| {
+            derived.valid_time.as_ref().map(|validity| (name, validity))
+        }));
+    for (name, validity) in validity {
+        let relation = name.to_string();
+        enter_relation(&relation);
+        let schema = &dag.relation_schemas[&relation];
+        if schema.get(&validity.from) != Some(&int) {
+            return Err(RelationalLowerError::UnsupportedExpression(format!(
+                "valid-from field '{}.{}' must have type Int (UTC epoch seconds)",
+                relation, validity.from,
+            )));
+        }
+        if let Some(until) = &validity.until {
+            let optional_int = schema.get(until).is_some_and(|ty| {
+                let ast::Ty::Named(name) = ty else {
+                    return false;
+                };
+                let Some((module, name)) = name.rsplit_once("::") else {
+                    return false;
+                };
+                program
+                    .available_configs
+                    .get(&crate::module_graph::QualifiedName::new(module, name))
+                    .is_some_and(|config| {
+                        let ast::ConfigBody::Sum(variants) = &config.body else {
+                            return false;
+                        };
+                        variants.len() == 2
+                            && variants
+                                .iter()
+                                .any(|v| v.name == "None" && v.params.is_empty())
+                            && variants
+                                .iter()
+                                .any(|v| v.name == "Some" && v.params.as_slice() == [int.clone()])
+                    })
+            });
+            if schema.get(until) != Some(&int) && !optional_int {
+                return Err(RelationalLowerError::UnsupportedExpression(format!(
+                    "valid-to field '{relation}.{until}' must have type Int or a None | Some(Int) sum",
+                )));
+            }
+        }
+        dag.relation_valid_time.insert(relation, validity.clone());
+    }
     for (name, input) in &program.rel_inputs {
         if input.constraints.is_empty() {
             continue;
@@ -1167,6 +1228,25 @@ pub fn decision_field_schemas(
                     (k.clone(), ty)
                 })
                 .collect(),
+            OperatorNode::Reachability {
+                input,
+                from,
+                witness,
+                ..
+            } => {
+                let endpoint = schemas[input.0]
+                    .get(from)
+                    .cloned()
+                    .unwrap_or(ast::Ty::Named("Any".into()));
+                let mut fields = BTreeMap::from([
+                    ("source".into(), endpoint.clone()),
+                    ("target".into(), endpoint.clone()),
+                ]);
+                if *witness {
+                    fields.insert("path".into(), ast::Ty::App("List".into(), vec![endpoint]));
+                }
+                fields
+            }
             OperatorNode::GroupedCount {
                 input,
                 group_keys,
@@ -1467,6 +1547,32 @@ fn lower_derived_query(
         ));
     }
 
+    if let Some(closure) = &query.closure {
+        let edges = resolve_binding_relation(
+            &query.from[0].relation,
+            owner_module(rel_name),
+            all_relations,
+        )?;
+        let input = dag.relation_outputs[&edges];
+        let schemas = decision_field_schemas(dag, program);
+        let schema = &schemas[input.0];
+        let from = schema.get(&closure.from);
+        let to = schema.get(&closure.to);
+        if from != to
+            || !matches!(from, Some(ast::Ty::Named(name)) if name == "Str" || name == "Int")
+        {
+            return Err(RelationalLowerError::UnsupportedExpression(format!(
+                "closure '{rel_name}' requires two edge fields of the same type (Str or Int)"
+            )));
+        }
+        return Ok(dag.add_node(OperatorNode::Reachability {
+            input,
+            from: closure.from.clone(),
+            to: closure.to.clone(),
+            witness: closure.witness,
+        }));
+    }
+
     if query.union_distinct || query.union_keys.is_some() {
         if query.from.len() < 2 {
             return Err(RelationalLowerError::UnsupportedExpression(
@@ -1737,7 +1843,7 @@ fn lower_derived_query(
         };
         if !parent_key {
             return Err(RelationalLowerError::UnsupportedExpression(
-                "count_or_zero() parent correlation must use the complete single-field relation key"
+                "count_or_zero() parent correlation must use the complete single-field key of the parent relation"
                     .into(),
             ));
         }
@@ -1993,6 +2099,36 @@ fn lower_derived_query(
                         ));
                     }
                     GroupProjection::CountIf(args[0].clone())
+                }
+                Expr::Call { func, args } if func == "sum_if" && args.len() == 2 => {
+                    let schemas = decision_field_schemas(dag, program);
+                    let fields = &schemas[current_op.0];
+                    let predicate = expr_ty_for_aggregate(&args[1], fields, program);
+                    if predicate != Some(ast::Ty::Named("Bool".into())) {
+                        return Err(RelationalLowerError::UnsupportedExpression(
+                            "sum_if() requires a Bool predicate as its second argument".into(),
+                        ));
+                    }
+                    let conditional = |name: &str| Expr::Call {
+                        func: name.into(),
+                        args: vec![args[1].clone(), args[0].clone()],
+                    };
+                    match expr_ty_for_aggregate(&args[0], fields, program) {
+                        Some(ast::Ty::Named(name)) if name == "Int" => {
+                            GroupProjection::SumInt(conditional(crate::world_expr::SUM_INT_IF))
+                        }
+                        Some(ast::Ty::Named(name)) if name == "Decimal" => {
+                            GroupProjection::SumDecimal(conditional(
+                                crate::world_expr::SUM_DECIMAL_IF,
+                            ))
+                        }
+                        _ => {
+                            return Err(RelationalLowerError::UnsupportedExpression(
+                                "sum_if() requires an Int or Decimal value as its first argument"
+                                    .into(),
+                            ))
+                        }
+                    }
                 }
                 Expr::Call { func, args } if func == "sum" && args.len() == 1 => {
                     let ty = expr_ty_for_aggregate(
@@ -2979,7 +3115,10 @@ fn expr_contains_aggregate(expr: &Expr) -> bool {
     match expr {
         Expr::CollectTake { .. } => true,
         Expr::Call { func, .. }
-            if ["count", "count_if", "sum", "min", "max", "collect"].contains(&func.as_str()) =>
+            if [
+                "count", "count_if", "sum", "sum_if", "min", "max", "collect",
+            ]
+            .contains(&func.as_str()) =>
         {
             true
         }
