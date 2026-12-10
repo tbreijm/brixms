@@ -198,15 +198,19 @@ fn query(session: &WorldSession, request: PageRequest) -> Result<Value, WorldErr
     }))
 }
 
-pub(super) fn resolve_relation<'a>(
+fn resolve_relation<'a>(session: &'a WorldSession, relation: &str) -> Result<&'a str, WorldError> {
+    resolve_relation_with_network(session, session.network.as_ref(), relation)
+}
+
+pub(super) fn resolve_relation_with_network<'a>(
     session: &'a WorldSession,
+    network: Option<&'a brix_kb::world::WorldNetwork>,
     relation: &str,
 ) -> Result<&'a str, WorldError> {
     let names = || {
         session.manifest().relations.keys().chain(
-            session
-                .network
-                .iter()
+            network
+                .into_iter()
                 .flat_map(|network| network.derived_relations.keys()),
         )
     };

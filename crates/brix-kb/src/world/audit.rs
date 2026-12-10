@@ -51,6 +51,9 @@ pub const BUNDLE_VERSION_V1: u64 = 1;
 
 /// The one v1 bundle profile.
 pub const BUNDLE_PROFILE_V1: &str = "brix.world.audit-bundle@1";
+const BUNDLE_PROFILE_V2: &str = "brix.world.audit-bundle@2";
+const BUNDLE_VERSION_V2: u64 = 2;
+const MAX_PRIOR_PROGRAMS: usize = 1024;
 
 // ---------------------------------------------------------------------------
 // Decode limits (ADR-0026 ⟨D-DECODELIMITS⟩ applied to `brix.world.audit-bundle@1`)
@@ -114,6 +117,8 @@ pub enum WorldAuditBundleError {
     MalformedStructuredValue,
     TotalBundleBytesExceeded { limit: usize, found: usize },
     RevisionsExceeded { limit: usize, found: usize },
+    PriorProgramsExceeded { limit: usize, found: usize },
+    InvalidProgramHistory,
     DeltaEntriesExceeded { limit: usize, found: usize },
     TupleBytesExceeded { limit: usize, found: usize },
     CheckpointRowsExceeded { limit: usize, found: usize },
@@ -1028,10 +1033,18 @@ pub struct HeadRefV1 {
 pub struct WorldAuditBundleV1 {
     pub world_manifest: WorldManifest,
     pub program: ProgramClosureV1,
+    pub program_history: Option<ProgramHistory>,
     pub exec_profile: ExecProfileV1,
     pub scope: ScopeV1,
     pub revisions: Vec<RevisionEntryV1>,
     pub head: HeadRefV1,
+}
+
+/// The program at the start of the audit scope and additional source closures.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ProgramHistory {
+    pub initial_program: Digest,
+    pub prior_programs: BTreeMap<Digest, ProgramClosureV1>,
 }
 
 impl WorldAuditBundleV1 {
@@ -1042,8 +1055,13 @@ impl WorldAuditBundleV1 {
 
     fn canon_write(&self, w: &mut CanonWriter) {
         w.write_bytes(BUNDLE_MARKER_V1);
-        w.write_uint(BUNDLE_VERSION_V1);
-        write_text(w, BUNDLE_PROFILE_V1);
+        if self.program_history.is_some() {
+            w.write_uint(BUNDLE_VERSION_V2);
+            write_text(w, BUNDLE_PROFILE_V2);
+        } else {
+            w.write_uint(BUNDLE_VERSION_V1);
+            write_text(w, BUNDLE_PROFILE_V1);
+        }
 
         let manifest_bytes = serde_json::to_vec(&self.world_manifest.to_json())
             .expect("WorldManifest JSON encoding cannot fail");
@@ -1052,6 +1070,13 @@ impl WorldAuditBundleV1 {
         self.program.canon_write(w);
         self.exec_profile.canon_write(w);
         self.scope.canon_write(w);
+        if let Some(history) = &self.program_history {
+            write_digest(w, &history.initial_program);
+            w.write_uint(history.prior_programs.len() as u64);
+            for closure in history.prior_programs.values() {
+                closure.canon_write(w);
+            }
+        }
 
         w.write_uint(self.revisions.len() as u64);
         for entry in &self.revisions {
@@ -1073,6 +1098,33 @@ impl WorldAuditBundleV1 {
         &self,
         limits: &WorldAuditDecodeLimits,
     ) -> Result<Vec<u8>, WorldAuditBundleError> {
+        if let Some(history) = &self.program_history {
+            if history.prior_programs.len() > MAX_PRIOR_PROGRAMS {
+                return Err(WorldAuditBundleError::PriorProgramsExceeded {
+                    limit: MAX_PRIOR_PROGRAMS,
+                    found: history.prior_programs.len(),
+                });
+            }
+            if history.prior_programs.is_empty()
+                || history.prior_programs.iter().any(|(digest, closure)| {
+                    *digest != closure.program_manifest_digest
+                        || *digest == self.program.program_manifest_digest
+                })
+            {
+                return Err(WorldAuditBundleError::InvalidProgramHistory);
+            }
+            let source_bytes: usize = std::iter::once(&self.program)
+                .chain(history.prior_programs.values())
+                .flat_map(|closure| &closure.sources)
+                .map(|(_, source)| source.len())
+                .sum();
+            if source_bytes > limits.max_sources_bytes {
+                return Err(WorldAuditBundleError::SourcesBytesExceeded {
+                    limit: limits.max_sources_bytes,
+                    found: source_bytes,
+                });
+            }
+        }
         let bytes = self.canon_bytes();
         if bytes.len() > limits.max_total_bundle_bytes {
             return Err(WorldAuditBundleError::TotalBundleBytesExceeded {
@@ -1093,9 +1145,8 @@ impl WorldAuditBundleV1 {
 /// Content-addressed identity of a [`WorldAuditBundleV1`]
 /// (`docs/planning/p6-audit-contract.md` §1, `Identity:` line).
 ///
-/// `Digest(Domain::Value, "brix.world.audit-bundle" ∥ 1 ∥ "brix.world.audit-bundle@1" ∥ body)`,
-/// i.e. the digest of the bundle's own canonical encoding (whose first three
-/// fields are exactly that marker, version, and profile).
+/// The digest of the bundle's canonical encoding, including the marker,
+/// format version, and profile.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct WorldAuditBundleIdV1(pub Digest);
 
@@ -1142,11 +1193,13 @@ pub fn decode_world_audit_bundle_v1(
         return Err(WorldAuditBundleError::BadMarker);
     }
     let version = r.read_uint()?;
-    if version != BUNDLE_VERSION_V1 {
-        return Err(WorldAuditBundleError::UnknownVersion(version));
-    }
+    let expected_profile = match version {
+        BUNDLE_VERSION_V1 => BUNDLE_PROFILE_V1,
+        BUNDLE_VERSION_V2 => BUNDLE_PROFILE_V2,
+        _ => return Err(WorldAuditBundleError::UnknownVersion(version)),
+    };
     let profile = read_text(&mut r)?;
-    if profile != BUNDLE_PROFILE_V1 {
+    if profile != expected_profile {
         return Err(WorldAuditBundleError::UnknownProfile);
     }
 
@@ -1159,6 +1212,54 @@ pub fn decode_world_audit_bundle_v1(
     let program = ProgramClosureV1::decode(&mut r, limits)?;
     let exec_profile = ExecProfileV1::decode(&mut r)?;
     let scope = ScopeV1::decode(&mut r, limits)?;
+
+    let program_history = if version == BUNDLE_VERSION_V2 {
+        let initial_program = read_digest(&mut r)?;
+        let count = read_count(&mut r, MAX_PRIOR_PROGRAMS, |found| {
+            WorldAuditBundleError::PriorProgramsExceeded {
+                limit: MAX_PRIOR_PROGRAMS,
+                found,
+            }
+        })?;
+        if count == 0 {
+            return Err(WorldAuditBundleError::InvalidProgramHistory);
+        }
+        let mut prior_programs = BTreeMap::new();
+        let mut previous = None;
+        let mut remaining = limits.max_sources_bytes.saturating_sub(
+            program
+                .sources
+                .iter()
+                .map(|(_, source)| source.len())
+                .sum::<usize>(),
+        );
+        for _ in 0..count {
+            let limits = WorldAuditDecodeLimits {
+                max_sources_bytes: remaining,
+                ..*limits
+            };
+            let closure = ProgramClosureV1::decode(&mut r, &limits)?;
+            let digest = closure.program_manifest_digest;
+            if previous.is_some_and(|prior| prior >= digest)
+                || digest == program.program_manifest_digest
+            {
+                return Err(WorldAuditBundleError::InvalidProgramHistory);
+            }
+            previous = Some(digest);
+            remaining -= closure
+                .sources
+                .iter()
+                .map(|(_, source)| source.len())
+                .sum::<usize>();
+            prior_programs.insert(digest, closure);
+        }
+        Some(ProgramHistory {
+            initial_program,
+            prior_programs,
+        })
+    } else {
+        None
+    };
 
     let revisions_count = read_count(&mut r, limits.max_revisions, |found| {
         WorldAuditBundleError::RevisionsExceeded {
@@ -1225,6 +1326,7 @@ pub fn decode_world_audit_bundle_v1(
     Ok(WorldAuditBundleV1 {
         world_manifest,
         program,
+        program_history,
         exec_profile,
         scope,
         revisions,
@@ -1269,6 +1371,36 @@ pub fn build_genesis_bundle_from_session(
     exec_profile: ExecProfileV1,
 ) -> Result<WorldAuditBundleV1, WorldError> {
     build_genesis_bundle_up_to_revision(session, program, exec_profile, session.current_revision())
+}
+
+fn collect_program_history(
+    session: &WorldSession,
+    initial_program: Option<Digest>,
+    head_program: Digest,
+    revisions: &[RevisionEntryV1],
+) -> Result<Option<ProgramHistory>, WorldError> {
+    let Some(initial_program) = initial_program else {
+        return Ok(None);
+    };
+    let programs: std::collections::BTreeSet<_> = std::iter::once(initial_program)
+        .chain(
+            revisions
+                .iter()
+                .filter_map(|entry| entry.record.program_digest),
+        )
+        .filter(|digest| *digest != head_program)
+        .collect();
+    if programs.is_empty() {
+        return Ok(None);
+    }
+    let prior_programs = programs
+        .into_iter()
+        .map(|digest| Ok((digest, session.program_closure_for(digest)?)))
+        .collect::<Result<_, WorldError>>()?;
+    Ok(Some(ProgramHistory {
+        initial_program,
+        prior_programs,
+    }))
 }
 
 /// Build a genesis bundle ending at `target_revision`.
@@ -1327,14 +1459,30 @@ pub fn build_genesis_bundle_up_to_revision(
         });
     }
 
-    let head_revision_digest = session
-        .pin_revision(target_revision)?
-        .revision
-        .revision_digest;
+    let target = session.pin_revision(target_revision)?.revision;
+    let head_revision_digest = target.revision_digest;
+    let mut world_manifest = session.manifest().clone();
+    let program = if let Some(digest) = target.program_digest {
+        world_manifest.program_digest = digest;
+        if digest == program.program_manifest_digest {
+            program
+        } else {
+            session.program_closure_for(digest)?
+        }
+    } else {
+        program
+    };
+    let program_history = collect_program_history(
+        session,
+        session.pin_revision(0)?.revision.program_digest,
+        program.program_manifest_digest,
+        &revisions,
+    )?;
 
     Ok(WorldAuditBundleV1 {
-        world_manifest: session.manifest().clone(),
+        world_manifest,
         program,
+        program_history,
         exec_profile,
         scope: ScopeV1::Genesis,
         revisions,
@@ -1461,9 +1609,16 @@ pub fn build_checkpoint_bundle_from_session(
 
     let head_revision_digest = session.pin_revision(head_seq)?.revision.revision_digest;
 
+    let program_history = collect_program_history(
+        session,
+        checkpoint_snapshot.revision.program_digest,
+        program.program_manifest_digest,
+        &revisions,
+    )?;
     Ok(WorldAuditBundleV1 {
         world_manifest: session.manifest().clone(),
         program,
+        program_history,
         exec_profile,
         scope: ScopeV1::Checkpoint {
             seq: checkpoint_seq,
@@ -1555,6 +1710,7 @@ mod tests {
         WorldAuditBundleV1 {
             world_manifest: sample_manifest(),
             program: sample_program(),
+            program_history: None,
             exec_profile: sample_exec_profile(),
             scope: ScopeV1::Genesis,
             revisions: vec![RevisionEntryV1 {
@@ -1587,6 +1743,7 @@ mod tests {
         let bundle = WorldAuditBundleV1 {
             world_manifest: sample_manifest(),
             program: sample_program(),
+            program_history: None,
             exec_profile: sample_exec_profile(),
             scope: ScopeV1::Genesis,
             revisions: Vec::new(),

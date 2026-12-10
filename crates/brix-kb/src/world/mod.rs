@@ -35,6 +35,7 @@ pub mod state_cache;
 pub mod state_codec;
 pub mod state_store;
 pub mod types;
+pub mod upgrade;
 pub mod verify;
 
 pub use batch::{WorldBatch, WorldBatchOp, BATCH_SCHEMA};

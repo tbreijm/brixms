@@ -158,3 +158,52 @@ fn storage_only_world_remains_valid_without_source_closure() {
     );
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn upgrade_binds_program_at_the_head_publication_boundary() {
+    use brix_kb::world::CrashPoint;
+
+    for point in [
+        CrashPoint::AfterRevisionFsyncBeforeHeadRename,
+        CrashPoint::AfterHeadRenameBeforeDirectoryFsync,
+    ] {
+        let dir = test_dir(&format!("upgrade_{point:?}"));
+        let original = sources();
+        let upgraded = BTreeMap::from([(
+            "root".to_owned(),
+            format!("{SOURCE}\nrel derived items = select {{ item: r.item }} from r in orders"),
+        )]);
+        let mut world = WorldSession::from_program_with_sources(&dir, "root", &original).unwrap();
+        let original_digest = world.manifest().program_digest;
+        world
+            .apply_batch(WorldBatch::new(0, "seed", Vec::new()))
+            .unwrap();
+        world.set_crash_point(Some(point));
+        assert!(matches!(
+            world.upgrade_program("root", &upgraded),
+            Err(WorldError::InjectedCrash(found)) if found == point
+        ));
+        drop(world);
+
+        let mut reopened = WorldSession::open(&dir).unwrap();
+        if point == CrashPoint::AfterRevisionFsyncBeforeHeadRename {
+            assert_eq!(reopened.current_revision(), 1);
+            assert_eq!(reopened.manifest().program_digest, original_digest);
+            reopened.upgrade_program("root", &upgraded).unwrap();
+        }
+        assert_eq!(reopened.current_revision(), 2);
+        let activated = reopened.manifest().program_digest;
+        assert_ne!(activated, original_digest);
+        reopened.verify_state().unwrap();
+        drop(reopened);
+        let archive = dir
+            .join("programs")
+            .join(format!("{}.json", activated.to_hex()));
+        let mut artifact: serde_json::Value =
+            serde_json::from_slice(&fs::read(&archive).unwrap()).unwrap();
+        artifact["sources"]["root"] = SOURCE.into();
+        fs::write(archive, serde_json::to_vec(&artifact).unwrap()).unwrap();
+        assert!(WorldSession::open(&dir).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

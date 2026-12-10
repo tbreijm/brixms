@@ -3081,6 +3081,104 @@ impl WorldNetwork {
         }
     }
 
+    /// Prepare a replay over the ancestors of changed materializations. Roots
+    /// retain operator IDs in their provenance, so reuse requires identical
+    /// IDs and operators throughout the subgraph feeding a materialization.
+    pub(super) fn prepare_upgrade_replay(
+        &self,
+        old: &Self,
+        mut reused: NetworkStateHeader,
+    ) -> (Self, NetworkStateHeader) {
+        let count = self.dag.nodes.len();
+        let mut unchanged = vec![true; count];
+        for (index, node) in self.dag.nodes.iter().enumerate() {
+            unchanged[index] &= old.dag.nodes.get(index) == Some(node);
+            if !unchanged[index] {
+                if let Some(children) = self.downstream.get(&OperatorId(index)) {
+                    for child in children {
+                        unchanged[child.0] = false;
+                    }
+                }
+            }
+        }
+        reused
+            .operators
+            .retain(|op, _| unchanged.get(op.0) == Some(&true));
+        reused.derived.retain(|name, _| {
+            self.dag
+                .relation_outputs
+                .get(name)
+                .is_some_and(|op| unchanged[op.0] && old.dag.relation_outputs.get(name) == Some(op))
+        });
+
+        let mut needed = vec![false; count];
+        for (op, names) in &self.output_relations {
+            needed[op.0] = names
+                .iter()
+                .any(|name| match self.derived_relations.get(name) {
+                    Some(DerivedRel::Counted(_)) => !reused.derived.contains_key(name),
+                    Some(DerivedRel::DistinctOutput(_)) => !reused.operators.contains_key(op),
+                    None => false,
+                });
+        }
+        for (index, need) in needed.iter_mut().enumerate() {
+            if !unchanged[index]
+                && !matches!(
+                    self.operator_states[&index],
+                    OperatorState::Scan { .. }
+                        | OperatorState::Bind { .. }
+                        | OperatorState::Filter { .. }
+                        | OperatorState::Project { .. }
+                )
+            {
+                *need = true;
+            }
+        }
+        for index in (0..count).rev() {
+            if let Some(children) = self.downstream.get(&OperatorId(index)) {
+                needed[index] |= children.iter().any(|child| needed[child.0]);
+            }
+        }
+
+        let mut replay = self.clone();
+        let filter_routes = |ops: &[OperatorId]| -> Vec<OperatorId> {
+            ops.iter().filter(|op| needed[op.0]).copied().collect()
+        };
+        replay.downstream = self
+            .downstream
+            .iter()
+            .map(|(op, children)| (*op, filter_routes(children)))
+            .collect();
+        replay.relation_subscribers = self
+            .relation_subscribers
+            .iter()
+            .filter_map(|(name, ops)| {
+                let ops = filter_routes(ops);
+                (!ops.is_empty()).then(|| (name.clone(), ops))
+            })
+            .collect();
+        replay.base_relations = self
+            .base_relations
+            .iter()
+            .filter(|(name, _)| replay.relation_subscribers.contains_key(*name))
+            .map(|(name, empty)| (name.clone(), empty.clone()))
+            .collect();
+        replay.output_relations = self
+            .output_relations
+            .iter()
+            .filter(|(op, _)| needed[op.0])
+            .map(|(op, names)| {
+                let names = names
+                    .iter()
+                    .filter(|name| !reused.derived.contains_key(*name))
+                    .cloned()
+                    .collect();
+                (*op, names)
+            })
+            .collect();
+        (replay, reused)
+    }
+
     /// Back operator state with `store` (call before any data is applied).
     pub fn attach_state_store(&mut self, store: StateStore) {
         self.state = store;

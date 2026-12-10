@@ -19,6 +19,16 @@ impl WorldPaths {
         self.root.join("world.json")
     }
 
+    pub fn program_file(&self) -> PathBuf {
+        self.root.join("program.json")
+    }
+
+    pub fn archived_program_file(&self, digest: brix_canon::Digest) -> PathBuf {
+        self.root
+            .join("programs")
+            .join(format!("{}.json", digest.to_hex()))
+    }
+
     pub fn head(&self) -> PathBuf {
         self.root.join("HEAD")
     }

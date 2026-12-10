@@ -1368,6 +1368,7 @@ pub struct WorldSession {
     pub root: PathBuf,
     pub paths: WorldPaths,
     pub manifest: WorldManifest,
+    genesis_program_digest: Digest,
     pub current_revision: u64,
     pub current_revision_digest: Option<Digest>,
     pub node_store: FileNodeStore,
@@ -1486,6 +1487,7 @@ impl WorldSession {
         Ok(Self {
             root,
             paths,
+            genesis_program_digest: manifest.program_digest,
             manifest,
             current_revision: 0,
             current_revision_digest: Some(rev0.revision_digest),
@@ -1604,7 +1606,8 @@ impl WorldSession {
         let manifest_bytes = fs::read(paths.world_json())?;
         let manifest_val: serde_json::Value =
             serde_json::from_slice(&manifest_bytes).map_err(|e| WorldError::Json(e.to_string()))?;
-        let manifest = WorldManifest::from_json(&manifest_val)?;
+        let mut manifest = WorldManifest::from_json(&manifest_val)?;
+        let genesis_program_digest = manifest.program_digest;
 
         if !paths.head().exists() {
             return Err(WorldError::CorruptedHead("HEAD file missing".to_string()));
@@ -1652,11 +1655,18 @@ impl WorldSession {
             ));
         }
 
-        if manifest.program_required && current_rev.program_digest != Some(manifest.program_digest)
-        {
-            return Err(WorldError::InvalidSchema(
-                "executable world revision is not bound to its manifest program digest".into(),
-            ));
+        if manifest.program_required && current_rev.program_digest != Some(genesis_program_digest) {
+            let upgraded = current_rev
+                .program_digest
+                .filter(|_| current_revision != 0)
+                .filter(|digest| paths.archived_program_file(*digest).is_file())
+                .ok_or_else(|| {
+                    WorldError::InvalidSchema(
+                        "executable world revision is not bound to its manifest program digest"
+                            .into(),
+                    )
+                })?;
+            manifest.program_digest = upgraded;
         }
 
         // Lazy hydration: construct TrieMaps from Merkle root digests without loading full tries
@@ -1720,6 +1730,7 @@ impl WorldSession {
             root,
             paths,
             manifest,
+            genesis_program_digest,
             current_revision,
             current_revision_digest: Some(current_rev.revision_digest),
             node_store,
@@ -1752,7 +1763,7 @@ impl WorldSession {
 
         let mut compiled_program = false;
         let mut program_cache_hit = false;
-        let program_file = session.paths.root.join("program.json");
+        let program_file = session.program_path_for(session.manifest.program_digest);
         if session.manifest.program_required && !program_file.exists() {
             return Err(WorldError::InvalidSchema(
                 "executable world is missing program.json source closure".into(),
@@ -2178,8 +2189,12 @@ impl WorldSession {
     /// `network` in this world. The network contributes its own structural fingerprint, so
     /// state is never filed under a program other than the one that computed it.
     pub fn validity_key_for(&self, network: &WorldNetwork) -> ValidityKey {
+        self.validity_key_for_program(self.manifest.program_digest, network)
+    }
+
+    fn validity_key_for_program(&self, program: Digest, network: &WorldNetwork) -> ValidityKey {
         let mut key = ValidityKey::current(
-            self.manifest.program_digest,
+            program,
             self.exec_profile.as_ref().map(ExecProfileV1::digest),
             network.fingerprint(),
         );
@@ -2520,7 +2535,7 @@ impl WorldSession {
     /// Apply a transactional mutation batch with explicit execution resource bounds.
     pub fn apply_batch_bounded(
         &mut self,
-        mut batch: WorldBatch,
+        batch: WorldBatch,
         limits: Option<&super::network::NetworkLimits>,
     ) -> Result<RevisionReceipt, WorldError> {
         if self.read_only {
@@ -2528,6 +2543,14 @@ impl WorldSession {
         }
         let _lock = WorldLockGuard::acquire_wait(&self.root, COMMIT_LOCK_WAIT)?;
         self.sync_gc_epoch()?;
+        self.apply_batch_locked(batch, limits)
+    }
+
+    fn apply_batch_locked(
+        &mut self,
+        mut batch: WorldBatch,
+        limits: Option<&super::network::NetworkLimits>,
+    ) -> Result<RevisionReceipt, WorldError> {
         let commit_started = Instant::now();
         let io_before = self
             .network
@@ -3117,7 +3140,10 @@ impl WorldSession {
             )));
         }
         if self.manifest.program_required
-            && rev.program_digest != Some(self.manifest.program_digest)
+            && !rev.program_digest.is_some_and(|digest| {
+                digest == self.genesis_program_digest
+                    || (seq != 0 && self.paths.archived_program_file(digest).is_file())
+            })
         {
             return Err(WorldError::InvalidSchema(format!(
                 "revision {seq} is not bound to the world's executable program digest"
@@ -3424,7 +3450,10 @@ impl WorldSession {
             .network
             .as_ref()
             .ok_or_else(|| WorldError::UnknownRelation(relation.to_owned()))?;
-        let validity = network
+        let snapshot = self.pin_revision(sequence)?;
+        let historical_program = self.historical_program_network(&snapshot)?;
+        let metadata = historical_program.as_ref().unwrap_or(network);
+        let validity = metadata
             .dag
             .relation_valid_time
             .get(relation)
@@ -3433,7 +3462,6 @@ impl WorldSession {
                     "relation '{relation}' has no declared validity interval"
                 ))
             })?;
-        let snapshot = self.pin_revision(sequence)?;
         let digest = snapshot.revision_digest();
         let scoped_relation = format!("as-of/{as_of}/{relation}");
         let offset = if let Some(token) = cursor {
@@ -3457,9 +3485,9 @@ impl WorldSession {
             0
         };
 
-        let schemas = &network.dag.relation_schemas[relation];
+        let schemas = &metadata.dag.relation_schemas[relation];
         let empty_nominal = BTreeMap::new();
-        let nominal = network
+        let nominal = metadata
             .program_env
             .as_ref()
             .map(|env| &*env.schemas)
@@ -3565,23 +3593,57 @@ impl WorldSession {
         ))
     }
 
+    /// Compile the historical program when its source binding differs from HEAD.
+    pub fn historical_program_network(
+        &self,
+        snapshot: &WorldSnapshot,
+    ) -> Result<Option<WorldNetwork>, WorldError> {
+        let Some(program) = snapshot.revision.program_digest else {
+            return Ok(None);
+        };
+        if program == self.manifest.program_digest {
+            return Ok(None);
+        }
+        let linked = self.load_linked_program_at_digest(program)?;
+        let ordering = self
+            .exec_profile
+            .as_ref()
+            .map(ExecProfileV1::collect_ordering)
+            .transpose()?
+            .unwrap_or(CollectOrdering::LegacyV1);
+        Ok(Some(WorldNetwork::from_program_with_collect_ordering(
+            &linked, ordering,
+        )?))
+    }
+
     fn network_at_snapshot(
         &self,
         snapshot: &WorldSnapshot,
         active: &WorldNetwork,
     ) -> Result<WorldNetwork, WorldError> {
-        let mut network = active.clear_data();
+        let historical = self.historical_program_network(snapshot)?;
+        let template = historical.as_ref().unwrap_or(active);
+        let mut network = template.clear_data();
         if let Some(root) = snapshot.revision.network_state_root {
             let store = StateStore::from_file(
                 self.node_store.clone(),
                 state_cache_share(self.node_cache_budget()),
             );
-            if let Loaded::Header(header) =
-                NetworkStateHeader::load(&store, &root, &self.validity_key_for(active))?
-            {
-                network.attach_state_store(store);
-                network.install_root_references(&header)?;
-                return Ok(network);
+            let program = snapshot
+                .revision
+                .program_digest
+                .unwrap_or(self.manifest.program_digest);
+            let key = self.validity_key_for_program(program, template);
+            match NetworkStateHeader::load(&store, &root, &key) {
+                Ok(Loaded::Header(header)) => {
+                    network.attach_state_store(store);
+                    network.install_root_references(&header)?;
+                    return Ok(network);
+                }
+                Ok(Loaded::Stale(_)) | Err(WorldError::MissingState(_)) => {
+                    // GC may retire an old network header while preserving the base tries.
+                }
+                Err(error) => return Err(error),
             }
         }
         let mut ops = Vec::new();
@@ -4316,6 +4378,137 @@ impl WorldSession {
         Ok(())
     }
 
+    pub(super) fn program_path_for(&self, digest: Digest) -> PathBuf {
+        if digest == self.genesis_program_digest {
+            self.paths.program_file()
+        } else {
+            self.paths.archived_program_file(digest)
+        }
+    }
+
+    /// Activate a compatible relational program at the next revision.
+    ///
+    /// The source artifact is made durable before the ordinary atomic HEAD
+    /// publication. The input catalog and existing trie roots are preserved.
+    pub fn upgrade_program(
+        &mut self,
+        root_module: &str,
+        sources: &BTreeMap<String, String>,
+    ) -> Result<RevisionReceipt, WorldError> {
+        if self.read_only {
+            return Err(WorldError::ReadOnlySession);
+        }
+        let (linked, closure, sources) = link_closure(root_module, sources)?;
+        admit_linked_queries(&linked)?;
+        let program = closure.transitive_manifest_digest;
+        let old_program = self.manifest.program_digest;
+        if program == old_program {
+            return Err(WorldError::InvalidSchema(
+                "the world already uses this program".into(),
+            ));
+        }
+        let _lock = WorldLockGuard::acquire_wait(&self.root, COMMIT_LOCK_WAIT)?;
+        self.sync_gc_epoch()?;
+        let disk_head = self.read_disk_head()?;
+        if disk_head != self.current_revision {
+            return Err(WorldError::StaleBaseRevision {
+                expected: self.current_revision,
+                current: disk_head,
+            });
+        }
+        let old = self.network.as_ref().ok_or_else(|| {
+            WorldError::InvalidSchema("upgrade requires an executable world".into())
+        })?;
+        let profile = self.exec_profile.as_ref().ok_or_else(|| {
+            WorldError::InvalidSchema("upgrade requires a revision-bound execution profile".into())
+        })?;
+        let snapshot = self.pin_revision(self.current_revision)?;
+        if !self.manifest.program_required
+            || snapshot.revision.exec_profile_digest != Some(profile.digest())
+        {
+            return Err(WorldError::InvalidSchema(
+                "upgrade requires a revision-bound execution profile".into(),
+            ));
+        }
+        let mut next =
+            WorldNetwork::from_program_with_collect_ordering(&linked, profile.collect_ordering()?)?;
+        if !old.decides.is_empty() || !next.decides.is_empty() {
+            return Err(WorldError::InvalidSchema(
+                "this upgrade profile requires relational programs without decide blocks".into(),
+            ));
+        }
+        super::upgrade::verify_input_catalog(
+            &old.dag,
+            old.program_env.as_deref(),
+            &next.dag,
+            next.program_env.as_deref(),
+            &self.manifest,
+        )?;
+        let old_linked = self.load_linked_program()?;
+        let constraints_unchanged = old_linked.rel_inputs.iter().all(|(name, input)| {
+            linked
+                .rel_inputs
+                .get(name)
+                .is_some_and(|next| next.constraints == input.constraints)
+        });
+
+        let store = StateStore::from_file(
+            self.node_store.clone(),
+            state_cache_share(self.node_cache_budget()),
+        );
+        next.attach_state_store(store);
+        if self.network_state_root.is_some()
+            && constraints_unchanged
+            && old.functions == next.functions
+            && old.program_env.as_ref().map(|env| &env.schemas)
+                == next.program_env.as_ref().map(|env| &env.schemas)
+        {
+            let previous = old.state_header(self.validity_key_for(old));
+            let (mut replay, reused) = next.prepare_upgrade_replay(old, previous);
+            self.apply_base_facts(&mut replay)?;
+            let mut rebuilt = replay.state_header(self.validity_key_for_program(program, &next));
+            replay.persist_state()?;
+            rebuilt.operators.extend(reused.operators);
+            rebuilt.derived.extend(reused.derived);
+            next.install_root_references(&rebuilt)?;
+        } else {
+            self.apply_base_facts(&mut next)?;
+        }
+        next.current_revision = self.current_revision;
+
+        if program != self.genesis_program_digest {
+            let path = self.program_path_for(program);
+            fs::create_dir_all(path.parent().expect("program archive directory"))?;
+            let artifact = serde_json::json!({
+                "schema": "brix.world.program@1",
+                "root_module": root_module, "sources": sources,
+                "program_manifest_digest": program.to_hex(), "exec_profile": profile.to_json(),
+            });
+            let bytes = serde_json::to_vec_pretty(&artifact)
+                .map_err(|e| WorldError::Json(e.to_string()))?;
+            atomic_write(&path, &bytes)?;
+            fs::File::open(&self.root)?.sync_all()?;
+        }
+
+        self.manifest.program_digest = program;
+        let previous = self.network.replace(next);
+        let batch = WorldBatch::new(
+            self.current_revision,
+            format!(
+                "program-upgrade:{}:{}",
+                snapshot.revision_digest().to_hex(),
+                program.to_hex()
+            ),
+            Vec::new(),
+        );
+        let result = self.apply_batch_locked(batch, None);
+        if result.is_err() {
+            self.manifest.program_digest = old_program;
+            self.network = previous;
+        }
+        result
+    }
+
     /// Save program closure (source map of modules) to `program.json` in the world directory.
     pub fn save_program_closure(
         &mut self,
@@ -4347,7 +4540,7 @@ impl WorldSession {
                 "program differs from the executable network already bound to this world".into(),
             ));
         }
-        let program_path = self.paths.root.join("program.json");
+        let program_path = self.program_path_for(self.manifest.program_digest);
         let preserve_existing_profile =
             program_path.exists() && self.manifest.program_digest == closure_digest;
         let exec_profile = if preserve_existing_profile {
@@ -4449,6 +4642,7 @@ impl WorldSession {
             // between these writes leaves a reopenable storage-only world.
             atomic_write(&genesis_path, &revision_bytes)?;
             atomic_write(&self.paths.world_json(), &manifest_bytes)?;
+            self.genesis_program_digest = closure_digest;
             self.manifest = bound_manifest;
             self.current_revision_digest = Some(rebound.revision_digest);
         }
@@ -4463,7 +4657,7 @@ impl WorldSession {
         if let Some(scoped) = self.bound_scoped_program() {
             return Ok(scoped.manifest.canonical_preimage());
         }
-        let bytes = fs::read(self.paths.root.join("program.json"))?;
+        let bytes = fs::read(self.program_path_for(self.manifest.program_digest))?;
         let value: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|e| WorldError::Json(e.to_string()))?;
         if value.get("schema").and_then(|v| v.as_str()) != Some("brix.world.program@1") {
@@ -4508,7 +4702,11 @@ impl WorldSession {
         if let Some(scoped) = self.bound_scoped_program() {
             return Ok(scoped.program.clone());
         }
-        let bytes = fs::read(self.paths.root.join("program.json"))?;
+        self.load_linked_program_at_digest(self.manifest.program_digest)
+    }
+
+    fn load_linked_program_at_digest(&self, program: Digest) -> Result<LinkedProgram, WorldError> {
+        let bytes = fs::read(self.program_path_for(program))?;
         let value: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|e| WorldError::Json(e.to_string()))?;
         if value.get("schema").and_then(|v| v.as_str()) != Some("brix.world.program@1") {
@@ -4535,21 +4733,20 @@ impl WorldSession {
                     .ok_or_else(|| WorldError::InvalidSchema("program source must be text".into()))
             })
             .collect::<Result<_, _>>()?;
-        let loader = |name: &str| sources.get(name).cloned();
-        let graph = ModuleGraph::load(root_module, &loader, ModuleLoaderLimits::default())
-            .map_err(|e| WorldError::NetworkError(format!("module load error: {e}")))?;
-        let digest = graph.manifest(WORLD_PROFILE).transitive_manifest_digest;
-        if digest != self.manifest.program_digest {
+        let declared = value
+            .get("program_manifest_digest")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                WorldError::InvalidSchema("program artifact missing program_manifest_digest".into())
+            })?;
+        if parse_digest(declared, "program_manifest_digest")? != program {
             return Err(WorldError::InvalidSchema(
                 "program artifact digest does not match world manifest".into(),
             ));
         }
-        let linked = graph
-            .link()
-            .map_err(|e| WorldError::NetworkError(format!("module link error: {e}")))?;
-        brix_lower::relation_dag::admit_named_queries_v1(&linked).map_err(|error| {
-            WorldError::InvalidSchema(format!("named query admission failed: {error}"))
-        })?;
+        let (linked, manifest, closure_sources) = link_closure(root_module, &sources)?;
+        verify_bound_closure(&manifest, closure_sources.len(), sources.len(), program)?;
+        admit_linked_queries(&linked)?;
         Ok(linked)
     }
 
@@ -4640,6 +4837,15 @@ impl WorldSession {
             ));
         }
         let snapshot = self.pin_revision(revision_seq)?;
+        if snapshot
+            .revision
+            .program_digest
+            .is_some_and(|program| program != self.manifest.program_digest)
+        {
+            return Err(WorldError::InvalidSchema(
+                "named queries require a revision bound to the active program".into(),
+            ));
+        }
         scope
             .check_execution_bindings(
                 &snapshot.world_id,

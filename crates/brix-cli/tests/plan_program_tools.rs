@@ -1083,3 +1083,146 @@ fn serve_multi_view_reads_reuse_the_compiled_template_across_requests() {
     assert_eq!(first["revision_digest"], second["revision_digest"]);
     assert_eq!(second["row_count"], 0);
 }
+
+#[test]
+fn upgrade_preserves_input_roots_and_verifies_history_across_programs() {
+    let fixture = Fixture::new();
+    let before = r#"
+rel input a_stable: { id: Str, n: Int } key id
+rel input rows: { id: Str, n: Int } key id
+rel derived a_kept = select { value: r.n } from r in a_stable
+rel derived visible = select { value: r.n } from r in rows
+rel derived removed = select { id: r.id } from r in rows
+"#;
+    let after = r#"
+rel input a_stable: { id: Str, n: Int } key id
+rel input rows: { id: Str, n: Int } key id
+rel derived a_kept = select { value: r.n } from r in a_stable
+rel derived visible = select { value: r.id } from r in rows
+rel derived added = select { id: r.id } from r in rows where r.n > 0
+"#;
+    fixture.write("main.brix", before);
+    let init = fixture.run(&["world", "init", "world", "main.brix"], 0);
+    write_batch(
+        &fixture,
+        "seed.json",
+        0,
+        json!([
+            {"op":"upsert","relation":"main::a_stable","key":"stable","tuple":{"id":"stable","n":3}},
+            {"op":"upsert","relation":"main::rows","key":"one","tuple":{"id":"one","n":1}}
+        ]),
+    );
+    let seed = fixture.run(&["world", "batch", "world", "seed.json"], 0);
+    let snapshot = |seq| {
+        let session =
+            brix_kb::world::WorldSession::open_for_views(&fixture.0.join("world")).unwrap();
+        session.pin_revision(seq).unwrap()
+    };
+    let old_snapshot = snapshot(1);
+    let head_path = fixture.0.join("world/HEAD");
+    let head = fs::read(&head_path).unwrap();
+    let upgrade = ["world", "upgrade", "world", "main.brix"];
+    fixture.write("main.brix", &before.replace("n: Int", "n: Float"));
+    fixture.run(&upgrade, 2);
+    assert_eq!(fs::read(&head_path).unwrap(), head);
+    fixture.write(
+        "main.brix",
+        &before.replace(
+            "key id",
+            "key id constraint large where n > 1 message \"n is too small\"",
+        ),
+    );
+    assert_eq!(fixture.run(&upgrade, 1)["status"], "input-constraint");
+    assert_eq!(fs::read(&head_path).unwrap(), head);
+
+    fixture.write("main.brix", after);
+    let upgraded = fixture.run(&upgrade, 0);
+    assert_eq!(upgraded["revision"], 2);
+    assert_ne!(upgraded["program_digest"], init["program_digest"]);
+    let session = brix_kb::world::WorldSession::open(fixture.0.join("world")).unwrap();
+    session.verify_state().unwrap();
+    drop(session);
+    let new_snapshot = snapshot(2);
+    assert_eq!(
+        old_snapshot.revision.relation_roots,
+        new_snapshot.revision.relation_roots
+    );
+    assert_eq!(
+        old_snapshot.revision.relation_cardinalities,
+        new_snapshot.revision.relation_cardinalities
+    );
+    let query = |rel, rev| {
+        fixture.run(
+            &["world", "query", "world", rel, "--typed", "--rev", rev],
+            0,
+        )
+    };
+    let old_view = query("visible", "1");
+    assert_eq!(old_view["entries"][0]["tuple"], json!({"value":1}));
+    assert_eq!(old_view["program"], init["program_digest"]);
+    let new_view = query("visible", "2");
+    assert_eq!(new_view["entries"][0]["tuple"], json!({"value":"one"}));
+    assert_eq!(new_view["program"], upgraded["program_digest"]);
+    assert_eq!(query("removed", "1")["count"], 1);
+    assert_eq!(query("added", "2")["count"], 1);
+    assert_eq!(
+        query("a_kept", "2")["entries"][0]["tuple"],
+        json!({"value":3})
+    );
+    fixture.run(&["world", "query", "world", "removed", "--typed"], 1);
+
+    write_batch(
+        &fixture,
+        "delta.json",
+        2,
+        json!([{"op":"upsert","relation":"main::rows","key":"two","tuple":{"id":"two","n":2}}]),
+    );
+    fixture.run(&["world", "batch", "world", "delta.json"], 0);
+    assert_eq!(query("added", "3")["count"], 2);
+    let audit = fixture.run(
+        &[
+            "world",
+            "audit",
+            "world",
+            "--out",
+            "checkpoint.brix",
+            "--from-checkpoint",
+            "1",
+        ],
+        0,
+    );
+    fixture.run(
+        &[
+            "world",
+            "verify",
+            "--expect-head",
+            audit["head_digest"].as_str().unwrap(),
+            "--expect-program",
+            upgraded["program_digest"].as_str().unwrap(),
+            "--trust-checkpoint",
+            seed["revision_digest"].as_str().unwrap(),
+            "checkpoint.brix",
+        ],
+        0,
+    );
+
+    fixture.write("main.brix", before);
+    let returned = fixture.run(&upgrade, 0);
+    assert_eq!(returned["program_digest"], init["program_digest"]);
+    assert_eq!(query("removed", "4")["count"], 2);
+    fixture.run(&["world", "gc", "world"], 0);
+    assert_eq!(query("added", "3")["count"], 2);
+    let audit = fixture.run(&["world", "audit", "world", "--out", "history.brix"], 0);
+    fixture.run(
+        &[
+            "world",
+            "verify",
+            "--expect-head",
+            audit["head_digest"].as_str().unwrap(),
+            "--expect-program",
+            init["program_digest"].as_str().unwrap(),
+            "history.brix",
+        ],
+        0,
+    );
+}

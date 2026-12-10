@@ -91,6 +91,23 @@ settlement: "least-key(phase,priority,tiebreak)" }`. Recorded at `world init` in
 *compares* it to its own profile and refuses on mismatch; it never adopts limits from the bundle
 (plan §3.8: "Host operational limits must never be relaxed by an untrusted artifact").
 
+### 1.2 Program history in alpha.12
+
+Single-program audit scopes keep the version 1 encoding. An audit scope
+spanning a program upgrade uses version 2 with the profile
+`brix.world.audit-bundle@2`. The catalog and primary source closure identify
+the program at the bundle head. After the scope and before the revision
+count, the bundle records the start program digest and prior source closures
+in ascending program digest order. Each digest appears once. The source byte
+limit covers all closures together.
+
+Verification reconstructs each source closure and evaluates each revision
+with the program it pins. Genesis or the trusted checkpoint binds the start
+program. The caller's program pin authenticates the head. All programs share
+the same input catalog, typed input schemas, keys, and execution profile.
+An upgrade revision has an empty input delta. Version 2 program transitions
+support relational programs without `decide` blocks.
+
 ## 2. Verifier authority — `brix world verify`
 
 ```text

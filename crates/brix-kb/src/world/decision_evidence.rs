@@ -1174,9 +1174,16 @@ impl WorldSession {
         ))
     }
 
-    /// Load program closure from `program.json`.
+    /// Load the program closure bound to the current revision.
     pub fn program_closure(&self) -> Result<ProgramClosureV1, WorldError> {
-        let program_file = self.paths.root.join("program.json");
+        self.program_closure_for(self.manifest.program_digest)
+    }
+
+    pub(super) fn program_closure_for(
+        &self,
+        digest: Digest,
+    ) -> Result<ProgramClosureV1, WorldError> {
+        let program_file = self.program_path_for(digest);
         if !program_file.exists() {
             return Err(WorldError::InvalidSchema(
                 "executable world is missing program.json source closure".into(),
@@ -1205,7 +1212,7 @@ impl WorldSession {
         Ok(ProgramClosureV1 {
             root_module: root_mod,
             sources,
-            program_manifest_digest: self.manifest.program_digest,
+            program_manifest_digest: digest,
         })
     }
 

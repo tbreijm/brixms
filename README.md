@@ -144,9 +144,17 @@ edge fields must have the same `Str` or `Int` type. The result has `source` and
 `target` fields. The optional `witness` adds a shortest `path`, with ties
 resolved by canonical key order. Cycles can make a node reachable from itself.
 
-Use `brix world upgrade DIR PROGRAM --dry-run` to compare a proposed program
-with a populated world. Inspect changed output relations, incompatible input
-fields and keys, and inputs whose constraints require revalidation.
+Use `brix world upgrade DIR PROGRAM --dry-run` to preview a proposed program
+against a populated world. To activate it, run `brix world upgrade DIR PROGRAM`.
+The command keeps the input catalog and existing trie roots, rebuilds changed
+materializations, and commits a revision bound to the new program. Materialized
+state with stable operator identities and identical dependencies can be reused.
+Edits to scalar helpers, nominal schemas, or input constraints trigger a full
+rebuild from the stored input facts. The upgrade requires a pinned execution
+profile and a relational program. It rejects catalog and input schema changes
+and programs with `decide` blocks. Historical relation reads and audit bundles
+use the program pinned to each revision. Scoped named queries require a revision
+bound to the active program.
 
 The [norm citations example](./examples/world-norms.brix) checks references
 from rules to a clause catalog. [Plan workflow measurements](./docs/performance/alpha12-plan.md)

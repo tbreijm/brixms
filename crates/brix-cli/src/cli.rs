@@ -133,10 +133,11 @@ pub enum WorldOp {
         limit: Option<usize>,
         cursor: Option<String>,
     },
-    UpgradeDryRun {
+    Upgrade {
         dir: PathBuf,
         program: PathBuf,
         package_paths: Vec<PathBuf>,
+        dry_run: bool,
     },
     Init {
         dir: PathBuf,
@@ -1730,13 +1731,7 @@ fn parse_world_sync_args(args: &[String], json: bool) -> Result<WorldOp, CliUsag
 
 fn parse_world_upgrade_args(args: &[String], json: bool) -> Result<WorldOp, CliUsageError> {
     let command = "world upgrade";
-    if !args.iter().any(|arg| arg == "--dry-run") {
-        return Err(CliUsageError::usage(
-            "usage: brix world upgrade DIR PROGRAM --dry-run [--package-path DIR] [--json]",
-            json,
-            Some(command.into()),
-        ));
-    }
+    let dry_run = args.iter().any(|arg| arg == "--dry-run");
     let args: Vec<_> = args
         .iter()
         .filter(|arg| arg.as_str() != "--dry-run")
@@ -1758,10 +1753,11 @@ fn parse_world_upgrade_args(args: &[String], json: bool) -> Result<WorldOp, CliU
             Some(command.into()),
         ));
     }
-    Ok(WorldOp::UpgradeDryRun {
+    Ok(WorldOp::Upgrade {
         dir,
         program,
         package_paths,
+        dry_run,
     })
 }
 
@@ -3277,7 +3273,7 @@ Commands:
   world check-batch <dir> <batch.json> [--check NAME] [--skip-unknown-relations]
       Evaluate a proposed batch and report checks without committing.
 
-  world upgrade <dir> <program.brix> --dry-run [--json]
+  world upgrade <dir> <program.brix> [--dry-run] [--json]
       Inspect program compatibility and affected operators.
 
   world init <dir> <program.brix> [--modules MODULE,...] [--json]

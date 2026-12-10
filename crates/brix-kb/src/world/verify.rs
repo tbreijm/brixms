@@ -314,6 +314,43 @@ fn check_budget(work: &VerifyWorkReport, max_work: Option<u64>) -> Result<(), Ve
     Ok(())
 }
 
+fn compile_audit_program(
+    closure: &super::audit::ProgramClosureV1,
+    digest: Digest,
+    profile: &super::audit::ExecProfileV1,
+    limits: &ModuleLoaderLimits,
+) -> Result<Option<reference::ReferenceProgram>, VerifyError> {
+    if closure.sources.is_empty() {
+        return Ok(None);
+    }
+    let sources: BTreeMap<_, _> = closure.sources.iter().cloned().collect();
+    let loader = |name: &str| sources.get(name).cloned();
+    let graph = ModuleGraph::load(&closure.root_module, &loader, *limits)
+        .map_err(|error| VerifyError::Usage(format!("failed to load module graph: {error}")))?;
+    let actual = graph
+        .manifest(crate::world::manifest::WORLD_PROFILE)
+        .transitive_manifest_digest;
+    for found in [actual, closure.program_manifest_digest] {
+        if found != digest {
+            return Err(VerifyError::ProgramPinMismatch {
+                expected: digest,
+                found,
+            });
+        }
+    }
+    let linked = graph
+        .link()
+        .map_err(|error| VerifyError::Usage(format!("failed to link program: {error}")))?;
+    let ordering = if profile.evaluator == "brix-world-net@2" {
+        reference::CollectOrdering::TypedKeyV1
+    } else {
+        reference::CollectOrdering::LegacyV1
+    };
+    Ok(Some(reference::from_program_with_collect_ordering(
+        &linked, ordering,
+    )?))
+}
+
 /// Verifies an audit bundle independently from genesis or trusted checkpoint.
 pub fn verify_world_audit_bundle(
     bundle: &WorldAuditBundleV1,
@@ -322,8 +359,6 @@ pub fn verify_world_audit_bundle(
     let mut work = VerifyWorkReport::default();
 
     // 1. Program manifest verification
-    let source_map: BTreeMap<String, String> = bundle.program.sources.iter().cloned().collect();
-    let loader = |name: &str| source_map.get(name).cloned();
     let loader_limits = ModuleLoaderLimits {
         max_import_depth: bundle.exec_profile.module_loader_limits.depth as usize,
         max_import_modules: bundle.exec_profile.module_loader_limits.modules as usize,
@@ -354,57 +389,61 @@ pub fn verify_world_audit_bundle(
         }
     }
 
-    let linked_prog = if !bundle.program.sources.is_empty() {
-        let graph = ModuleGraph::load(&bundle.program.root_module, &loader, loader_limits)
-            .map_err(|e| VerifyError::Usage(format!("failed to load module graph: {e}")))?;
-        let manifest = graph.manifest(crate::world::manifest::WORLD_PROFILE);
-        if manifest.transitive_manifest_digest != options.expect_program {
-            return Err(VerifyError::ProgramPinMismatch {
-                expected: options.expect_program,
-                found: manifest.transitive_manifest_digest,
-            });
+    let mut programs = BTreeMap::new();
+    let initial_program = bundle
+        .program_history
+        .as_ref()
+        .map_or(options.expect_program, |history| history.initial_program);
+    if let Some(history) = &bundle.program_history {
+        if !bundle.world_manifest.program_required || history.prior_programs.is_empty() {
+            return Err(VerifyError::Usage("invalid audit program history".into()));
         }
-        if bundle.program.program_manifest_digest != options.expect_program {
-            return Err(VerifyError::ProgramPinMismatch {
-                expected: options.expect_program,
-                found: bundle.program.program_manifest_digest,
-            });
+        for (&digest, closure) in &history.prior_programs {
+            if digest == options.expect_program {
+                return Err(VerifyError::Usage(
+                    "duplicate head program in audit history".into(),
+                ));
+            }
+            programs.insert(
+                digest,
+                compile_audit_program(closure, digest, &bundle.exec_profile, &loader_limits)?
+                    .ok_or_else(|| {
+                        VerifyError::Usage("missing historical program sources".into())
+                    })?,
+            );
         }
-        Some(
-            graph
-                .link()
-                .map_err(|e| VerifyError::Usage(format!("failed to link program: {e}")))?,
-        )
-    } else {
-        if bundle.world_manifest.program_required {
-            return Err(VerifyError::Usage(
-                "executable world requires program sources".into(),
-            ));
+    }
+    if let Some(program) = compile_audit_program(
+        &bundle.program,
+        options.expect_program,
+        &bundle.exec_profile,
+        &loader_limits,
+    )? {
+        programs.insert(options.expect_program, program);
+    }
+    let ref_prog = programs.get(&initial_program);
+    if bundle.world_manifest.program_required && ref_prog.is_none() {
+        return Err(VerifyError::Usage(
+            "missing initial executable program".into(),
+        ));
+    }
+    if bundle.program_history.is_some() {
+        let initial = ref_prog.expect("checked above");
+        for program in programs.values() {
+            if !program.decides.is_empty() {
+                return Err(VerifyError::Usage(
+                    "audit program transitions with decide blocks are unsupported".into(),
+                ));
+            }
+            super::upgrade::verify_input_catalog(
+                &initial.dag,
+                initial.program_env.as_deref(),
+                &program.dag,
+                program.program_env.as_deref(),
+                &bundle.world_manifest,
+            )?;
         }
-        None
-    };
-
-    // Recompute WorldManifest digest
-    let computed_manifest_digest = bundle.world_manifest.digest();
-    let _ = computed_manifest_digest;
-
-    let ref_prog = if let Some(ref linked) = linked_prog {
-        Some(reference::from_program_with_collect_ordering(
-            linked,
-            if bundle.exec_profile.evaluator == "brix-world-net@2" {
-                reference::CollectOrdering::TypedKeyV1
-            } else {
-                reference::CollectOrdering::LegacyV1
-            },
-        )?)
-    } else {
-        if bundle.world_manifest.program_required {
-            return Err(VerifyError::Usage(
-                "executable world requires reference program".into(),
-            ));
-        }
-        None
-    };
+    }
 
     // 2. Scope & Initial state
     let mut relations: BTreeMap<String, BTreeMap<WorldKey, WorldTuple>> = BTreeMap::new();
@@ -434,7 +473,7 @@ pub fn verify_world_audit_bundle(
                 "genesis",
                 None,
                 if bundle.world_manifest.program_required {
-                    Some(bundle.world_manifest.program_digest)
+                    Some(initial_program)
                 } else {
                     None
                 },
@@ -522,10 +561,10 @@ pub fn verify_world_audit_bundle(
                 return Err(VerifyError::RevisionDigestMismatch { seq: *seq });
             }
             if bundle.world_manifest.program_required
-                && state.record.program_digest != Some(options.expect_program)
+                && state.record.program_digest != Some(initial_program)
             {
                 return Err(VerifyError::ProgramPinMismatch {
-                    expected: options.expect_program,
+                    expected: initial_program,
                     found: state.record.program_digest.unwrap_or(options.expect_head),
                 });
             }
@@ -680,7 +719,7 @@ pub fn verify_world_audit_bundle(
                     .or_default()
                     .insert(entity.clone(), dec);
             }
-            let computed_root = if ref_prog.as_ref().is_some_and(|p| !p.decides.is_empty())
+            let computed_root = if ref_prog.is_some_and(|p| !p.decides.is_empty())
                 || !prev_settlements.is_empty()
             {
                 Some(compute_decision_root(&prev_settlements))
@@ -695,7 +734,7 @@ pub fn verify_world_audit_bundle(
                 });
             }
 
-            if let Some(ref prog) = ref_prog {
+            if let Some(prog) = ref_prog {
                 let mut ref_meter = reference::ReferenceWorkMeter::default();
                 let ref_state = reference::evaluate_with_budget(
                     prog,
@@ -763,6 +802,7 @@ pub fn verify_world_audit_bundle(
 
     let mut verified_settlements = Vec::new();
 
+    let mut active_program = initial_program;
     // 3. Replay and verify each revision
     for entry in &bundle.revisions {
         check_budget(&work, options.max_work)?;
@@ -788,13 +828,32 @@ pub fn verify_world_audit_bundle(
             return Err(VerifyError::UncommittedRevision { seq: record.seq });
         }
         if let Some(prog) = record.program_digest {
-            if prog != options.expect_program {
+            if bundle.program_history.is_some() {
+                if !programs.contains_key(&prog) {
+                    return Err(VerifyError::Usage(
+                        "revision program is missing from audit history".into(),
+                    ));
+                }
+                if prog != active_program
+                    && (!entry.source_delta.is_empty() || !record.changed_keys.is_empty())
+                {
+                    return Err(VerifyError::Usage(
+                        "program upgrade revision contains input changes".into(),
+                    ));
+                }
+                active_program = prog;
+            } else if prog != options.expect_program {
                 return Err(VerifyError::ProgramPinMismatch {
                     expected: options.expect_program,
                     found: prog,
                 });
             }
+        } else if bundle.program_history.is_some() {
+            return Err(VerifyError::Usage(
+                "program pin is missing from upgraded revision".into(),
+            ));
         }
+        let ref_prog = programs.get(&active_program);
         if bundle.exec_profile.evaluator == "brix-world-net@2"
             && record.exec_profile_digest.is_none()
         {
@@ -935,7 +994,7 @@ pub fn verify_world_audit_bundle(
         }
 
         // Decision recomputation with Reference Evaluator
-        if let Some(ref prog) = ref_prog {
+        if let Some(prog) = ref_prog {
             let mut ref_meter = reference::ReferenceWorkMeter::default();
             let ref_state = reference::evaluate_with_budget(
                 prog,
@@ -972,7 +1031,7 @@ pub fn verify_world_audit_bundle(
 
             // A program without `decide` blocks records no decision root
             // (see `WorldSession::apply_batch`); replay must agree.
-            let computed_root = (ref_prog.as_ref().is_some_and(|p| !p.decides.is_empty())
+            let computed_root = (ref_prog.is_some_and(|p| !p.decides.is_empty())
                 || !curr_settlements.is_empty())
             .then(|| compute_decision_root(&curr_settlements));
 
@@ -1085,6 +1144,13 @@ pub fn verify_world_audit_bundle(
         return Err(VerifyError::HeadPinMismatch {
             expected: options.expect_head,
             found: prev_digest.unwrap_or_else(|| Digest::from_bytes([0u8; 32])),
+        });
+    }
+
+    if active_program != options.expect_program {
+        return Err(VerifyError::ProgramPinMismatch {
+            expected: options.expect_program,
+            found: active_program,
         });
     }
 

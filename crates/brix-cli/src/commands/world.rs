@@ -79,11 +79,12 @@ pub fn execute_world(op: &WorldOp, json_out: bool) -> u8 {
             cursor.as_deref(),
             json_out,
         ),
-        WorldOp::UpgradeDryRun {
+        WorldOp::Upgrade {
             dir,
             program,
             package_paths,
-        } => super::world_upgrade::execute(dir, program, package_paths, json_out),
+            dry_run,
+        } => super::world_upgrade::execute(dir, program, package_paths, *dry_run, json_out),
         WorldOp::Init {
             dir,
             program,
@@ -478,24 +479,38 @@ fn execute_query(
     };
 
     let target_rev_seq = rev.unwrap_or(session.current_revision);
-    let target_rev_digest = if let Some(r) = rev {
-        let snapshot = match session.pin_revision(r) {
-            Ok(s) => s,
-            Err(e) => return print_world_error("world query", &e, json_out),
-        };
-        snapshot.revision_digest()
-    } else {
-        match session.current_revision_digest() {
-            Some(d) => d,
-            None => {
-                return print_world_error(
-                    "world query",
-                    &WorldError::CorruptedHead("current revision digest missing".into()),
-                    json_out,
-                )
-            }
+    let pinned = if let Some(revision) = rev {
+        match session.pin_revision(revision) {
+            Ok(snapshot) => Some(snapshot),
+            Err(error) => return print_world_error("world query", &error, json_out),
         }
+    } else {
+        None
     };
+    let Some(target_rev_digest) = pinned
+        .as_ref()
+        .map(|snapshot| snapshot.revision_digest())
+        .or_else(|| session.current_revision_digest())
+    else {
+        return print_world_error(
+            "world query",
+            &WorldError::CorruptedHead("current revision digest missing".into()),
+            json_out,
+        );
+    };
+    let historical = match pinned
+        .as_ref()
+        .map(|snapshot| session.historical_program_network(snapshot))
+        .transpose()
+    {
+        Ok(network) => network.flatten(),
+        Err(error) => return print_world_error("world query", &error, json_out),
+    };
+    let target_network = historical.as_ref().or(session.network.as_ref());
+    let target_program = pinned
+        .as_ref()
+        .and_then(|snapshot| snapshot.revision.program_digest)
+        .unwrap_or(session.manifest.program_digest);
 
     if let Some(exp) = expect_digest {
         let expected = match parse_digest_hex(exp) {
@@ -527,17 +542,15 @@ fn execute_query(
                 json_out,
             );
         }
-        super::world_query_many::resolve_relation(&session, relation).and_then(|resolved| {
-            let (page, count) =
-                session.query_as_of(target_rev_seq, resolved, as_of, cursor, limit)?;
-            filtered_count = Some(count);
-            Ok(page)
-        })
+        super::world_query_many::resolve_relation_with_network(&session, target_network, relation)
+            .and_then(|resolved| {
+                let (page, count) =
+                    session.query_as_of(target_rev_seq, resolved, as_of, cursor, limit)?;
+                filtered_count = Some(count);
+                Ok(page)
+            })
     } else if let Some(r) = rev {
-        let snapshot = match session.pin_revision(r) {
-            Ok(s) => s,
-            Err(e) => return print_world_error("world query", &e, json_out),
-        };
+        let snapshot = pinned.as_ref().expect("historical revision was pinned");
         if snapshot.relations.contains_key(relation) {
             snapshot.query_page(relation, cursor, limit)
         } else if let Some(qualified) = snapshot
@@ -554,9 +567,7 @@ fn execute_query(
             };
             if derived_known {
                 session.query_derived_page_at(r, relation, cursor, limit)
-            } else if let Some(qualified) = session
-                .network
-                .as_ref()
+            } else if let Some(qualified) = target_network
                 .and_then(|n| {
                     n.derived_relations
                         .keys()
@@ -606,10 +617,12 @@ fn execute_query(
         Err(e) => return print_world_error("world query", &e, json_out),
     };
 
-    let entries_json = match query_entries_json(&session, &page, typed || as_of.is_some()) {
-        Ok(entries) => entries,
-        Err(error) => return print_world_error("world query", &error, json_out),
-    };
+    let entries_json =
+        match query_entries_with_network(&session, target_network, &page, typed || as_of.is_some())
+        {
+            Ok(entries) => entries,
+            Err(error) => return print_world_error("world query", &error, json_out),
+        };
 
     if json_out {
         let mut res = json!({
@@ -617,7 +630,7 @@ fn execute_query(
             "command": "world query",
             "ok": true,
             "world": session.manifest.world_id,
-            "program": session.manifest.program_digest.to_hex(),
+            "program": target_program.to_hex(),
             "revision": target_rev_seq,
             "revision_digest": target_rev_digest.to_hex(),
             "relation": page.relation,
@@ -672,9 +685,18 @@ pub(super) fn query_entries_json(
     page: &brix_kb::world::QueryPage,
     typed: bool,
 ) -> Result<Vec<serde_json::Value>, WorldError> {
+    query_entries_with_network(session, session.network.as_ref(), page, typed)
+}
+
+fn query_entries_with_network(
+    session: &WorldSession,
+    network: Option<&brix_kb::world::WorldNetwork>,
+    page: &brix_kb::world::QueryPage,
+    typed: bool,
+) -> Result<Vec<serde_json::Value>, WorldError> {
     let empty_schemas = BTreeMap::new();
     let schema = if typed && session.manifest.program_required {
-        let net = session.network.as_ref().ok_or_else(|| {
+        let net = network.ok_or_else(|| {
             WorldError::InvalidSchema(
                 "executable world is missing initialized operator network".into(),
             )
@@ -1357,60 +1379,23 @@ fn parse_digest_hex(hex: &str) -> Result<Digest, String> {
     Ok(Digest::from_bytes(bytes))
 }
 
-fn load_program_closure_from_dir(
-    dir: &Path,
-    default_manifest_digest: Digest,
-) -> Result<(ProgramClosureV1, ExecProfileV1), WorldError> {
-    let program_path = dir.join("program.json");
-    if program_path.exists() {
-        let bytes = fs::read(&program_path)?;
-        let val: serde_json::Value =
-            serde_json::from_slice(&bytes).map_err(|e| WorldError::Json(e.to_string()))?;
-        let root_mod = val
-            .get("root_module")
-            .and_then(|x| x.as_str())
-            .unwrap_or_default()
-            .to_string();
-        let mut sources = Vec::new();
-        if let Some(src_map) = val.get("sources").and_then(|x| x.as_object()) {
-            for (k, v) in src_map {
-                if let Some(s) = v.as_str() {
-                    sources.push((k.clone(), s.to_string()));
-                }
-            }
-        }
-        sources.sort_by(|a, b| a.0.cmp(&b.0));
-        let program_manifest_digest =
-            if let Some(hex) = val.get("program_manifest_digest").and_then(|x| x.as_str()) {
-                parse_digest_hex(hex).map_err(|e| {
-                    WorldError::InvalidSchema(format!("invalid program_manifest_digest: {e}"))
-                })?
-            } else {
-                default_manifest_digest
-            };
-        let ep = if let Some(p) = val.get("exec_profile") {
-            ExecProfileV1::from_json(p)?
-        } else {
-            ExecProfileV1::default()
-        };
-        Ok((
-            ProgramClosureV1 {
-                root_module: root_mod,
-                sources,
-                program_manifest_digest,
-            },
-            ep,
-        ))
+fn audit_program(session: &WorldSession) -> Result<(ProgramClosureV1, ExecProfileV1), WorldError> {
+    let closure = if session.manifest().program_required || session.exec_profile.is_some() {
+        session.program_closure()?
     } else {
-        Ok((
-            ProgramClosureV1 {
-                root_module: String::new(),
-                sources: Vec::new(),
-                program_manifest_digest: default_manifest_digest,
-            },
-            ExecProfileV1::default(),
-        ))
-    }
+        ProgramClosureV1 {
+            root_module: String::new(),
+            sources: Vec::new(),
+            program_manifest_digest: session.manifest().program_digest,
+        }
+    };
+    let profile = session
+        .exec_profile
+        .as_ref()
+        .map(|profile| ExecProfileV1::from_json(&profile.to_json()))
+        .transpose()?
+        .unwrap_or_default();
+    Ok((closure, profile))
 }
 
 fn execute_audit(
@@ -1424,11 +1409,10 @@ fn execute_audit(
         Err(e) => return print_world_error("world audit", &e, json_out),
     };
 
-    let (program_closure, exec_profile) =
-        match load_program_closure_from_dir(dir, session.manifest().program_digest) {
-            Ok(p) => p,
-            Err(e) => return print_world_error("world audit", &e, json_out),
-        };
+    let (program_closure, exec_profile) = match audit_program(&session) {
+        Ok(p) => p,
+        Err(e) => return print_world_error("world audit", &e, json_out),
+    };
 
     let bundle = if let Some(cp_seq) = from_checkpoint {
         match build_checkpoint_bundle_from_session(&session, cp_seq, program_closure, exec_profile)
@@ -1548,14 +1532,13 @@ fn execute_verify(
                 return EXIT_USAGE_OR_IO;
             }
         };
-        let (program_closure, exec_profile) =
-            match load_program_closure_from_dir(dir, session.manifest().program_digest) {
-                Ok(p) => p,
-                Err(e) => {
-                    eprintln!("brix world verify: failed to load program closure: {e}");
-                    return EXIT_USAGE_OR_IO;
-                }
-            };
+        let (program_closure, exec_profile) = match audit_program(&session) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("brix world verify: failed to load program closure: {e}");
+                return EXIT_USAGE_OR_IO;
+            }
+        };
         match build_genesis_bundle_from_session(&session, program_closure, exec_profile) {
             Ok(b) => b,
             Err(e) => {
