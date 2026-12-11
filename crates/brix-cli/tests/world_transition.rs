@@ -48,8 +48,8 @@ fn operator_can_preview_commit_retry_and_verify_an_exact_rule() {
         &schema,
         json!({
             "relations": {
-                "endpoints": {"key_field":"id", "attributes":[], "arrows":{}},
-                "bindings": {"key_field":"id", "attributes":[], "arrows":{"endpoint":"endpoints"}},
+                "endpoints": {"key_field":"id", "attributes":{}, "arrows":{}},
+                "bindings": {"key_field":"id", "attributes":{}, "arrows":{"endpoint":"endpoints"}},
             },
             "equations": [],
         })

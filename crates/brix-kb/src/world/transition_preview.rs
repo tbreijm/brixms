@@ -1,4 +1,13 @@
-//! Checked DPO transitions for opt-in worlds with UTF-8 string fields.
+//! Checked DPO transitions for opt-in worlds. Fields are stored as UTF-8
+//! strings, but every attribute declares an [`AttrType`] whose canonical text
+//! form is enforced at admission (fragments, snapshots and results alike).
+//! Keys and arrow fields are always `Str`.
+//!
+//! `Date` is a canonical `YYYY-MM-DD` string (year 0001-9999, real calendar
+//! days including leap years). The Brix finite-decision input layer has no
+//! native Date value (`InputValue` is Int/Bool/Str/Sum/...), so gates bind a
+//! Date attribute as `GateScalar::Str`; ISO dates compare correctly as text.
+//!
 //! Rule legs and supplied matches are key-preserving inclusions.
 
 use super::{TupleRecord, WorldBatchOp, WorldError, WorldKey, WorldSession, WorldSnapshot};
@@ -33,9 +42,60 @@ pub struct Schema {
 #[serde(deny_unknown_fields)]
 pub struct Relation {
     pub key_field: String,
-    pub attributes: BTreeSet<String>,
+    pub attributes: BTreeMap<String, AttrType>,
     /// Value field to target relation. The value is the target's full key.
     pub arrows: BTreeMap<String, String>,
+}
+
+/// Canonical value type of an attribute.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AttrType {
+    Str,
+    /// Canonical i64 decimal: no `+`, no leading zeros, no `-0`.
+    Int,
+    /// Exactly `true` or `false`.
+    Bool,
+    /// Canonical `YYYY-MM-DD`, a real calendar date.
+    Date,
+}
+
+impl AttrType {
+    pub fn accepts(self, value: &str) -> bool {
+        match self {
+            Self::Str => true,
+            Self::Int => value
+                .parse::<i64>()
+                .is_ok_and(|parsed| parsed.to_string() == value),
+            Self::Bool => value == "true" || value == "false",
+            Self::Date => is_canonical_date(value),
+        }
+    }
+}
+
+fn is_canonical_date(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
+    {
+        return false;
+    }
+    let number = |range: std::ops::Range<usize>| value[range].parse::<u32>().unwrap_or(0);
+    let (year, month, day) = (number(0..4), number(5..7), number(8..10));
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    year >= 1 && (1..=days).contains(&day)
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -85,6 +145,11 @@ pub enum Violation {
         gate: String,
         candidate: String,
         context_digest: String,
+    },
+    AttributeType {
+        row: RowId,
+        field: String,
+        expected: AttrType,
     },
     Dangling {
         source: RowId,
@@ -325,7 +390,7 @@ fn result_digest(rows: &Rows, schema: &Schema) -> Digest {
 
 impl Relation {
     fn value_fields(&self) -> BTreeSet<&String> {
-        self.attributes.iter().chain(self.arrows.keys()).collect()
+        self.attributes.keys().chain(self.arrows.keys()).collect()
     }
 }
 
@@ -426,11 +491,20 @@ impl Schema {
             if fields.len() != relation.attributes.len() + relation.arrows.len()
                 || relation
                     .attributes
-                    .iter()
+                    .keys()
                     .chain(relation.arrows.keys())
                     .any(|field| !fields.contains_key(field))
             {
                 return Err(Violation::RowShape(id.clone()));
+            }
+            for (field, expected) in &relation.attributes {
+                if !expected.accepts(&fields[field]) {
+                    return Err(Violation::AttributeType {
+                        row: id.clone(),
+                        field: field.clone(),
+                        expected: *expected,
+                    });
+                }
             }
             for (arrow, target_relation) in &relation.arrows {
                 let target = RowId {

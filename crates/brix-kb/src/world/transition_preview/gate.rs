@@ -1,4 +1,4 @@
-use super::{PreviewError, RowId, Rows, Schema, Violation};
+use super::{AttrType, PreviewError, RowId, Rows, Schema, Violation};
 use brix_lower::audit_bundle::check_finite_decision_audit_input_bundle_from_module_with_inputs_v1;
 use brix_lower::finite_decision::{
     lower_finite_decision_plan, produce_finite_decision_audit_input_bundle_v1, FiniteDecisionPlan,
@@ -89,10 +89,19 @@ pub(super) fn validate(schema: &Schema) -> Result<(), PreviewError> {
                 .relations
                 .get(&input.row.relation)
                 .ok_or(PreviewError::InvalidSchema)?;
-            if input.field != relation.key_field
-                && !relation.attributes.contains(&input.field)
-                && !relation.arrows.contains_key(&input.field)
+            let expected = if input.field == relation.key_field
+                || relation.arrows.contains_key(&input.field)
             {
+                GateScalar::Str
+            } else {
+                match relation.attributes.get(&input.field) {
+                    Some(AttrType::Str | AttrType::Date) => GateScalar::Str,
+                    Some(AttrType::Int) => GateScalar::Int,
+                    Some(AttrType::Bool) => GateScalar::Bool,
+                    None => return Err(PreviewError::InvalidSchema),
+                }
+            };
+            if std::mem::discriminant(&expected) != std::mem::discriminant(&input.ty) {
                 return Err(PreviewError::InvalidSchema);
             }
         }
