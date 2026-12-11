@@ -1,4 +1,4 @@
-use super::{AttrType, PreviewError, RowId, Rows, Schema, Violation};
+use super::{AttrType, PreviewError, RowId, Rows, Schema, Violation, MAX_PATH};
 use brix_lower::audit_bundle::check_finite_decision_audit_input_bundle_from_module_with_inputs_v1;
 use brix_lower::finite_decision::{
     lower_finite_decision_plan, produce_finite_decision_audit_input_bundle_v1, FiniteDecisionPlan,
@@ -10,7 +10,7 @@ use brix_lower::l3_v2::L3ValueV2;
 use brix_syntax::ast::Module;
 use serde::{Deserialize, Serialize};
 use soc_core::audit_bundle::AuditDecodeLimits;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 const MAX_GATES: usize = 8;
 const MAX_INPUTS: usize = 32;
@@ -31,9 +31,29 @@ pub struct DecisionGate {
 #[serde(deny_unknown_fields)]
 pub struct GateInput {
     pub snapshot: GateSnapshot,
-    pub row: RowId,
-    pub field: String,
+    pub source: GateSource,
     pub ty: GateScalar,
+}
+
+/// Where a gate input reads its value. Anything but `fixed` binds to the row
+/// being removed, so the gate is evaluated once per removed row of `on_remove`.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum GateSource {
+    /// A field of one fixed row.
+    Fixed { row: RowId, field: String },
+    /// A field (key, attribute or arrow) of the removed row itself.
+    Removed { field: String },
+    /// Follow outgoing arrows from the removed row, then read `field`.
+    Path { arrows: Vec<String>, field: String },
+    /// Int: rows of `relation` whose `arrow` points at the removed row.
+    IncomingCount { relation: String, arrow: String },
+}
+
+impl GateSource {
+    fn is_fixed(&self) -> bool {
+        matches!(self, Self::Fixed { .. })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -55,6 +75,8 @@ pub enum GateScalar {
 #[serde(deny_unknown_fields)]
 pub struct GateReport {
     pub gate: String,
+    /// The removed row this evaluation was bound to; `None` for fixed gates.
+    pub row: Option<RowId>,
     /// Aliases whose selected rows or field values differ in the result.
     pub changed_inputs: Vec<String>,
     /// Present when the transition requires this gate and replay verified it.
@@ -71,8 +93,6 @@ pub struct AuditedGate {
     pub receipt_digest: String,
 }
 
-type Observations = BTreeMap<String, BTreeMap<String, Option<String>>>;
-
 pub(super) fn validate(schema: &Schema) -> Result<(), PreviewError> {
     if schema.gates.len() > MAX_GATES {
         return Err(PreviewError::BudgetExceeded);
@@ -85,20 +105,33 @@ pub(super) fn validate(schema: &Schema) -> Result<(), PreviewError> {
             return Err(PreviewError::InvalidSchema);
         }
         for input in gate.inputs.values() {
-            let relation = schema
-                .relations
-                .get(&input.row.relation)
-                .ok_or(PreviewError::InvalidSchema)?;
-            let expected = if input.field == relation.key_field
-                || relation.arrows.contains_key(&input.field)
-            {
-                GateScalar::Str
-            } else {
-                match relation.attributes.get(&input.field) {
-                    Some(AttrType::Str | AttrType::Date) => GateScalar::Str,
-                    Some(AttrType::Int) => GateScalar::Int,
-                    Some(AttrType::Bool) => GateScalar::Bool,
-                    None => return Err(PreviewError::InvalidSchema),
+            let expected = match &input.source {
+                GateSource::Fixed { row, field } => field_type(schema, &row.relation, field)?,
+                GateSource::Removed { field } => field_type(schema, &gate.on_remove, field)?,
+                GateSource::Path { arrows, field } => {
+                    if arrows.len() > MAX_PATH {
+                        return Err(PreviewError::BudgetExceeded);
+                    }
+                    let mut current = gate.on_remove.as_str();
+                    for arrow in arrows {
+                        current = schema
+                            .relations
+                            .get(current)
+                            .and_then(|relation| relation.arrows.get(arrow))
+                            .ok_or(PreviewError::InvalidSchema)?;
+                    }
+                    field_type(schema, current, field)?
+                }
+                GateSource::IncomingCount { relation, arrow } => {
+                    let targets_removed = schema
+                        .relations
+                        .get(relation)
+                        .and_then(|relation| relation.arrows.get(arrow))
+                        .is_some_and(|target| *target == gate.on_remove);
+                    if !targets_removed {
+                        return Err(PreviewError::InvalidSchema);
+                    }
+                    GateScalar::Int
                 }
             };
             if std::mem::discriminant(&expected) != std::mem::discriminant(&input.ty) {
@@ -110,58 +143,173 @@ pub(super) fn validate(schema: &Schema) -> Result<(), PreviewError> {
     Ok(())
 }
 
-pub(super) fn observations(schema: &Schema, rows: &Rows) -> Observations {
-    schema
-        .gates
-        .iter()
-        .map(|(name, gate)| {
-            let inputs = gate
-                .inputs
-                .iter()
-                .map(|(alias, input)| {
-                    let value = rows.get(&input.row).and_then(|fields| {
-                        if input.field == schema.relations[&input.row.relation].key_field {
-                            Some(input.row.key.clone())
-                        } else {
-                            fields.get(&input.field).cloned()
-                        }
-                    });
-                    (alias.clone(), value)
+fn field_type(schema: &Schema, relation: &str, field: &str) -> Result<GateScalar, PreviewError> {
+    let relation = schema
+        .relations
+        .get(relation)
+        .ok_or(PreviewError::InvalidSchema)?;
+    if field == relation.key_field || relation.arrows.contains_key(field) {
+        return Ok(GateScalar::Str);
+    }
+    match relation.attributes.get(field) {
+        Some(AttrType::Str | AttrType::Date) => Ok(GateScalar::Str),
+        Some(AttrType::Int) => Ok(GateScalar::Int),
+        Some(AttrType::Bool) => Ok(GateScalar::Bool),
+        None => Err(PreviewError::InvalidSchema),
+    }
+}
+
+fn row_label(id: &RowId) -> String {
+    format!("{}/{}", id.relation, id.key)
+}
+
+/// Read one field of an existing row; the key field is the row's key.
+fn field_of(
+    schema: &Schema,
+    rows: &Rows,
+    id: &RowId,
+    field: &str,
+    visited: &mut Vec<RowId>,
+) -> Result<String, String> {
+    let fields = rows
+        .get(id)
+        .ok_or_else(|| format!("row {} is absent from the snapshot", row_label(id)))?;
+    visited.push(id.clone());
+    if field == schema.relations[&id.relation].key_field {
+        return Ok(id.key.clone());
+    }
+    fields
+        .get(field)
+        .cloned()
+        .ok_or_else(|| format!("row {} has no field {field}", row_label(id)))
+}
+
+/// Raw value of an input in one snapshot, plus the rows it read.
+fn read_raw(
+    schema: &Schema,
+    rows: &Rows,
+    source: &GateSource,
+    removed: Option<&RowId>,
+) -> Result<(String, Vec<RowId>), String> {
+    let mut visited = Vec::new();
+    let bound = || removed.ok_or_else(|| "input is row-bound but no row is removed".to_owned());
+    let value = match source {
+        GateSource::Fixed { row, field } => field_of(schema, rows, row, field, &mut visited)?,
+        GateSource::Removed { field } => field_of(schema, rows, bound()?, field, &mut visited)?,
+        GateSource::Path { arrows, field } => {
+            let mut current = bound()?.clone();
+            for arrow in arrows {
+                let key = field_of(schema, rows, &current, arrow, &mut visited)?;
+                current = RowId {
+                    relation: schema.relations[&current.relation].arrows[arrow].clone(),
+                    key,
+                };
+            }
+            field_of(schema, rows, &current, field, &mut visited)?
+        }
+        GateSource::IncomingCount { relation, arrow } => {
+            let target = bound()?;
+            rows.iter()
+                .filter(|(id, fields)| {
+                    id.relation == *relation && fields.get(arrow) == Some(&target.key)
                 })
-                .collect();
-            (name.clone(), inputs)
-        })
-        .collect()
+                .count()
+                .to_string()
+        }
+    };
+    Ok((value, visited))
+}
+
+/// Value the gate sees: the declared snapshot, refusing evidence that this
+/// transition itself creates (present in the result, absent from the parent).
+fn read_input(
+    schema: &Schema,
+    before: &Rows,
+    after: &Rows,
+    input: &GateInput,
+    removed: Option<&RowId>,
+) -> Result<String, String> {
+    match input.snapshot {
+        GateSnapshot::Parent => read_raw(schema, before, &input.source, removed).map(|r| r.0),
+        GateSnapshot::Result => {
+            if let (Some(id), GateSource::Removed { .. } | GateSource::Path { .. }) =
+                (removed, &input.source)
+            {
+                if !after.contains_key(id) {
+                    return Err(format!(
+                        "removed row {} is absent from the result snapshot",
+                        row_label(id)
+                    ));
+                }
+            }
+            let (value, visited) = read_raw(schema, after, &input.source, removed)?;
+            if let Some(created) = visited
+                .iter()
+                .find(|id| after.contains_key(*id) && !before.contains_key(*id))
+            {
+                return Err(format!(
+                    "evidence created by this transition: {}",
+                    row_label(created)
+                ));
+            }
+            Ok(value)
+        }
+    }
 }
 
 pub(super) fn check(
     schema: &Schema,
-    before: &Observations,
+    before: &Rows,
     after: &Rows,
-    removed_relations: &BTreeSet<&str>,
 ) -> Result<Vec<GateReport>, PreviewError> {
-    let after = observations(schema, after);
+    let removed: Vec<&RowId> = before
+        .keys()
+        .filter(|id| !after.contains_key(*id))
+        .collect();
     let mut reports = Vec::new();
     for (name, gate) in &schema.gates {
-        let parent_inputs = &before[name];
-        let result_inputs = &after[name];
-        let changed_inputs: Vec<_> = gate
-            .inputs
-            .keys()
-            .filter(|alias| parent_inputs[*alias] != result_inputs[*alias])
-            .cloned()
-            .collect();
-        let audited = if removed_relations.contains(gate.on_remove.as_str()) {
-            Some(evaluate(name, gate, parent_inputs, result_inputs)?)
+        let bound = gate.inputs.values().any(|input| !input.source.is_fixed());
+        let targets: Vec<Option<&RowId>> = if bound {
+            removed
+                .iter()
+                .filter(|id| id.relation == gate.on_remove)
+                .map(|id| Some(*id))
+                .collect()
         } else {
-            None
+            vec![None]
         };
-        if audited.is_some() || !changed_inputs.is_empty() {
-            reports.push(GateReport {
-                gate: name.clone(),
-                changed_inputs,
-                audited,
-            });
+        for row in targets {
+            let changed_inputs: Vec<_> = gate
+                .inputs
+                .iter()
+                .filter(|(_, input)| {
+                    read_raw(schema, before, &input.source, row)
+                        .ok()
+                        .map(|r| r.0)
+                        != read_raw(schema, after, &input.source, row)
+                            .ok()
+                            .map(|r| r.0)
+                })
+                .map(|(alias, _)| alias.clone())
+                .collect();
+            let triggered = if bound {
+                row.is_some()
+            } else {
+                removed.iter().any(|id| id.relation == gate.on_remove)
+            };
+            let audited = if triggered {
+                Some(evaluate(schema, name, gate, before, after, row)?)
+            } else {
+                None
+            };
+            if audited.is_some() || !changed_inputs.is_empty() {
+                reports.push(GateReport {
+                    gate: name.clone(),
+                    row: row.cloned(),
+                    changed_inputs,
+                    audited,
+                });
+            }
         }
     }
     Ok(reports)
@@ -206,24 +354,22 @@ fn compile(name: &str, gate: &DecisionGate) -> Result<(Module, FiniteDecisionPla
 }
 
 fn evaluate(
+    schema: &Schema,
     name: &str,
     gate: &DecisionGate,
-    parent: &BTreeMap<String, Option<String>>,
-    result: &BTreeMap<String, Option<String>>,
+    before: &Rows,
+    after: &Rows,
+    row: Option<&RowId>,
 ) -> Result<AuditedGate, PreviewError> {
     let (module, plan) = compile(name, gate)?;
+    let suffix = row
+        .map(|id| format!(" (removed row {})", row_label(id)))
+        .unwrap_or_default();
     let mut values = BTreeMap::new();
     for (alias, binding) in &gate.inputs {
-        let snapshot = match binding.snapshot {
-            GateSnapshot::Parent => parent,
-            GateSnapshot::Result => result,
-        };
-        let raw = snapshot[alias].as_deref().ok_or_else(|| {
-            unavailable(
-                name,
-                format!("missing {alias} at {:?}.{}", binding.row, binding.field),
-            )
-        })?;
+        let raw = read_input(schema, before, after, binding, row)
+            .map_err(|reason| unavailable(name, format!("{alias}: {reason}{suffix}")))?;
+        let raw = raw.as_str();
         let value = match binding.ty {
             GateScalar::Str => Some(InputValue::Str(raw.to_owned())),
             GateScalar::Int => raw
@@ -237,7 +383,7 @@ fn evaluate(
                 _ => None,
             },
         }
-        .ok_or_else(|| unavailable(name, format!("invalid scalar for {alias}")))?;
+        .ok_or_else(|| unavailable(name, format!("invalid scalar for {alias}{suffix}")))?;
         values.insert(alias.clone(), value);
     }
     let inputs = InputSnapshot::from_values(values);
@@ -275,6 +421,7 @@ fn evaluate(
     if !allowed {
         return Err(PreviewError::Blocked(Box::new(Violation::GateDenied {
             gate: name.into(),
+            row: row.cloned(),
             candidate: decision.candidate.clone(),
             context_digest,
         })));

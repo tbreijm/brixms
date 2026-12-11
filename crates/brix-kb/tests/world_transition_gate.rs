@@ -3,8 +3,8 @@
 
 use brix_kb::world::transition_preview::{
     apply, current_base, init, preview, verify, AttrType, Base, DecisionGate, GateInput,
-    GateReport, GateScalar, GateSnapshot, Preview, PreviewError, Relation, RowId, Rows, Rule,
-    Schema, Violation,
+    GateReport, GateScalar, GateSnapshot, GateSource, Preview, PreviewError, Relation, RowId, Rows,
+    Rule, Schema, Violation,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -61,8 +61,10 @@ fn gate_with(source: &str, snapshot: GateSnapshot, review: &str, ty: GateScalar)
             "open".to_string(),
             GateInput {
                 snapshot,
-                row: id("reviews", review),
-                field: "open".into(),
+                source: GateSource::Fixed {
+                    row: id("reviews", review),
+                    field: "open".into(),
+                },
                 ty,
             },
         )]),
@@ -331,9 +333,9 @@ fn parent_snapshot_denies_self_approval() {
 }
 
 #[test]
-fn result_snapshot_gate_can_be_self_approved() {
-    // FOOTGUN: a Result-snapshot gate reads rows the same transition creates,
-    // so a transition may supply its own approval evidence.
+fn result_snapshot_gate_refuses_evidence_created_by_the_transition() {
+    // A Result-snapshot gate may not read a row the same transition creates:
+    // that would let a transition supply its own approval evidence.
     let schema = schema_with(gate_with(
         ALLOW_WHEN_ZERO,
         GateSnapshot::Result,
@@ -346,16 +348,19 @@ fn result_snapshot_gate_can_be_self_approved() {
         interface: Rows::new(),
         right: rows(&[("reviews", "r2", &[("open", "0")])]),
     };
-    let (digest, reports) = ready(&dir, base, &schema, &rule);
-    assert!(reports[0].audited.is_some());
-    let receipt = apply(&dir.root(), base, &schema, &rule, "self", digest).unwrap();
-    verify(
-        &dir.root(),
-        &schema,
-        receipt.revision_seq,
-        receipt.revision_digest,
-    )
-    .unwrap();
+    let zero = brix_canon::Digest::from_bytes([0; 32]);
+    for result in [
+        preview(&dir.root(), base, &schema, &rule).map(|_| ()),
+        apply(&dir.root(), base, &schema, &rule, "self", zero).map(|_| ()),
+    ] {
+        match result {
+            Err(PreviewError::GateInconclusive { reason, .. }) => {
+                assert!(reason.contains("created by this transition"), "{reason}")
+            }
+            other => panic!("expected GateInconclusive: {other:?}"),
+        }
+    }
+    assert_eq!(current_base(&dir.root()).unwrap(), base);
 
     // The same transition under a Parent gate on r2 cannot see r2: inconclusive.
     let parent = schema_with(gate_with(
@@ -369,6 +374,17 @@ fn result_snapshot_gate_can_be_self_approved() {
         preview(&dir.root(), base, &parent, &rule),
         Err(PreviewError::GateInconclusive { .. })
     ));
+
+    // Evidence that already existed in the parent is fine at Result.
+    let schema = schema_with(gate_with(
+        ALLOW_WHEN_ZERO,
+        GateSnapshot::Result,
+        "r1",
+        GateScalar::Int,
+    ));
+    let (dir, base) = seeded(&schema, base_catalogue("0"));
+    let (_, reports) = ready(&dir, base, &schema, &retire_m1());
+    assert!(reports[0].audited.is_some());
 }
 
 #[test]
@@ -468,4 +484,377 @@ fn structural_blocking_precedes_gate_evaluation() {
         Preview::Blocked(Violation::Dangling { .. }) => {}
         other => panic!("expected Dangling before gate: {other:?}"),
     }
+}
+
+// ---- row-bound inputs -------------------------------------------------
+
+const ALLOW_WHEN_UNUSED: &str = "input uses: Int\n\
+propose allow() priority 1 when uses == 0 = true\n\
+propose deny() priority 2 when true = false\n\
+commit c from (allow, deny)\n";
+
+const ALLOW_WHEN_ACTIVE: &str = "input active: Bool\n\
+propose allow() priority 1 when active == true = true\n\
+propose deny() priority 2 when true = false\n\
+commit c from (allow, deny)\n";
+
+const ALLOW_BY_NAME: &str = "input name: Str\n\
+propose allow() priority 1 when name == \"m1\" = true\n\
+propose deny() priority 2 when true = false\n\
+commit c from (allow, deny)\n";
+
+fn input(snapshot: GateSnapshot, source: GateSource, ty: GateScalar) -> GateInput {
+    GateInput {
+        snapshot,
+        source,
+        ty,
+    }
+}
+
+fn bound_schema(source: &str, alias: &str, input: GateInput) -> Schema {
+    Schema {
+        relations: BTreeMap::from([
+            (
+                "owners".to_string(),
+                relation(&[("active", AttrType::Bool)], &[]),
+            ),
+            ("motifs".to_string(), relation(&[], &[("owner", "owners")])),
+            ("uses".to_string(), relation(&[], &[("motif", "motifs")])),
+        ]),
+        equations: Vec::new(),
+        gates: BTreeMap::from([(
+            "retire_policy".to_string(),
+            DecisionGate {
+                on_remove: "motifs".into(),
+                source: source.into(),
+                inputs: BTreeMap::from([(alias.to_string(), input)]),
+            },
+        )]),
+    }
+}
+
+fn unused_gate(snapshot: GateSnapshot) -> Schema {
+    bound_schema(
+        ALLOW_WHEN_UNUSED,
+        "uses",
+        input(
+            snapshot,
+            GateSource::IncomingCount {
+                relation: "uses".into(),
+                arrow: "motif".into(),
+            },
+            GateScalar::Int,
+        ),
+    )
+}
+
+fn catalogue() -> Rows {
+    rows(&[
+        ("owners", "o1", &[("active", "true")]),
+        ("owners", "o2", &[("active", "false")]),
+        ("motifs", "m1", &[("owner", "o1")]),
+        ("motifs", "m2", &[("owner", "o2")]),
+        ("motifs", "m3", &[("owner", "o1")]),
+        ("uses", "u2", &[("motif", "m2")]),
+    ])
+}
+
+fn retire(keys: &[&str]) -> Rule {
+    // Fragments are closed under arrows, so the owners ride along as interface.
+    let owners = rows(&[
+        ("owners", "o1", &[("active", "true")]),
+        ("owners", "o2", &[("active", "false")]),
+    ]);
+    let mut left = owners.clone();
+    for key in keys {
+        let owner = if *key == "m2" { "o2" } else { "o1" };
+        left.extend(rows(&[("motifs", key, &[("owner", owner)])]));
+        if *key == "m2" {
+            // m2 is in use; its use is dropped in the same transition so the
+            // result stays closed, while the parent still shows it as used.
+            left.extend(rows(&[("uses", "u2", &[("motif", "m2")])]));
+        }
+    }
+    Rule {
+        left,
+        interface: owners.clone(),
+        right: owners,
+    }
+}
+
+fn denied_row(preview: Preview) -> RowId {
+    match preview {
+        Preview::Blocked(Violation::GateDenied { row, gate, .. }) => {
+            assert_eq!(gate, "retire_policy");
+            row.expect("denied row is named")
+        }
+        other => panic!("expected GateDenied: {other:?}"),
+    }
+}
+
+fn verified(dir: &TestDir, schema: &Schema, base: Base, rule: &Rule) -> Vec<GateReport> {
+    let (digest, reports) = ready(dir, base, schema, rule);
+    let receipt = apply(&dir.root(), base, schema, rule, "retire", digest).expect("apply");
+    assert_eq!(
+        verify(
+            &dir.root(),
+            schema,
+            receipt.revision_seq,
+            receipt.revision_digest
+        )
+        .expect("verify"),
+        digest
+    );
+    reports
+}
+
+#[test]
+fn source_json_shape_is_tagged_and_closed() {
+    let json = r#"{"snapshot":"parent","source":{"kind":"incoming_count","relation":"uses","arrow":"motif"},"ty":"int"}"#;
+    let parsed: GateInput = serde_json::from_str(json).unwrap();
+    assert_eq!(serde_json::to_string(&parsed).unwrap(), json);
+    let bad =
+        r#"{"snapshot":"parent","source":{"kind":"removed","field":"id","extra":1},"ty":"str"}"#;
+    assert!(serde_json::from_str::<GateInput>(bad).is_err());
+}
+
+#[test]
+fn incoming_count_policy_is_per_removed_motif() {
+    for snapshot in [GateSnapshot::Parent, GateSnapshot::Result] {
+        let schema = unused_gate(snapshot);
+        let (dir, base) = seeded(&schema, catalogue());
+        // m1 has no uses: allowed, and the report names the row.
+        let reports = verified(&dir, &schema, base, &retire(&["m1"]));
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].row, Some(id("motifs", "m1")));
+        assert!(reports[0].audited.is_some());
+    }
+
+    // Parent: m2 is used by u2 (dropped in the same transition), so retiring
+    // it is denied naming m2, in the same world where m1 was allowed.
+    let schema = unused_gate(GateSnapshot::Parent);
+    let (dir, base) = seeded(&schema, catalogue());
+    assert_eq!(
+        denied_row(preview(&dir.root(), base, &schema, &retire(&["m2"])).unwrap()),
+        id("motifs", "m2")
+    );
+
+    // Result: the use is dropped in the same transition, so none is left
+    // behind and the Result gate allows what the Parent gate denied.
+    let both = retire(&["m2"]);
+    let result_schema = unused_gate(GateSnapshot::Result);
+    let (dir, base) = seeded(&result_schema, catalogue());
+    assert!(verified(&dir, &result_schema, base, &both)[0]
+        .audited
+        .is_some());
+}
+
+#[test]
+fn path_input_reads_through_the_removed_rows_arrows() {
+    let schema = bound_schema(
+        ALLOW_WHEN_ACTIVE,
+        "active",
+        input(
+            GateSnapshot::Parent,
+            GateSource::Path {
+                arrows: vec!["owner".into()],
+                field: "active".into(),
+            },
+            GateScalar::Bool,
+        ),
+    );
+    let (dir, base) = seeded(&schema, catalogue());
+    let reports = verified(&dir, &schema, base, &retire(&["m1"]));
+    assert_eq!(reports[0].row, Some(id("motifs", "m1")));
+    // m3 shares active owner o1 but m2's owner o2 is inactive: denied.
+    let (dir, base) = seeded(&schema, catalogue());
+    assert_eq!(
+        denied_row(preview(&dir.root(), base, &schema, &retire(&["m2"])).unwrap()),
+        id("motifs", "m2")
+    );
+}
+
+#[test]
+fn removed_field_input_reads_the_removed_row() {
+    let schema = bound_schema(
+        ALLOW_BY_NAME,
+        "name",
+        input(
+            GateSnapshot::Parent,
+            GateSource::Removed { field: "id".into() },
+            GateScalar::Str,
+        ),
+    );
+    let (dir, base) = seeded(&schema, catalogue());
+    verified(&dir, &schema, base, &retire(&["m1"]));
+    let (dir, base) = seeded(&schema, catalogue());
+    assert_eq!(
+        denied_row(preview(&dir.root(), base, &schema, &retire(&["m3"])).unwrap()),
+        id("motifs", "m3")
+    );
+}
+
+#[test]
+fn one_denied_row_blocks_the_whole_transition() {
+    let schema = unused_gate(GateSnapshot::Parent);
+    let (dir, base) = seeded(&schema, catalogue());
+    let rule = retire(&["m1", "m2", "m3"]);
+    assert_eq!(
+        denied_row(preview(&dir.root(), base, &schema, &rule).unwrap()),
+        id("motifs", "m2")
+    );
+    let zero = brix_canon::Digest::from_bytes([0; 32]);
+    assert!(matches!(
+        apply(&dir.root(), base, &schema, &rule, "all", zero),
+        Err(PreviewError::Blocked(v)) if matches!(*v, Violation::GateDenied { row: Some(_), .. })
+    ));
+    assert_eq!(current_base(&dir.root()).unwrap(), base);
+
+    // The allowed pair passes with one audited report per removed row.
+    let reports = verified(&dir, &schema, base, &retire(&["m1", "m3"]));
+    let rows: Vec<_> = reports.iter().map(|r| r.row.clone().unwrap()).collect();
+    assert_eq!(rows, vec![id("motifs", "m1"), id("motifs", "m3")]);
+    assert!(reports.iter().all(|r| r.audited.is_some()));
+}
+
+#[test]
+fn result_snapshot_of_a_removed_row_is_inconclusive() {
+    for source in [
+        GateSource::Removed { field: "id".into() },
+        GateSource::Path {
+            arrows: vec!["owner".into()],
+            field: "id".into(),
+        },
+    ] {
+        let schema = bound_schema(
+            ALLOW_BY_NAME,
+            "name",
+            input(GateSnapshot::Result, source, GateScalar::Str),
+        );
+        let (dir, base) = seeded(&schema, catalogue());
+        match preview(&dir.root(), base, &schema, &retire(&["m1"])) {
+            Err(PreviewError::GateInconclusive { reason, .. }) => {
+                assert!(reason.contains("absent from the result"), "{reason}");
+                assert!(reason.contains("motifs/m1"), "{reason}");
+            }
+            other => panic!("expected GateInconclusive: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn row_bound_schema_errors_are_rejected_at_init() {
+    let bad = |source: GateSource, ty: GateScalar| {
+        let schema = bound_schema(
+            ALLOW_WHEN_UNUSED,
+            "uses",
+            input(GateSnapshot::Parent, source, ty),
+        );
+        let dir = TestDir::new();
+        init(&dir.root(), "w", &schema)
+    };
+    // Unknown arrow in a path.
+    assert!(matches!(
+        bad(
+            GateSource::Path {
+                arrows: vec!["nope".into()],
+                field: "active".into()
+            },
+            GateScalar::Bool
+        ),
+        Err(PreviewError::InvalidSchema)
+    ));
+    // Path too long.
+    assert!(matches!(
+        bad(
+            GateSource::Path {
+                arrows: vec!["owner".into(); 17],
+                field: "active".into()
+            },
+            GateScalar::Bool
+        ),
+        Err(PreviewError::BudgetExceeded)
+    ));
+    // incoming_count arrow does not target on_remove (uses.motif targets motifs;
+    // motifs.owner targets owners).
+    assert!(matches!(
+        bad(
+            GateSource::IncomingCount {
+                relation: "motifs".into(),
+                arrow: "owner".into()
+            },
+            GateScalar::Int
+        ),
+        Err(PreviewError::InvalidSchema)
+    ));
+    // Type mismatches: incoming_count is Int; path field is Bool; removed id is Str.
+    assert!(matches!(
+        bad(
+            GateSource::IncomingCount {
+                relation: "uses".into(),
+                arrow: "motif".into()
+            },
+            GateScalar::Str
+        ),
+        Err(PreviewError::InvalidSchema)
+    ));
+    assert!(matches!(
+        bad(
+            GateSource::Path {
+                arrows: vec!["owner".into()],
+                field: "active".into()
+            },
+            GateScalar::Int
+        ),
+        Err(PreviewError::InvalidSchema)
+    ));
+    assert!(matches!(
+        bad(GateSource::Removed { field: "id".into() }, GateScalar::Int),
+        Err(PreviewError::InvalidSchema)
+    ));
+}
+
+#[test]
+fn tampered_gate_reports_fail_verification() {
+    let schema = unused_gate(GateSnapshot::Parent);
+    let (dir, base) = seeded(&schema, catalogue());
+    let rule = retire(&["m1"]);
+    let (digest, _) = ready(&dir, base, &schema, &rule);
+    let receipt = apply(&dir.root(), base, &schema, &rule, "retire", digest).unwrap();
+    // The record is bound to the revision by digest, so editing the stored
+    // gate report (here: the row it claims to have audited) is detected.
+    let name = format!("{}.transition", receipt.revision_seq);
+    let record = walk(&dir.root())
+        .into_iter()
+        .find(|p| p.file_name().is_some_and(|n| *n == *name))
+        .expect("transition record on disk");
+    let text = std::fs::read_to_string(&record).unwrap();
+    let report_row =
+        r#""gate_reports":[{"gate":"retire_policy","row":{"relation":"motifs","key":"m1"}"#;
+    assert!(text.contains(report_row), "{text}");
+    let forged = text.replace(report_row, &report_row.replace("m1", "m3"));
+    std::fs::write(&record, forged).unwrap();
+    let result = verify(
+        &dir.root(),
+        &schema,
+        receipt.revision_seq,
+        receipt.revision_digest,
+    );
+    assert!(
+        matches!(result, Err(PreviewError::InvalidRecord)),
+        "{result:?}"
+    );
+}
+
+fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            out.extend(walk(&path));
+        } else {
+            out.push(path);
+        }
+    }
+    out
 }

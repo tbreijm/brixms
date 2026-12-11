@@ -19,7 +19,9 @@ use std::path::Path;
 
 mod gate;
 mod publication;
-pub use gate::{AuditedGate, DecisionGate, GateInput, GateReport, GateScalar, GateSnapshot};
+pub use gate::{
+    AuditedGate, DecisionGate, GateInput, GateReport, GateScalar, GateSnapshot, GateSource,
+};
 pub use publication::{apply, current_base, init, verify, TransitionRequest};
 
 const MAX_RELATIONS: usize = 64;
@@ -143,6 +145,8 @@ pub enum Violation {
     RowShape(RowId),
     GateDenied {
         gate: String,
+        /// The removed row the gate was evaluated for; `None` for fixed gates.
+        row: Option<RowId>,
         candidate: String,
         context_digest: String,
     },
@@ -302,7 +306,7 @@ fn plan(
 
     // Removing L minus K constructs the complement when every surviving
     // arrow still resolves. L and the complement then intersect exactly in K.
-    let before_gate_inputs = gate::observations(schema, &rows);
+    let before_rows = rows.clone();
     let mut operations = BTreeMap::new();
     for id in rule
         .left
@@ -340,14 +344,7 @@ fn plan(
         return Ok(Preview::Blocked(*violation));
     }
 
-    let removed = operations
-        .values()
-        .filter_map(|op| match op {
-            WorldBatchOp::Remove { relation, .. } => Some(relation.as_str()),
-            WorldBatchOp::Upsert { .. } => None,
-        })
-        .collect();
-    let gate_reports = match gate::check(schema, &before_gate_inputs, &rows, &removed) {
+    let gate_reports = match gate::check(schema, &before_rows, &rows) {
         Ok(reports) => reports,
         Err(PreviewError::Blocked(violation)) => return Ok(Preview::Blocked(*violation)),
         Err(error) => return Err(error),

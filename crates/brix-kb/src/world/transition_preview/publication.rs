@@ -282,17 +282,7 @@ fn verify_committed(
             },
         );
     }
-    let removed = before
-        .keys()
-        .filter(|id| !after.contains_key(*id))
-        .map(|id| id.relation.as_str())
-        .collect();
-    let replayed = gate::check(
-        schema,
-        &gate::observations(schema, &before),
-        &after,
-        &removed,
-    )?;
+    let replayed = gate::check(schema, &before, &after)?;
     if replayed != gate_reports {
         return Err(PreviewError::InvalidRecord);
     }
