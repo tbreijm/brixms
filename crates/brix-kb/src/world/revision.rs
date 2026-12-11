@@ -29,6 +29,8 @@ pub const REVISION_SCHEMA_V2: &str = "brix.world.revision@2";
 /// [`WorldRevision::with_network_state_root`]; worlds that never supply one
 /// stay readable by old binaries.
 pub const REVISION_SCHEMA_V3: &str = "brix.world.revision@3";
+/// Separate schema so older binaries refuse even when opening only the journal.
+pub const TRANSITION_REVISION_SCHEMA: &str = "brix.world.transition.revision@1";
 const REVISION_TAG: &str = "brix.world.revision@1";
 
 /// Settlement status of the world state following batch application.
@@ -134,6 +136,10 @@ pub struct WorldRevision {
     /// Digest of the persisted network state header (`brix.world.revision@3`
     /// only); always `None` for `@1`/`@2` records.
     pub network_state_root: Option<Digest>,
+    /// Managed world's manifest identity. Present on every managed revision.
+    pub transition_manifest_digest: Option<Digest>,
+    /// Retained transition record digest. Managed genesis has no record.
+    pub transition_digest: Option<Digest>,
     pub revision_digest: Digest,
 }
 
@@ -184,6 +190,7 @@ impl WorldRevision {
             &decision_delta_digest,
             &None,
             &None,
+            None,
         );
 
         Self {
@@ -204,6 +211,8 @@ impl WorldRevision {
             decision_delta_digest,
             exec_profile_digest: None,
             network_state_root: None,
+            transition_manifest_digest: None,
+            transition_digest: None,
             revision_digest: digest,
         }
     }
@@ -219,6 +228,14 @@ impl WorldRevision {
     pub fn with_network_state_root(mut self, root: Digest) -> Self {
         self.schema = REVISION_SCHEMA_V3.to_string();
         self.network_state_root = Some(root);
+        self.revision_digest = self.compute_digest_for_record();
+        self
+    }
+
+    pub(super) fn bind_transition(mut self, manifest: Digest, record: Option<Digest>) -> Self {
+        self.schema = TRANSITION_REVISION_SCHEMA.into();
+        self.transition_manifest_digest = Some(manifest);
+        self.transition_digest = record;
         self.revision_digest = self.compute_digest_for_record();
         self
     }
@@ -247,6 +264,7 @@ impl WorldRevision {
         decision_delta_digest: &Option<Digest>,
         exec_profile_digest: &Option<Digest>,
         network_state_root: &Option<Digest>,
+        transition: Option<(Digest, Option<Digest>)>,
     ) -> Digest {
         let mut w = CanonWriter::new();
         w.write_tag(REVISION_TAG);
@@ -330,31 +348,23 @@ impl WorldRevision {
                 }
             }
         }
+        if let Some((manifest, record)) = transition {
+            w.write_bytes(manifest.as_bytes());
+            match record {
+                None => w.write_uint(0),
+                Some(digest) => {
+                    w.write_uint(1);
+                    w.write_bytes(digest.as_bytes());
+                }
+            }
+        }
         w.digest(Domain::Value)
     }
 
     /// Bind the producing execution profile into the revision identity.
     pub fn bind_exec_profile(mut self, digest: Option<Digest>) -> Self {
         self.exec_profile_digest = digest;
-        self.revision_digest = Self::compute_digest(
-            &self.schema,
-            self.seq,
-            &self.timestamp,
-            self.expected_base_revision,
-            &self.idempotency_key,
-            &self.batch_digest,
-            &self.program_digest,
-            &self.previous_revision_digest,
-            &self.relation_roots,
-            &self.relation_cardinalities,
-            &self.secondary_index_roots,
-            &self.decision_root,
-            &self.changed_keys,
-            &self.status,
-            &self.decision_delta_digest,
-            &self.exec_profile_digest,
-            &self.network_state_root,
-        );
+        self.revision_digest = self.compute_digest_for_record();
         self
     }
 
@@ -378,6 +388,8 @@ impl WorldRevision {
             &self.decision_delta_digest,
             &self.exec_profile_digest,
             &self.network_state_root,
+            self.transition_manifest_digest
+                .map(|manifest| (manifest, self.transition_digest)),
         )
     }
 
@@ -422,16 +434,37 @@ impl WorldRevision {
         if self.schema == REVISION_SCHEMA_V3 {
             out["network_state_root"] = json!(self.network_state_root.map(|d| d.to_hex()));
         }
+        if self.schema == TRANSITION_REVISION_SCHEMA {
+            out["transition_manifest_digest"] =
+                json!(self.transition_manifest_digest.map(|d| d.to_hex()));
+            out["transition_digest"] = json!(self.transition_digest.map(|d| d.to_hex()));
+        }
         out
     }
 
     pub fn from_json(v: &JsonValue) -> Result<Self, WorldError> {
+        Self::from_json_kind(v, false)
+    }
+
+    pub(super) fn from_transition_json(v: &JsonValue) -> Result<Self, WorldError> {
+        Self::from_json_kind(v, true)
+    }
+
+    fn from_json_kind(v: &JsonValue, transition: bool) -> Result<Self, WorldError> {
         let schema = v
             .get("schema")
             .and_then(|x| x.as_str())
             .ok_or_else(|| WorldError::Json("revision missing 'schema'".to_string()))?;
-        if schema != REVISION_SCHEMA && schema != REVISION_SCHEMA_V2 && schema != REVISION_SCHEMA_V3
-        {
+        if transition {
+            if schema != TRANSITION_REVISION_SCHEMA {
+                return Err(WorldError::InvalidSchema(format!(
+                    "expected revision schema {TRANSITION_REVISION_SCHEMA}, got {schema}"
+                )));
+            }
+        } else if !matches!(
+            schema,
+            REVISION_SCHEMA | REVISION_SCHEMA_V2 | REVISION_SCHEMA_V3
+        ) {
             return Err(WorldError::InvalidSchema(format!(
                 "expected revision schema {REVISION_SCHEMA}, {REVISION_SCHEMA_V2} or {REVISION_SCHEMA_V3}, got {schema}"
             )));
@@ -510,7 +543,7 @@ impl WorldRevision {
         let program_digest = match v.get("program_digest") {
             None | Some(JsonValue::Null) => None,
             Some(JsonValue::String(s)) => {
-                if s.len() != 64 {
+                if s.len() != 64 || !s.is_ascii() {
                     return Err(WorldError::Json(
                         "program_digest must be 64 hex chars".into(),
                     ));
@@ -672,6 +705,37 @@ impl WorldRevision {
             ));
         }
 
+        let (transition_manifest_digest, transition_digest) = if transition {
+            let manifest =
+                read_optional_digest("transition_manifest_digest")?.ok_or_else(|| {
+                    WorldError::InvalidSchema("managed revision lacks a manifest digest".into())
+                })?;
+            let record = read_optional_digest("transition_digest")?;
+            if status != SettlementStatus::Committed
+                || program_digest.is_some()
+                || decision_root.is_some()
+                || decision_delta_digest.is_some()
+                || exec_profile_digest.is_some()
+                || expected_base_revision != seq.saturating_sub(1)
+                || record.is_some() != (seq != 0)
+                || batch_digest.is_some() != (seq != 0)
+                || previous_revision_digest.is_some() != (seq != 0)
+                || (seq == 0
+                    && (idempotency_key != "genesis"
+                        || !relation_roots.is_empty()
+                        || !relation_cardinalities.is_empty()
+                        || !changed_keys.is_empty()))
+                || relation_roots.keys().ne(relation_cardinalities.keys())
+            {
+                return Err(WorldError::InvalidSchema(
+                    "invalid managed revision fields".into(),
+                ));
+            }
+            (Some(manifest), record)
+        } else {
+            (None, None)
+        };
+
         let rev_hex = v
             .get("revision_digest")
             .and_then(|x| x.as_str())
@@ -712,6 +776,7 @@ impl WorldRevision {
             &decision_delta_digest,
             &exec_profile_digest,
             &network_state_root,
+            transition_manifest_digest.map(|manifest| (manifest, transition_digest)),
         );
 
         if computed_digest != revision_digest {
@@ -722,7 +787,7 @@ impl WorldRevision {
             });
         }
 
-        Ok(Self {
+        let revision = Self {
             schema: schema.to_string(),
             seq,
             timestamp,
@@ -740,8 +805,16 @@ impl WorldRevision {
             decision_delta_digest,
             exec_profile_digest,
             network_state_root,
+            transition_manifest_digest,
+            transition_digest,
             revision_digest,
-        })
+        };
+        if transition && revision.to_json() != *v {
+            return Err(WorldError::InvalidSchema(
+                "noncanonical managed revision fields".into(),
+            ));
+        }
+        Ok(revision)
     }
 }
 
@@ -834,6 +907,7 @@ mod tests {
             &None,
             &None,
             &None,
+            None,
         );
         let v1_json = json!({
             "schema": REVISION_SCHEMA,

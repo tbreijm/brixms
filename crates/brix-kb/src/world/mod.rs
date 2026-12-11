@@ -34,6 +34,7 @@ pub mod staging;
 pub mod state_cache;
 pub mod state_codec;
 pub mod state_store;
+pub mod transition_preview;
 pub mod types;
 pub mod upgrade;
 pub mod verify;

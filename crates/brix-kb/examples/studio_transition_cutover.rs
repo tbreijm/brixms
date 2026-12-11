@@ -1,0 +1,401 @@
+//! Qualify a checked motif cutover with the actual Sweet Tea Studio model.
+//!
+//! `cargo run -p brix-kb --example studio_transition_cutover -- STUDIO_ROOT NEW_DIR`
+
+use brix_canon::Digest;
+use brix_kb::world::transition_preview::{
+    apply, current_base, init, preview, verify, Base, Preview, Relation, RowId, Rows, Rule, Schema,
+    Violation,
+};
+use brix_kb::world::{TupleRecord, WorldBatch, WorldBatchOp, WorldKey, WorldSession};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+const MOTIFS: &str = "catalogue::motifs";
+const USES: &str = "catalogue::motif_uses";
+const SONGS: &str = "identity::songs";
+const MEMBERSHIP: &str = "music::motif_membership";
+const STANDING: &str = "music::standing";
+const CLAIMS: &str = "claims::claims";
+const OLD: &str = "draft-motif";
+const NEW: &str = "canonical-motif";
+const STUDIO_CLAIM: &str = "occurrence-review";
+const EVIDENCE_SONG: &str = "song-evidence";
+const CURATED_MEMBERS: [(&str, &str, &str); 2] = [
+    ("song-a", "use-a-old", "use-a-new"),
+    ("song-b", "use-b-old", "use-b-new"),
+];
+
+fn load_studio(root: &Path) -> BTreeMap<String, String> {
+    let mut sources = BTreeMap::new();
+    for entry in std::fs::read_dir(root.join("crates/model/brix")).expect("Studio model directory")
+    {
+        let path = entry.expect("Studio model entry").path();
+        if path.extension().is_some_and(|ext| ext == "brix") {
+            let module = path.file_stem().unwrap().to_str().unwrap().to_owned();
+            sources.insert(
+                module,
+                std::fs::read_to_string(path).expect("Studio source"),
+            );
+        }
+    }
+    sources
+}
+
+fn schema() -> Schema {
+    let relation = |arrows: &[(&str, &str)]| Relation {
+        key_field: "id".into(),
+        attributes: Default::default(),
+        arrows: arrows
+            .iter()
+            .map(|(field, target)| ((*field).into(), (*target).into()))
+            .collect(),
+    };
+    Schema {
+        relations: BTreeMap::from([
+            (MOTIFS.into(), relation(&[])),
+            (SONGS.into(), relation(&[])),
+            (USES.into(), relation(&[("motif", MOTIFS), ("song", SONGS)])),
+        ]),
+        equations: Vec::new(),
+        gates: BTreeMap::new(),
+    }
+}
+
+fn row(relation: &str, key: &str) -> RowId {
+    RowId {
+        relation: relation.into(),
+        key: key.into(),
+    }
+}
+
+fn membership(song: &str, motif: &str) -> BTreeMap<String, String> {
+    BTreeMap::from([("song".into(), song.into()), ("motif".into(), motif.into())])
+}
+
+fn initial_catalogue() -> Rule {
+    let mut right = Rows::from([
+        (row(MOTIFS, OLD), BTreeMap::new()),
+        (row(MOTIFS, NEW), BTreeMap::new()),
+        (row(SONGS, EVIDENCE_SONG), BTreeMap::new()),
+    ]);
+    for (song, before, _) in CURATED_MEMBERS {
+        right.insert(row(SONGS, song), BTreeMap::new());
+        right.insert(row(USES, before), membership(song, OLD));
+    }
+    Rule {
+        left: Rows::new(),
+        interface: Rows::new(),
+        right,
+    }
+}
+
+fn consolidate(known_members: usize) -> Rule {
+    let mut interface = Rows::from([(row(MOTIFS, NEW), BTreeMap::new())]);
+    for &(song, _, _) in &CURATED_MEMBERS[..known_members] {
+        interface.insert(row(SONGS, song), BTreeMap::new());
+    }
+    let mut left = interface.clone();
+    let mut right = interface.clone();
+    left.insert(row(MOTIFS, OLD), BTreeMap::new());
+    for &(song, before, after) in &CURATED_MEMBERS[..known_members] {
+        left.insert(row(USES, before), membership(song, OLD));
+        right.insert(row(USES, after), membership(song, NEW));
+    }
+    Rule {
+        left,
+        interface,
+        right,
+    }
+}
+
+fn studio_input(relation: &str, key: &str, tuple: Value) -> WorldBatchOp {
+    WorldBatchOp::Upsert {
+        relation: relation.into(),
+        key: WorldKey::from_str(key),
+        tuple: TupleRecord::from_batch_fields(tuple.as_object().unwrap()).to_tuple(),
+    }
+}
+
+fn variant(nominal: &str, name: &str) -> Value {
+    json!({"type":"sum", "nominal":nominal, "variant":name, "args":[]})
+}
+
+fn occurrence_inputs() -> [WorldBatchOp; 5] {
+    [
+        studio_input(
+            "identity::recordings",
+            "take-evidence",
+            json!({
+                "id":"take-evidence", "song":EVIDENCE_SONG, "pcm":"synthetic-pcm", "ms":200_000
+            }),
+        ),
+        studio_input(
+            "identity::selected",
+            EVIDENCE_SONG,
+            json!({
+                "song":EVIDENCE_SONG, "recording":"take-evidence"
+            }),
+        ),
+        studio_input(
+            "claims::subjects",
+            "occurrence_of@take-evidence",
+            json!({
+                "id":"occurrence_of@take-evidence", "recording":"take-evidence", "concept":"occurrence_of"
+            }),
+        ),
+        studio_input(
+            "claims::runs",
+            "occurrence-run",
+            json!({
+                "id":"occurrence-run", "subject":"occurrence_of@take-evidence", "pcm":"synthetic-pcm",
+                "tool":"motif_finder", "source":variant("claims::Source", "Measured"),
+                "output":"synthetic-run", "current":true
+            }),
+        ),
+        studio_input(
+            CLAIMS,
+            STUDIO_CLAIM,
+            json!({
+                "id":STUDIO_CLAIM, "run":"occurrence-run", "about":"take-evidence", "concept":"occurrence_of",
+                "value":OLD, "status":variant("claims::Status", "Proven"), "checker":"occurrence_checker",
+                "basis":"synthetic checked occurrence"
+            }),
+        ),
+    ]
+}
+
+fn decision_key(song: &str, motif: &str) -> String {
+    json!([song, motif]).to_string()
+}
+
+fn candidate(world: &WorldSession, decision: &str, entity: &str) -> Option<String> {
+    world
+        .explain_decision_for(decision, entity)
+        .unwrap()
+        .and_then(|explanation| explanation.winning_candidate)
+}
+
+fn member_candidate(world: &WorldSession, song: &str, motif: &str) -> Option<String> {
+    candidate(world, MEMBERSHIP, &decision_key(song, motif))
+}
+
+fn ready(root: &Path, base: Base, schema: &Schema, rule: &Rule) -> (Digest, Vec<WorldBatchOp>) {
+    match preview(root, base, schema, rule).expect("preview") {
+        Preview::Ready {
+            result_digest,
+            operations,
+            ..
+        } => (result_digest, operations),
+        result => panic!("expected a complete preview: {result:?}"),
+    }
+}
+
+fn run(studio: &Path, scratch: &Path) {
+    let sources = load_studio(studio);
+    std::fs::create_dir(scratch).expect("scratch directory must be new");
+    let managed_root = scratch.join("checked-catalogue");
+    let decision_root = scratch.join("studio-model");
+    let schema = schema();
+
+    let empty =
+        init(&managed_root, "studio-curated-motifs", &schema).expect("checked world genesis");
+    let seed = initial_catalogue();
+    let (seed_digest, seed_operations) = ready(&managed_root, empty, &schema, &seed);
+    let seed_receipt = apply(
+        &managed_root,
+        empty,
+        &schema,
+        &seed,
+        "studio-seed",
+        seed_digest,
+    )
+    .expect("publish checked catalogue inputs");
+    let base = Base {
+        revision_seq: seed_receipt.revision_seq,
+        revision_digest: seed_receipt.revision_digest,
+        ..empty
+    };
+
+    let mut world = WorldSession::from_program_with_sources(&decision_root, "music", &sources)
+        .expect("open Studio's full executable BrixMS model");
+    println!(
+        "Studio program {}.",
+        world.manifest().program_digest.to_hex()
+    );
+    let studio_before = world
+        .apply_batch(WorldBatch::new(
+            0,
+            "studio-seed",
+            seed_operations
+                .into_iter()
+                .chain(occurrence_inputs())
+                .collect(),
+        ))
+        .expect("seed Studio memberships and a synthetic occurrence claim");
+    let checked_key = decision_key(EVIDENCE_SONG, OLD);
+    assert_eq!(
+        member_candidate(&world, EVIDENCE_SONG, OLD).as_deref(),
+        Some("suggested")
+    );
+    assert_eq!(
+        member_candidate(&world, "song-b", OLD).as_deref(),
+        Some("member")
+    );
+    assert_eq!(
+        candidate(&world, STANDING, STUDIO_CLAIM).as_deref(),
+        Some("established")
+    );
+    let old_evidence = world
+        .request_decision_evidence(
+            studio_before.revision_seq,
+            MEMBERSHIP,
+            &checked_key,
+            Vec::new(),
+            true,
+        )
+        .expect("capture portable old Suggested decision evidence");
+    let old_claim = world
+        .get(CLAIMS, &WorldKey::from_str(STUDIO_CLAIM))
+        .unwrap()
+        .unwrap();
+
+    let omitted_user = consolidate(1);
+    assert_eq!(
+        preview(&managed_root, base, &schema, &omitted_user).unwrap(),
+        Preview::Blocked(Violation::Dangling {
+            source: row(USES, "use-b-old"),
+            arrow: "motif".into(),
+            target: row(MOTIFS, OLD),
+        }),
+    );
+    assert_eq!(current_base(&managed_root).unwrap(), base);
+
+    let complete = consolidate(CURATED_MEMBERS.len());
+    let (result, operations) = ready(&managed_root, base, &schema, &complete);
+    // Test the same attempted omission in the currently executable Studio model.
+    let omitted_keys = [
+        WorldKey::from_str("use-b-old"),
+        WorldKey::from_str("use-b-new"),
+    ];
+    let unchecked_operations = operations
+        .iter()
+        .filter(|op| op.relation() != USES || !omitted_keys.contains(op.key()))
+        .cloned()
+        .collect();
+    let unchecked = world
+        .preview_batch(&WorldBatch::new(
+            studio_before.revision_seq,
+            "unchecked-control",
+            unchecked_operations,
+        ))
+        .expect("ordinary Studio preview permits a stale membership");
+    let stale_member = unchecked
+        .explain_decision_for(MEMBERSHIP, &decision_key("song-b", OLD))
+        .unwrap()
+        .unwrap();
+    assert_eq!(stale_member.winning_candidate.as_deref(), Some("member"));
+    println!("Blocked {USES}/use-b-old.motif -> {MOTIFS}/{OLD}. An unchecked Studio preview still settled Member for the retired motif.");
+
+    let receipt = apply(
+        &managed_root,
+        base,
+        &schema,
+        &complete,
+        "studio-cutover",
+        result,
+    )
+    .expect("publish checked motif consolidation");
+    let verified_result = verify(
+        &managed_root,
+        &schema,
+        receipt.revision_seq,
+        receipt.revision_digest,
+    )
+    .expect("replay the managed transition against its anchored receipt");
+    assert_eq!(verified_result, result);
+    println!(
+        "Committed and verified managed catalogue revision {} {}.",
+        receipt.revision_seq,
+        receipt.revision_digest.to_hex()
+    );
+
+    // Exercise the same delta in a disposable copy of the full Studio program.
+    let studio_after = world
+        .apply_batch(WorldBatch::new(
+            studio_before.revision_seq,
+            "studio-cutover",
+            operations,
+        ))
+        .expect("settle the full Studio model after the checked catalogue delta");
+    for (song, _, _) in CURATED_MEMBERS {
+        assert_eq!(
+            member_candidate(&world, song, NEW).as_deref(),
+            Some("member")
+        );
+        assert_eq!(member_candidate(&world, song, OLD), None);
+    }
+    assert_eq!(member_candidate(&world, EVIDENCE_SONG, OLD), None);
+    assert_eq!(member_candidate(&world, EVIDENCE_SONG, NEW), None);
+    assert_eq!(
+        candidate(&world, STANDING, STUDIO_CLAIM).as_deref(),
+        Some("established")
+    );
+    assert_eq!(
+        world
+            .get(CLAIMS, &WorldKey::from_str(STUDIO_CLAIM))
+            .unwrap(),
+        Some(old_claim)
+    );
+
+    let destination_key = decision_key("song-a", NEW);
+    let destination_evidence = world
+        .request_decision_evidence(
+            studio_after.revision_seq,
+            MEMBERSHIP,
+            &destination_key,
+            Vec::new(),
+            true,
+        )
+        .expect("capture fresh Member evidence at the destination");
+    let reopened = WorldSession::open(&decision_root).expect("reopen Studio's decision history");
+    reopened
+        .use_decision_evidence(
+            &old_evidence,
+            studio_before.revision_seq,
+            MEMBERSHIP,
+            &checked_key,
+            Vec::new(),
+        )
+        .expect("old Suggested receipt still verifies at its original revision");
+    assert!(reopened
+        .use_decision_evidence(
+            &old_evidence,
+            studio_after.revision_seq,
+            MEMBERSHIP,
+            &checked_key,
+            Vec::new()
+        )
+        .is_err());
+    reopened
+        .use_decision_evidence(
+            &destination_evidence,
+            studio_after.revision_seq,
+            MEMBERSHIP,
+            &destination_key,
+            Vec::new(),
+        )
+        .expect("fresh Member evidence verifies at the destination");
+    println!("Studio revision {} settled Member on {NEW} for both curated songs. The occurrence stayed Established, and the Suggested receipt verifies only at its original revision {}.", studio_after.revision_seq, studio_before.revision_seq);
+    println!("The managed receipt covers the curated catalogue projection. The full Studio replay used synthetic rows and the supplied model sources.");
+}
+
+fn main() {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let [studio, scratch] = args.as_slice() else {
+        eprintln!("Usage: studio_transition_cutover STUDIO_ROOT NEW_DIR");
+        std::process::exit(2);
+    };
+    run(Path::new(studio), Path::new(scratch));
+}
