@@ -4,7 +4,8 @@
 
 use brix_canon::Digest;
 use brix_kb::world::transition_preview::{
-    apply, current_base, init, preview, verify, Base, Preview, Relation, RowId, Rows, Rule, Schema,
+    apply, current_base, init, preview, verify, AttrType, Base, DecisionGate, GateInput,
+    GateReport, GateScalar, GateSnapshot, GateSource, Preview, Relation, RowId, Rows, Rule, Schema,
     Violation,
 };
 use brix_kb::world::{TupleRecord, WorldBatch, WorldBatchOp, WorldKey, WorldSession};
@@ -18,6 +19,16 @@ const SONGS: &str = "identity::songs";
 const MEMBERSHIP: &str = "music::motif_membership";
 const STANDING: &str = "music::standing";
 const CLAIMS: &str = "claims::claims";
+const GATE: &str = "retire_only_unreferenced_drafts";
+// Studio's `motif_membership` lets a curated use (via 0) outrank any heard
+// Suggested evidence, so retiring a motif silently drops that curated Member.
+// Policy: only a draft motif that no curated use still points at may be retired.
+// Lower priority numbers win: `allow` fires for a draft with zero remaining uses.
+const RETIRE_POLICY: &str = "input status: Str\n\
+input uses: Int\n\
+propose allow() priority 1 when status == \"draft\" && uses == 0 = true\n\
+propose deny() priority 2 when true = false\n\
+commit c from (allow, deny)\n";
 const OLD: &str = "draft-motif";
 const NEW: &str = "canonical-motif";
 const STUDIO_CLAIM: &str = "occurrence-review";
@@ -54,13 +65,63 @@ fn schema() -> Schema {
     };
     Schema {
         relations: BTreeMap::from([
-            (MOTIFS.into(), relation(&[])),
+            (MOTIFS.into(), motif_relation()),
             (SONGS.into(), relation(&[])),
             (USES.into(), relation(&[("motif", MOTIFS), ("song", SONGS)])),
         ]),
         equations: Vec::new(),
-        gates: BTreeMap::new(),
+        gates: BTreeMap::from([(GATE.into(), retire_gate())]),
     }
+}
+
+fn motif_relation() -> Relation {
+    Relation {
+        key_field: "id".into(),
+        attributes: BTreeMap::from([("status".into(), AttrType::Str)]),
+        arrows: Default::default(),
+    }
+}
+
+/// `status` is read from the parent (the removed row no longer exists after the
+/// transition); `uses` is counted in the result, so a retirement must have
+/// rewired every curated use away from the motif in the same transition.
+fn retire_gate() -> DecisionGate {
+    let input = |snapshot, source, ty| GateInput {
+        snapshot,
+        source,
+        ty,
+    };
+    DecisionGate {
+        on_remove: MOTIFS.into(),
+        source: RETIRE_POLICY.into(),
+        inputs: BTreeMap::from([
+            (
+                "status".into(),
+                input(
+                    GateSnapshot::Parent,
+                    GateSource::Removed {
+                        field: "status".into(),
+                    },
+                    GateScalar::Str,
+                ),
+            ),
+            (
+                "uses".into(),
+                input(
+                    GateSnapshot::Result,
+                    GateSource::IncomingCount {
+                        relation: USES.into(),
+                        arrow: "motif".into(),
+                    },
+                    GateScalar::Int,
+                ),
+            ),
+        ]),
+    }
+}
+
+fn motif(status: &str) -> BTreeMap<String, String> {
+    BTreeMap::from([("status".into(), status.into())])
 }
 
 fn row(relation: &str, key: &str) -> RowId {
@@ -76,8 +137,8 @@ fn membership(song: &str, motif: &str) -> BTreeMap<String, String> {
 
 fn initial_catalogue() -> Rule {
     let mut right = Rows::from([
-        (row(MOTIFS, OLD), BTreeMap::new()),
-        (row(MOTIFS, NEW), BTreeMap::new()),
+        (row(MOTIFS, OLD), motif("draft")),
+        (row(MOTIFS, NEW), motif("canonical")),
         (row(SONGS, EVIDENCE_SONG), BTreeMap::new()),
     ]);
     for (song, before, _) in CURATED_MEMBERS {
@@ -92,13 +153,13 @@ fn initial_catalogue() -> Rule {
 }
 
 fn consolidate(known_members: usize) -> Rule {
-    let mut interface = Rows::from([(row(MOTIFS, NEW), BTreeMap::new())]);
+    let mut interface = Rows::from([(row(MOTIFS, NEW), motif("canonical"))]);
     for &(song, _, _) in &CURATED_MEMBERS[..known_members] {
         interface.insert(row(SONGS, song), BTreeMap::new());
     }
     let mut left = interface.clone();
     let mut right = interface.clone();
-    left.insert(row(MOTIFS, OLD), BTreeMap::new());
+    left.insert(row(MOTIFS, OLD), motif("draft"));
     for &(song, before, after) in &CURATED_MEMBERS[..known_members] {
         left.insert(row(USES, before), membership(song, OLD));
         right.insert(row(USES, after), membership(song, NEW));
@@ -116,6 +177,21 @@ fn studio_input(relation: &str, key: &str, tuple: Value) -> WorldBatchOp {
         key: WorldKey::from_str(key),
         tuple: TupleRecord::from_batch_fields(tuple.as_object().unwrap()).to_tuple(),
     }
+}
+
+/// Studio's `motifs` relation is `{ id }`; the catalogue's `status` attribute
+/// exists only for the managed gate, so the replay drops it.
+fn studio_projection(operations: Vec<WorldBatchOp>) -> Vec<WorldBatchOp> {
+    operations
+        .into_iter()
+        .map(|op| match op {
+            WorldBatchOp::Upsert { relation, key, .. } if relation == MOTIFS => {
+                let id = key.to_string();
+                studio_input(MOTIFS, &id, json!({ "id": id }))
+            }
+            other => other,
+        })
+        .collect()
 }
 
 fn variant(nominal: &str, name: &str) -> Value {
@@ -181,14 +257,27 @@ fn member_candidate(world: &WorldSession, song: &str, motif: &str) -> Option<Str
     candidate(world, MEMBERSHIP, &decision_key(song, motif))
 }
 
-fn ready(root: &Path, base: Base, schema: &Schema, rule: &Rule) -> (Digest, Vec<WorldBatchOp>) {
+type Ready = (Digest, Vec<WorldBatchOp>, Vec<GateReport>);
+
+fn ready(root: &Path, base: Base, schema: &Schema, rule: &Rule) -> Ready {
     match preview(root, base, schema, rule).expect("preview") {
         Preview::Ready {
             result_digest,
             operations,
+            gate_reports,
             ..
-        } => (result_digest, operations),
+        } => (result_digest, operations, gate_reports),
         result => panic!("expected a complete preview: {result:?}"),
+    }
+}
+
+/// Retiring the canonical motif is structurally clean (nothing points at it),
+/// so only the evidence gate can stop it.
+fn retire_canonical() -> Rule {
+    Rule {
+        left: Rows::from([(row(MOTIFS, NEW), motif("canonical"))]),
+        interface: Rows::new(),
+        right: Rows::new(),
     }
 }
 
@@ -202,7 +291,7 @@ fn run(studio: &Path, scratch: &Path) {
     let empty =
         init(&managed_root, "studio-curated-motifs", &schema).expect("checked world genesis");
     let seed = initial_catalogue();
-    let (seed_digest, seed_operations) = ready(&managed_root, empty, &schema, &seed);
+    let (seed_digest, seed_operations, _) = ready(&managed_root, empty, &schema, &seed);
     let seed_receipt = apply(
         &managed_root,
         empty,
@@ -228,7 +317,7 @@ fn run(studio: &Path, scratch: &Path) {
         .apply_batch(WorldBatch::new(
             0,
             "studio-seed",
-            seed_operations
+            studio_projection(seed_operations)
                 .into_iter()
                 .chain(occurrence_inputs())
                 .collect(),
@@ -272,14 +361,32 @@ fn run(studio: &Path, scratch: &Path) {
     );
     assert_eq!(current_base(&managed_root).unwrap(), base);
 
+    let denied = preview(&managed_root, base, &schema, &retire_canonical()).unwrap();
+    let Preview::Blocked(Violation::GateDenied {
+        gate,
+        row: Some(denied_row),
+        candidate: verdict,
+        ..
+    }) = denied
+    else {
+        panic!("expected the canonical motif's retirement to be denied: {denied:?}");
+    };
+    assert_eq!((gate.as_str(), &denied_row), (GATE, &row(MOTIFS, NEW)));
+    assert_eq!(current_base(&managed_root).unwrap(), base);
+    println!(
+        "Gate {gate} denied retiring {}/{} (candidate {verdict}). HEAD stayed at revision {}.",
+        denied_row.relation, denied_row.key, base.revision_seq
+    );
+
     let complete = consolidate(CURATED_MEMBERS.len());
-    let (result, operations) = ready(&managed_root, base, &schema, &complete);
+    let (result, operations, reports) = ready(&managed_root, base, &schema, &complete);
+    let studio_operations = studio_projection(operations);
     // Test the same attempted omission in the currently executable Studio model.
     let omitted_keys = [
         WorldKey::from_str("use-b-old"),
         WorldKey::from_str("use-b-new"),
     ];
-    let unchecked_operations = operations
+    let unchecked_operations = studio_operations
         .iter()
         .filter(|op| op.relation() != USES || !omitted_keys.contains(op.key()))
         .cloned()
@@ -315,6 +422,24 @@ fn run(studio: &Path, scratch: &Path) {
     )
     .expect("replay the managed transition against its anchored receipt");
     assert_eq!(verified_result, result);
+    for report in &reports {
+        let audited = report
+            .audited
+            .as_ref()
+            .expect("the retirement gate was audited");
+        let row = report
+            .row
+            .as_ref()
+            .expect("the gate is bound to a removed row");
+        println!(
+            "Gate {} allowed retiring {}/{} (candidate {}, receipt {}).",
+            report.gate,
+            row.relation,
+            row.key,
+            audited.candidate,
+            &audited.receipt_digest[..16.min(audited.receipt_digest.len())]
+        );
+    }
     println!(
         "Committed and verified managed catalogue revision {} {}.",
         receipt.revision_seq,
@@ -326,7 +451,7 @@ fn run(studio: &Path, scratch: &Path) {
         .apply_batch(WorldBatch::new(
             studio_before.revision_seq,
             "studio-cutover",
-            operations,
+            studio_operations,
         ))
         .expect("settle the full Studio model after the checked catalogue delta");
     for (song, _, _) in CURATED_MEMBERS {
