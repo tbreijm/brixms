@@ -9,19 +9,19 @@ changing information. A Brix model declares facts, the views derived from
 them, and the rules that choose among candidates. The runtime keeps the
 evidence behind those choices so they can be explained, revised, and replayed.
 
-**Alpha.11 makes the model available as a versioned context map.** Codex,
-agy, Claude Code, and other tools can read the compiler's view of a multi-file
-program, validate model edits directly against source, and inspect declared
-checks against a running world.
+**Alpha.12 adds multi-view reads, in-place upgrades for compatible relational
+programs, and resumable chunked batches.** Compiler inspection exposes the
+linked program, its pruned inputs, and declared checks so tools can validate
+model edits before loading data.
 
-## Install alpha.11
+## Install alpha.12
 
-The [v0.1.0-alpha.11 prerelease](https://github.com/tbreijm/brixms/releases/tag/v0.1.0-alpha.11)
+The [v0.1.0-alpha.12 prerelease](https://github.com/tbreijm/brixms/releases/tag/v0.1.0-alpha.12)
 provides CLI archives and SHA-256 checksums for macOS Apple Silicon and Linux
 x86_64.
 
 ```sh
-VERSION=v0.1.0-alpha.11
+VERSION=v0.1.0-alpha.12
 TARGET=aarch64-apple-darwin # use x86_64-unknown-linux-gnu on Linux x86_64
 ARCHIVE="brix-${VERSION}-${TARGET}.tar.gz"
 curl -fLO "https://github.com/tbreijm/brixms/releases/download/${VERSION}/${ARCHIVE}"
