@@ -71,14 +71,17 @@ fn accepted(ty: AttrType, value: &str) -> bool {
     let base = init(&dir.world(), "typed", &schema).unwrap();
     match preview(&dir.world(), base, &schema, &add("a", value)) {
         Ok(Preview::Ready { .. }) => true,
-        Err(PreviewError::InvalidFragment(Violation::AttributeType {
-            row,
-            field,
-            expected,
-        })) => {
-            assert_eq!((row, field.as_str(), expected), (id("a"), "v", ty));
-            false
-        }
+        Err(PreviewError::InvalidFragment(violation)) => match *violation {
+            Violation::AttributeType {
+                row,
+                field,
+                expected,
+            } => {
+                assert_eq!((row, field.as_str(), expected), (id("a"), "v", ty));
+                false
+            }
+            other => panic!("unexpected outcome for {ty:?} {value:?}: {other:?}"),
+        },
         other => panic!("unexpected outcome for {ty:?} {value:?}: {other:?}"),
     }
 }
@@ -172,15 +175,11 @@ fn badly_typed_rule_is_rejected_before_any_write() {
     let bad = add("b", "2027-02-30");
     assert!(matches!(
         preview(&dir.world(), base, &schema, &bad),
-        Err(PreviewError::InvalidFragment(
-            Violation::AttributeType { .. }
-        ))
+        Err(PreviewError::InvalidFragment(v)) if matches!(*v, Violation::AttributeType { .. })
     ));
     assert!(matches!(
         apply(&dir.world(), base, &schema, &bad, "bad", result_digest),
-        Err(PreviewError::InvalidFragment(
-            Violation::AttributeType { .. }
-        ))
+        Err(PreviewError::InvalidFragment(v)) if matches!(*v, Violation::AttributeType { .. })
     ));
     assert_eq!(current_base(&dir.world()).unwrap(), base);
 

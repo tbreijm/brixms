@@ -46,7 +46,7 @@ fn run(op: &TransitionOp) -> Result<Value, PreviewError> {
             let base = read(base, Base::from_json)?;
             let rule = read(rule, Rule::from_json)?;
             match preview(dir, base, &schema, &rule)? {
-                Preview::Blocked(violation) => Err(PreviewError::Blocked(violation)),
+                Preview::Blocked(violation) => Err(PreviewError::Blocked(Box::new(violation))),
                 Preview::Ready {
                     result_digest,
                     gate_reports,

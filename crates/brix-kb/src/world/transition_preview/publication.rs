@@ -145,7 +145,7 @@ pub fn apply(
             return Err(PreviewError::PinMismatch);
         }
         let (operations, gate_reports) = match plan(world, base, schema, rule)? {
-            Preview::Blocked(violation) => return Err(PreviewError::Blocked(violation)),
+            Preview::Blocked(violation) => return Err(PreviewError::Blocked(Box::new(violation))),
             Preview::Ready {
                 result_digest,
                 operations,

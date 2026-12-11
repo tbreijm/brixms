@@ -208,7 +208,7 @@ fn deny_when_review_open() {
     .unwrap_err();
     assert!(matches!(
         err,
-        PreviewError::Blocked(Violation::GateDenied { .. })
+        PreviewError::Blocked(v) if matches!(*v, Violation::GateDenied { .. })
     ));
     assert_eq!(current_base(&dir.root()).unwrap(), base);
 }
@@ -231,10 +231,8 @@ fn inconclusive_on_missing_row_and_bad_scalars_never_reach_the_gate() {
         ] {
             assert!(
                 matches!(
-                    result,
-                    Err(PreviewError::InvalidFragment(
-                        Violation::AttributeType { .. }
-                    ))
+                    &result,
+                    Err(PreviewError::InvalidFragment(v)) if matches!(**v, Violation::AttributeType { .. })
                 ),
                 "{bad:?}: {result:?}"
             );

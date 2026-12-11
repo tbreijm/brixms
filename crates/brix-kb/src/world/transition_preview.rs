@@ -172,10 +172,10 @@ pub enum PreviewError {
     IncompleteScan(String),
     BudgetExceeded,
     InvalidSchema,
-    InvalidSnapshot(Violation),
-    InvalidFragment(Violation),
+    InvalidSnapshot(Box<Violation>),
+    InvalidFragment(Box<Violation>),
     InvalidInterface(RowId),
-    Blocked(Violation),
+    Blocked(Box<Violation>),
     ResultMismatch,
     InvalidRecord,
     InvalidRequestKey,
@@ -319,7 +319,7 @@ fn plan(
         );
     }
     if let Err(violation) = schema.validate_rows(&rows) {
-        return Ok(Preview::Blocked(violation));
+        return Ok(Preview::Blocked(*violation));
     }
 
     // Glue R to the complement along K. Fresh keys keep this union injective.
@@ -337,7 +337,7 @@ fn plan(
     }
     check_size(&rows)?;
     if let Err(violation) = schema.validate_rows(&rows) {
-        return Ok(Preview::Blocked(violation));
+        return Ok(Preview::Blocked(*violation));
     }
 
     let removed = operations
@@ -349,7 +349,7 @@ fn plan(
         .collect();
     let gate_reports = match gate::check(schema, &before_gate_inputs, &rows, &removed) {
         Ok(reports) => reports,
-        Err(PreviewError::Blocked(violation)) => return Ok(Preview::Blocked(violation)),
+        Err(PreviewError::Blocked(violation)) => return Ok(Preview::Blocked(*violation)),
         Err(error) => return Err(error),
     };
     Ok(Preview::Ready {
@@ -482,12 +482,12 @@ impl Schema {
         Some(current)
     }
 
-    fn validate_rows(&self, rows: &Rows) -> Result<(), Violation> {
+    fn validate_rows(&self, rows: &Rows) -> Result<(), Box<Violation>> {
         for (id, fields) in rows {
             let relation = self
                 .relations
                 .get(&id.relation)
-                .ok_or_else(|| Violation::RowShape(id.clone()))?;
+                .ok_or_else(|| Box::new(Violation::RowShape(id.clone())))?;
             if fields.len() != relation.attributes.len() + relation.arrows.len()
                 || relation
                     .attributes
@@ -495,15 +495,15 @@ impl Schema {
                     .chain(relation.arrows.keys())
                     .any(|field| !fields.contains_key(field))
             {
-                return Err(Violation::RowShape(id.clone()));
+                return Err(Box::new(Violation::RowShape(id.clone())));
             }
             for (field, expected) in &relation.attributes {
                 if !expected.accepts(&fields[field]) {
-                    return Err(Violation::AttributeType {
+                    return Err(Box::new(Violation::AttributeType {
                         row: id.clone(),
                         field: field.clone(),
                         expected: *expected,
-                    });
+                    }));
                 }
             }
             for (arrow, target_relation) in &relation.arrows {
@@ -512,11 +512,11 @@ impl Schema {
                     key: fields[arrow].clone(),
                 };
                 if !rows.contains_key(&target) {
-                    return Err(Violation::Dangling {
+                    return Err(Box::new(Violation::Dangling {
                         source: id.clone(),
                         arrow: arrow.clone(),
                         target,
-                    });
+                    }));
                 }
             }
         }
@@ -526,12 +526,12 @@ impl Schema {
                     let left = self.follow(rows, id, &paths.left);
                     let right = self.follow(rows, id, &paths.right);
                     if left != right {
-                        return Err(Violation::Equation {
+                        return Err(Box::new(Violation::Equation {
                             source: id.clone(),
                             equation,
                             left,
                             right,
-                        });
+                        }));
                     }
                 }
             }
@@ -604,14 +604,18 @@ fn scan(snapshot: &WorldSnapshot, schema: &Schema) -> Result<Rows, PreviewError>
                     key: key_text,
                 };
                 if WorldKey::from_str(&id.key) != key {
-                    return Err(PreviewError::InvalidSnapshot(Violation::RowShape(id)));
+                    return Err(PreviewError::InvalidSnapshot(Box::new(
+                        Violation::RowShape(id),
+                    )));
                 }
                 let fields = record
                     .fields
                     .into_iter()
                     .map(|(field, value)| String::from_utf8(value).map(|text| (field, text)))
                     .collect::<Result<_, _>>()
-                    .map_err(|_| PreviewError::InvalidSnapshot(Violation::RowShape(id.clone())))?;
+                    .map_err(|_| {
+                        PreviewError::InvalidSnapshot(Box::new(Violation::RowShape(id.clone())))
+                    })?;
                 if rows.insert(id, fields).is_some() {
                     return Err(PreviewError::IncompleteScan(name.clone()));
                 }

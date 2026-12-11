@@ -2665,10 +2665,10 @@ impl WorldSession {
         let manifest_digest = match transition_digest {
             Some(_) => {
                 if self.root != self.paths.root
-                    || !self
+                    || self
                         .transition_writer_lock
                         .as_ref()
-                        .is_some_and(|(root, _)| root == &self.root)
+                        .is_none_or(|(root, _)| root != &self.root)
                 {
                     return Err(WorldError::TransitionWriteRequired);
                 }

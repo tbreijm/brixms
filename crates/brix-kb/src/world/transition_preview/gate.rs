@@ -273,11 +273,11 @@ fn evaluate(
     };
     let context_digest = checked.context.digest().to_hex();
     if !allowed {
-        return Err(PreviewError::Blocked(Violation::GateDenied {
+        return Err(PreviewError::Blocked(Box::new(Violation::GateDenied {
             gate: name.into(),
             candidate: decision.candidate.clone(),
             context_digest,
-        }));
+        })));
     }
     Ok(AuditedGate {
         candidate: decision.candidate.clone(),
