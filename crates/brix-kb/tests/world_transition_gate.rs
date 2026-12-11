@@ -2,11 +2,11 @@
 //! trigger scope, snapshot choice, policy pinning, and policy validation.
 
 use brix_kb::world::transition_preview::{
-    apply, current_base, init, preview, verify, Base, DecisionGate, GateInput, GateReport,
-    GateScalar, GateSnapshot, Preview, PreviewError, Relation, RowId, Rows, Rule, Schema,
-    Violation,
+    apply, current_base, init, preview, verify, AttrType, Base, DecisionGate, GateInput,
+    GateReport, GateScalar, GateSnapshot, Preview, PreviewError, Relation, RowId, Rows, Rule,
+    Schema, Violation,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -39,13 +39,13 @@ propose allow() priority 1 when open == 0 = true\n\
 propose deny() priority 2 when true = false\n\
 commit c from (allow, deny)\n";
 
-fn relation(attributes: &[&str], arrows: &[(&str, &str)]) -> Relation {
+fn relation(attributes: &[(&str, AttrType)], arrows: &[(&str, &str)]) -> Relation {
     Relation {
         key_field: "id".into(),
         attributes: attributes
             .iter()
-            .map(|a| a.to_string())
-            .collect::<BTreeSet<_>>(),
+            .map(|(a, ty)| (a.to_string(), *ty))
+            .collect(),
         arrows: arrows
             .iter()
             .map(|(a, t)| (a.to_string(), t.to_string()))
@@ -74,7 +74,10 @@ fn schema_with(gate: DecisionGate) -> Schema {
         relations: BTreeMap::from([
             ("motifs".to_string(), relation(&[], &[])),
             ("uses".to_string(), relation(&[], &[("motif", "motifs")])),
-            ("reviews".to_string(), relation(&["open"], &[])),
+            (
+                "reviews".to_string(),
+                relation(&[("open", AttrType::Int)], &[]),
+            ),
         ]),
         equations: Vec::new(),
         gates: BTreeMap::from([("retire_requires_no_open_review".to_string(), gate)]),
@@ -211,32 +214,32 @@ fn deny_when_review_open() {
 }
 
 #[test]
-fn inconclusive_on_bad_scalar_or_missing_row() {
+fn inconclusive_on_missing_row_and_bad_scalars_never_reach_the_gate() {
     let schema = schema();
     let zero = brix_canon::Digest::from_bytes([0; 32]);
-
-    let (dir, base) = seeded(&schema, base_catalogue("two"));
     let rule = retire_m1();
-    assert!(matches!(
-        preview(&dir.root(), base, &schema, &rule),
-        Err(PreviewError::GateInconclusive { .. })
-    ));
-    assert!(matches!(
-        apply(&dir.root(), base, &schema, &rule, "k", zero),
-        Err(PreviewError::GateInconclusive { .. })
-    ));
-    assert_eq!(current_base(&dir.root()).unwrap(), base);
 
-    // Non-canonical integer spellings are also rejected.
-    for bad in ["+1", "01", " 0", ""] {
-        let (dir, base) = seeded(&schema, base_catalogue(bad));
-        assert!(
-            matches!(
-                preview(&dir.root(), base, &schema, &rule),
-                Err(PreviewError::GateInconclusive { .. })
-            ),
-            "{bad:?}"
-        );
+    // With typed attributes a non-canonical Int is refused at admission,
+    // before any row is written, so the gate can never read one.
+    for bad in ["two", "+1", "01", " 0", ""] {
+        let dir = TestDir::new();
+        let empty = init(&dir.root(), "gate-test", &schema).expect("init");
+        let seed = seed_rule(base_catalogue(bad));
+        for result in [
+            preview(&dir.root(), empty, &schema, &seed).map(|_| ()),
+            apply(&dir.root(), empty, &schema, &seed, "seed", zero).map(|_| ()),
+        ] {
+            assert!(
+                matches!(
+                    result,
+                    Err(PreviewError::InvalidFragment(
+                        Violation::AttributeType { .. }
+                    ))
+                ),
+                "{bad:?}: {result:?}"
+            );
+        }
+        assert_eq!(current_base(&dir.root()).unwrap(), empty);
     }
 
     let (dir, base) = seeded(&schema, rows(&[("motifs", "m1", &[])]));
@@ -403,7 +406,7 @@ fn verify_rejects_changed_policy_and_init_rejects_type_mismatch() {
         "{result:?}"
     );
 
-    // Declared Int, bound as Str.
+    // Binding disagrees with the declared Int attribute: schema-time error.
     let mismatched = schema_with(gate_with(
         ALLOW_WHEN_ZERO,
         GateSnapshot::Parent,
@@ -413,6 +416,19 @@ fn verify_rejects_changed_policy_and_init_rejects_type_mismatch() {
     let other = TestDir::new();
     assert!(matches!(
         init(&other.root(), "w", &mismatched),
+        Err(PreviewError::InvalidSchema)
+    ));
+
+    // Binding matches the attribute but the policy declares another type.
+    let policy_mismatch = schema_with(gate_with(
+        &ALLOW_WHEN_ZERO.replace("input open: Int", "input open: Str"),
+        GateSnapshot::Parent,
+        "r1",
+        GateScalar::Int,
+    ));
+    let third = TestDir::new();
+    assert!(matches!(
+        init(&third.root(), "w", &policy_mismatch),
         Err(PreviewError::GateInconclusive { .. })
     ));
 }
