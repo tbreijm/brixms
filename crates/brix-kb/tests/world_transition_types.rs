@@ -2,8 +2,8 @@
 
 use brix_kb::world::transition_preview::{
     apply, current_base, init, preview, verify, AttrType, DecisionGate, GateInput, GateScalar,
-    GateSnapshot, GateSource, Preview, PreviewError, Relation, RowId, Rows, Rule, Schema,
-    Violation,
+    GateSnapshot, GateSource, GateTrigger, Preview, PreviewError, Relation, RowId, Rows, Rule,
+    Schema, Violation,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -239,7 +239,7 @@ fn gated(ty: AttrType, scalar: GateScalar) -> Schema {
     schema.gates.insert(
         "stock_gate".into(),
         DecisionGate {
-            on_remove: "items".into(),
+            on: GateTrigger::Remove("items".into()),
             source: POLICY.into(),
             inputs: BTreeMap::from([(
                 "stock".to_owned(),

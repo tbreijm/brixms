@@ -3,8 +3,8 @@
 
 use brix_kb::world::transition_preview::{
     apply, current_base, init, preview, verify, AttrType, Base, DecisionGate, GateInput,
-    GateReport, GateScalar, GateSnapshot, GateSource, Preview, PreviewError, Relation, RowId, Rows,
-    Rule, Schema, Violation,
+    GateReport, GateScalar, GateSnapshot, GateSource, GateTrigger, Preview, PreviewError, Relation,
+    RowId, Rows, Rule, Schema, Violation,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -55,7 +55,7 @@ fn relation(attributes: &[(&str, AttrType)], arrows: &[(&str, &str)]) -> Relatio
 
 fn gate_with(source: &str, snapshot: GateSnapshot, review: &str, ty: GateScalar) -> DecisionGate {
     DecisionGate {
-        on_remove: "motifs".into(),
+        on: GateTrigger::Remove("motifs".into()),
         source: source.into(),
         inputs: BTreeMap::from([(
             "open".to_string(),
@@ -525,7 +525,7 @@ fn bound_schema(source: &str, alias: &str, input: GateInput) -> Schema {
         gates: BTreeMap::from([(
             "retire_policy".to_string(),
             DecisionGate {
-                on_remove: "motifs".into(),
+                on: GateTrigger::Remove("motifs".into()),
                 source: source.into(),
                 inputs: BTreeMap::from([(alias.to_string(), input)]),
             },
@@ -614,7 +614,7 @@ fn source_json_shape_is_tagged_and_closed() {
     let parsed: GateInput = serde_json::from_str(json).unwrap();
     assert_eq!(serde_json::to_string(&parsed).unwrap(), json);
     let bad =
-        r#"{"snapshot":"parent","source":{"kind":"removed","field":"id","extra":1},"ty":"str"}"#;
+        r#"{"snapshot":"parent","source":{"kind":"subject","field":"id","extra":1},"ty":"str"}"#;
     assert!(serde_json::from_str::<GateInput>(bad).is_err());
 }
 
@@ -681,7 +681,7 @@ fn removed_field_input_reads_the_removed_row() {
         "name",
         input(
             GateSnapshot::Parent,
-            GateSource::Removed { field: "id".into() },
+            GateSource::Subject { field: "id".into() },
             GateScalar::Str,
         ),
     );
@@ -720,7 +720,7 @@ fn one_denied_row_blocks_the_whole_transition() {
 #[test]
 fn result_snapshot_of_a_removed_row_is_inconclusive() {
     for source in [
-        GateSource::Removed { field: "id".into() },
+        GateSource::Subject { field: "id".into() },
         GateSource::Path {
             arrows: vec!["owner".into()],
             field: "id".into(),
@@ -775,7 +775,7 @@ fn row_bound_schema_errors_are_rejected_at_init() {
         ),
         Err(PreviewError::BudgetExceeded)
     ));
-    // incoming_count arrow does not target on_remove (uses.motif targets motifs;
+    // incoming_count arrow does not target the trigger relation (uses.motif targets motifs;
     // motifs.owner targets owners).
     assert!(matches!(
         bad(
@@ -809,7 +809,7 @@ fn row_bound_schema_errors_are_rejected_at_init() {
         Err(PreviewError::InvalidSchema)
     ));
     assert!(matches!(
-        bad(GateSource::Removed { field: "id".into() }, GateScalar::Int),
+        bad(GateSource::Subject { field: "id".into() }, GateScalar::Int),
         Err(PreviewError::InvalidSchema)
     ));
 }
@@ -857,4 +857,490 @@ fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+// ---- add-gates: routing-switch scenario -----------------------------------
+
+const ALLOW_WHEN_LIVE: &str = "input ready: Bool\n\
+input live_from: Int\n\
+input today: Int\n\
+propose allow() priority 1 when ready && live_from <= today = true\n\
+propose deny() priority 2 when true = false\n\
+commit c from (allow, deny)\n";
+
+const ALLOW_WHEN_LIVE_STR: &str = "input live_from: Str\n\
+input today: Str\n\
+propose allow() priority 1 when live_from <= today = true\n\
+propose deny() priority 2 when true = false\n\
+commit c from (allow, deny)\n";
+
+fn routing_schema(live_attr: AttrType, gate: DecisionGate) -> Schema {
+    Schema {
+        relations: BTreeMap::from([
+            (
+                "endpoints".to_string(),
+                relation(&[("ready", AttrType::Bool), ("live_from", live_attr)], &[]),
+            ),
+            ("consumers".to_string(), relation(&[], &[])),
+            ("clock".to_string(), relation(&[("today", live_attr)], &[])),
+            (
+                "bindings".to_string(),
+                relation(&[], &[("endpoint", "endpoints"), ("consumer", "consumers")]),
+            ),
+        ]),
+        equations: Vec::new(),
+        gates: BTreeMap::from([("switch_requires_live_endpoint".to_string(), gate)]),
+    }
+}
+
+fn add_gate(source: &str, inputs: Vec<(&str, GateInput)>) -> DecisionGate {
+    DecisionGate {
+        on: GateTrigger::Add("bindings".into()),
+        source: source.into(),
+        inputs: inputs
+            .into_iter()
+            .map(|(alias, input)| (alias.to_string(), input))
+            .collect(),
+    }
+}
+
+fn endpoint_path(field: &str) -> GateSource {
+    GateSource::Path {
+        arrows: vec!["endpoint".into()],
+        field: field.into(),
+    }
+}
+
+fn today_fixed() -> GateSource {
+    GateSource::Fixed {
+        row: id("clock", "now"),
+        field: "today".into(),
+    }
+}
+
+fn live_gate() -> DecisionGate {
+    add_gate(
+        ALLOW_WHEN_LIVE,
+        vec![
+            (
+                "ready",
+                input(
+                    GateSnapshot::Result,
+                    endpoint_path("ready"),
+                    GateScalar::Bool,
+                ),
+            ),
+            (
+                "live_from",
+                input(
+                    GateSnapshot::Result,
+                    endpoint_path("live_from"),
+                    GateScalar::Int,
+                ),
+            ),
+            (
+                "today",
+                input(GateSnapshot::Parent, today_fixed(), GateScalar::Int),
+            ),
+        ],
+    )
+}
+
+fn routing_world() -> Rows {
+    rows(&[
+        ("consumers", "c1", &[]),
+        ("clock", "now", &[("today", "20261211")]),
+        (
+            "endpoints",
+            "e_live",
+            &[("ready", "true"), ("live_from", "20261201")],
+        ),
+        (
+            "endpoints",
+            "e_cold",
+            &[("ready", "false"), ("live_from", "20261201")],
+        ),
+        (
+            "endpoints",
+            "e_future",
+            &[("ready", "true"), ("live_from", "20270101")],
+        ),
+    ])
+}
+
+/// Add bindings (key, endpoint) for consumer c1; endpoints ride along as
+/// interface because fragments are closed under arrows.
+fn bind(pairs: &[(&str, &str)]) -> Rule {
+    let world = routing_world();
+    let mut interface = rows(&[("consumers", "c1", &[])]);
+    let mut right_extra = Rows::new();
+    for (key, endpoint) in pairs {
+        interface.insert(
+            id("endpoints", endpoint),
+            world[&id("endpoints", endpoint)].clone(),
+        );
+        right_extra.extend(rows(&[(
+            "bindings",
+            key,
+            &[("endpoint", endpoint), ("consumer", "c1")],
+        )]));
+    }
+    let mut right = interface.clone();
+    right.extend(right_extra);
+    Rule {
+        left: interface.clone(),
+        interface,
+        right,
+    }
+}
+
+fn routing_denied(preview: Preview) -> RowId {
+    match preview {
+        Preview::Blocked(Violation::GateDenied { row, gate, .. }) => {
+            assert_eq!(gate, "switch_requires_live_endpoint");
+            row.expect("denied row is named")
+        }
+        other => panic!("expected GateDenied: {other:?}"),
+    }
+}
+
+fn routing_seeded() -> (Schema, TestDir, Base) {
+    let schema = routing_schema(AttrType::Int, live_gate());
+    let (dir, base) = seeded(&schema, routing_world());
+    (schema, dir, base)
+}
+
+#[test]
+fn trigger_json_shape_is_tagged_and_closed() {
+    for json in [r#"{"remove":"motifs"}"#, r#"{"add":"bindings"}"#] {
+        let parsed: GateTrigger = serde_json::from_str(json).unwrap();
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), json);
+    }
+    assert!(serde_json::from_str::<GateTrigger>(r#"{"update":"x"}"#).is_err());
+    assert!(serde_json::from_str::<GateTrigger>(r#"{"remove":"a","add":"b"}"#).is_err());
+    assert!(serde_json::from_str::<GateTrigger>(r#""remove""#).is_err());
+}
+
+#[test]
+fn add_gate_allows_a_live_ready_endpoint_and_verifies() {
+    let (schema, dir, base) = routing_seeded();
+    let reports = verified(&dir, &schema, base, &bind(&[("b1", "e_live")]));
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].gate, "switch_requires_live_endpoint");
+    assert_eq!(reports[0].row, Some(id("bindings", "b1")));
+    assert!(reports[0].audited.is_some());
+}
+
+#[test]
+fn add_gate_denies_unready_or_not_yet_live_endpoint_naming_the_binding() {
+    let (schema, dir, base) = routing_seeded();
+    for (binding, endpoint) in [("b2", "e_cold"), ("b3", "e_future")] {
+        assert_eq!(
+            routing_denied(
+                preview(&dir.root(), base, &schema, &bind(&[(binding, endpoint)])).unwrap()
+            ),
+            id("bindings", binding)
+        );
+    }
+    // One denied binding blocks the transition and apply refuses it.
+    let rule = bind(&[("b1", "e_live"), ("b2", "e_cold")]);
+    assert_eq!(
+        routing_denied(preview(&dir.root(), base, &schema, &rule).unwrap()),
+        id("bindings", "b2")
+    );
+    let zero = brix_canon::Digest::from_bytes([0; 32]);
+    assert!(matches!(
+        apply(&dir.root(), base, &schema, &rule, "x", zero),
+        Err(PreviewError::Blocked(_))
+    ));
+    assert_eq!(current_base(&dir.root()).unwrap(), base);
+}
+
+#[test]
+fn add_gate_reports_each_added_row_in_canonical_order() {
+    let (schema, dir, base) = routing_seeded();
+    let reports = verified(
+        &dir,
+        &schema,
+        base,
+        &bind(&[("b9", "e_live"), ("b1", "e_live")]),
+    );
+    let order: Vec<_> = reports.iter().map(|r| r.row.clone().unwrap()).collect();
+    assert_eq!(order, vec![id("bindings", "b1"), id("bindings", "b9")]);
+    assert!(reports.iter().all(|r| r.audited.is_some()));
+}
+
+#[test]
+fn add_gate_refuses_an_endpoint_created_with_its_own_binding() {
+    let (schema, dir, base) = routing_seeded();
+    let fresh = rows(&[(
+        "endpoints",
+        "e_new",
+        &[("ready", "true"), ("live_from", "20200101")],
+    )]);
+    let consumers = rows(&[("consumers", "c1", &[])]);
+    let mut right = consumers.clone();
+    right.extend(fresh);
+    right.extend(rows(&[(
+        "bindings",
+        "b_new",
+        &[("endpoint", "e_new"), ("consumer", "c1")],
+    )]));
+    let rule = Rule {
+        left: consumers.clone(),
+        interface: consumers,
+        right,
+    };
+    match preview(&dir.root(), base, &schema, &rule) {
+        Err(PreviewError::GateInconclusive { reason, .. }) => {
+            assert!(
+                reason.contains("evidence created by this transition"),
+                "{reason}"
+            );
+            assert!(reason.contains("endpoints/e_new"), "{reason}");
+            assert!(reason.contains("added row bindings/b_new"), "{reason}");
+        }
+        other => panic!("expected GateInconclusive: {other:?}"),
+    }
+}
+
+#[test]
+fn add_gate_reading_the_subject_at_parent_is_inconclusive() {
+    for source in [
+        GateSource::Subject { field: "id".into() },
+        endpoint_path("id"),
+    ] {
+        let schema = routing_schema(
+            AttrType::Int,
+            add_gate(
+                ALLOW_BY_NAME,
+                vec![("name", input(GateSnapshot::Parent, source, GateScalar::Str))],
+            ),
+        );
+        let (dir, base) = seeded(&schema, routing_world());
+        match preview(&dir.root(), base, &schema, &bind(&[("b1", "e_live")])) {
+            Err(PreviewError::GateInconclusive { reason, .. }) => {
+                assert!(reason.contains("absent from the parent"), "{reason}");
+                assert!(reason.contains("bindings/b1"), "{reason}");
+            }
+            other => panic!("expected GateInconclusive: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn add_gate_may_read_the_subject_itself_at_result() {
+    const ALLOW_B1: &str = "input name: Str\n\
+propose allow() priority 1 when name == \"b1\" = true\n\
+propose deny() priority 2 when true = false\n\
+commit c from (allow, deny)\n";
+    let schema = routing_schema(
+        AttrType::Int,
+        add_gate(
+            ALLOW_B1,
+            vec![(
+                "name",
+                input(
+                    GateSnapshot::Result,
+                    GateSource::Subject { field: "id".into() },
+                    GateScalar::Str,
+                ),
+            )],
+        ),
+    );
+    let (dir, base) = seeded(&schema, routing_world());
+    verified(&dir, &schema, base, &bind(&[("b1", "e_live")]));
+    let (dir, base) = seeded(&schema, routing_world());
+    assert_eq!(
+        routing_denied(preview(&dir.root(), base, &schema, &bind(&[("b2", "e_live")])).unwrap()),
+        id("bindings", "b2")
+    );
+}
+
+#[test]
+fn fixed_only_add_gate_triggers_once_if_any_row_is_added() {
+    let schema = routing_schema(
+        AttrType::Int,
+        add_gate(
+            ALLOW_WHEN_ZERO,
+            vec![(
+                "open",
+                input(
+                    GateSnapshot::Parent,
+                    GateSource::Fixed {
+                        row: id("clock", "now"),
+                        field: "today".into(),
+                    },
+                    GateScalar::Int,
+                ),
+            )],
+        ),
+    );
+    // today is 20261211, so the fixed policy denies once, with no row named.
+    let (dir, base) = seeded(&schema, routing_world());
+    match preview(
+        &dir.root(),
+        base,
+        &schema,
+        &bind(&[("b1", "e_live"), ("b2", "e_live")]),
+    ) {
+        Ok(Preview::Blocked(Violation::GateDenied { row, .. })) => assert_eq!(row, None),
+        other => panic!("expected GateDenied: {other:?}"),
+    }
+    // With today == 0 it is audited exactly once for two added rows.
+    let mut world = routing_world();
+    world.insert(
+        id("clock", "now"),
+        BTreeMap::from([("today".into(), "0".into())]),
+    );
+    let (dir, base) = seeded(&schema, world);
+    let reports = verified(
+        &dir,
+        &schema,
+        base,
+        &bind(&[("b1", "e_live"), ("b2", "e_live")]),
+    );
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].row, None);
+    assert!(reports[0].audited.is_some());
+}
+
+#[test]
+fn add_gate_does_not_fire_without_an_addition_of_its_relation() {
+    let (schema, dir, base) = routing_seeded();
+    // Adding only a consumer must not trigger the bindings add-gate.
+    let rule = seed_rule(rows(&[("consumers", "c2", &[])]));
+    let (_, reports) = ready(&dir, base, &schema, &rule);
+    assert!(reports.is_empty(), "{reports:?}");
+    // Nor does removing a binding.
+    let (digest, _) = ready(&dir, base, &schema, &bind(&[("b1", "e_live")]));
+    apply(
+        &dir.root(),
+        base,
+        &schema,
+        &bind(&[("b1", "e_live")]),
+        "bind",
+        digest,
+    )
+    .unwrap();
+    let base = current_base(&dir.root()).unwrap();
+    let mut left = bind(&[("b1", "e_live")]).right;
+    let interface: Rows = left
+        .iter()
+        .filter(|(id, _)| id.relation != "bindings")
+        .map(|(id, f)| (id.clone(), f.clone()))
+        .collect();
+    left.retain(|_, _| true);
+    let unbind = Rule {
+        left,
+        interface: interface.clone(),
+        right: interface,
+    };
+    let (_, reports) = ready(&dir, base, &schema, &unbind);
+    assert!(reports.is_empty(), "{reports:?}");
+}
+
+#[test]
+fn string_ordering_is_unsupported_so_dates_gate_as_int() {
+    // Date attributes surface as Str inputs, and the finite-decision language
+    // orders only numeric types: `<=` on Str is a fault, i.e. inconclusive.
+    let schema = routing_schema(
+        AttrType::Date,
+        add_gate(
+            ALLOW_WHEN_LIVE_STR,
+            vec![
+                (
+                    "live_from",
+                    input(
+                        GateSnapshot::Result,
+                        endpoint_path("live_from"),
+                        GateScalar::Str,
+                    ),
+                ),
+                (
+                    "today",
+                    input(GateSnapshot::Parent, today_fixed(), GateScalar::Str),
+                ),
+            ],
+        ),
+    );
+    let iso = |rows: Rows| -> Rows {
+        rows.into_iter()
+            .map(|(id, mut fields)| {
+                for value in fields.values_mut() {
+                    if value.len() == 8 && value.chars().all(|c| c.is_ascii_digit()) {
+                        *value = format!("{}-{}-{}", &value[..4], &value[4..6], &value[6..]);
+                    }
+                }
+                (id, fields)
+            })
+            .collect()
+    };
+    let world = iso(routing_world());
+    let mut rule = bind(&[("b1", "e_live")]);
+    rule.left = iso(rule.left);
+    rule.interface = iso(rule.interface);
+    rule.right = iso(rule.right);
+    let (dir, base) = seeded(&schema, world);
+    let result = preview(&dir.root(), base, &schema, &rule);
+    assert!(
+        matches!(result, Err(PreviewError::GateInconclusive { .. })),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn add_gate_schema_errors_are_rejected_at_init() {
+    let reject = |trigger: GateTrigger, source: GateSource, ty: GateScalar| {
+        let mut gate = add_gate(
+            ALLOW_WHEN_ZERO,
+            vec![("open", input(GateSnapshot::Parent, source, ty))],
+        );
+        gate.on = trigger;
+        let schema = routing_schema(AttrType::Int, gate);
+        let dir = TestDir::new();
+        init(&dir.root(), "w", &schema)
+    };
+    let count = |relation: &str, arrow: &str| GateSource::IncomingCount {
+        relation: relation.into(),
+        arrow: arrow.into(),
+    };
+    // Unknown trigger relation, for both trigger kinds.
+    for trigger in [
+        GateTrigger::Add("nope".into()),
+        GateTrigger::Remove("nope".into()),
+    ] {
+        assert!(matches!(
+            reject(trigger, today_fixed(), GateScalar::Int),
+            Err(PreviewError::InvalidSchema)
+        ));
+    }
+    // IncomingCount arrow must target the trigger relation (bindings.endpoint
+    // targets endpoints, not bindings).
+    assert!(matches!(
+        reject(
+            GateTrigger::Add("bindings".into()),
+            count("bindings", "endpoint"),
+            GateScalar::Int
+        ),
+        Err(PreviewError::InvalidSchema)
+    ));
+    // The same arrow is valid when endpoints is the trigger relation.
+    assert!(reject(
+        GateTrigger::Add("endpoints".into()),
+        count("bindings", "endpoint"),
+        GateScalar::Int
+    )
+    .is_ok());
+    // Subject fields are checked against the trigger relation.
+    assert!(matches!(
+        reject(
+            GateTrigger::Add("bindings".into()),
+            GateSource::Subject {
+                field: "ready".into()
+            },
+            GateScalar::Bool
+        ),
+        Err(PreviewError::InvalidSchema)
+    ));
 }

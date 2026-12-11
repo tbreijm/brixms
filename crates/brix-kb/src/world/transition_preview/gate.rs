@@ -17,14 +17,44 @@ const MAX_INPUTS: usize = 32;
 const MAX_RULES: u64 = 256;
 const MAX_SOURCE_BYTES: usize = 32 * 1024;
 
-/// A world-pinned policy for removing any row from the named relation.
-/// The source declares one Bool-valued finite-decision commit pool.
+/// A world-pinned policy for removing (or adding) any row of the named
+/// relation. The source declares one Bool-valued finite-decision commit pool.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DecisionGate {
-    pub on_remove: String,
+    pub on: GateTrigger,
     pub source: String,
     pub inputs: BTreeMap<String, GateInput>,
+}
+
+/// What triggers a gate. JSON: `{"remove":"motifs"}` or `{"add":"bindings"}`.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GateTrigger {
+    /// Evaluate for each row of the relation that the transition removes.
+    Remove(String),
+    /// Evaluate for each row of the relation that the transition adds.
+    Add(String),
+}
+
+impl GateTrigger {
+    fn relation(&self) -> &str {
+        match self {
+            Self::Remove(relation) | Self::Add(relation) => relation,
+        }
+    }
+
+    fn is_add(&self) -> bool {
+        matches!(self, Self::Add(_))
+    }
+
+    fn noun(&self) -> &'static str {
+        if self.is_add() {
+            "added"
+        } else {
+            "removed"
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -35,18 +65,19 @@ pub struct GateInput {
     pub ty: GateScalar,
 }
 
-/// Where a gate input reads its value. Anything but `fixed` binds to the row
-/// being removed, so the gate is evaluated once per removed row of `on_remove`.
+/// Where a gate input reads its value. Anything but `fixed` binds to the
+/// subject (the removed row of a remove-gate, the added row of an add-gate), so
+/// the gate is evaluated once per subject.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum GateSource {
     /// A field of one fixed row.
     Fixed { row: RowId, field: String },
-    /// A field (key, attribute or arrow) of the removed row itself.
-    Removed { field: String },
-    /// Follow outgoing arrows from the removed row, then read `field`.
+    /// A field (key, attribute or arrow) of the subject row itself.
+    Subject { field: String },
+    /// Follow outgoing arrows from the subject row, then read `field`.
     Path { arrows: Vec<String>, field: String },
-    /// Int: rows of `relation` whose `arrow` points at the removed row.
+    /// Int: rows of `relation` whose `arrow` points at the subject row.
     IncomingCount { relation: String, arrow: String },
 }
 
@@ -75,7 +106,7 @@ pub enum GateScalar {
 #[serde(deny_unknown_fields)]
 pub struct GateReport {
     pub gate: String,
-    /// The removed row this evaluation was bound to; `None` for fixed gates.
+    /// The subject row this evaluation was bound to; `None` for fixed gates.
     pub row: Option<RowId>,
     /// Aliases whose selected rows or field values differ in the result.
     pub changed_inputs: Vec<String>,
@@ -101,18 +132,19 @@ pub(super) fn validate(schema: &Schema) -> Result<(), PreviewError> {
         if gate.inputs.len() > MAX_INPUTS || gate.source.len() > MAX_SOURCE_BYTES {
             return Err(PreviewError::BudgetExceeded);
         }
-        if name.is_empty() || !schema.relations.contains_key(&gate.on_remove) {
+        let trigger = gate.on.relation();
+        if name.is_empty() || !schema.relations.contains_key(trigger) {
             return Err(PreviewError::InvalidSchema);
         }
         for input in gate.inputs.values() {
             let expected = match &input.source {
                 GateSource::Fixed { row, field } => field_type(schema, &row.relation, field)?,
-                GateSource::Removed { field } => field_type(schema, &gate.on_remove, field)?,
+                GateSource::Subject { field } => field_type(schema, trigger, field)?,
                 GateSource::Path { arrows, field } => {
                     if arrows.len() > MAX_PATH {
                         return Err(PreviewError::BudgetExceeded);
                     }
-                    let mut current = gate.on_remove.as_str();
+                    let mut current = trigger;
                     for arrow in arrows {
                         current = schema
                             .relations
@@ -123,12 +155,12 @@ pub(super) fn validate(schema: &Schema) -> Result<(), PreviewError> {
                     field_type(schema, current, field)?
                 }
                 GateSource::IncomingCount { relation, arrow } => {
-                    let targets_removed = schema
+                    let targets_trigger = schema
                         .relations
                         .get(relation)
                         .and_then(|relation| relation.arrows.get(arrow))
-                        .is_some_and(|target| *target == gate.on_remove);
-                    if !targets_removed {
+                        .is_some_and(|target| *target == trigger);
+                    if !targets_trigger {
                         return Err(PreviewError::InvalidSchema);
                     }
                     GateScalar::Int
@@ -189,13 +221,14 @@ fn read_raw(
     schema: &Schema,
     rows: &Rows,
     source: &GateSource,
-    removed: Option<&RowId>,
+    subject: Option<&RowId>,
 ) -> Result<(String, Vec<RowId>), String> {
     let mut visited = Vec::new();
-    let bound = || removed.ok_or_else(|| "input is row-bound but no row is removed".to_owned());
+    let bound =
+        || subject.ok_or_else(|| "input is row-bound but there is no subject row".to_owned());
     let value = match source {
         GateSource::Fixed { row, field } => field_of(schema, rows, row, field, &mut visited)?,
-        GateSource::Removed { field } => field_of(schema, rows, bound()?, field, &mut visited)?,
+        GateSource::Subject { field } => field_of(schema, rows, bound()?, field, &mut visited)?,
         GateSource::Path { arrows, field } => {
             let mut current = bound()?.clone();
             for arrow in arrows {
@@ -209,12 +242,15 @@ fn read_raw(
         }
         GateSource::IncomingCount { relation, arrow } => {
             let target = bound()?;
-            rows.iter()
+            let counted: Vec<&RowId> = rows
+                .iter()
                 .filter(|(id, fields)| {
                     id.relation == *relation && fields.get(arrow) == Some(&target.key)
                 })
-                .count()
-                .to_string()
+                .map(|(id, _)| id)
+                .collect();
+            visited.extend(counted.iter().map(|id| (*id).clone()));
+            counted.len().to_string()
         }
     };
     Ok((value, visited))
@@ -222,31 +258,47 @@ fn read_raw(
 
 /// Value the gate sees: the declared snapshot, refusing evidence that this
 /// transition itself creates (present in the result, absent from the parent).
+/// The subject of an add-gate is the thing being judged, not evidence, so it
+/// may be read at Result; it does not exist at Parent.
 fn read_input(
     schema: &Schema,
     before: &Rows,
     after: &Rows,
+    gate: &DecisionGate,
     input: &GateInput,
-    removed: Option<&RowId>,
+    subject: Option<&RowId>,
 ) -> Result<String, String> {
+    let add = gate.on.is_add();
+    let row_bound = !input.source.is_fixed();
     match input.snapshot {
-        GateSnapshot::Parent => read_raw(schema, before, &input.source, removed).map(|r| r.0),
-        GateSnapshot::Result => {
-            if let (Some(id), GateSource::Removed { .. } | GateSource::Path { .. }) =
-                (removed, &input.source)
-            {
-                if !after.contains_key(id) {
+        GateSnapshot::Parent => {
+            if let (true, true, Some(id)) = (add, row_bound, subject) {
+                if !before.contains_key(id) {
                     return Err(format!(
-                        "removed row {} is absent from the result snapshot",
+                        "subject {} is absent from the parent snapshot",
                         row_label(id)
                     ));
                 }
             }
-            let (value, visited) = read_raw(schema, after, &input.source, removed)?;
-            if let Some(created) = visited
-                .iter()
-                .find(|id| after.contains_key(*id) && !before.contains_key(*id))
+            read_raw(schema, before, &input.source, subject).map(|r| r.0)
+        }
+        GateSnapshot::Result => {
+            if let (Some(id), GateSource::Subject { .. } | GateSource::Path { .. }) =
+                (subject, &input.source)
             {
+                if !after.contains_key(id) {
+                    return Err(format!(
+                        "{} row {} is absent from the result snapshot",
+                        gate.on.noun(),
+                        row_label(id)
+                    ));
+                }
+            }
+            let (value, visited) = read_raw(schema, after, &input.source, subject)?;
+            let judged = if add { subject } else { None }.filter(|_| row_bound);
+            if let Some(created) = visited.iter().find(|id| {
+                after.contains_key(*id) && !before.contains_key(*id) && Some(*id) != judged
+            }) {
                 return Err(format!(
                     "evidence created by this transition: {}",
                     row_label(created)
@@ -266,15 +318,20 @@ pub(super) fn check(
         .keys()
         .filter(|id| !after.contains_key(*id))
         .collect();
+    let added: Vec<&RowId> = after
+        .keys()
+        .filter(|id| !before.contains_key(*id))
+        .collect();
     let mut reports = Vec::new();
     for (name, gate) in &schema.gates {
         let bound = gate.inputs.values().any(|input| !input.source.is_fixed());
+        let subjects: Vec<&RowId> = if gate.on.is_add() { &added } else { &removed }
+            .iter()
+            .filter(|id| id.relation == gate.on.relation())
+            .copied()
+            .collect();
         let targets: Vec<Option<&RowId>> = if bound {
-            removed
-                .iter()
-                .filter(|id| id.relation == gate.on_remove)
-                .map(|id| Some(*id))
-                .collect()
+            subjects.iter().map(|id| Some(*id)).collect()
         } else {
             vec![None]
         };
@@ -295,7 +352,7 @@ pub(super) fn check(
             let triggered = if bound {
                 row.is_some()
             } else {
-                removed.iter().any(|id| id.relation == gate.on_remove)
+                !subjects.is_empty()
             };
             let audited = if triggered {
                 Some(evaluate(schema, name, gate, before, after, row)?)
@@ -363,11 +420,11 @@ fn evaluate(
 ) -> Result<AuditedGate, PreviewError> {
     let (module, plan) = compile(name, gate)?;
     let suffix = row
-        .map(|id| format!(" (removed row {})", row_label(id)))
+        .map(|id| format!(" ({} row {})", gate.on.noun(), row_label(id)))
         .unwrap_or_default();
     let mut values = BTreeMap::new();
     for (alias, binding) in &gate.inputs {
-        let raw = read_input(schema, before, after, binding, row)
+        let raw = read_input(schema, before, after, gate, binding, row)
             .map_err(|reason| unavailable(name, format!("{alias}: {reason}{suffix}")))?;
         let raw = raw.as_str();
         let value = match binding.ty {

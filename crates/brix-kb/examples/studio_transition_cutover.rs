@@ -5,8 +5,8 @@
 use brix_canon::Digest;
 use brix_kb::world::transition_preview::{
     apply, current_base, init, preview, verify, AttrType, Base, DecisionGate, GateInput,
-    GateReport, GateScalar, GateSnapshot, GateSource, Preview, Relation, RowId, Rows, Rule, Schema,
-    Violation,
+    GateReport, GateScalar, GateSnapshot, GateSource, GateTrigger, Preview, Relation, RowId, Rows,
+    Rule, Schema, Violation,
 };
 use brix_kb::world::{TupleRecord, WorldBatch, WorldBatchOp, WorldKey, WorldSession};
 use serde_json::{json, Value};
@@ -92,14 +92,14 @@ fn retire_gate() -> DecisionGate {
         ty,
     };
     DecisionGate {
-        on_remove: MOTIFS.into(),
+        on: GateTrigger::Remove(MOTIFS.into()),
         source: RETIRE_POLICY.into(),
         inputs: BTreeMap::from([
             (
                 "status".into(),
                 input(
                     GateSnapshot::Parent,
-                    GateSource::Removed {
+                    GateSource::Subject {
                         field: "status".into(),
                     },
                     GateScalar::Str,

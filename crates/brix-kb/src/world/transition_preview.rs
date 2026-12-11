@@ -21,6 +21,7 @@ mod gate;
 mod publication;
 pub use gate::{
     AuditedGate, DecisionGate, GateInput, GateReport, GateScalar, GateSnapshot, GateSource,
+    GateTrigger,
 };
 pub use publication::{apply, current_base, init, verify, TransitionRequest};
 
