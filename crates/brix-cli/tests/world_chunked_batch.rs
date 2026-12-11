@@ -13,10 +13,7 @@ fn brix_bin() -> PathBuf {
 }
 
 fn run(args: &[&str]) -> (bool, Value) {
-    let output = Command::new(brix_bin())
-        .args(args)
-        .output()
-        .unwrap();
+    let output = Command::new(brix_bin()).args(args).output().unwrap();
     (
         output.status.success(),
         serde_json::from_slice(&output.stdout).unwrap(),
