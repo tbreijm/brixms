@@ -41,6 +41,7 @@
       "brix-syntax",
       "indexmap",
       "libc",
+      "serde",
       "serde_json",
       "soc-core",
       "soc-regimes",
