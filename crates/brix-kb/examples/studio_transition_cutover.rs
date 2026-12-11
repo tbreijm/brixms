@@ -108,7 +108,7 @@ fn retire_gate() -> DecisionGate {
             (
                 "uses".into(),
                 input(
-                    GateSnapshot::Result,
+                    GateSnapshot::Parent,
                     GateSource::IncomingCount {
                         relation: USES.into(),
                         arrow: "motif".into(),
@@ -152,14 +152,18 @@ fn initial_catalogue() -> Rule {
     }
 }
 
-fn consolidate(known_members: usize) -> Rule {
-    let mut interface = Rows::from([(row(MOTIFS, NEW), motif("canonical"))]);
+/// Step one: point every curated use at the canonical motif. The draft motif
+/// stays (it is interface), so nothing dangles and nothing is retired yet.
+fn rewire(known_members: usize) -> Rule {
+    let mut interface = Rows::from([
+        (row(MOTIFS, NEW), motif("canonical")),
+        (row(MOTIFS, OLD), motif("draft")),
+    ]);
     for &(song, _, _) in &CURATED_MEMBERS[..known_members] {
         interface.insert(row(SONGS, song), BTreeMap::new());
     }
     let mut left = interface.clone();
     let mut right = interface.clone();
-    left.insert(row(MOTIFS, OLD), motif("draft"));
     for &(song, before, after) in &CURATED_MEMBERS[..known_members] {
         left.insert(row(USES, before), membership(song, OLD));
         right.insert(row(USES, after), membership(song, NEW));
@@ -168,6 +172,24 @@ fn consolidate(known_members: usize) -> Rule {
         left,
         interface,
         right,
+    }
+}
+
+/// Step two: retire the draft motif once the parent no longer has any use of
+/// it. Dropping its users in the same transition would not count: the gate
+/// reads uses at the parent, so a transition cannot vouch for itself.
+fn retire_old(dropped_uses: usize) -> Rule {
+    let mut interface = Rows::new();
+    let mut left = Rows::from([(row(MOTIFS, OLD), motif("draft"))]);
+    for &(song, before, _) in &CURATED_MEMBERS[..dropped_uses] {
+        interface.insert(row(SONGS, song), BTreeMap::new());
+        left.insert(row(SONGS, song), BTreeMap::new());
+        left.insert(row(USES, before), membership(song, OLD));
+    }
+    Rule {
+        left,
+        right: interface.clone(),
+        interface,
     }
 }
 
@@ -350,7 +372,8 @@ fn run(studio: &Path, scratch: &Path) {
         .unwrap()
         .unwrap();
 
-    let omitted_user = consolidate(1);
+    // Retiring the draft motif while a curated use still points at it.
+    let omitted_user = retire_old(1);
     assert_eq!(
         preview(&managed_root, base, &schema, &omitted_user).unwrap(),
         Preview::Blocked(Violation::Dangling {
@@ -378,9 +401,51 @@ fn run(studio: &Path, scratch: &Path) {
         denied_row.relation, denied_row.key, base.revision_seq
     );
 
-    let complete = consolidate(CURATED_MEMBERS.len());
-    let (result, operations, reports) = ready(&managed_root, base, &schema, &complete);
-    let studio_operations = studio_projection(operations);
+    // Dropping the uses together with the motif cannot authorize retirement.
+    let sneaky = retire_old(CURATED_MEMBERS.len());
+    let sneaked = preview(&managed_root, base, &schema, &sneaky).unwrap();
+    let Preview::Blocked(Violation::GateDenied {
+        row: Some(sneaked_row),
+        ..
+    }) = sneaked
+    else {
+        panic!("deleting the witnesses must not authorize retirement: {sneaked:?}");
+    };
+    assert_eq!(sneaked_row, row(MOTIFS, OLD));
+    println!("Gate {GATE} denied retiring {MOTIFS}/{OLD} together with its uses: the count binds to the parent.");
+
+    let rewire_rule = rewire(CURATED_MEMBERS.len());
+    let (rewired, rewire_operations, _) = ready(&managed_root, base, &schema, &rewire_rule);
+    let rewire_receipt = apply(
+        &managed_root,
+        base,
+        &schema,
+        &rewire_rule,
+        "studio-rewire",
+        rewired,
+    )
+    .expect("publish checked rewiring");
+    verify(
+        &managed_root,
+        &schema,
+        rewire_receipt.revision_seq,
+        rewire_receipt.revision_digest,
+    )
+    .expect("replay the rewiring");
+    println!(
+        "Committed and verified rewiring revision {} {}.",
+        rewire_receipt.revision_seq,
+        rewire_receipt.revision_digest.to_hex()
+    );
+    let base = current_base(&managed_root).unwrap();
+    let complete = retire_old(0);
+    let (result, retire_operations, reports) = ready(&managed_root, base, &schema, &complete);
+    let studio_operations = studio_projection(
+        rewire_operations
+            .into_iter()
+            .chain(retire_operations)
+            .collect(),
+    );
     // Test the same attempted omission in the currently executable Studio model.
     let omitted_keys = [
         WorldKey::from_str("use-b-old"),
@@ -441,7 +506,7 @@ fn run(studio: &Path, scratch: &Path) {
         );
     }
     println!(
-        "Committed and verified managed catalogue revision {} {}.",
+        "Committed and verified retirement revision {} {}.",
         receipt.revision_seq,
         receipt.revision_digest.to_hex()
     );

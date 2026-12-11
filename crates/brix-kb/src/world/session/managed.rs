@@ -1,6 +1,7 @@
 //! Managed storage-only sessions and their authenticated publication metadata.
 
 use super::*;
+use crate::world::transition_preview::CheckedTransition;
 
 pub(super) fn read_managed_json(path: &Path) -> Result<serde_json::Value, WorldError> {
     use crate::strict_json::{parse_document, MAX_KB_JSON_BYTES};
@@ -107,15 +108,47 @@ impl WorldSession {
         callback(&mut session)
     }
 
-    pub(in crate::world) fn apply_transition_locked(
+    /// The only managed publication entry point. It consumes a
+    /// `CheckedTransition`, which only `transition_preview::apply` can build.
+    /// Under the held lock the token's parent must equal HEAD (a key already in the
+    /// journal is answered idempotently or refused as a conflict), the retained record is written from the
+    /// token's bytes, and the batch is published bound to their digest.
+    pub(in crate::world) fn publish_checked_transition(
         &mut self,
-        batch: WorldBatch,
-        transition_digest: Digest,
+        checked: CheckedTransition,
     ) -> Result<RevisionReceipt, WorldError> {
         if self.transition_writer_lock.is_none() {
             return Err(WorldError::TransitionWriteRequired);
         }
-        self.apply_batch_locked(batch, None, Some(transition_digest))
+        let parts = checked.into_parts();
+        // A key already in the journal is an idempotent retry or a conflicting
+        // reuse; `apply_batch_locked` decides which against the retained record.
+        let known = self
+            .transition_lookup(&parts.batch.idempotency_key)?
+            .is_some();
+        if !known {
+            if parts.parent_seq != self.current_revision {
+                return Err(WorldError::StaleBaseRevision {
+                    expected: parts.parent_seq,
+                    current: self.current_revision,
+                });
+            }
+            if self.current_revision_digest != Some(parts.parent_digest) {
+                return Err(WorldError::InvalidSchema(
+                    "checked transition parent differs from locked HEAD".into(),
+                ));
+            }
+            // A crash before HEAD leaves an orphan at the unpublished
+            // sequence; it is replaced under the same writer lock.
+            atomic_write(
+                &self
+                    .paths
+                    .revisions_dir()
+                    .join(format!("{}.transition", parts.parent_seq + 1)),
+                &parts.record_bytes,
+            )?;
+        }
+        self.apply_batch_locked(parts.batch, None, Some(parts.record_digest))
     }
 
     /// The ordinary idempotency index is a cache. Managed writes walk the

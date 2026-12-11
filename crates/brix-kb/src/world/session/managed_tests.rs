@@ -1,5 +1,6 @@
 use super::*;
 use crate::world::gc::{gc_world, GcOptions};
+use crate::world::transition_preview::CheckedTransition;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Barrier;
 
@@ -47,15 +48,16 @@ fn batch(parent: u64, key: &str) -> WorldBatch {
     )
 }
 
-fn persist_evidence(world: &WorldSession, seq: u64, body: &[u8]) {
-    atomic_write(
-        &world
-            .paths
-            .revisions_dir()
-            .join(format!("{seq}.transition")),
-        body,
-    )
-    .unwrap();
+/// Test-only token (see `CheckedTransition::for_managed_tests`): crash-point
+/// tests configure their own session, which public `apply` cannot expose.
+fn token(parent: u64, parent_digest: Option<Digest>, key: &str, body: &[u8]) -> CheckedTransition {
+    CheckedTransition::for_managed_tests(parent, parent_digest.unwrap(), batch(parent, key), body)
+}
+
+fn genesis_digest(root: &Path) -> Option<Digest> {
+    WorldSession::open_transition_for_views(root)
+        .unwrap()
+        .current_revision_digest()
 }
 
 #[test]
@@ -105,33 +107,33 @@ fn managed_world_rejects_ordinary_publication_and_collection() {
 }
 
 #[test]
-fn managed_publication_requires_exact_retained_evidence() {
+fn managed_publication_binds_token_bytes_and_refuses_stale_parents() {
     let dir = TestDir::new();
     WorldSession::create_transition(&dir.0, manifest()).unwrap();
+    let genesis = genesis_digest(&dir.0);
     let digest = transition_record_digest(b"planned");
     WorldSession::with_transition_writer(&dir.0, |world| {
-        assert!(world
-            .apply_transition_locked(batch(0, "attempt"), digest)
-            .is_err());
-        persist_evidence(world, 1, b"substitute");
-        assert!(matches!(
-            world.apply_transition_locked(batch(0, "attempt"), digest),
-            Err(WorldError::InvalidSchema(_))
-        ));
-        assert_eq!(world.current_revision(), 0);
-        persist_evidence(world, 1, b"planned");
-        let applied = world.apply_transition_locked(batch(0, "attempt"), digest)?;
+        // An orphan left by a crashed attempt is replaced by the token's bytes.
+        atomic_write(
+            &world.paths.revisions_dir().join("1.transition"),
+            b"substitute",
+        )?;
+        let applied = world.publish_checked_transition(token(0, genesis, "attempt", b"planned"))?;
         assert_eq!(applied.revision_seq, 1);
+        require_transition_record(&world.paths, 1, digest)?;
         assert!(matches!(
-            world.apply_transition_locked(
-                batch(0, "attempt"),
-                transition_record_digest(b"changed intent")
-            ),
+            world.publish_checked_transition(token(0, genesis, "attempt", b"changed intent")),
             Err(WorldError::IdempotencyConflict { .. })
         ));
-        persist_evidence(world, 1, b"corrupt");
+        let replay = world.publish_checked_transition(token(0, genesis, "attempt", b"planned"))?;
+        assert!(replay.is_idempotent_replay);
+        // Retained evidence corrupted after publication is detected on retry.
+        atomic_write(
+            &world.paths.revisions_dir().join("1.transition"),
+            b"corrupt",
+        )?;
         assert!(matches!(
-            world.apply_transition_locked(batch(0, "attempt"), digest),
+            world.publish_checked_transition(token(0, genesis, "attempt", b"planned")),
             Err(WorldError::InvalidSchema(_))
         ));
         Ok::<_, WorldError>(())
@@ -151,12 +153,10 @@ fn managed_commit_retries_across_publication_crash_points() {
     ] {
         let dir = TestDir::new();
         WorldSession::create_transition(&dir.0, manifest()).unwrap();
-        let initial = WorldSession::open_transition_for_views(&dir.0).unwrap();
-        let genesis = initial.current_revision_digest();
+        let genesis = genesis_digest(&dir.0);
         let interrupted = WorldSession::with_transition_writer(&dir.0, |world| {
-            persist_evidence(world, 1, evidence);
             world.set_crash_point(Some(point));
-            world.apply_transition_locked(batch(0, "retry"), digest)
+            world.publish_checked_transition(token(0, genesis, "retry", evidence))
         });
         assert!(matches!(interrupted, Err(WorldError::InjectedCrash(actual)) if actual == point));
 
@@ -167,7 +167,7 @@ fn managed_commit_retries_across_publication_crash_points() {
             published
         );
         let receipt = WorldSession::with_transition_writer(&dir.0, |world| {
-            world.apply_transition_locked(batch(0, "retry"), digest)
+            world.publish_checked_transition(token(0, genesis, "retry", evidence))
         })
         .unwrap();
         assert_eq!(receipt.revision_seq, 1);
@@ -184,6 +184,7 @@ fn managed_commit_retries_across_publication_crash_points() {
 fn managed_writers_from_the_same_parent_publish_at_most_one_successor() {
     let dir = TestDir::new();
     WorldSession::create_transition(&dir.0, manifest()).unwrap();
+    let genesis = genesis_digest(&dir.0);
     let barrier = Barrier::new(2);
     let root = &dir.0;
     let results = std::thread::scope(|scope| {
@@ -193,13 +194,7 @@ fn managed_writers_from_the_same_parent_publish_at_most_one_successor() {
                 scope.spawn(move || {
                     barrier.wait();
                     WorldSession::with_transition_writer(root, |world| {
-                        if world.current_revision() == 0 {
-                            persist_evidence(world, 1, key.as_bytes());
-                        }
-                        world.apply_transition_locked(
-                            batch(0, key),
-                            transition_record_digest(key.as_bytes()),
-                        )
+                        world.publish_checked_transition(token(0, genesis, key, key.as_bytes()))
                     })
                 })
             })
@@ -230,11 +225,8 @@ fn managed_history_gaps_stop_new_publication() {
     WorldSession::create_transition(&dir.0, manifest()).unwrap();
     WorldSession::with_transition_writer(&dir.0, |world| {
         for (parent, key) in [(0, "first"), (1, "second")] {
-            persist_evidence(world, parent + 1, key.as_bytes());
-            world.apply_transition_locked(
-                batch(parent, key),
-                transition_record_digest(key.as_bytes()),
-            )?;
+            let head = world.current_revision_digest();
+            world.publish_checked_transition(token(parent, head, key, key.as_bytes()))?;
         }
         Ok::<_, WorldError>(())
     })
@@ -242,10 +234,87 @@ fn managed_history_gaps_stop_new_publication() {
     let paths = WorldPaths::new(&dir.0);
     fs::remove_file(paths.revision_file(1)).unwrap();
     let result = WorldSession::with_transition_writer(&dir.0, |world| {
-        world.apply_transition_locked(batch(2, "third"), transition_record_digest(b"third"))
+        let head = world.current_revision_digest();
+        world.publish_checked_transition(token(2, head, "third", b"third"))
     });
     assert!(matches!(result, Err(WorldError::RevisionNotFound(1))));
     let world = WorldSession::open_transition_for_views(&dir.0).unwrap();
     assert_eq!(world.current_revision(), 2);
     assert!(!paths.revision_file(3).exists());
+}
+
+// The old (batch, digest) publish entry point is gone, and
+// `CheckedTransition` has private fields with a private constructor in
+// `transition_preview::publication` (plus a `cfg(test)`-only one). Ordinary
+// world code therefore cannot express "publish a batch under the digest of
+// arbitrary bytes"; grepping src for the old name finds nothing.
+#[test]
+fn managed_writer_requires_checked_transition() {
+    use crate::world::transition_preview::{
+        apply, current_base, init, preview, verify, AttrType, Preview, Relation, Rule, Schema,
+    };
+    let dir = TestDir::new();
+    let root = dir.0.join("checked");
+    let schema = Schema {
+        relations: BTreeMap::from([(
+            "row".to_string(),
+            Relation {
+                key_field: "id".into(),
+                attributes: BTreeMap::from([("n".to_string(), AttrType::Int)]),
+                arrows: BTreeMap::new(),
+            },
+        )]),
+        equations: Vec::new(),
+        gates: BTreeMap::new(),
+    };
+    let base = init(&root, "checked", &schema).unwrap();
+    let id = crate::world::transition_preview::RowId {
+        relation: "row".into(),
+        key: "r1".into(),
+    };
+    let rule = Rule {
+        left: BTreeMap::new(),
+        interface: BTreeMap::new(),
+        right: BTreeMap::from([(id, BTreeMap::from([("n".to_string(), "1".to_string())]))]),
+    };
+    let Preview::Ready { result_digest, .. } = preview(&root, base, &schema, &rule).unwrap() else {
+        panic!("expected a ready preview");
+    };
+    // End to end: the checked publish succeeds and replays under verify.
+    let receipt = apply(&root, base, &schema, &rule, "add-r1", result_digest).unwrap();
+    assert_eq!(
+        verify(
+            &root,
+            &schema,
+            receipt.revision_seq,
+            receipt.revision_digest
+        )
+        .unwrap(),
+        result_digest
+    );
+    assert_ne!(current_base(&root).unwrap(), base);
+
+    // A token whose parent is stale relative to the locked HEAD is refused.
+    let head_before = fs::read(WorldPaths::new(&root).head()).unwrap();
+    let stale = WorldSession::with_transition_writer(&root, |world| {
+        world.publish_checked_transition(token(0, Some(base.revision_digest), "late", b"late"))
+    });
+    assert!(matches!(
+        stale,
+        Err(WorldError::StaleBaseRevision {
+            expected: 0,
+            current: 1
+        })
+    ));
+    // Same sequence but a different parent digest is also refused.
+    let forked = WorldSession::with_transition_writer(&root, |world| {
+        let wrong = Some(Digest::of(Domain::Value, b"not the parent"));
+        world.publish_checked_transition(token(1, wrong, "forked", b"forked"))
+    });
+    assert!(matches!(forked, Err(WorldError::InvalidSchema(_))));
+    assert_eq!(
+        fs::read(WorldPaths::new(&root).head()).unwrap(),
+        head_before
+    );
+    assert!(!WorldPaths::new(&root).revision_file(2).exists());
 }

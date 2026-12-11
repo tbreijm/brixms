@@ -155,6 +155,12 @@ pub(super) fn validate(schema: &Schema) -> Result<(), PreviewError> {
                     field_type(schema, current, field)?
                 }
                 GateSource::IncomingCount { relation, arrow } => {
+                    // A count is an absence/aggregate predicate. At Result the
+                    // transition itself can supply the verdict (delete the
+                    // witnesses, or create them), so it must bind to Parent.
+                    if matches!(input.snapshot, GateSnapshot::Result) {
+                        return Err(PreviewError::InvalidSchema);
+                    }
                     let targets_trigger = schema
                         .relations
                         .get(relation)

@@ -23,6 +23,7 @@ pub use gate::{
     AuditedGate, DecisionGate, GateInput, GateReport, GateScalar, GateSnapshot, GateSource,
     GateTrigger,
 };
+pub(in crate::world) use publication::CheckedTransition;
 pub use publication::{apply, current_base, init, verify, TransitionRequest};
 
 const MAX_RELATIONS: usize = 64;

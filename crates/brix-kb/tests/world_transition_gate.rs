@@ -620,33 +620,102 @@ fn source_json_shape_is_tagged_and_closed() {
 
 #[test]
 fn incoming_count_policy_is_per_removed_motif() {
-    for snapshot in [GateSnapshot::Parent, GateSnapshot::Result] {
-        let schema = unused_gate(snapshot);
-        let (dir, base) = seeded(&schema, catalogue());
-        // m1 has no uses: allowed, and the report names the row.
-        let reports = verified(&dir, &schema, base, &retire(&["m1"]));
-        assert_eq!(reports.len(), 1);
-        assert_eq!(reports[0].row, Some(id("motifs", "m1")));
-        assert!(reports[0].audited.is_some());
-    }
-
-    // Parent: m2 is used by u2 (dropped in the same transition), so retiring
-    // it is denied naming m2, in the same world where m1 was allowed.
     let schema = unused_gate(GateSnapshot::Parent);
+    let (dir, base) = seeded(&schema, catalogue());
+    // m1 has no uses: allowed, and the report names the row.
+    let reports = verified(&dir, &schema, base, &retire(&["m1"]));
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].row, Some(id("motifs", "m1")));
+    assert!(reports[0].audited.is_some());
+
+    // m2 is used by u2 at Parent, so retiring it is denied naming m2, in the
+    // same world where m1 was allowed. (u2 being dropped in the same
+    // transition does not matter: the count binds to the Parent snapshot.)
     let (dir, base) = seeded(&schema, catalogue());
     assert_eq!(
         denied_row(preview(&dir.root(), base, &schema, &retire(&["m2"])).unwrap()),
         id("motifs", "m2")
     );
+}
 
-    // Result: the use is dropped in the same transition, so none is left
-    // behind and the Result gate allows what the Parent gate denied.
+/// Rule that removes only the use `u2` (keeping m2 and its owner as interface).
+fn drop_use_u2() -> Rule {
+    let kept = rows(&[
+        ("owners", "o2", &[("active", "false")]),
+        ("motifs", "m2", &[("owner", "o2")]),
+    ]);
+    let mut left = kept.clone();
+    left.extend(rows(&[("uses", "u2", &[("motif", "m2")])]));
+    Rule {
+        left,
+        interface: kept.clone(),
+        right: kept,
+    }
+}
+
+/// Rule that removes only m2 (no use remains in the parent).
+fn retire_bare_m2() -> Rule {
+    let owners = rows(&[("owners", "o2", &[("active", "false")])]);
+    let mut left = owners.clone();
+    left.extend(rows(&[("motifs", "m2", &[("owner", "o2")])]));
+    Rule {
+        left,
+        interface: owners.clone(),
+        right: owners,
+    }
+}
+
+#[test]
+fn deleting_last_use_cannot_supply_retirement_authority() {
+    let schema = unused_gate(GateSnapshot::Parent);
+    let (dir, base) = seeded(&schema, catalogue());
+
+    // Deleting m2 and its last use together: the use count is judged at
+    // Parent, where the use exists, so the transition cannot vouch for itself.
     let both = retire(&["m2"]);
-    let result_schema = unused_gate(GateSnapshot::Result);
-    let (dir, base) = seeded(&result_schema, catalogue());
-    assert!(verified(&dir, &result_schema, base, &both)[0]
-        .audited
-        .is_some());
+    assert_eq!(
+        denied_row(preview(&dir.root(), base, &schema, &both).unwrap()),
+        id("motifs", "m2")
+    );
+    let zero = brix_canon::Digest::from_bytes([0; 32]);
+    assert!(matches!(
+        apply(&dir.root(), base, &schema, &both, "sneak", zero),
+        Err(PreviewError::Blocked(v)) if matches!(
+            *v,
+            Violation::GateDenied { row: Some(ref row), .. } if *row == id("motifs", "m2")
+        )
+    ));
+    assert_eq!(current_base(&dir.root()).unwrap(), base);
+
+    // A Result-snapshot count is rejected at init, for both trigger kinds.
+    for trigger in [
+        GateTrigger::Remove("motifs".into()),
+        GateTrigger::Add("motifs".into()),
+    ] {
+        let mut schema = unused_gate(GateSnapshot::Result);
+        schema.gates.get_mut("retire_policy").unwrap().on = trigger;
+        let fresh = TestDir::new();
+        assert!(matches!(
+            init(&fresh.root(), "w", &schema),
+            Err(PreviewError::InvalidSchema)
+        ));
+    }
+
+    // The legitimate flow: rewire (here, drop) the use first, then retire.
+    let rule = drop_use_u2();
+    let (digest, _) = ready(&dir, base, &schema, &rule);
+    let first = apply(&dir.root(), base, &schema, &rule, "drop-use", digest).unwrap();
+    verify(
+        &dir.root(),
+        &schema,
+        first.revision_seq,
+        first.revision_digest,
+    )
+    .unwrap();
+    let base = current_base(&dir.root()).unwrap();
+    let reports = verified(&dir, &schema, base, &retire_bare_m2());
+    assert_eq!(reports[0].row, Some(id("motifs", "m2")));
+    assert!(reports[0].audited.is_some());
 }
 
 #[test]

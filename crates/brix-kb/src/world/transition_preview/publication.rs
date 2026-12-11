@@ -3,7 +3,7 @@ use super::{
     Preview, PreviewError, Rule, Schema,
 };
 use crate::strict_json::{parse_document, MAX_KB_JSON_BYTES};
-use crate::world::session::{atomic_write, transition_record_digest};
+use crate::world::session::transition_record_digest;
 use crate::world::{RelationDecl, RevisionReceipt, WorldBatch, WorldBatchOp, WorldError, WorldKey};
 use crate::world::{WorldManifest, WorldSession};
 use brix_canon::{CanonWriter, Digest, Domain};
@@ -60,6 +60,70 @@ impl TransitionRequest {
 struct TransitionRecord {
     request: TransitionRequest,
     gate_reports: Vec<GateReport>,
+}
+
+/// Unforgeable proof that a transition passed every check in [`apply`]: the
+/// parent it was planned against, the canonical batch, and the exact retained
+/// record bytes with their digest. Fields are private and the only
+/// constructor lives in this module, so the managed writer cannot be handed a
+/// caller-built batch plus a digest of arbitrary bytes.
+#[must_use]
+pub(in crate::world) struct CheckedTransition {
+    parent_seq: u64,
+    parent_digest: Digest,
+    batch: WorldBatch,
+    record_bytes: Vec<u8>,
+    record_digest: Digest,
+}
+
+pub(in crate::world) struct CheckedParts {
+    pub parent_seq: u64,
+    pub parent_digest: Digest,
+    pub batch: WorldBatch,
+    pub record_bytes: Vec<u8>,
+    pub record_digest: Digest,
+}
+
+impl CheckedTransition {
+    fn new(
+        parent_seq: u64,
+        parent_digest: Digest,
+        batch: WorldBatch,
+        record_bytes: Vec<u8>,
+    ) -> Self {
+        let record_digest = transition_record_digest(&record_bytes);
+        Self {
+            parent_seq,
+            parent_digest,
+            batch,
+            record_bytes,
+            record_digest,
+        }
+    }
+
+    pub(in crate::world) fn into_parts(self) -> CheckedParts {
+        CheckedParts {
+            parent_seq: self.parent_seq,
+            parent_digest: self.parent_digest,
+            batch: self.batch,
+            record_bytes: self.record_bytes,
+            record_digest: self.record_digest,
+        }
+    }
+
+    /// Test-only constructor, confined to this module's family: the managed
+    /// writer's crash-point tests must drive a session they configured
+    /// themselves, which the public `apply` path (it opens its own writer)
+    /// cannot do. Not compiled outside `cfg(test)`.
+    #[cfg(test)]
+    pub(in crate::world) fn for_managed_tests(
+        parent_seq: u64,
+        parent_digest: Digest,
+        batch: WorldBatch,
+        record_bytes: &[u8],
+    ) -> Self {
+        Self::new(parent_seq, parent_digest, batch, record_bytes.to_vec())
+    }
 }
 
 /// Initialize an empty, managed world. Its first populated revision is itself
@@ -162,16 +226,10 @@ pub fn apply(
             request,
             gate_reports,
         })?;
-        let digest = transition_record_digest(&bytes);
-        let next = base
-            .revision_seq
-            .checked_add(1)
-            .ok_or(PreviewError::InvalidRecord)?;
-        // A crash before HEAD leaves an orphan at the unpublished sequence. A
-        // later validated attempt may replace it under the same writer lock.
-        atomic_write(&record_path(world, next), &bytes)?;
         let batch = WorldBatch::new(base.revision_seq, request_key, operations);
-        Ok(world.apply_transition_locked(batch, digest)?)
+        let checked =
+            CheckedTransition::new(current.revision_seq, current.revision_digest, batch, bytes);
+        Ok(world.publish_checked_transition(checked)?)
     })
 }
 
