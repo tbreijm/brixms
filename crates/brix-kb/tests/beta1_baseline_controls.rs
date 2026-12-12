@@ -251,11 +251,11 @@ fn known_gap_c13_str_ordering_unsupported_in_finite_decisions() {
     }
 }
 
-/// KNOWN GAP C-9: a checked publication can commit a child that the verifier
-/// cannot replay, because the logical size counter omits the key-field name
-/// stored in every tuple (encoded scan footprint exceeds the verify budget).
+/// CONTROL C-9 (was a KNOWN GAP; closed by Astra X1-7, commit 0072a01): the
+/// encoded scan footprint (key-field name in every tuple) is charged at
+/// preview, so a child the verifier could not replay is never published.
 #[test]
-fn known_gap_c9_checked_child_exceeds_verifier_scan_budget() {
+fn control_c9_checked_child_cannot_exceed_verifier_scan_budget() {
     let schema = plain_schema("r", &"i".repeat(8192));
     let dir = Scratch::new("c9");
     let root = dir.world();
@@ -264,23 +264,11 @@ fn known_gap_c9_checked_child_exceeds_verifier_scan_budget() {
         .map(|k| (id("r", &k.to_string()), BTreeMap::new()))
         .collect();
     let rule = change(Rows::new(), right);
-    let Preview::Ready { result_digest, .. } = preview(&root, base, &schema, &rule).unwrap() else {
-        panic!("expected a publishable result")
-    };
-    let receipt = apply(&root, base, &schema, &rule, "fill", result_digest).unwrap();
-    assert_eq!(
-        current_base(&root).unwrap().revision_digest,
-        receipt.revision_digest
-    );
     assert!(matches!(
-        verify(
-            &root,
-            &schema,
-            receipt.revision_seq,
-            receipt.revision_digest
-        ),
+        preview(&root, base, &schema, &rule),
         Err(PreviewError::BudgetExceeded)
     ));
+    assert_eq!(current_base(&root).unwrap(), base);
 }
 
 /// KNOWN GAP A-1: delete-then-reinsert of one key is accepted sequentially

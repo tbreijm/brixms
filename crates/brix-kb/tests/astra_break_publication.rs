@@ -1,6 +1,5 @@
 use brix_kb::world::transition_preview::{
-    apply, current_base, init, preview, verify, Preview, PreviewError, Relation, RowId, Rows, Rule,
-    Schema,
+    current_base, init, preview, PreviewError, Relation, RowId, Rows, Rule, Schema,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -13,9 +12,10 @@ impl Drop for TestDir {
     }
 }
 
-// KNOWN GAP C-9: documents current behaviour (committed child fails replay budget).
+// CONTROL C-9 (closed by Astra X1-7, commit 0072a01): the oversized child is
+// refused at preview and nothing is committed.
 #[test]
-fn committed_child_exceeds_the_verifiers_scan_budget() {
+fn committed_child_cannot_exceed_the_verifiers_scan_budget() {
     let dir =
         TestDir(std::env::temp_dir().join(format!("astra-scan-footprint-{}", std::process::id())));
     std::fs::create_dir(&dir.0).unwrap();
@@ -50,21 +50,9 @@ fn committed_child_exceeds_the_verifiers_scan_budget() {
         interface: Rows::new(),
         right,
     };
-    let Preview::Ready { result_digest, .. } = preview(&root, base, &schema, &rule).unwrap() else {
-        panic!("expected a publishable result")
-    };
-    let receipt = apply(&root, base, &schema, &rule, "fill", result_digest).unwrap();
-    assert_eq!(
-        current_base(&root).unwrap().revision_digest,
-        receipt.revision_digest
-    );
     assert!(matches!(
-        verify(
-            &root,
-            &schema,
-            receipt.revision_seq,
-            receipt.revision_digest
-        ),
+        preview(&root, base, &schema, &rule),
         Err(PreviewError::BudgetExceeded)
     ));
+    assert_eq!(current_base(&root).unwrap(), base);
 }

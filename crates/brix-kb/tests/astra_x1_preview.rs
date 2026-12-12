@@ -140,7 +140,6 @@ fn rescanning_multiple_pages_reconstructs_the_previewed_logical_digest() {
 }
 
 #[test]
-#[ignore = "X1-7 is fixed on beta1/gate-tests; remove this ignore when lane B rebases onto it"]
 fn preview_refuses_candidates_too_large_for_the_pinned_scan_profile() {
     let schema = schema(&"k".repeat(16_384));
     let (world, base) = World::new(&schema);

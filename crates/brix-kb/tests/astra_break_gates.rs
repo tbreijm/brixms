@@ -98,9 +98,11 @@ fn removing_the_blocker_can_no_longer_authorize_its_own_removal() {
     ));
 }
 
-// KNOWN GAP C-9: documents current behaviour (checked child fails replay).
+// CONTROL C-9 (closed by Astra X1-7, commit 0072a01): preview charges the
+// verifier's scan footprint, so a child the verifier could not replay is
+// refused before publication and HEAD stays at the empty world.
 #[test]
-fn checked_publication_exceeds_the_verifiers_scan_budget() {
+fn checked_publication_cannot_exceed_the_verifiers_scan_budget() {
     let schema: Schema = serde_json::from_value(json!({
         "relations": { "r": { "key_field": "k".repeat(65536), "attributes": {}, "arrows": {} } },
         "equations": []
@@ -111,12 +113,11 @@ fn checked_publication_exceeds_the_verifiers_scan_budget() {
     let rows = (0..128)
         .map(|key| row("r", &key.to_string(), &[]))
         .collect();
-    let (child, _) = w.publish(empty, &schema, &change(Rows::new(), rows), "insert");
-    assert_eq!(child.revision_seq, 1);
     assert!(matches!(
-        verify(&w.0, &schema, child.revision_seq, child.revision_digest),
+        preview(&w.0, empty, &schema, &change(Rows::new(), rows)),
         Err(PreviewError::BudgetExceeded)
     ));
+    assert_eq!(current_base(&w.0).unwrap(), empty);
 }
 
 // Documents current behaviour: a combined migration is refused, but the same
