@@ -220,10 +220,11 @@ fn known_gap_a3_stable_value_with_expired_receipt() {
         .unwrap();
 }
 
-/// KNOWN GAP C-13: Str/Date ordering in finite decisions. `<` is rejected at
-/// lowering; `<=`, `>` and `>=` lower but fault at run time with an
-/// `OperandShape` ordering fault (ISO dates are only comparable as text, which
-/// the runtime refuses). There is no native Date order.
+/// KNOWN GAP C-13 (Str half): Str ordering in finite decisions. `<` is
+/// rejected at lowering; `<=`, `>` and `>=` lower but fault at run time with an
+/// `OperandShape` ordering fault. The Date half of C-13 is closed by native
+/// Date (lane D, see `control_c13_native_date_orders_chronologically`); Str
+/// bytewise order (owner D-CMP-1) is still to be built, so this stays pinned.
 #[test]
 fn known_gap_c13_str_ordering_unsupported_in_finite_decisions() {
     let source = |op: &str| {
@@ -248,6 +249,32 @@ fn known_gap_c13_str_ordering_unsupported_in_finite_decisions() {
             fault.contains("ordering requires operands of the same numeric type"),
             "{op}: {fault}"
         );
+    }
+}
+
+/// CONTROL C-13 (Date half; was part of the known gap above): the same two
+/// ISO dates, written as native `date("...")` literals, order chronologically
+/// for all six relations with no fault and no change to the `<` admission.
+#[test]
+fn control_c13_native_date_orders_chronologically() {
+    for (op, expected) in [
+        ("<", true),
+        ("<=", true),
+        (">", false),
+        (">=", false),
+        ("==", false),
+        ("!=", true),
+    ] {
+        let source = format!(
+            "rule r() = date(\"2024-01-01\") {op} date(\"2024-02-01\")\n\
+             propose p(r) priority 1 when r == true = true\ncommit c from (p)\n"
+        );
+        let module = brix_syntax::parse(&source).unwrap();
+        let plan = lower_finite_decision_plan(&module, FINITE_DECISION_PROFILE)
+            .unwrap_or_else(|e| panic!("{op}: {e:?}"));
+        let run = FiniteDecisionRuntime::build(&plan).unwrap().run();
+        assert!(run.first_fault().is_none(), "{op}: {:?}", run.first_fault());
+        assert_eq!(run.is_selected(), expected, "{op}");
     }
 }
 

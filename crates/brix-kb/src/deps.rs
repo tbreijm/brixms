@@ -52,7 +52,7 @@ fn collect_refs(
     rule_refs: &mut BTreeSet<String>,
 ) {
     match expr {
-        L3ExprV2::Int(_) | L3ExprV2::Str(_) | L3ExprV2::Bool(_) => {}
+        L3ExprV2::Int(_) | L3ExprV2::Str(_) | L3ExprV2::Bool(_) | L3ExprV2::Date(_) => {}
         L3ExprV2::LetRef(name) => {
             let_refs.insert(name.clone());
         }

@@ -583,6 +583,10 @@ pub enum TaggedValue {
     Decimal {
         value: String,
     },
+    /// A native validated Date (Beta 1), canonical `YYYY-MM-DD`.
+    Date {
+        value: String,
+    },
     Int {
         value: String,
     },
@@ -674,6 +678,7 @@ pub fn to_tagged_value(v: &L3ValueV2) -> TaggedValue {
         L3ValueV2::Decimal(n) => TaggedValue::Decimal {
             value: brix_canon::decimal_format(*n),
         },
+        L3ValueV2::Date(d) => TaggedValue::Date { value: d.as_iso() },
         L3ValueV2::Int(n) => TaggedValue::Int {
             value: n.to_string(),
         },

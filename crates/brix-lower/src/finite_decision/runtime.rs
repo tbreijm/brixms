@@ -750,6 +750,7 @@ impl FiniteDecisionRuntime {
                                 L3ValueType::Str => L3SchemaType::Str,
                                 L3ValueType::F64 => L3SchemaType::F64,
                                 L3ValueType::Decimal => L3SchemaType::Decimal,
+                                L3ValueType::Date => L3SchemaType::Date,
                                 L3ValueType::Sum(ref name) | L3ValueType::Record(ref name) => {
                                     L3SchemaType::Named(name.clone())
                                 }
@@ -773,6 +774,7 @@ impl FiniteDecisionRuntime {
                     L3ValueType::Str => L3SchemaType::Str,
                     L3ValueType::F64 => L3SchemaType::F64,
                     L3ValueType::Decimal => L3SchemaType::Decimal,
+                    L3ValueType::Date => L3SchemaType::Date,
                     L3ValueType::Sum(ref name) | L3ValueType::Record(ref name) => {
                         L3SchemaType::Named(name.clone())
                     }

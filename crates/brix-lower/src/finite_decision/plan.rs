@@ -615,7 +615,7 @@ impl fmt::Display for FiniteDecisionLowerError {
                 write!(f, "input name exceeds length limit ({limit} bytes)")
             }
             Self::UnsupportedInputType { name, ty } => {
-                write!(f, "unsupported input type for '{name}': '{ty}' (expected Int, Bool, Str, F64, Decimal, a closed nominal schema, or a bounded List)")
+                write!(f, "unsupported input type for '{name}': '{ty}' (expected Int, Bool, Str, F64, Decimal, Date, a closed nominal schema, or a bounded List)")
             }
             Self::ListMaxOutOfRange { name, max, limit } => {
                 write!(
@@ -933,6 +933,8 @@ fn resolve_schema_type(
                 "Str" => Ok(L3SchemaType::Str),
                 "F64" => Ok(L3SchemaType::F64),
                 "Decimal" => Ok(L3SchemaType::Decimal),
+                // A declared config named `Date` keeps its meaning (Beta 1).
+                "Date" if !configs.contains_key("Date") => Ok(L3SchemaType::Date),
                 other => {
                     let Some(config) = configs.get(other) else {
                         return Err(FiniteDecisionLowerError::InvalidSchema {
@@ -1430,6 +1432,7 @@ fn resolve_type_ast_simple(
             "Str" => Ok(L3SchemaType::Str),
             "F64" => Ok(L3SchemaType::F64),
             "Decimal" => Ok(L3SchemaType::Decimal),
+            "Date" if !schemas.contains_key("Date") => Ok(L3SchemaType::Date),
             other if schemas.contains_key(other) => Ok(L3SchemaType::Named(other.to_string())),
             other => Err(FiniteDecisionLowerError::UnknownContractType {
                 name: other.to_string(),
@@ -1502,6 +1505,13 @@ fn parse_contract(
             "Str" => (L3ValueType::Str, None),
             "F64" => (L3ValueType::F64, None),
             "Decimal" => (L3ValueType::Decimal, None),
+            "Date"
+                if !(declared_sum_configs.contains("Date")
+                    || declared_record_configs.contains("Date")
+                    || schemas.contains_key("Date")) =>
+            {
+                (L3ValueType::Date, None)
+            }
             "Float" => {
                 return Err(FiniteDecisionLowerError::UnsupportedContractType {
                     ty: "Float".to_string(),
@@ -1615,6 +1625,7 @@ fn collect_rule_fact_reads(e: &L3ExprV2, out: &mut BTreeSet<String>) {
         L3ExprV2::Int(_)
         | L3ExprV2::Str(_)
         | L3ExprV2::Bool(_)
+        | L3ExprV2::Date(_)
         | L3ExprV2::LetRef(_)
         | L3ExprV2::NullaryVariant { .. } => {}
         L3ExprV2::RuleFact(rule) => {
@@ -2334,6 +2345,7 @@ pub fn lower_finite_decision_plan(
                         "Str" => L3ValueType::Str,
                         "F64" => L3ValueType::F64,
                         "Decimal" => L3ValueType::Decimal,
+                        "Date" if !schemas.contains_key("Date") => L3ValueType::Date,
                         name if schemas
                             .get(name)
                             .is_some_and(|schema| matches!(&schema.body, L3SchemaBody::Sum(_))) =>
@@ -2370,6 +2382,7 @@ pub fn lower_finite_decision_plan(
                                 L3ValueType::Str => L3SchemaType::Str,
                                 L3ValueType::F64 => L3SchemaType::F64,
                                 L3ValueType::Decimal => L3SchemaType::Decimal,
+                                L3ValueType::Date => L3SchemaType::Date,
                                 L3ValueType::Sum(name) | L3ValueType::Record(name) => {
                                     L3SchemaType::Named(name)
                                 }
@@ -3358,6 +3371,8 @@ fn encode_expr_v2(w: &mut CanonWriter, e: &L3ExprV2) {
             w.write_ident(target_type);
             encode_expr_v2(w, arg);
         }),
+        // Append-only (Beta 1): native Date literal, one canonical ISO string.
+        L3ExprV2::Date(d) => w.write_enum(29, |w| w.write_str(&d.as_iso())),
     }
 }
 
@@ -3368,6 +3383,7 @@ fn encode_input_type(w: &mut CanonWriter, ty: &L3ValueType) {
         L3ValueType::Str => w.write_enum(2, |_| {}),
         L3ValueType::F64 => w.write_enum(6, |_| {}),
         L3ValueType::Decimal => w.write_enum(7, |_| {}),
+        L3ValueType::Date => w.write_enum(8, |_| {}),
         L3ValueType::Sum(nominal) => w.write_enum(3, |w| w.write_ident(nominal)),
         L3ValueType::Record(nominal) => w.write_enum(4, |w| w.write_ident(nominal)),
         // Ordinal 5 is encoded directly by the inputs loop in
@@ -3394,6 +3410,7 @@ fn encode_schema_type(w: &mut CanonWriter, ty: &L3SchemaType) {
         L3SchemaType::F64 => w.write_enum(4, |_| {}),
         L3SchemaType::Decimal => w.write_enum(5, |_| {}),
         L3SchemaType::List(element) => w.write_enum(6, |w| encode_schema_type(w, element)),
+        L3SchemaType::Date => w.write_enum(7, |_| {}),
     }
 }
 
@@ -3426,6 +3443,7 @@ fn encode_value_type(w: &mut CanonWriter, ty: &L3ValueType) {
         L3ValueType::Str => w.write_enum(2, |_| {}),
         L3ValueType::F64 => w.write_enum(6, |_| {}),
         L3ValueType::Decimal => w.write_enum(7, |_| {}),
+        L3ValueType::Date => w.write_enum(8, |_| {}),
         L3ValueType::Sum(nominal) => w.write_enum(3, |w| w.write_ident(nominal)),
         L3ValueType::Record(nominal) => w.write_enum(4, |w| w.write_ident(nominal)),
         L3ValueType::List => w.write_enum(5, |_| {}),

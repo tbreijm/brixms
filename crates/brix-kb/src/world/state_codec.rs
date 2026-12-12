@@ -143,6 +143,8 @@ const V_DECIMAL: u64 = 5;
 const V_RECORD: u64 = 6;
 const V_VARIANT: u64 = 7;
 const V_LIST: u64 = 8;
+/// Beta 1 native Date (append-only code 9; one canonical ISO string).
+const V_DATE: u64 = 9;
 
 // Match the structured settlement decoder's admission bounds. Charge depth on
 // entry and child counts before allocation or iteration, including nested values.
@@ -188,6 +190,10 @@ impl StateCodec for Value {
             Value::F64(f) => {
                 w.write_uint(V_F64);
                 w.write_uint(f.bits());
+            }
+            Value::Date(d) => {
+                w.write_uint(V_DATE);
+                w.write_str(&d.as_iso());
             }
             Value::Decimal(d) => {
                 w.write_uint(V_DECIMAL);
@@ -260,6 +266,12 @@ fn read_value(r: &mut CanonReader<'_>, depth: usize, remaining: &mut usize) -> R
                 return noncanon("f64 bits not normalized (negative zero)");
             }
             Ok(Value::F64(f))
+        }
+        V_DATE => {
+            let text = read_string(r)?;
+            brix_canon::Date::parse_iso(&text)
+                .map(Value::Date)
+                .map_err(|_| StateCodecError::NonCanonical("invalid or non-canonical date".into()))
         }
         V_DECIMAL => {
             let unscaled = r.read_int128()?;

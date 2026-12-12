@@ -130,6 +130,8 @@ pub enum Value {
     },
     /// Ordered value; duplicates are significant.
     List(Vec<Value>),
+    /// Native validated calendar date (Beta 1), canon code 9.
+    Date(brix_canon::Date),
 }
 
 impl std::hash::Hash for Value {
@@ -141,6 +143,7 @@ impl std::hash::Hash for Value {
             Self::Bool(v) => v.hash(state),
             Self::Int(v) => v.hash(state),
             Self::Str(v) => v.hash(state),
+            Self::Date(v) => v.hash(state),
             Self::F64(v) => v.to_string().hash(state),
             Self::Decimal(v) => {
                 v.unscaled().hash(state);
@@ -207,6 +210,11 @@ impl Value {
                 }
             }
             "F64" => return text()?.parse().map(Self::F64).map_err(|_| invalid()),
+            "Date" if !schemas.contains_key("Date") => {
+                return brix_canon::Date::parse_iso(text()?)
+                    .map(Self::Date)
+                    .map_err(|_| invalid())
+            }
             "Decimal" => {
                 return brix_canon::decimal_parse(text()?)
                     .map(Self::Decimal)
@@ -263,6 +271,7 @@ impl Value {
             Self::Str(v) => V::Str(v.clone()),
             Self::F64(v) => V::F64(*v),
             Self::Decimal(v) => V::Decimal(*v),
+            Self::Date(v) => V::Date(*v),
             Self::Record { nominal, fields } => {
                 let mut f_vec = Vec::new();
                 for (k, v) in fields {
@@ -304,6 +313,7 @@ impl Value {
             V::Str(v) => Self::Str(v),
             V::F64(v) => Self::F64(v),
             V::Decimal(v) => Self::Decimal(v),
+            V::Date(v) => Self::Date(v),
             V::Record {
                 nominal_config,
                 fields,
@@ -389,6 +399,13 @@ impl Value {
                 )
             }
             5 => Value::Decimal(brix_canon::read_decimal(r).map_err(canon_err)?),
+            9 => {
+                let text = std::str::from_utf8(r.read_bytes().map_err(canon_err)?)
+                    .map_err(|e| WorldError::NetworkError(format!("invalid Date UTF-8: {e}")))?;
+                Value::Date(brix_canon::Date::parse_iso(text).map_err(|e| {
+                    WorldError::NetworkError(format!("corrupt value: invalid Date: {e}"))
+                })?)
+            }
             6 => {
                 let nominal = std::str::from_utf8(r.read_bytes().map_err(canon_err)?)
                     .map_err(|e| WorldError::NetworkError(format!("invalid nominal UTF-8: {e}")))?
@@ -493,6 +510,10 @@ impl Value {
                 w.write_uint(4);
                 w.write_uint(f.bits());
             }
+            Value::Date(d) => {
+                w.write_uint(9);
+                w.write_str(&d.as_iso());
+            }
             Value::Decimal(d) => {
                 w.write_uint(5);
                 w.write_int128(d.unscaled());
@@ -556,6 +577,10 @@ impl Value {
             Value::Decimal(v) => {
                 w.write_uint(5);
                 v.canon_write(w);
+            }
+            Value::Date(v) => {
+                w.write_uint(9);
+                w.write_str(&v.as_iso());
             }
             Value::Record { nominal, fields } => {
                 w.write_uint(6);
@@ -657,12 +682,15 @@ fn validate_reference_l3_value(
                     "Str" => L3SchemaType::Str,
                     "F64" => L3SchemaType::F64,
                     "Decimal" => L3SchemaType::Decimal,
+                    "Date" if !schemas.contains_key("Date") => L3SchemaType::Date,
                     other => L3SchemaType::Named(other.to_owned()),
                 },
                 ast::Ty::App(name, args) => {
                     let mut parts = Vec::with_capacity(args.len());
                     for arg in args {
-                        parts.push(brix_lower::world_expr::contract(arg)?);
+                        parts.push(brix_lower::world_expr::contract_with(arg, &|n| {
+                            schemas.contains_key(n)
+                        })?);
                     }
                     L3SchemaType::Named(format!(
                         "{}<{}>",
@@ -699,6 +727,7 @@ impl std::fmt::Display for Value {
             Self::Int(v) => write!(f, "{v}"),
             Self::Str(v) => write!(f, "{v}"),
             Self::F64(v) => write!(f, "{v}"),
+            Self::Date(v) => write!(f, "{v}"),
             Self::Decimal(v) => write!(f, "{}", brix_canon::decimal_format(*v)),
             Self::Record { nominal, fields } => {
                 write!(f, "{nominal} {{")?;
@@ -814,6 +843,7 @@ fn reference_value_rank(value: &Value) -> u8 {
         Value::Record { .. } => 6,
         Value::Variant { .. } => 7,
         Value::List(_) => 8,
+        Value::Date(_) => 9,
     }
 }
 
@@ -825,6 +855,7 @@ fn compare_reference_values(left: &Value, right: &Value) -> std::cmp::Ordering {
             (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
             (Value::Int(a), Value::Int(b)) => a.cmp(b),
             (Value::Decimal(a), Value::Decimal(b)) => a.cmp(b),
+            (Value::Date(a), Value::Date(b)) => a.cmp(b),
             (Value::F64(a), Value::F64(b)) => a.partial_cmp(b).unwrap_or(Ordering::Equal),
             (Value::Str(a), Value::Str(b)) => a.as_bytes().cmp(b.as_bytes()),
             (
@@ -1442,6 +1473,7 @@ fn encode_reference_entity_id(values: &[Value]) -> String {
                 Value::Decimal(d) => {
                     serde_json::json!({"type": "decimal", "value": brix_canon::decimal_format(*d)})
                 }
+                Value::Date(d) => serde_json::json!({"type": "date", "value": d.as_iso()}),
                 _ => serde_json::Value::Null,
             })
             .collect();
@@ -1479,51 +1511,63 @@ fn decode_reference_entity_id(
     let mut out = Vec::with_capacity(per_types.len());
     for (item, ty) in items.iter().zip(per_types.iter()) {
         let expected = brix_lower::world_expr::contract(ty).map_err(WorldError::NetworkError)?;
-        let val = match expected.display_name().as_str() {
-            "Str" => Value::Str(
-                item.as_str()
-                    .ok_or_else(|| WorldError::NetworkError("expected Str key component".into()))?
-                    .to_owned(),
-            ),
-            "Int" => Value::Int(
-                item.as_i64()
-                    .ok_or_else(|| WorldError::NetworkError("expected Int key component".into()))?,
-            ),
-            "Bool" => {
-                Value::Bool(item.as_bool().ok_or_else(|| {
+        let val =
+            match expected.display_name().as_str() {
+                "Str" => Value::Str(
+                    item.as_str()
+                        .ok_or_else(|| {
+                            WorldError::NetworkError("expected Str key component".into())
+                        })?
+                        .to_owned(),
+                ),
+                "Int" => Value::Int(item.as_i64().ok_or_else(|| {
+                    WorldError::NetworkError("expected Int key component".into())
+                })?),
+                "Bool" => Value::Bool(item.as_bool().ok_or_else(|| {
                     WorldError::NetworkError("expected Bool key component".into())
-                })?)
-            }
-            "F64" => {
-                let s = item
-                    .get("value")
-                    .and_then(|v| v.as_str())
-                    .or_else(|| item.as_str())
-                    .ok_or_else(|| WorldError::NetworkError("expected F64 key component".into()))?;
-                Value::F64(
-                    s.parse::<brix_canon::FiniteF64>().map_err(|_| {
+                })?),
+                "F64" => {
+                    let s = item
+                        .get("value")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| item.as_str())
+                        .ok_or_else(|| {
+                            WorldError::NetworkError("expected F64 key component".into())
+                        })?;
+                    Value::F64(s.parse::<brix_canon::FiniteF64>().map_err(|_| {
                         WorldError::NetworkError("invalid F64 key component".into())
-                    })?,
-                )
-            }
-            "Decimal" => {
-                let s = item
-                    .get("value")
-                    .and_then(|v| v.as_str())
-                    .or_else(|| item.as_str())
-                    .ok_or_else(|| {
-                        WorldError::NetworkError("expected Decimal key component".into())
-                    })?;
-                Value::Decimal(brix_canon::decimal_parse(s).map_err(|_| {
-                    WorldError::NetworkError("invalid Decimal key component".into())
-                })?)
-            }
-            other => {
-                return Err(WorldError::NetworkError(format!(
-                    "reference evaluator: unsupported key component type '{other}'"
-                )))
-            }
-        };
+                    })?)
+                }
+                "Date" => {
+                    let s = item
+                        .get("value")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| item.as_str())
+                        .ok_or_else(|| {
+                            WorldError::NetworkError("expected Date key component".into())
+                        })?;
+                    Value::Date(brix_canon::Date::parse_iso(s).map_err(|_| {
+                        WorldError::NetworkError("invalid Date key component".into())
+                    })?)
+                }
+                "Decimal" => {
+                    let s = item
+                        .get("value")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| item.as_str())
+                        .ok_or_else(|| {
+                            WorldError::NetworkError("expected Decimal key component".into())
+                        })?;
+                    Value::Decimal(brix_canon::decimal_parse(s).map_err(|_| {
+                        WorldError::NetworkError("invalid Decimal key component".into())
+                    })?)
+                }
+                other => {
+                    return Err(WorldError::NetworkError(format!(
+                        "reference evaluator: unsupported key component type '{other}'"
+                    )))
+                }
+            };
         out.push(val);
     }
     Ok(out)

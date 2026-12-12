@@ -265,6 +265,7 @@ fn convert_reference_value(v: &reference::Value) -> Value {
         reference::Value::Str(st) => Value::Str(st.clone()),
         reference::Value::F64(f) => Value::F64(*f),
         reference::Value::Decimal(d) => Value::Decimal(*d),
+        reference::Value::Date(d) => Value::Date(*d),
         reference::Value::Record { nominal, fields } => {
             let mut map = std::collections::BTreeMap::new();
             for (k, val) in fields {

@@ -30,6 +30,9 @@ pub enum Value {
     },
     /// Ordered value; duplicates are significant.
     List(Vec<Value>),
+    /// A validated native calendar date (Beta 1). Canon code 9, appended
+    /// after `List` (8) so no existing value's bytes or order move.
+    Date(brix_canon::Date),
 }
 
 impl std::hash::Hash for Value {
@@ -41,6 +44,7 @@ impl std::hash::Hash for Value {
             Self::Bool(v) => v.hash(state),
             Self::Int(v) => v.hash(state),
             Self::Str(v) => v.hash(state),
+            Self::Date(v) => v.hash(state),
             Self::F64(v) => v.to_string().hash(state),
             Self::Decimal(v) => {
                 v.unscaled().hash(state);
@@ -129,9 +133,11 @@ impl Value {
             Self::F64(f) => serde_json::Number::from_f64(f64::from_bits(f.bits()))
                 .map(serde_json::Value::Number)
                 .unwrap_or(serde_json::Value::Null),
-            Self::Decimal(_) | Self::Record { .. } | Self::Variant { .. } | Self::List(_) => {
-                self.to_tagged_json()
-            }
+            Self::Decimal(_)
+            | Self::Date(_)
+            | Self::Record { .. }
+            | Self::Variant { .. }
+            | Self::List(_) => self.to_tagged_json(),
         }
     }
 
@@ -145,6 +151,7 @@ impl Value {
             Self::Bool(v) => json!({"type":"bool", "value":v}),
             Self::Int(v) => json!({"type":"int", "value":v.to_string()}),
             Self::Str(v) => json!({"type":"string", "value":v}),
+            Self::Date(v) => json!({"type":"date", "value":v.as_iso()}),
             Self::F64(v) => json!({"type":"f64", "value":v.to_string()}),
             Self::Decimal(v) => json!({"type":"decimal", "value":brix_canon::decimal_format(*v)}),
             Self::Record { nominal, fields } => json!({"type":"record", "nominal":nominal,
@@ -203,6 +210,11 @@ impl Value {
                     }
                 }
                 "F64" => return text()?.parse().map(Self::F64).map_err(|_| invalid()),
+                "Date" if !schemas.contains_key("Date") => {
+                    return brix_canon::Date::parse_iso(text()?)
+                        .map(Self::Date)
+                        .map_err(|_| invalid())
+                }
                 "Decimal" => {
                     return brix_canon::decimal_parse(text()?)
                         .map(Self::Decimal)
@@ -245,6 +257,7 @@ impl Value {
             Self::Str(v) => V::Str(v.clone()),
             Self::F64(v) => V::F64(*v),
             Self::Decimal(v) => V::Decimal(*v),
+            Self::Date(v) => V::Date(*v),
             Self::Record { nominal, fields } => {
                 let mut f_vec = Vec::new();
                 for (k, v) in fields {
@@ -285,6 +298,7 @@ impl Value {
             V::Str(v) => Self::Str(v),
             V::F64(v) => Self::F64(v),
             V::Decimal(v) => Self::Decimal(v),
+            V::Date(v) => Self::Date(v),
             V::Record {
                 nominal_config,
                 fields,
@@ -435,7 +449,8 @@ fn validate_typed_world_value(
                 "{path}: value does not match structural type {ty:?}"
             )),
             _ => {
-                let expected = brix_lower::world_expr::contract(ty)?;
+                let expected =
+                    brix_lower::world_expr::contract_with(ty, &|n| schemas.contains_key(n))?;
                 validate_l3_value(value, &expected, schemas, path)
             }
         }
@@ -463,6 +478,7 @@ impl fmt::Display for Value {
             Self::Int(v) => write!(f, "{v}"),
             Self::Str(v) => write!(f, "{v}"),
             Self::F64(v) => write!(f, "{v}"),
+            Self::Date(v) => write!(f, "{v}"),
             Self::Decimal(v) => write!(f, "{}", brix_canon::decimal_format(*v)),
             Self::Record { nominal, fields } => {
                 write!(f, "{nominal} {{")?;
@@ -685,6 +701,23 @@ pub fn decode_entity_id(entity_id: &str, per_types: &[ast::Ty]) -> Result<Vec<Va
                 };
                 Value::F64(f)
             }
+            "Date" => {
+                let s = item
+                    .get("value")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| item.as_str())
+                    .ok_or_else(|| {
+                        WorldError::NetworkError(format!(
+                            "composite entity key component #{idx} must be Date, got {item}"
+                        ))
+                    })?;
+                let d = brix_canon::Date::parse_iso(s).map_err(|_| {
+                    WorldError::NetworkError(format!(
+                        "composite entity key component #{idx} has invalid Date value {item}"
+                    ))
+                })?;
+                Value::Date(d)
+            }
             "Decimal" => {
                 let s = if let Some(s) = item
                     .get("type")
@@ -854,6 +887,14 @@ fn canon_read_value_bounded(
             )
         }
         5 => Value::Decimal(brix_canon::read_decimal(r).map_err(canon_decode_err)?),
+        9 => {
+            let bytes = r.read_bytes().map_err(canon_decode_err)?;
+            let text = std::str::from_utf8(bytes)
+                .map_err(|e| WorldError::NetworkError(format!("invalid Date UTF-8: {e}")))?;
+            Value::Date(brix_canon::Date::parse_iso(text).map_err(|e| {
+                WorldError::NetworkError(format!("corrupt decision tuple: invalid Date: {e}"))
+            })?)
+        }
         6 => {
             let nominal = std::str::from_utf8(r.read_bytes().map_err(canon_decode_err)?)
                 .map_err(|e| WorldError::NetworkError(format!("invalid nominal UTF-8: {e}")))?
@@ -1054,6 +1095,10 @@ pub(crate) fn canon_write_value(value: &Value, w: &mut CanonWriter) {
         Value::Decimal(v) => {
             w.write_uint(5);
             v.canon_write(w);
+        }
+        Value::Date(v) => {
+            w.write_uint(9);
+            w.write_str(&v.as_iso());
         }
         Value::Record { nominal, fields } => {
             w.write_uint(6);

@@ -309,7 +309,19 @@ fn normalize_world_and(expr: &ast::Expr) -> ast::Expr {
 }
 
 /// Resolve a world value or helper contract, including ordered list values.
+/// A bare `Date` is the native calendar date; use [`contract_with`] where a
+/// user type or type parameter may shadow it.
 pub fn contract(ty: &ast::Ty) -> Result<L3SchemaType, String> {
+    contract_with(ty, &|_| false)
+}
+
+/// [`contract`] where `declared(name)` reports that `name` is a user-declared
+/// type or bound type parameter. Such a `Date` stays nominal, so its meaning
+/// and every frozen identity are unchanged.
+pub fn contract_with(
+    ty: &ast::Ty,
+    declared: &dyn Fn(&str) -> bool,
+) -> Result<L3SchemaType, String> {
     match ty {
         ast::Ty::Named(name) => Ok(match name.as_str() {
             "Int" => L3SchemaType::Int,
@@ -317,15 +329,16 @@ pub fn contract(ty: &ast::Ty) -> Result<L3SchemaType, String> {
             "Str" => L3SchemaType::Str,
             "F64" => L3SchemaType::F64,
             "Decimal" => L3SchemaType::Decimal,
+            "Date" if !declared("Date") => L3SchemaType::Date,
             other => L3SchemaType::Named(other.to_owned()),
         }),
-        ast::Ty::App(name, args) if name == "List" && args.len() == 1 => {
-            Ok(L3SchemaType::List(Box::new(contract(&args[0])?)))
-        }
+        ast::Ty::App(name, args) if name == "List" && args.len() == 1 => Ok(L3SchemaType::List(
+            Box::new(contract_with(&args[0], declared)?),
+        )),
         ast::Ty::App(name, args) => {
             let mut resolved = Vec::new();
             for a in args {
-                resolved.push(contract(a)?);
+                resolved.push(contract_with(a, declared)?);
             }
             let key = format!(
                 "{}<{}>",
@@ -367,12 +380,16 @@ pub fn build_nominal_schemas(
 ) -> Result<Arc<BTreeMap<String, L3Schema>>, String> {
     use crate::l3_v2::L3SchemaBody;
     let mut schemas = BTreeMap::new();
+    let date_declared = configs.keys().any(|q| q.name == "Date");
     for (qname, decl) in configs {
+        let shadow = |name: &str| {
+            name == "Date" && (date_declared || decl.params.iter().any(|p| p == "Date"))
+        };
         let body = match &decl.body {
             ast::ConfigBody::Record(fields) => {
                 let mut map = BTreeMap::new();
                 for f in fields {
-                    map.insert(f.name.clone(), contract(&f.ty)?);
+                    map.insert(f.name.clone(), contract_with(&f.ty, &shadow)?);
                 }
                 L3SchemaBody::Record(map)
             }
@@ -381,7 +398,7 @@ pub fn build_nominal_schemas(
                 for v in variants {
                     let mut payloads = Vec::new();
                     for p in &v.params {
-                        payloads.push(contract(p)?);
+                        payloads.push(contract_with(p, &shadow)?);
                     }
                     vars.push((v.name.clone(), payloads));
                 }

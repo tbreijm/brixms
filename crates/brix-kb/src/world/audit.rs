@@ -243,6 +243,11 @@ fn write_value(w: &mut CanonWriter, v: &Value) {
             w.write_uint(5);
             w.write_bytes(&d.canon_bytes());
         }
+        // Beta 1: native Date, code 9, one canonical ISO string.
+        Value::Date(d) => {
+            w.write_uint(9);
+            write_text(w, &d.as_iso());
+        }
         Value::Record { nominal, fields } => {
             w.write_uint(6);
             write_text(w, nominal);
@@ -313,6 +318,12 @@ fn read_value_bounded(
                 return Err(WorldAuditBundleError::TrailingBytesInFrame("decimal"));
             }
             Ok(Value::Decimal(d))
+        }
+        9 => {
+            let text = read_text(r)?;
+            brix_canon::Date::parse_iso(&text)
+                .map(Value::Date)
+                .map_err(|_| WorldAuditBundleError::MalformedStructuredValue)
         }
         6 => {
             let nominal = read_text(r)?;

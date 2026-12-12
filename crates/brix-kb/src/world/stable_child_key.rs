@@ -265,6 +265,7 @@ pub fn compare_typed_values(left: &Value, right: &Value) -> Ordering {
             (Value::Str(a), Value::Str(b)) => a.as_bytes().cmp(b.as_bytes()),
             (Value::F64(a), Value::F64(b)) => a.partial_cmp(b).unwrap_or(Ordering::Equal),
             (Value::Decimal(a), Value::Decimal(b)) => a.cmp(b),
+            (Value::Date(a), Value::Date(b)) => a.cmp(b),
             (
                 Value::Record {
                     nominal: an,
@@ -401,6 +402,7 @@ fn value_rank(value: &Value) -> u8 {
         Value::Record { .. } => 6,
         Value::Variant { .. } => 7,
         Value::List(_) => 8,
+        Value::Date(_) => 9,
     }
 }
 
@@ -441,9 +443,12 @@ pub fn validate_stable_child_key(value: &Value) -> Result<(), String> {
         consume_node(depth, work)?;
         match value {
             Value::Null => Err("null is not a typed collect key component".into()),
-            Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::F64(_) | Value::Decimal(_) => {
-                Ok(())
-            }
+            Value::Bool(_)
+            | Value::Int(_)
+            | Value::Str(_)
+            | Value::F64(_)
+            | Value::Decimal(_)
+            | Value::Date(_) => Ok(()),
             Value::Record { fields, .. } => {
                 for value in fields.values() {
                     typed_component(value, depth + 1, work)?;

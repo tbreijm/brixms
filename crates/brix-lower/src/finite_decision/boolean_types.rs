@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use super::plan::{FiniteDecisionLowerError as Error, FiniteDecisionPlan, MAX_EXPR_DEPTH};
 use crate::l3_v2::{
-    ArithOpV2, FoldOpV2, L3ExprV2 as Expr, L3PatternV2, L3ValueType, NumericBuiltinV2,
+    ArithOpV2, FoldOpV2, L3ExprV2 as Expr, L3PatternV2, L3SchemaBody, L3ValueType, NumericBuiltinV2,
 };
 use brix_syntax::ast;
 
@@ -108,6 +108,15 @@ fn may_be_str(shape: &Type) -> bool {
     }
 }
 
+/// Whether any value this shape can take is a native Date.
+fn may_be_date(shape: &Type) -> bool {
+    match shape {
+        Type::Known(L3ValueType::Date) => true,
+        Type::Either(options) => options.iter().any(|option| may_be_date(option)),
+        _ => false,
+    }
+}
+
 fn definitely_may_be_str(shape: &Type) -> bool {
     match shape {
         Type::Known(L3ValueType::Str) => true,
@@ -165,6 +174,7 @@ fn shapes_compatible(actual: &Type, expected: &Type) -> bool {
 struct Checker<'a> {
     plan: &'a FiniteDecisionPlan,
     configs: BTreeMap<&'a str, &'a ast::ConfigBody>,
+    config_decls: BTreeMap<&'a str, &'a ast::ConfigDecl>,
     remaining: usize,
     /// Helper function/argument-shape pairs currently being expanded on this
     /// path. A repeated equal-shape recursive call resolves from its declared
@@ -232,6 +242,7 @@ impl Checker<'_> {
                 "Str" => known(L3ValueType::Str),
                 "F64" => known(L3ValueType::F64),
                 "Decimal" => known(L3ValueType::Decimal),
+                "Date" if !self.plan.schemas.contains_key("Date") => known(L3ValueType::Date),
                 _ => {
                     if let Some(schema) = self.plan.schemas.get(name) {
                         match &schema.body {
@@ -276,16 +287,49 @@ impl Checker<'_> {
         }
     }
 
+    /// The shape of a resolved schema leaf (an instantiated generic's payload).
+    fn schema_shape(&self, ty: &crate::l3_v2::L3SchemaType) -> Shape {
+        use crate::l3_v2::L3SchemaType as S;
+        match ty {
+            S::Int => known(L3ValueType::Int),
+            S::Bool => known(L3ValueType::Bool),
+            S::Str => known(L3ValueType::Str),
+            S::F64 => known(L3ValueType::F64),
+            S::Decimal => known(L3ValueType::Decimal),
+            S::Date => known(L3ValueType::Date),
+            S::List(element) => Arc::new(Type::List(self.schema_shape(element))),
+            S::Named(name) => self.declared_shape(&ast::Ty::Named(name.clone())),
+        }
+    }
+
     fn declared_payload(&self, nominal: Option<&str>, variant: &str, index: usize) -> Shape {
-        self.configs
+        // An instantiated generic (`Box<Date>`) carries its resolved payload
+        // sorts in the plan's schema table.
+        if let Some(L3SchemaBody::Sum(variants)) = nominal
+            .and_then(|nominal| self.plan.schemas.get(nominal))
+            .map(|schema| &schema.body)
+        {
+            return variants
+                .iter()
+                .find(|(name, _)| name == variant)
+                .and_then(|(_, args)| args.get(index))
+                .map(|ty| self.schema_shape(ty))
+                .unwrap_or_else(unknown);
+        }
+        self.config_decls
             .iter()
             .filter(|(name, _)| nominal.is_none_or(|nominal| nominal == **name))
-            .find_map(|(_, body)| match body {
+            .find_map(|(_, decl)| match &decl.body {
                 ast::ConfigBody::Sum(variants) => variants
                     .iter()
                     .find(|v| v.name == variant)
                     .and_then(|v| v.params.get(index))
-                    .map(|ty| self.declared_shape(ty)),
+                    .map(|ty| match ty {
+                        // A bound type parameter (even one named `Date`)
+                        // is not a declared sort.
+                        ast::Ty::Named(name) if decl.params.contains(name) => unknown(),
+                        _ => self.declared_shape(ty),
+                    }),
                 _ => None,
             })
             .unwrap_or_else(unknown)
@@ -452,6 +496,7 @@ impl Checker<'_> {
             Expr::Int(_) => known(L3ValueType::Int),
             Expr::Bool(_) => known(L3ValueType::Bool),
             Expr::Str(_) => known(L3ValueType::Str),
+            Expr::Date(_) => known(L3ValueType::Date),
             Expr::LetRef(name) | Expr::RuleFact(name) => {
                 env.get(name).cloned().unwrap_or_else(unknown)
             }
@@ -506,6 +551,16 @@ impl Checker<'_> {
                         crate::l3_v2::L3V2LowerError::DivisionNotAllowed,
                     ));
                 }
+                // A native Date is not a numeric domain: no arithmetic.
+                for one in [&lhs, &rhs] {
+                    if may_be_date(one.as_ref()) {
+                        return Err(Error::NumericOperandType {
+                            operation: "arithmetic",
+                            expected: "a numeric type".to_string(),
+                            found: L3ValueType::Date.to_string(),
+                        });
+                    }
+                }
                 // New numeric domains never mix, including skipped operands.
                 for (one, other) in [(&lhs, &rhs), (&rhs, &lhs)] {
                     if let Type::Known(ty @ (L3ValueType::F64 | L3ValueType::Decimal)) =
@@ -531,6 +586,26 @@ impl Checker<'_> {
                         || (definitely_may_be_str(rhs.as_ref()) && may_be_str(lhs.as_ref())))
                 {
                     return Err(Error::UnsupportedStringOperator { operator: "<" });
+                }
+                // Native Date compares only with Date (owner D-CMP-1): a mixed
+                // Date/other-sort comparison is refused here, never at run time.
+                if matches!(expr, Expr::Cmp(..)) {
+                    for (one, other) in [(&lhs, &rhs), (&rhs, &lhs)] {
+                        if may_be_date(one.as_ref()) {
+                            self.require_scalar(other, "comparison", &L3ValueType::Date, next)?;
+                        }
+                    }
+                } else {
+                    // Integer division and remainder are Int-only.
+                    for one in [&lhs, &rhs] {
+                        if may_be_date(one.as_ref()) {
+                            return Err(Error::NumericOperandType {
+                                operation: "integer division",
+                                expected: L3ValueType::Int.to_string(),
+                                found: L3ValueType::Date.to_string(),
+                            });
+                        }
+                    }
                 }
                 known(if matches!(expr, Expr::Cmp(..)) {
                     L3ValueType::Bool
@@ -852,10 +927,36 @@ pub(super) fn check(plan: &FiniteDecisionPlan, module: &ast::Module) -> Result<(
                 })
         })
         || roots.iter().any(|expr| ast_expr_has_str(expr));
+    // A native Date comparison must be sort-checked statically, so a program
+    // that can produce a Date also activates the analysis.
+    let date_possible = plan.inputs.iter().any(|input| {
+        input.ty == L3ValueType::Date
+            || input
+                .list
+                .as_ref()
+                .is_some_and(|list| schema_type_has_date(&list.element))
+    }) || plan
+        .schemas
+        .values()
+        .any(|schema| schema_body_has_date(&schema.body))
+        || plan.functions.iter().any(|function| {
+            function
+                .params
+                .iter()
+                .filter_map(|param| param.contract.as_ref())
+                .chain(function.ret_contract.iter())
+                .any(|contract| {
+                    contract.ty == L3ValueType::Date
+                        || contract
+                            .schema_ty
+                            .as_ref()
+                            .is_some_and(schema_type_has_date)
+                })
+        });
     // Keep the existing bounded analysis dormant for programs that cannot
     // produce strings; this preserves large numeric helper chains that rely
     // on runtime work limits while still checking every possible Str path.
-    if !needs_shape_check(roots, string_possible) {
+    if !needs_shape_check(roots, string_possible, date_possible) {
         return Ok(());
     }
     let configs = module
@@ -866,9 +967,18 @@ pub(super) fn check(plan: &FiniteDecisionPlan, module: &ast::Module) -> Result<(
             _ => None,
         })
         .collect();
+    let config_decls = module
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            ast::Item::Config(c) => Some((c.name.as_str(), c)),
+            _ => None,
+        })
+        .collect();
     let mut checker = Checker {
         plan,
         configs,
+        config_decls,
         remaining: MAX_ANALYSIS_WORK,
         active: BTreeSet::new(),
     };
@@ -944,6 +1054,24 @@ fn schema_type_has_str(ty: &crate::l3_v2::L3SchemaType) -> bool {
     }
 }
 
+fn schema_type_has_date(ty: &crate::l3_v2::L3SchemaType) -> bool {
+    match ty {
+        crate::l3_v2::L3SchemaType::Date => true,
+        crate::l3_v2::L3SchemaType::List(element) => schema_type_has_date(element),
+        _ => false,
+    }
+}
+
+fn schema_body_has_date(body: &crate::l3_v2::L3SchemaBody) -> bool {
+    match body {
+        crate::l3_v2::L3SchemaBody::Record(fields) => fields.values().any(schema_type_has_date),
+        crate::l3_v2::L3SchemaBody::Sum(variants) => variants
+            .iter()
+            .flat_map(|(_, args)| args)
+            .any(schema_type_has_date),
+    }
+}
+
 fn schema_body_has_str(body: &crate::l3_v2::L3SchemaBody) -> bool {
     match body {
         crate::l3_v2::L3SchemaBody::Record(fields) => fields.values().any(schema_type_has_str),
@@ -1000,7 +1128,7 @@ fn ast_expr_has_str(expr: &Expr) -> bool {
 /// required type (ADR-0037, ADR-0040: `fold`/`filter`/`map`/comprehension —
 /// `distinct`/`len`/`in`/a list literal impose no requirement of their own,
 /// but are still walked so a form nested inside one is found).
-fn needs_shape_check(mut pending: Vec<&Expr>, string_possible: bool) -> bool {
+fn needs_shape_check(mut pending: Vec<&Expr>, string_possible: bool, date_possible: bool) -> bool {
     while let Some(expr) = pending.pop() {
         match expr {
             Expr::And(..)
@@ -1008,6 +1136,8 @@ fn needs_shape_check(mut pending: Vec<&Expr>, string_possible: bool) -> bool {
             | Expr::Not(..)
             | Expr::NumericBuiltin(..)
             | Expr::Arith(ArithOpV2::Div, ..) => return true,
+            Expr::Date(_) => return true,
+            Expr::Cmp(..) | Expr::Arith(..) if date_possible => return true,
             Expr::Arith(ArithOpV2::Add, ..) | Expr::Cmp(crate::l3_v2::CmpOpV2::Lt, ..)
                 if string_possible =>
             {
