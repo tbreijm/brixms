@@ -7,7 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::super::transition_contract::{
     Id, Indep, InputError, Limit, Meter, OrderMode, Pin, Refusal, Rule2, Run,
 };
-use super::super::transition_preview::{check_size, Rows, Schema, Violation};
+use super::super::transition_preview::{
+    check_gates, check_scan_footprint, check_size, PreviewError, Rows, Schema, Violation,
+};
 use super::match_search::PinnedStore;
 use super::pattern::stop;
 
@@ -72,7 +74,7 @@ pub enum DpoRefusal {
 }
 
 impl DpoRefusal {
-    fn from_violation(stage: DpoStage, v: Violation) -> DpoRefusal {
+    pub(crate) fn from_violation(stage: DpoStage, v: Violation) -> DpoRefusal {
         match v {
             Violation::Dangling {
                 source,
@@ -174,6 +176,20 @@ pub fn apply_rule2(schema: &Schema, rows: &Rows, rule: &Rule2) -> Result<Rows, D
                 return Err(bad("interface field is not a value field"));
             }
         }
+        for (arrow, target_rel) in &relation.arrows {
+            let target = Id {
+                relation: target_rel.clone(),
+                key: shared[arrow].clone(),
+            };
+            if !iface.contains_key(&target) {
+                return Err(DpoRefusal::Dangling {
+                    stage: DpoStage::Interface,
+                    source: id.clone(),
+                    arrow: arrow.clone(),
+                    target,
+                });
+            }
+        }
     }
     for (id, fields) in &left {
         if rows.get(id) != Some(fields) {
@@ -204,6 +220,10 @@ pub fn apply_rule2(schema: &Schema, rows: &Rows, rule: &Rule2) -> Result<Rows, D
     schema
         .validate_rows(&result)
         .map_err(|v| DpoRefusal::from_violation(DpoStage::Glue, *v))?;
+    check_scan_footprint(&result, schema).map_err(|e| DpoRefusal::Invalid {
+        stage: DpoStage::Glue,
+        detail: e.to_string(),
+    })?;
     Ok(result)
 }
 
@@ -254,9 +274,17 @@ fn swap_reason(
 ) -> &'static str {
     match err {
         DpoRefusal::KeyOccupied(id) if freed_by_other.contains(id) => "freed_key_reuse",
-        DpoRefusal::LeftMismatch(id) if freed_by_other.contains(id) => "freed_key_reuse",
         _ => default,
     }
+}
+
+fn gate_conflict_rows(err: &PreviewError, rule: &Rule2) -> BTreeSet<Id> {
+    if let PreviewError::Blocked(v) = err {
+        if let Violation::GateDenied { row: Some(id), .. } = v.as_ref() {
+            return BTreeSet::from([id.clone()]);
+        }
+    }
+    write_ids(rule)
 }
 
 /// Pure independence check on ground rows.
@@ -284,6 +312,9 @@ pub fn independent_rows(
         Ok(r) => r,
         Err(e) => return conflict("first_not_applicable", e.rows()),
     };
+    if let Err(e) = check_gates(schema, rows, &r1) {
+        return conflict("first_gate_failed", gate_conflict_rows(&e, a));
+    }
     let ab = match apply_rule2(schema, &r1, b) {
         Ok(r) => r,
         Err(e) => {
@@ -291,6 +322,9 @@ pub fn independent_rows(
             return conflict(reason, e.rows());
         }
     };
+    if let Err(e) = check_gates(schema, &r1, &ab) {
+        return conflict("second_gate_failed_after_first", gate_conflict_rows(&e, b));
+    }
     let s1 = match apply_rule2(schema, rows, b) {
         Ok(r) => r,
         Err(e) => {
@@ -301,6 +335,9 @@ pub fn independent_rows(
             return conflict(reason, ids);
         }
     };
+    if let Err(e) = check_gates(schema, rows, &s1) {
+        return conflict("swap_first_gate_failed", gate_conflict_rows(&e, b));
+    }
     let ba = match apply_rule2(schema, &s1, a) {
         Ok(r) => r,
         Err(e) => {
@@ -308,6 +345,9 @@ pub fn independent_rows(
             return conflict(reason, e.rows());
         }
     };
+    if let Err(e) = check_gates(schema, &s1, &ba) {
+        return conflict("swap_second_gate_failed", gate_conflict_rows(&e, a));
+    }
     if ab != ba {
         let ids: BTreeSet<Id> = ab
             .keys()
@@ -341,7 +381,7 @@ pub fn independent(
     mode: OrderMode,
     m: &mut Meter,
 ) -> Result<Run<Indep>, Refusal> {
-    let rows = match p.rows_at(&base, m) {
+    let (rows, _lease) = match p.rows_at(&base, m) {
         Err(_) => return Err(Refusal::default()),
         Ok(Err(limit)) => return Ok(Run::Unfinished(stop(limit, Vec::new()))),
         Ok(Ok(r)) => r,

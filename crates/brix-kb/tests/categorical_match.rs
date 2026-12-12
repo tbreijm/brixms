@@ -123,7 +123,7 @@ fn scoped() -> Scoped {
             logical: dg(3),
         },
         ids: WorldIds {
-            schema: dg(4),
+            schema: cat().digest(),
             policy: dg(5),
             program: dg(6),
             profile: dg(7),
@@ -512,32 +512,68 @@ fn lt_const(a: &Const, b: &Const) -> bool {
     }
 }
 
-fn oracle_test(t: &Test, bind: &BTreeMap<String, Value>) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OracleTruth {
+    True,
+    False,
+    Unknown,
+}
+
+fn oracle_test(t: &Test, bind: &BTreeMap<String, Value>) -> OracleTruth {
     let val = |t: &Term| match t {
         Term::Var(v) => bind[v].clone(),
         Term::Const(c) => Value::Const(c.clone()),
     };
-    let consts = |a: &Term, b: &Term| match (val(a), val(b)) {
-        (Value::Const(x), Value::Const(y)) => Some((x, y)),
-        _ => None,
+    let of = |b: bool| {
+        if b {
+            OracleTruth::True
+        } else {
+            OracleTruth::False
+        }
     };
     match t {
-        Test::Eq { a, b } => val(a) == val(b),
-        Test::Ne { a, b } => consts(a, b).is_some_and(|(x, y)| x != y),
-        Test::Lt { a, b } => consts(a, b).is_some_and(|(x, y)| lt_const(&x, &y)),
-        Test::Le { a, b } => consts(a, b).is_some_and(|(x, y)| !lt_const(&y, &x)),
+        Test::Eq { a, b } => of(val(a) == val(b)),
+        Test::Ne { a, b } => {
+            let (x, y) = (val(a), val(b));
+            match (&x, &y) {
+                (Value::Const(p), Value::Const(q)) => of(p != q),
+                _ if x == y => OracleTruth::False,
+                _ => OracleTruth::Unknown,
+            }
+        }
+        Test::Lt { a, b } => {
+            let (x, y) = (val(a), val(b));
+            match (&x, &y) {
+                (Value::Const(p), Value::Const(q)) => of(lt_const(p, q)),
+                _ if x == y => OracleTruth::False,
+                _ => OracleTruth::Unknown,
+            }
+        }
+        Test::Le { a, b } => {
+            let (x, y) = (val(a), val(b));
+            match (&x, &y) {
+                (Value::Const(p), Value::Const(q)) => of(!lt_const(q, p)),
+                _ if x == y => OracleTruth::True,
+                _ => OracleTruth::Unknown,
+            }
+        }
         Test::In { a, choices } => match val(a) {
-            Value::Const(x) => choices.iter().any(|c| *c == x),
-            _ => false,
+            Value::Const(x) => of(choices.iter().any(|c| *c == x)),
+            Value::Null(_) if choices.is_empty() => OracleTruth::False,
+            Value::Null(_) => OracleTruth::Unknown,
         },
     }
 }
 
 /// Brute-force cartesian matcher: every assignment of one row per label.
-fn oracle(rows: &BTreeMap<RowKey, Fields>, p: &Pattern, q: &Query) -> Matches {
+/// Returns `Ok(matches)` when certified, or `Err(found)` when a symbolic
+/// test prevented certifying absence/uniqueness/exhaustiveness.
+fn oracle(rows: &BTreeMap<RowKey, Fields>, p: &Pattern, q: &Query) -> Result<Matches, Vec<Match>> {
     let labels: Vec<&String> = p.rows.keys().collect();
     let mut found: BTreeSet<Match> = BTreeSet::new();
+    let mut undecided = false;
     let mut pick: Vec<RowKey> = Vec::new();
+    #[allow(clippy::too_many_arguments)]
     fn go(
         depth: usize,
         labels: &[&String],
@@ -546,6 +582,7 @@ fn oracle(rows: &BTreeMap<RowKey, Fields>, p: &Pattern, q: &Query) -> Matches {
         q: &Query,
         pick: &mut Vec<RowKey>,
         found: &mut BTreeSet<Match>,
+        undecided: &mut bool,
     ) {
         if depth == labels.len() {
             let mut bind: BTreeMap<String, Value> = q.seed.clone();
@@ -571,29 +608,58 @@ fn oracle(rows: &BTreeMap<RowKey, Fields>, p: &Pattern, q: &Query) -> Matches {
                 let set: BTreeSet<&RowKey> = pick.iter().collect();
                 ok &= set.len() == pick.len();
             }
-            ok &= p.tests.iter().all(|t| oracle_test(t, &bind));
-            if ok {
-                found.insert(Match {
-                    rows: labels
-                        .iter()
-                        .zip(pick.iter())
-                        .map(|(l, r)| ((*l).clone(), r.clone()))
-                        .collect(),
-                    bindings: bind,
-                });
+            if !ok {
+                return;
             }
+            let mut any_unknown = false;
+            for t in &p.tests {
+                match oracle_test(t, &bind) {
+                    OracleTruth::True => {}
+                    OracleTruth::False => return,
+                    OracleTruth::Unknown => any_unknown = true,
+                }
+            }
+            if any_unknown {
+                *undecided = true;
+                return;
+            }
+            found.insert(Match {
+                rows: labels
+                    .iter()
+                    .zip(pick.iter())
+                    .map(|(l, r)| ((*l).clone(), r.clone()))
+                    .collect(),
+                bindings: bind,
+            });
             return;
         }
         let rel = &p.rows[labels[depth]].relation;
         for rk in rows.keys().filter(|k| &k.relation == rel) {
             pick.push(rk.clone());
-            go(depth + 1, labels, rows, p, q, pick, found);
+            go(depth + 1, labels, rows, p, q, pick, found, undecided);
             pick.pop();
         }
     }
-    go(0, &labels, rows, p, q, &mut pick, &mut found);
+    go(
+        0,
+        &labels,
+        rows,
+        p,
+        q,
+        &mut pick,
+        &mut found,
+        &mut undecided,
+    );
     let all: Vec<Match> = found.into_iter().collect();
-    match (q.require, all.len()) {
+    let certified = match q.require {
+        Require::Exists | Require::Absent => !all.is_empty(),
+        Require::Unique => all.len() >= 2,
+        Require::All => false,
+    };
+    if undecided && !certified {
+        return Err(all);
+    }
+    Ok(match (q.require, all.len()) {
         (_, 0) => Matches::NoMatch,
         (Require::Exists | Require::Absent, _) => Matches::Witness(all[0].clone()),
         (Require::Unique, 1) | (Require::All, _) => Matches::Exhaustive(all),
@@ -601,7 +667,7 @@ fn oracle(rows: &BTreeMap<RowKey, Fields>, p: &Pattern, q: &Query) -> Matches {
             first: all[0].clone(),
             second: all[1].clone(),
         },
-    }
+    })
 }
 
 #[test]
@@ -654,11 +720,21 @@ fn indexed_equals_cartesian_with_empty_and_seeded_patterns() {
         cases += 1;
         empty += usize::from(p.rows.is_empty());
         seeded += usize::from(!q.seed.is_empty());
-        nonempty += usize::from(expect != Matches::NoMatch);
-        ambiguous += usize::from(matches!(expect, Matches::Ambiguous { .. }));
+        nonempty += usize::from(!matches!(expect, Ok(Matches::NoMatch)));
+        ambiguous += usize::from(matches!(expect, Ok(Matches::Ambiguous { .. })));
+        let assert_outcome = |got: Run<Matches>, ctx: &str| match (&expect, got) {
+            (Ok(exp), Run::Finished(actual)) => {
+                assert_eq!(&actual, exp, "{ctx} pattern {p:?} query {q:?}");
+            }
+            (Err(exp_found), Run::Unfinished(st)) => {
+                assert_eq!(st.limit, Limit::Profile, "{ctx} pattern {p:?} query {q:?}");
+                assert_eq!(&st.found, exp_found, "{ctx} pattern {p:?} query {q:?}");
+            }
+            (exp, got) => panic!("{ctx} mismatch: expected {exp:?}, got {got:?}"),
+        };
         for e in [Engine::Scan, Engine::Indexed] {
-            let got = finished(run_find(&inst, &cp, &q, e, &mut meter()));
-            assert_eq!(got, expect, "engine {e:?} pattern {p:?} query {q:?}");
+            let got = run_find(&inst, &cp, &q, e, &mut meter());
+            assert_outcome(got, &format!("engine {e:?}"));
             // reversed and rotated join orders
             let labels: Vec<String> = p.rows.keys().cloned().collect();
             let mut rev = labels.clone();
@@ -672,7 +748,7 @@ fn indexed_equals_cartesian_with_empty_and_seeded_patterns() {
                 let got = find_ordered(&inst, &cp, &q, e, &JoinOrder::Custom(ord), &mut meter())
                     .unwrap()
                     .result;
-                assert_eq!(finished(got), expect, "custom order {e:?}");
+                assert_outcome(got, &format!("custom order {e:?}"));
             }
         }
     }
@@ -1492,7 +1568,7 @@ fn instantiate_refuses_forged_or_incompatible_proposals() {
             &unfinished,
             &mut meter()
         ),
-        Err(DpoRefusal::Interrupted)
+        Ok(Run::Unfinished(st)) if st.limit == Limit::Work
     ));
     // the contract-shaped entry point maps refusals to Refusal
     assert!(instantiate(

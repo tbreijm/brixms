@@ -11,7 +11,9 @@ use super::super::transition_contract::{
 use super::super::transition_preview::{RowId, Rows};
 use super::dpo::{apply_rule2, DpoRefusal, DpoStage};
 use super::match_search::{find, ground_id, verify_match, Instance};
-use super::pattern::{normalize_pattern, pattern_profile, stop, Catalogue, CheckedPattern};
+use super::pattern::{
+    normalize_pattern, pattern_profile, pattern_size, stop, Catalogue, CheckedPattern,
+};
 
 /// A checked template bound to one catalogue.
 #[derive(Clone, Debug)]
@@ -64,10 +66,7 @@ pub fn check_template(
     m: &mut Meter,
 ) -> Result<Run<CheckedTemplate>, InputError> {
     pattern_profile(&t.left, "$.left")?;
-    let size = 1
-        + t.left.rows.len()
-        + t.left.vars.len()
-        + t.left.tests.len()
+    let size = pattern_size(&t.left)
         + t.keep.len()
         + t.set_attrs.values().map(BTreeMap::len).sum::<usize>()
         + t.add.values().map(|a| 1 + a.fields.len()).sum::<usize>()
@@ -344,8 +343,8 @@ fn row_id_of(rk: &super::super::transition_contract::RowKey) -> Result<Id, DpoRe
 }
 
 /// Build the concrete rule for one match; see module docs for the DPO
-/// construction.
-fn build_rule(ctx: &Ctx<'_>, mt: &Match) -> Result<Rule2, DpoRefusal> {
+/// construction. Returns the rule and the resulting rows after applying it.
+fn build_rule(ctx: &Ctx<'_>, mt: &Match) -> Result<(Rule2, Rows), DpoRefusal> {
     let t = ctx.ct.template();
     let cat = ctx.ct.catalogue();
     let schema = cat.schema();
@@ -545,8 +544,8 @@ fn build_rule(ctx: &Ctx<'_>, mt: &Match) -> Result<Rule2, DpoRefusal> {
     };
     // Full concrete DPO check (fragments, interface, complement, gluing,
     // equations) at the base rows.
-    apply_rule2(schema, ctx.rows, &rule)?;
-    Ok(rule)
+    let next = apply_rule2(schema, ctx.rows, &rule)?;
+    Ok((rule, next))
 }
 
 fn eval_term(
@@ -599,9 +598,15 @@ pub fn instantiate_detailed(
     m: &mut Meter,
 ) -> Result<Run<Vec<Rule2>>, DpoRefusal> {
     let cat = t.catalogue();
+    if cat.digest() != at.ids.schema {
+        return Err(DpoRefusal::Input(InputError::new(
+            "$.template",
+            "template was checked against a different catalogue than the scope",
+        )));
+    }
     let outcome = match &found.result {
         Run::Finished(o) => o,
-        Run::Unfinished(_) => return Err(DpoRefusal::Interrupted),
+        Run::Unfinished(st) => return Ok(Run::Unfinished(st.clone())),
     };
     // Selection/outcome compatibility (AR-3).
     let selected: Vec<Match> = match (sel, outcome) {
@@ -659,20 +664,26 @@ pub fn instantiate_detailed(
             }
         }
     }
-    let ctx = Ctx {
-        ct: t,
-        rows,
-        base: at.at.pin,
-    };
+    cat.schema()
+        .validate_rows(rows)
+        .map_err(|v| DpoRefusal::from_violation(DpoStage::Base, *v))?;
+    let mut cursor = rows.clone();
     let mut out = Vec::new();
     for mt in &selected {
-        if let Err(limit) = m.charge(Limit::Work, 1 + rows.len() as u64) {
+        if let Err(limit) = m.charge(Limit::Work, 1 + cursor.len() as u64) {
             return Ok(Run::Unfinished(stop(limit, Vec::new())));
         }
         if let Err(limit) = m.charge(Limit::Firings, 1) {
             return Ok(Run::Unfinished(stop(limit, Vec::new())));
         }
-        out.push(build_rule(&ctx, mt)?);
+        let ctx = Ctx {
+            ct: t,
+            rows: &cursor,
+            base: at.at.pin,
+        };
+        let (rule, next) = build_rule(&ctx, mt)?;
+        cursor = next;
+        out.push(rule);
     }
     Ok(Run::Finished(out))
 }

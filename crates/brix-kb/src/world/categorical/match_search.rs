@@ -20,12 +20,14 @@
 use std::collections::BTreeMap;
 
 use super::super::transition_contract::{
-    Const, Deps, Engine, InputError, Limit, Match, MatchResult, Matches, Meter, Mode, Pin, Query,
-    Require, RowKey, Run, Sort, SymRow, Term, Test, Value, WorldIds, D,
+    doc_digest, Const, Cursor, Deps, Engine, Extent, InputError, Lease, Limit, Match, MatchResult,
+    Matches, Meter, Mode, Phase, Pin, Query, ReadMode, Ref, ReplayProfile, Require, RowKey, Run,
+    ScanRead, Sort, SymRow, Term, Test, Value, WorkScope, WorldIds, D, FORMAT_PATTERN,
 };
 use super::super::transition_preview::{pinned_snapshot, scan, RowId, Rows};
 use super::super::WorldSession;
-use super::pattern::{stop, Catalogue, CheckedPattern};
+use super::pattern::{stop_with, Catalogue, CheckedPattern};
+use std::sync::Arc;
 
 /// Tagged document for a complete [`Match`] (`brix.world.match@1`); its `Doc`
 /// digest is the `Selection::Explicit` member ID.
@@ -182,30 +184,70 @@ fn eval_term(t: &Term, bind: &BTreeMap<String, Value>) -> Option<Value> {
     }
 }
 
-pub(crate) fn eval_test(t: &Test, bind: &BTreeMap<String, Value>) -> Option<bool> {
+/// Three-valued outcome of a test under symbolic values. `Unknown` means
+/// some ground replacement of the labelled nulls makes it true and another
+/// makes it false, so neither a match nor its absence may be certified.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Truth {
+    True,
+    False,
+    Unknown,
+}
+
+impl Truth {
+    fn of(b: bool) -> Truth {
+        if b {
+            Truth::True
+        } else {
+            Truth::False
+        }
+    }
+}
+
+/// `None` while an operand is unbound.
+pub(crate) fn eval_truth(t: &Test, bind: &BTreeMap<String, Value>) -> Option<Truth> {
     let two = |a: &Term, b: &Term| Some((eval_term(a, bind)?, eval_term(b, bind)?));
     Some(match t {
+        // Identity of values, as pinned by the seeded-null semantics.
         Test::Eq { a, b } => {
             let (x, y) = two(a, b)?;
-            x == y
+            Truth::of(x == y)
         }
         Test::Ne { a, b } => {
             let (x, y) = two(a, b)?;
-            matches!((&x, &y), (Value::Const(p), Value::Const(q)) if p != q)
+            match (&x, &y) {
+                (Value::Const(p), Value::Const(q)) => Truth::of(p != q),
+                _ if x == y => Truth::False,
+                _ => Truth::Unknown,
+            }
         }
         Test::Lt { a, b } => {
             let (x, y) = two(a, b)?;
-            matches!((&x, &y), (Value::Const(p), Value::Const(q)) if p < q)
+            match (&x, &y) {
+                (Value::Const(p), Value::Const(q)) => Truth::of(p < q),
+                _ if x == y => Truth::False,
+                _ => Truth::Unknown,
+            }
         }
         Test::Le { a, b } => {
             let (x, y) = two(a, b)?;
-            matches!((&x, &y), (Value::Const(p), Value::Const(q)) if p <= q)
+            match (&x, &y) {
+                (Value::Const(p), Value::Const(q)) => Truth::of(p <= q),
+                _ if x == y => Truth::True,
+                _ => Truth::Unknown,
+            }
         }
-        Test::In { a, choices } => {
-            let x = eval_term(a, bind)?;
-            matches!(&x, Value::Const(c) if choices.contains(c))
-        }
+        Test::In { a, choices } => match eval_term(a, bind)? {
+            Value::Const(c) => Truth::of(choices.contains(&c)),
+            Value::Null(_) if choices.is_empty() => Truth::False,
+            Value::Null(_) => Truth::Unknown,
+        },
     })
+}
+
+/// `Some(true)` only for a test that is certainly true.
+pub(crate) fn eval_test(t: &Test, bind: &BTreeMap<String, Value>) -> Option<bool> {
+    eval_truth(t, bind).map(|v| v == Truth::True)
 }
 
 // ---------------------------------------------------------------------------
@@ -232,6 +274,12 @@ struct Search<'a> {
     bind: BTreeMap<String, Value>,
     chosen: Vec<Option<RowKey>>,
     out: Vec<Match>,
+    /// Per test: already decided on the current partial assignment.
+    done: Vec<bool>,
+    /// Decided tests that are `Unknown` on the current assignment.
+    unknown: usize,
+    /// Some candidate was neither accepted nor rejected.
+    undecided: bool,
 }
 
 impl<'a> Search<'a> {
@@ -314,26 +362,52 @@ impl<'a> Search<'a> {
         true
     }
 
-    fn tests_ok(&self) -> bool {
-        self.tests
-            .iter()
-            .all(|t| eval_test(t, &self.bind) != Some(false))
+    /// Decide every test whose operands are now bound, charging one `Work`
+    /// per decision before it is read. `Ok(false)` rejects the assignment;
+    /// `undo` records what to roll back on backtracking.
+    fn decide_tests(
+        &mut self,
+        m: &mut Meter,
+        undo: &mut Vec<(usize, bool)>,
+    ) -> Result<bool, Limit> {
+        for i in 0..self.tests.len() {
+            if self.done[i] {
+                continue;
+            }
+            let Some(v) = eval_truth(&self.tests[i], &self.bind) else {
+                continue;
+            };
+            m.charge(Limit::Work, 1)?;
+            self.done[i] = true;
+            let unknown = v == Truth::Unknown;
+            if unknown {
+                self.unknown += 1;
+            }
+            undo.push((i, unknown));
+            if v == Truth::False {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn undo_tests(&mut self, undo: Vec<(usize, bool)>) {
+        for (i, unknown) in undo {
+            self.done[i] = false;
+            if unknown {
+                self.unknown -= 1;
+            }
+        }
     }
 
     fn rec(&mut self, m: &mut Meter, level: usize) -> Result<bool, Limit> {
-        m.enter()?;
-        let r = self.rec_inner(m, level);
-        m.leave();
-        r
+        self.rec_inner(m, level)
     }
 
     fn rec_inner(&mut self, m: &mut Meter, level: usize) -> Result<bool, Limit> {
         if level == self.order.len() {
-            if !self
-                .tests
-                .iter()
-                .all(|t| eval_test(t, &self.bind) == Some(true))
-            {
+            if self.unknown > 0 || self.done.iter().any(|d| !d) {
+                self.undecided = true;
                 return Ok(false);
             }
             m.charge(Limit::Matches, 1)?;
@@ -360,22 +434,24 @@ impl<'a> Search<'a> {
                 continue;
             }
             let mut newly = Vec::new();
-            let ok = self.unify(atom, rk, &mut newly) && self.tests_ok();
+            let mut undo = Vec::new();
+            let ok = self.unify(atom, rk, &mut newly) && self.decide_tests(m, &mut undo)?;
+            let mut done = false;
             if ok {
                 self.chosen[ai] = Some(rk.clone());
-                let done = self.rec(m, level + 1);
+                // One assignment level per atom assigned.
+                m.enter()?;
+                let r = self.rec(m, level + 1);
+                m.leave();
                 self.chosen[ai] = None;
-                let done = done?;
-                for n in &newly {
-                    self.bind.remove(n);
-                }
-                if done {
-                    return Ok(true);
-                }
-            } else {
-                for n in &newly {
-                    self.bind.remove(n);
-                }
+                done = r?;
+            }
+            self.undo_tests(undo);
+            for n in &newly {
+                self.bind.remove(n);
+            }
+            if done {
+                return Ok(true);
             }
         }
         Ok(false)
@@ -416,14 +492,67 @@ pub fn find_ordered(
     join: &JoinOrder,
     m: &mut Meter,
 ) -> Result<MatchResult, InputError> {
-    let finished = |r: Run<Matches>| MatchResult {
-        result: r,
-        deps: Deps::default(),
+    // Named unexamined scope of an interrupted search: the whole pattern
+    // against this instance.
+    let unsearched = || {
+        vec![Cursor {
+            phase: Phase::Scan,
+            scope: WorkScope::Whole {
+                input: Ref {
+                    format: FORMAT_PATTERN.to_owned(),
+                    digest: p.digest(),
+                },
+            },
+        }]
+    };
+    let relations: Vec<String> = p
+        .pattern()
+        .rows
+        .values()
+        .map(|a| a.relation.clone())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let interrupted = |limit: Limit, found: Vec<Match>| MatchResult {
+        result: Run::Unfinished(stop_with(limit, found, unsearched())),
+        deps: Deps {
+            scans: Vec::new(),
+            gaps: relations
+                .iter()
+                .map(|r| format!("interrupted before the extent of `{r}` was fully read"))
+                .collect(),
+            complete: false,
+        },
+    };
+    let finished = |r: Run<Matches>| {
+        // Every relation the pattern ranges over was enumerated; a claim of
+        // absence depends on exactly those extents being empty of matches.
+        let mode = if matches!(r, Run::Finished(Matches::NoMatch)) {
+            ReadMode::Negative
+        } else {
+            ReadMode::Positive
+        };
+        MatchResult {
+            result: r,
+            deps: Deps {
+                scans: relations
+                    .iter()
+                    .map(|relation| ScanRead {
+                        extent: Extent::All {
+                            relation: relation.clone(),
+                        },
+                        mode,
+                    })
+                    .collect(),
+                gaps: Vec::new(),
+                complete: true,
+            },
+        }
     };
     // Admission: charged first, validated second. Seed errors are input
     // errors raised before any enumeration work.
     if let Err(limit) = m.charge(Limit::Work, 1 + q.seed.len() as u64) {
-        return Ok(finished(Run::Unfinished(stop(limit, Vec::new()))));
+        return Ok(interrupted(limit, Vec::new()));
     }
     if i.catalogue != p.catalogue_id() {
         return Err(InputError::new(
@@ -478,16 +607,33 @@ pub fn find_ordered(
         need,
         bind: seed,
         out: Vec::new(),
+        done: vec![false; tests.len()],
+        unknown: 0,
+        undecided: false,
     };
     // Seeded or constant-only tests that already fail end the search.
-    let alive = s.tests_ok();
-    let res = if alive { s.rec(m, 0) } else { Ok(false) };
+    let mut seeded = Vec::new();
+    let res = match s.decide_tests(m, &mut seeded) {
+        Ok(true) => s.rec(m, 0),
+        other => other,
+    };
     if let Err(limit) = res {
-        return Ok(finished(Run::Unfinished(stop(limit, s.out))));
+        return Ok(interrupted(limit, s.out));
     }
+    let undecided = s.undecided;
     let mut found = s.out;
     found.sort();
     found.dedup();
+    // A candidate whose test depends on a labelled null was neither accepted
+    // nor rejected: absence, uniqueness and exhaustiveness are not certified.
+    let certified = match q.require {
+        Require::Exists | Require::Absent => !found.is_empty(),
+        Require::Unique => found.len() >= 2,
+        Require::All => false,
+    };
+    if undecided && !certified {
+        return Ok(interrupted(Limit::Profile, found));
+    }
     let outcome = match (q.require, found.len()) {
         (_, 0) => Matches::NoMatch,
         (Require::Exists | Require::Absent, _) => Matches::Witness(found.swap_remove(0)),
@@ -504,6 +650,9 @@ pub fn find_ordered(
 /// Check a complete [`Match`] against an instance, pattern and query. Used by
 /// `instantiate` to verify proposal matches independently of the search.
 pub fn verify_match(i: &Instance, p: &CheckedPattern, q: &Query, mt: &Match) -> Result<(), String> {
+    if i.catalogue != p.catalogue_id() {
+        return Err("pattern and instance were checked against different catalogues".into());
+    }
     let pat = p.pattern();
     if mt.rows.keys().ne(pat.rows.keys()) {
         return Err("match labels differ from the pattern".into());
@@ -574,6 +723,9 @@ enum Source {
 pub struct PinnedStore {
     catalogue: Catalogue,
     source: Source,
+    /// The policy identity a world-backed store can attest. A world carries
+    /// none, so a world store without one refuses every scan.
+    policy: Option<D>,
 }
 
 impl std::fmt::Debug for PinnedStore {
@@ -587,6 +739,7 @@ impl PinnedStore {
         PinnedStore {
             catalogue,
             source: Source::Memory(pins),
+            policy: None,
         }
     }
 
@@ -594,6 +747,29 @@ impl PinnedStore {
         PinnedStore {
             catalogue,
             source: Source::World(Box::new(world)),
+            policy: None,
+        }
+    }
+
+    /// Bind the policy identity this store attests for world-backed scans.
+    pub fn with_policy(mut self, policy: D) -> PinnedStore {
+        self.policy = Some(policy);
+        self
+    }
+
+    /// Check the coordinates a store can verify against the caller's
+    /// expectations. Memory stores (tests, replay) vouch only for the schema.
+    fn verify_ids(&self, expected: &WorldIds) -> bool {
+        if expected.schema != self.catalogue.digest() {
+            return false;
+        }
+        match &self.source {
+            Source::Memory(_) => true,
+            Source::World(world) => {
+                expected.program == world.manifest().program_digest
+                    && doc_digest(&ReplayProfile::BETA1).is_ok_and(|d| d == expected.profile)
+                    && self.policy == Some(expected.policy)
+            }
         }
     }
 
@@ -603,7 +779,11 @@ impl PinnedStore {
 
     /// Ground rows at `pin`, charging `Rows` and `Work` before the scan.
     /// `Err(String)` is a refusal reason; `Ok(Err(limit))` an exhausted meter.
-    pub(crate) fn rows_at(&self, pin: &Pin, m: &mut Meter) -> Result<Result<Rows, Limit>, String> {
+    pub(crate) fn rows_at(
+        &self,
+        pin: &Pin,
+        m: &mut Meter,
+    ) -> Result<Result<(Rows, Lease), Limit>, String> {
         match &self.source {
             Source::Memory(pins) => {
                 let rows = pins
@@ -611,13 +791,14 @@ impl PinnedStore {
                     .find(|(p, _)| p == pin)
                     .map(|(_, r)| r)
                     .ok_or_else(|| "pin is not retained by the store".to_string())?;
-                if let Err(l) = m.charge(Limit::Rows, rows.len() as u64) {
-                    return Ok(Err(l));
-                }
+                let lease = match m.reserve(Limit::Rows, rows.len() as u64) {
+                    Ok(l) => l,
+                    Err(l) => return Ok(Err(l)),
+                };
                 if let Err(l) = m.charge(Limit::Work, 1 + rows.len() as u64) {
                     return Ok(Err(l));
                 }
-                Ok(Ok(rows.clone()))
+                Ok(Ok((rows.clone(), lease)))
             }
             Source::World(world) => {
                 let base = *pin;
@@ -629,14 +810,15 @@ impl PinnedStore {
                     .values()
                     .map(|c| *c as u64)
                     .sum();
-                if let Err(l) = m.charge(Limit::Rows, total) {
-                    return Ok(Err(l));
-                }
+                let lease = match m.reserve(Limit::Rows, total) {
+                    Ok(l) => l,
+                    Err(l) => return Ok(Err(l)),
+                };
                 if let Err(l) = m.charge(Limit::Work, 1 + total) {
                     return Ok(Err(l));
                 }
                 let rows = scan(&snapshot, self.catalogue.schema()).map_err(|e| e.to_string())?;
-                Ok(Ok(rows))
+                Ok(Ok((rows, lease)))
             }
         }
     }
@@ -648,6 +830,9 @@ pub struct VerifiedInstance {
     pub pin: Pin,
     pub rows: Rows,
     pub instance: Instance,
+    /// Live-row allowance held while this instance exists; released when the
+    /// last clone is dropped.
+    _rows_lease: Arc<Lease>,
 }
 
 /// F1 `scan_at`: scan the pinned revision, verify the catalogue against
@@ -664,12 +849,12 @@ pub fn scan_at(
     m: &mut Meter,
 ) -> Result<Run<VerifiedInstance>, super::super::transition_contract::Refusal> {
     use super::super::transition_contract::Refusal;
-    if expected.schema != store.catalogue.digest() {
+    if !store.verify_ids(expected) {
         return Err(Refusal::default());
     }
-    let rows = match store.rows_at(&pin, m) {
+    let (rows, lease) = match store.rows_at(&pin, m) {
         Err(_) => return Err(Refusal::default()),
-        Ok(Err(limit)) => return Ok(Run::Unfinished(stop(limit, Vec::new()))),
+        Ok(Err(limit)) => return Ok(Run::Unfinished(stop_with(limit, Vec::new(), Vec::new()))),
         Ok(Ok(r)) => r,
     };
     store
@@ -682,6 +867,7 @@ pub fn scan_at(
         pin,
         rows,
         instance,
+        _rows_lease: Arc::new(lease),
     }))
 }
 

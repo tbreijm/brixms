@@ -94,6 +94,14 @@ impl Catalogue {
 }
 
 pub(crate) fn stop(limit: Limit, found: Vec<super::super::transition_contract::Match>) -> Stop {
+    stop_with(limit, found, Vec::new())
+}
+
+pub(crate) fn stop_with(
+    limit: Limit,
+    found: Vec<super::super::transition_contract::Match>,
+    unsearched: Vec<super::super::transition_contract::Cursor>,
+) -> Stop {
     let mut found = found;
     found.sort();
     Stop {
@@ -102,8 +110,15 @@ pub(crate) fn stop(limit: Limit, found: Vec<super::super::transition_contract::M
         outstanding: Vec::new(),
         contradicted: Vec::new(),
         found,
-        unsearched: Vec::new(),
+        unsearched,
     }
+}
+
+/// Work units to visit every part of a pattern body once: the pattern, each
+/// variable, each test, and each row with each of its field terms. Standalone
+/// admission and template admission both charge this.
+pub(crate) fn pattern_size(p: &Pattern) -> usize {
+    1 + p.vars.len() + p.tests.len() + p.rows.values().map(|a| 1 + a.fields.len()).sum::<usize>()
 }
 
 /// Output of `check_pattern`: a normalized, well-sorted pattern bound to one
@@ -363,15 +378,19 @@ pub fn check_pattern(
     m: &mut Meter,
 ) -> Result<Run<CheckedPattern>, InputError> {
     pattern_profile(&p, "$")?;
-    let size = 1
-        + p.vars.len()
-        + p.tests.len()
-        + p.rows.values().map(|a| 1 + a.fields.len()).sum::<usize>();
-    if let Err(limit) = m.charge(Limit::Work, size as u64) {
+    if let Err(limit) = m.charge(Limit::Work, pattern_size(&p) as u64) {
         return Ok(Run::Unfinished(stop(limit, Vec::new())));
     }
     let pattern = normalize_pattern(s, &p, "$")?;
-    let digest = super::super::transition_contract::doc_digest(&pattern)?;
+    // The identity encoding is built (and so charged) before hashing.
+    let bytes = super::super::transition_contract::encode_doc(&pattern)?;
+    if let Err(limit) = m.charge(Limit::Bytes, bytes.len() as u64) {
+        return Ok(Run::Unfinished(stop(limit, Vec::new())));
+    }
+    let digest = super::super::transition_contract::doc_digest_of_bytes(
+        <Pattern as super::super::transition_contract::WireDoc>::FORMAT,
+        &bytes,
+    );
     Ok(Run::Finished(CheckedPattern {
         catalogue: s.digest(),
         pattern,

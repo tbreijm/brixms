@@ -31,6 +31,8 @@ use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::Arc;
 
 use brix_canon::{CanonWriter, Date, Digest, Domain};
 use serde::de::{
@@ -1388,11 +1390,64 @@ placeholder!(
     Conflict,
     /// F2 placeholder.
     ApplyReceipt,
-    /// F6 placeholder.
-    Deps,
     /// F2 placeholder.
     Refusal,
 );
+
+/// What a read covered (F6 `Extent`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Extent {
+    All {
+        relation: String,
+    },
+    Incoming {
+        relation: String,
+        arrow: String,
+        key: String,
+    },
+}
+
+/// How a read was used (F6 `ReadMode`). `Negative` records the extent whose
+/// emptiness a "no match" or absence claim depends on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadMode {
+    Positive,
+    Negative,
+    Aggregate,
+}
+
+/// One enumerated extent (F6 `ScanRead`, without its locus: the matcher
+/// reads an in-memory instance whose point is bound by the caller).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScanRead {
+    pub extent: Extent,
+    pub mode: ReadMode,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// Partial F6 dependency record: the extents read, named gaps, and whether
+/// the record is a complete account of the read set. The default (nothing
+/// recorded, not complete) is the empty object; a record that claims
+/// completeness never omits an extent an absence claim depends on.
+// CONTRACT-QUESTION: the full F6 `Deps` (subject, loci, extractor, rows,
+// idents) belongs to lane B's wire rework; this carries only what the matcher
+// can honestly populate.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Deps {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scans: Vec<ScanRead>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gaps: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub complete: bool,
+}
 
 /// F3 obligation (minimal real shape): an open obligation carries the identity
 /// of what must still be done, so an interrupted run preserves it. `{}` is
@@ -1449,14 +1504,35 @@ pub enum Run<T> {
     Unfinished(Stop),
 }
 
+/// A reservation of live rows or nulls. Dropping it releases the allowance
+/// exactly once; clones of the owning value share one lease.
+#[derive(Debug)]
+pub struct Lease {
+    live: Arc<AtomicU64>,
+    n: u64,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.live.fetch_sub(self.n, AtomicOrdering::SeqCst);
+    }
+}
+
 /// Resource meter. Private counters; charging uses checked arithmetic
 /// **before** work (F0). A fresh standalone command constructs one, internal
 /// calls borrow it, a retry/replan sequence shares it.
+///
+/// Work, bytes, firings, unions, matches and attempts are cumulative. Rows and
+/// nulls are *live* counts: [`Meter::reserve`] returns a [`Lease`] that gives
+/// the allowance back when dropped, and `used` reports their high-water mark.
+/// [`Meter::charge`] on rows or nulls is a reservation that is never released.
 #[derive(Debug)]
 pub struct Meter {
     limits: MeterLimits,
     used: MeterLimits,
     depth_now: u32,
+    live_rows: Arc<AtomicU64>,
+    live_nulls: Arc<AtomicU64>,
 }
 
 impl Meter {
@@ -1465,6 +1541,8 @@ impl Meter {
             limits,
             used: MeterLimits::default(),
             depth_now: 0,
+            live_rows: Arc::new(AtomicU64::new(0)),
+            live_nulls: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -1472,7 +1550,7 @@ impl Meter {
         &self.limits
     }
 
-    /// Consumption so far (`depth` is the high-water mark).
+    /// Consumption so far (`depth`, `rows` and `nulls` are high-water marks).
     pub fn used(&self) -> &MeterLimits {
         &self.used
     }
@@ -1481,21 +1559,45 @@ impl Meter {
     /// refusal nothing is consumed and the exhausted [`Limit`] is returned.
     /// `Depth` is charged with [`Meter::enter`], `Profile` never by count.
     pub fn charge(&mut self, limit: Limit, n: u64) -> Result<(), Limit> {
+        if matches!(limit, Limit::Rows | Limit::Nulls) {
+            std::mem::forget(self.reserve(limit, n)?);
+            return Ok(());
+        }
         let (used, cap) = match limit {
             Limit::Work => (&mut self.used.work, self.limits.work),
             Limit::Bytes => (&mut self.used.bytes, self.limits.bytes),
             Limit::Firings => (&mut self.used.firings, self.limits.firings),
             Limit::Unions => (&mut self.used.unions, self.limits.unions),
-            Limit::Rows => (&mut self.used.rows, self.limits.rows),
-            Limit::Nulls => (&mut self.used.nulls, self.limits.nulls),
             Limit::Matches => (&mut self.used.matches, self.limits.matches),
             Limit::Attempts => (&mut self.used.attempts, self.limits.attempts),
-            Limit::Depth | Limit::Profile => return Err(limit),
+            Limit::Rows | Limit::Nulls | Limit::Depth | Limit::Profile => return Err(limit),
         };
         match used.checked_add(n) {
             Some(next) if next <= cap => {
                 *used = next;
                 Ok(())
+            }
+            _ => Err(limit),
+        }
+    }
+
+    /// Reserve `n` live rows or nulls before allocating them. The returned
+    /// lease releases them on drop.
+    pub fn reserve(&mut self, limit: Limit, n: u64) -> Result<Lease, Limit> {
+        let (live, used, cap) = match limit {
+            Limit::Rows => (&self.live_rows, &mut self.used.rows, self.limits.rows),
+            Limit::Nulls => (&self.live_nulls, &mut self.used.nulls, self.limits.nulls),
+            _ => return Err(limit),
+        };
+        let now = live.load(AtomicOrdering::SeqCst);
+        match now.checked_add(n) {
+            Some(next) if next <= cap => {
+                live.store(next, AtomicOrdering::SeqCst);
+                *used = (*used).max(next);
+                Ok(Lease {
+                    live: Arc::clone(live),
+                    n,
+                })
             }
             _ => Err(limit),
         }

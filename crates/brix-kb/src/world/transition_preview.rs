@@ -648,7 +648,10 @@ fn scan_row_bytes(relation: &str, key: &WorldKey, tuple: &WorldTuple) -> usize {
 }
 
 /// Charge a candidate row set exactly as `scan` would when re-reading it.
-fn check_scan_footprint(rows: &Rows, schema: &Schema) -> Result<(), PreviewError> {
+pub(in crate::world) fn check_scan_footprint(
+    rows: &Rows,
+    schema: &Schema,
+) -> Result<(), PreviewError> {
     let mut bytes = 0usize;
     for (id, fields) in rows {
         let tuple = record(id, fields, &schema.relations[&id.relation]).to_tuple();
@@ -662,6 +665,14 @@ fn check_scan_footprint(rows: &Rows, schema: &Schema) -> Result<(), PreviewError
         }
     }
     Ok(())
+}
+
+pub(in crate::world) fn check_gates(
+    schema: &Schema,
+    before: &Rows,
+    after: &Rows,
+) -> Result<Vec<GateReport>, PreviewError> {
+    gate::check(schema, before, after)
 }
 
 pub(in crate::world) fn check_size(rows: &Rows) -> Result<(), PreviewError> {
