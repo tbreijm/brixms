@@ -396,14 +396,32 @@ fn production_find_agrees_with_cartesian_oracle() {
             }
         };
         st.find_cases += 1;
-        let oracle = o::matcher::find(&o::matcher::Inst { rows: rows.clone() }, &pat, &q);
+        let oracle = o::matcher::find_checked(&o::matcher::Inst { rows: rows.clone() }, &pat, &q);
         let mut outputs = Vec::new();
         for engine in [Engine::Scan, Engine::Indexed] {
             let r = tc::find(&inst, &checked, &prod_q, engine, &mut Meter::new(big()));
             outputs.push(r);
         }
         match (&oracle, &outputs[0], &outputs[1]) {
-            (Ok(om_), Ok(scan), Ok(idx)) => {
+            (Ok(o::matcher::FindOutcome::Undecided(exp_found)), Ok(scan), Ok(idx)) => {
+                assert_eq!(scan, idx, "case {case}: engines disagree");
+                let Run::Unfinished(stop) = &scan.result else {
+                    panic!(
+                        "case {case}: expected Unfinished(Profile) for symbolic test, got {:?}",
+                        scan.result
+                    )
+                };
+                assert_eq!(stop.limit, tc::Limit::Profile);
+                let want_found: Vec<tc::Match> = exp_found
+                    .iter()
+                    .map(|m| prod_json(&om::enc_match(m)))
+                    .collect();
+                assert_eq!(
+                    stop.found, want_found,
+                    "case {case}: partial matches differ"
+                );
+            }
+            (Ok(o::matcher::FindOutcome::Certified(om_)), Ok(scan), Ok(idx)) => {
                 assert_eq!(scan, idx, "case {case}: engines disagree");
                 let Run::Finished(pm) = &scan.result else {
                     panic!("case {case}: unfinished with a huge budget")
@@ -1223,7 +1241,7 @@ fn fresh_arrow_slot_round_trips_and_resolves() {
             logical: brix_canon::Digest::from_bytes([3; 32]),
         },
         ids: tc::WorldIds {
-            schema: brix_canon::Digest::from_bytes([4; 32]),
+            schema: cat.digest(),
             policy: brix_canon::Digest::from_bytes([5; 32]),
             program: brix_canon::Digest::from_bytes([6; 32]),
             profile: brix_canon::Digest::from_bytes([7; 32]),

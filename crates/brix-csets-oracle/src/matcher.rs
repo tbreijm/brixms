@@ -32,40 +32,78 @@ fn resolve(t: &Term, env: &Map<Value>) -> Option<Value> {
     }
 }
 
-/// `Some(true/false)` when every variable is bound, `None` otherwise.
-pub fn eval_test(t: &Test, env: &Map<Value>) -> Option<bool> {
+/// Three-valued test outcome under symbolic values (`Unknown` means some
+/// ground replacement of a labelled null makes the test true and another
+/// makes it false, so neither a match nor its absence may be certified).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Truth {
+    True,
+    False,
+    Unknown,
+}
+
+impl Truth {
+    fn of(b: bool) -> Truth {
+        if b {
+            Truth::True
+        } else {
+            Truth::False
+        }
+    }
+}
+
+/// Outcome of an oracle search under three-valued symbolic test semantics.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FindOutcome {
+    Certified(Matches),
+    Undecided(Vec<Match>),
+}
+
+/// Three-valued test evaluation when every variable is bound, `None` otherwise.
+pub fn eval_truth(t: &Test, env: &Map<Value>) -> Option<Truth> {
     let both = |a: &Term, b: &Term| Some((resolve(a, env)?, resolve(b, env)?));
     Some(match t {
         Test::Eq(a, b) => {
             let (x, y) = both(a, b)?;
-            x == y
+            Truth::of(x == y)
         }
         Test::Ne(a, b) => {
             let (x, y) = both(a, b)?;
             match (&x, &y) {
-                (Value::Const(p), Value::Const(q)) => cmp_const(p, q) != Ordering::Equal,
-                _ => false,
+                (Value::Const(p), Value::Const(q)) => Truth::of(cmp_const(p, q) != Ordering::Equal),
+                _ if x == y => Truth::False,
+                _ => Truth::Unknown,
             }
         }
         Test::Lt(a, b) => {
             let (x, y) = both(a, b)?;
             match (&x, &y) {
-                (Value::Const(p), Value::Const(q)) => cmp_const(p, q) == Ordering::Less,
-                _ => false,
+                (Value::Const(p), Value::Const(q)) => Truth::of(cmp_const(p, q) == Ordering::Less),
+                _ if x == y => Truth::False,
+                _ => Truth::Unknown,
             }
         }
         Test::Le(a, b) => {
             let (x, y) = both(a, b)?;
             match (&x, &y) {
-                (Value::Const(p), Value::Const(q)) => cmp_const(p, q) != Ordering::Greater,
-                _ => false,
+                (Value::Const(p), Value::Const(q)) => {
+                    Truth::of(cmp_const(p, q) != Ordering::Greater)
+                }
+                _ if x == y => Truth::True,
+                _ => Truth::Unknown,
             }
         }
         Test::In(a, choices) => match resolve(a, env)? {
-            Value::Const(c) => choices.contains(&c),
-            Value::Null(_) => false,
+            Value::Const(c) => Truth::of(choices.contains(&c)),
+            Value::Null(_) if choices.is_empty() => Truth::False,
+            Value::Null(_) => Truth::Unknown,
         },
     })
+}
+
+/// `Some(true)` only when every variable is bound and the test is certainly true.
+pub fn eval_test(t: &Test, env: &Map<Value>) -> Option<bool> {
+    eval_truth(t, env).map(|v| v == Truth::True)
 }
 
 fn unify(t: &Term, v: &Value, env: &mut Map<Value>) -> bool {
@@ -99,6 +137,10 @@ fn check_seed(pat: &Pattern, q: &Query) -> Result<(), OErr> {
 
 /// Every match, sorted in F1 order, by walking the full Cartesian product.
 pub fn all_matches(inst: &Inst, pat: &Pattern, q: &Query) -> Result<Vec<Match>, OErr> {
+    Ok(all_matches_checked(inst, pat, q)?.0)
+}
+
+fn all_matches_checked(inst: &Inst, pat: &Pattern, q: &Query) -> Result<(Vec<Match>, bool), OErr> {
     check_seed(pat, q)?;
     let labels: Vec<(&String, &crate::model::Atom)> = pat.rows.iter().collect();
     // Candidate list of each label: every row of that relation.
@@ -112,12 +154,15 @@ pub fn all_matches(inst: &Inst, pat: &Pattern, q: &Query) -> Result<Vec<Match>, 
         })
         .collect();
     let mut found: Vec<Match> = Vec::new();
+    let mut undecided = false;
     // Odometer over the product; an empty label list gives exactly one tuple.
     if cands.iter().all(|c| !c.is_empty()) {
         let mut idx = vec![0usize; labels.len()];
         'tuples: loop {
-            if let Some(m) = try_tuple(&labels, &cands, &idx, pat, q) {
-                found.push(m);
+            match try_tuple(&labels, &cands, &idx, pat, q) {
+                TupleOutcome::Match(m) => found.push(m),
+                TupleOutcome::Undecided => undecided = true,
+                TupleOutcome::NoMatch => {}
             }
             let mut pos = labels.len();
             loop {
@@ -135,7 +180,13 @@ pub fn all_matches(inst: &Inst, pat: &Pattern, q: &Query) -> Result<Vec<Match>, 
     }
     found.sort_by(cmp_match);
     found.dedup_by(|a, b| cmp_match(a, b) == Ordering::Equal);
-    Ok(found)
+    Ok((found, undecided))
+}
+
+enum TupleOutcome {
+    Match(Match),
+    Undecided,
+    NoMatch,
 }
 
 fn try_tuple(
@@ -144,13 +195,13 @@ fn try_tuple(
     idx: &[usize],
     pat: &Pattern,
     q: &Query,
-) -> Option<Match> {
+) -> TupleOutcome {
     let chosen: Vec<&SymRow> = idx.iter().enumerate().map(|(i, &k)| cands[i][k]).collect();
     if q.mode == Mode::Monic {
         for i in 0..chosen.len() {
             for j in (i + 1)..chosen.len() {
                 if cmp_rowkey(&chosen[i].id, &chosen[j].id) == Ordering::Equal {
-                    return None;
+                    return TupleOutcome::NoMatch;
                 }
             }
         }
@@ -159,20 +210,30 @@ fn try_tuple(
     let mut rows: Map<RowKey> = Map::new();
     for ((label, atom), row) in labels.iter().zip(&chosen) {
         if !unify(&atom.key, &row.id.key, &mut env) {
-            return None;
+            return TupleOutcome::NoMatch;
         }
         for (f, t) in &atom.fields {
-            let v = row.fields.get(f)?;
+            let Some(v) = row.fields.get(f) else {
+                return TupleOutcome::NoMatch;
+            };
             if !unify(t, v, &mut env) {
-                return None;
+                return TupleOutcome::NoMatch;
             }
         }
         rows.insert((*label).clone(), row.id.clone());
     }
-    if !pat.tests.iter().all(|t| eval_test(t, &env) == Some(true)) {
-        return None;
+    let mut any_unknown = false;
+    for t in &pat.tests {
+        match eval_truth(t, &env) {
+            Some(Truth::True) => {}
+            Some(Truth::False) => return TupleOutcome::NoMatch,
+            Some(Truth::Unknown) | None => any_unknown = true,
+        }
     }
-    Some(Match {
+    if any_unknown {
+        return TupleOutcome::Undecided;
+    }
+    TupleOutcome::Match(Match {
         rows,
         bindings: env,
     })
@@ -202,4 +263,19 @@ pub fn classify(require: Require, mut all: Vec<Match>) -> Matches {
 /// Oracle `match` operation.
 pub fn find(inst: &Inst, pat: &Pattern, q: &Query) -> Result<Matches, OErr> {
     Ok(classify(q.require, all_matches(inst, pat, q)?))
+}
+
+/// Oracle `match` operation reporting symbolic uncertainty separately from
+/// certified absence/uniqueness/exhaustiveness.
+pub fn find_checked(inst: &Inst, pat: &Pattern, q: &Query) -> Result<FindOutcome, OErr> {
+    let (all, undecided) = all_matches_checked(inst, pat, q)?;
+    let certified = match q.require {
+        Require::Exists | Require::Absent => !all.is_empty(),
+        Require::Unique => all.len() >= 2,
+        Require::All => false,
+    };
+    if undecided && !certified {
+        return Ok(FindOutcome::Undecided(all));
+    }
+    Ok(FindOutcome::Certified(classify(q.require, all)))
 }
