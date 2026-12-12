@@ -10,7 +10,9 @@
 //!
 //! Rule legs and supplied matches are key-preserving inclusions.
 
-use super::{TupleRecord, WorldBatchOp, WorldError, WorldKey, WorldSession, WorldSnapshot};
+use super::{
+    TupleRecord, WorldBatchOp, WorldError, WorldKey, WorldSession, WorldSnapshot, WorldTuple,
+};
 use brix_canon::{CanonWriter, Digest, Domain};
 use serde::{Deserialize, Serialize};
 use soc_core::store::TrieMap;
@@ -342,6 +344,9 @@ fn plan(
         rows.insert(id.clone(), fields.clone());
     }
     check_size(&rows)?;
+    // The verifier rescans the child under the same charge; refuse here what it
+    // would refuse there, so Ready (and apply) never outruns verify.
+    check_scan_footprint(&rows, schema)?;
     if let Err(violation) = schema.validate_rows(&rows) {
         return Ok(Preview::Blocked(*violation));
     }
@@ -581,10 +586,7 @@ fn scan(snapshot: &WorldSnapshot, schema: &Schema) -> Result<Rows, PreviewError>
                 if count > expected {
                     return Err(PreviewError::IncompleteScan(name.clone()));
                 }
-                bytes = bytes
-                    .saturating_add(name.len())
-                    .saturating_add(key.as_bytes().len())
-                    .saturating_add(tuple.as_bytes().len());
+                bytes = bytes.saturating_add(scan_row_bytes(name, &key, &tuple));
                 if bytes > MAX_BYTES {
                     return Err(PreviewError::BudgetExceeded);
                 }
@@ -631,6 +633,32 @@ fn scan(snapshot: &WorldSnapshot, schema: &Schema) -> Result<Rows, PreviewError>
         }
     }
     Ok(rows)
+}
+
+/// The scan's per-row charge: relation name, storage key and encoded tuple.
+/// Shared by `scan` and `check_scan_footprint` so the two cannot drift.
+fn scan_row_bytes(relation: &str, key: &WorldKey, tuple: &WorldTuple) -> usize {
+    relation
+        .len()
+        .saturating_add(key.as_bytes().len())
+        .saturating_add(tuple.as_bytes().len())
+}
+
+/// Charge a candidate row set exactly as `scan` would when re-reading it.
+fn check_scan_footprint(rows: &Rows, schema: &Schema) -> Result<(), PreviewError> {
+    let mut bytes = 0usize;
+    for (id, fields) in rows {
+        let tuple = record(id, fields, &schema.relations[&id.relation]).to_tuple();
+        bytes = bytes.saturating_add(scan_row_bytes(
+            &id.relation,
+            &WorldKey::from_str(&id.key),
+            &tuple,
+        ));
+        if bytes > MAX_BYTES {
+            return Err(PreviewError::BudgetExceeded);
+        }
+    }
+    Ok(())
 }
 
 fn check_size(rows: &Rows) -> Result<(), PreviewError> {
