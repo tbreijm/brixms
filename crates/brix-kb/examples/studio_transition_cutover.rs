@@ -16,8 +16,8 @@ use std::path::Path;
 const MOTIFS: &str = "catalogue::motifs";
 const USES: &str = "catalogue::motif_uses";
 const SONGS: &str = "identity::songs";
-const MEMBERSHIP: &str = "music::motif_membership";
-const STANDING: &str = "music::standing";
+const MEMBERSHIP: &str = "catalogue::motif_membership";
+const STANDING: &str = "claims::standing";
 const CLAIMS: &str = "claims::claims";
 const GATE: &str = "retire_only_unreferenced_drafts";
 // Studio's `motif_membership` lets a curated use (via 0) outrank any heard
@@ -329,10 +329,19 @@ fn run(studio: &Path, scratch: &Path) {
         ..empty
     };
 
-    let mut world = WorldSession::from_program_with_sources(&decision_root, "music", &sources)
+    let mut world = WorldSession::from_program_with_sources(&decision_root, "main", &sources)
         .expect("open Studio's full executable BrixMS model");
+    let studio_head = std::process::Command::new("git")
+        .arg("-C")
+        .arg(studio)
+        .args(["rev-parse", "--short", "HEAD"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        .unwrap_or_else(|| "unknown".into());
     println!(
-        "Studio program {}.",
+        "Studio git HEAD {studio_head}; program {}.",
         world.manifest().program_digest.to_hex()
     );
     let studio_before = world
