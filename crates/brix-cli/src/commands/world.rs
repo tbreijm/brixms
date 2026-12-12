@@ -41,6 +41,7 @@ pub const WORLD_JSON_SCHEMA: &str = "brix.cli.world-result@1";
 /// Main entry point for `brix world` subcommand execution.
 pub fn execute_world(op: &WorldOp, json_out: bool) -> u8 {
     match op {
+        WorldOp::Transition(op) => super::world_transition::execute(op),
         WorldOp::QueryMany { dir } => super::world_query_many::execute(dir),
         WorldOp::CheckBatch {
             dir,
@@ -1382,7 +1383,7 @@ pub(super) fn print_world_error(cmd: &str, err: &WorldError, json_out: bool) -> 
     exit_code
 }
 
-fn parse_digest_hex(hex: &str) -> Result<Digest, String> {
+pub(super) fn parse_digest_hex(hex: &str) -> Result<Digest, String> {
     if hex.len() != 64 {
         return Err(format!("expected 64 hex chars, got {}", hex.len()));
     }

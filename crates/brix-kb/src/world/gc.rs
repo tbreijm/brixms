@@ -313,7 +313,9 @@ pub fn gc_world(dir: impl AsRef<Path>, opts: &GcOptions) -> Result<GcReport, Wor
     if !paths.world_json().exists() {
         return Err(WorldError::ManifestNotFound);
     }
+    super::manifest::require_legacy_manifest(&paths.world_json())?;
     let _lock = WorldLockGuard::acquire(root)?;
+    super::manifest::require_legacy_manifest(&paths.world_json())?;
     let roots = collect_roots(root, &paths, opts.keep_revisions)?;
 
     let mut store = FileNodeStore::new(root)?;

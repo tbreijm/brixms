@@ -103,6 +103,7 @@ pub enum Command {
 /// A `brix world` sub-operation and its arguments (ADR-0046 P5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorldOp {
+    Transition(TransitionOp),
     QueryMany {
         dir: PathBuf,
     },
@@ -239,6 +240,36 @@ pub enum WorldOp {
         expect_caller: Option<String>,
         expect_grants: Vec<String>,
         expect_release: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransitionOp {
+    Init {
+        dir: PathBuf,
+        world_id: String,
+        schema: PathBuf,
+    },
+    Status {
+        dir: PathBuf,
+    },
+    Preview {
+        dir: PathBuf,
+        schema: PathBuf,
+        base: PathBuf,
+        rule: PathBuf,
+        request_key: String,
+    },
+    Apply {
+        dir: PathBuf,
+        schema: PathBuf,
+        proposal: PathBuf,
+    },
+    Verify {
+        dir: PathBuf,
+        schema: PathBuf,
+        revision: u64,
+        expect_digest: String,
     },
 }
 
@@ -1632,7 +1663,7 @@ fn parse_rev(raw: &str, cmd_name: &str, json: bool) -> Result<u64, CliUsageError
 pub fn parse_world_args(args: &[String], json: bool) -> Result<Command, CliUsageError> {
     if args.is_empty() {
         return Err(CliUsageError::usage(
-            "missing sub-command for 'brix world'\nUsage: brix world <init|batch|checks|check-batch|sync|upgrade|query|query-many|query-named|decide|show|explain|audit|verify|import-kb|open-check|gc> ...".to_string(),
+            "missing sub-command for 'brix world'\nUsage: brix world <init|batch|checks|check-batch|sync|upgrade|query|query-many|query-named|decide|show|explain|audit|verify|import-kb|open-check|gc|transition> ...".to_string(),
             json,
             Some("world".to_string()),
         ));
@@ -1640,6 +1671,7 @@ pub fn parse_world_args(args: &[String], json: bool) -> Result<Command, CliUsage
     let sub = &args[0];
     let rest = &args[1..];
     let op = match sub.as_str() {
+        "transition" => WorldOp::Transition(parse_world_transition_args(rest, json)?),
         "init" => parse_world_init_args(rest, json)?,
         "upgrade" => parse_world_upgrade_args(rest, json)?,
         "batch" => parse_world_batch_args(rest, json)?,
@@ -1674,7 +1706,7 @@ pub fn parse_world_args(args: &[String], json: bool) -> Result<Command, CliUsage
         other => {
             return Err(CliUsageError::usage(
                 format!(
-                    "unknown 'brix world' sub-command: '{other}'\nUsage: brix world <init|batch|checks|check-batch|sync|upgrade|query|query-many|query-named|decide|show|explain|audit|verify|evidence|verify-evidence|import-kb|open-check|gc> ..."
+                    "unknown 'brix world' sub-command: '{other}'\nUsage: brix world <init|batch|checks|check-batch|sync|upgrade|query|query-many|query-named|decide|show|explain|audit|verify|evidence|verify-evidence|import-kb|open-check|gc|transition> ..."
                 ),
                 json,
                 Some("world".to_string()),
@@ -1682,6 +1714,67 @@ pub fn parse_world_args(args: &[String], json: bool) -> Result<Command, CliUsage
         }
     };
     Ok(Command::World { op, json })
+}
+
+fn parse_world_transition_args(args: &[String], json: bool) -> Result<TransitionOp, CliUsageError> {
+    let command = "world transition";
+    let invalid = || {
+        CliUsageError::usage(
+            "usage: brix world transition <init|status|preview|apply|verify> ...\nRun 'brix --help' for the transition command arguments.",
+            json,
+            Some(command.into()),
+        )
+    };
+    let args: Vec<_> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|arg| *arg != "--json")
+        .collect();
+    if args
+        .iter()
+        .any(|arg| arg.is_empty() || arg.starts_with('-'))
+    {
+        return Err(invalid());
+    }
+    let operation = match args.as_slice() {
+        ["init", dir, world_id, schema] => TransitionOp::Init {
+            dir: PathBuf::from(dir),
+            world_id: (*world_id).into(),
+            schema: PathBuf::from(schema),
+        },
+        ["status", dir] => TransitionOp::Status {
+            dir: PathBuf::from(dir),
+        },
+        ["preview", dir, schema, base, rule, request_key] => TransitionOp::Preview {
+            dir: PathBuf::from(dir),
+            schema: PathBuf::from(schema),
+            base: PathBuf::from(base),
+            rule: PathBuf::from(rule),
+            request_key: (*request_key).into(),
+        },
+        ["apply", dir, schema, proposal] => TransitionOp::Apply {
+            dir: PathBuf::from(dir),
+            schema: PathBuf::from(schema),
+            proposal: PathBuf::from(proposal),
+        },
+        ["verify", dir, schema, revision, digest] => {
+            if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(CliUsageError::usage(
+                    "expected a 64-digit hexadecimal commit digest",
+                    json,
+                    Some("world transition verify".into()),
+                ));
+            }
+            TransitionOp::Verify {
+                dir: PathBuf::from(dir),
+                schema: PathBuf::from(schema),
+                revision: parse_rev(revision, "world transition verify", json)?,
+                expect_digest: (*digest).into(),
+            }
+        }
+        _ => return Err(invalid()),
+    };
+    Ok(operation)
 }
 
 fn parse_world_sync_args(args: &[String], json: bool) -> Result<WorldOp, CliUsageError> {
@@ -3305,6 +3398,14 @@ Commands:
       operator/view costs and whole-commit I/O observations for fresh commits.
       --chunk-operations commits up to N operations per revision. Earlier
       revisions endure after a failure. Retry with the same input and options.
+
+  world transition init <dir> <world-id> <schema.json>
+  world transition status <dir>
+  world transition preview <dir> <schema.json> <base.json> <rule.json> <idempotency-key>
+  world transition apply <dir> <schema.json> <proposal.json>
+  world transition verify <dir> <schema.json> <revision> <expected-commit-digest>
+      Checked transitions for managed worlds. Init and status emit base JSON.
+      A ready preview emits proposal JSON suitable for apply.
 
   serve --stdio [--trusted-host]
       Run a long-running JSON-lines protocol (schema 'brix.serve@1') over

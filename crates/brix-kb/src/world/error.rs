@@ -86,6 +86,8 @@ impl fmt::Display for CrashPoint {
 #[derive(Debug)]
 pub enum WorldError {
     ReadOnlySession,
+    /// A managed world requires the revision-bound transition publisher.
+    TransitionWriteRequired,
     /// Filesystem I/O error.
     Io(std::io::Error),
     /// World manifest `world.json` was not found.
@@ -193,6 +195,9 @@ impl fmt::Display for WorldError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ReadOnlySession => write!(f, "world session is read-only"),
+            Self::TransitionWriteRequired => {
+                write!(f, "managed world requires the checked transition workflow")
+            }
             Self::Io(e) => write!(f, "world I/O error: {e}"),
             Self::ManifestNotFound => write!(f, "world manifest 'world.json' not found"),
             Self::WorldAlreadyExists => write!(f, "world directory already exists"),

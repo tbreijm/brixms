@@ -8,6 +8,7 @@ use super::error::WorldError;
 
 pub const WORLD_SCHEMA: &str = "brix.world@1";
 pub const WORLD_PROFILE: &str = "brix.world@1";
+pub(super) const TRANSITION_WORLD_SCHEMA: &str = "brix.world.transition@1";
 const MANIFEST_DOMAIN_TAG: &str = "brix.world@1";
 
 /// Declaration of a single keyed relation in the world catalog.
@@ -197,15 +198,30 @@ impl WorldManifest {
     }
 
     pub fn from_json(v: &JsonValue) -> Result<Self, WorldError> {
+        Self::from_json_for_schema(v, WORLD_SCHEMA)
+    }
+
+    pub(super) fn from_transition_json(v: &JsonValue) -> Result<Self, WorldError> {
+        let manifest = Self::from_json_for_schema(v, TRANSITION_WORLD_SCHEMA)?;
+        if manifest.program_required || manifest.profile != TRANSITION_WORLD_SCHEMA {
+            return Err(WorldError::InvalidSchema(
+                "transition worlds require the storage-only transition profile".into(),
+            ));
+        }
+        if manifest.to_json() != *v {
+            return Err(WorldError::InvalidSchema(
+                "noncanonical managed world manifest fields".into(),
+            ));
+        }
+        Ok(manifest)
+    }
+
+    fn from_json_for_schema(v: &JsonValue, expected: &str) -> Result<Self, WorldError> {
         let schema = v
             .get("schema")
             .and_then(|x| x.as_str())
             .ok_or_else(|| WorldError::Json("manifest missing 'schema'".to_string()))?;
-        if schema != WORLD_SCHEMA {
-            return Err(WorldError::InvalidSchema(format!(
-                "expected schema {WORLD_SCHEMA}, got {schema}"
-            )));
-        }
+        require_schema(schema, expected)?;
 
         let profile = v
             .get("profile")
@@ -276,4 +292,27 @@ impl WorldManifest {
         manifest.validate()?;
         Ok(manifest)
     }
+}
+
+fn require_schema(schema: &str, expected: &str) -> Result<(), WorldError> {
+    if schema == expected {
+        return Ok(());
+    }
+    if schema == TRANSITION_WORLD_SCHEMA {
+        return Err(WorldError::TransitionWriteRequired);
+    }
+    Err(WorldError::InvalidSchema(format!(
+        "expected schema {expected}, got {schema}"
+    )))
+}
+
+pub(super) fn require_legacy_manifest(path: &std::path::Path) -> Result<(), WorldError> {
+    let bytes = std::fs::read(path)?;
+    let value: JsonValue =
+        serde_json::from_slice(&bytes).map_err(|error| WorldError::Json(error.to_string()))?;
+    let schema = value
+        .get("schema")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| WorldError::Json("manifest missing 'schema'".into()))?;
+    require_schema(schema, WORLD_SCHEMA)
 }
