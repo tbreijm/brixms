@@ -3,9 +3,9 @@
 //!
 //! Source of truth: `beta1-contract.md` §3 F0 and F1, with the owner rulings
 //! and the R-7 amendment. Everything here is *types and wire rules*; the
-//! behaviour that belongs to later lanes (matcher search, DPO instantiation,
-//! independence checking, pattern/template admission) is declared with the
-//! contract signature and a body of `unimplemented!("lane M0")`.
+//! matcher, DPO instantiation, independence checking and pattern/template
+//! admission live in `world::categorical` (lane M0) and are re-exported at
+//! the end of this module.
 //!
 //! # Wire rules implemented
 //!
@@ -38,7 +38,7 @@ use serde::de::{
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::transition_preview::{Base, RowId, Rows};
+use super::transition_preview::{Base, RowId};
 
 // ---------------------------------------------------------------------------
 // Aliases (F0)
@@ -2145,7 +2145,7 @@ pub fn template_fresh_key(pre: &FreshKeyPreimage) -> Result<String, InputError> 
 }
 
 // ---------------------------------------------------------------------------
-// Declared-only interfaces (later lanes)
+// Engine, order mode and the lane M0 entry points
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2162,76 +2162,7 @@ pub enum OrderMode {
     Sequential,
 }
 
-macro_rules! opaque {
-    ($($(#[$m:meta])* $name:ident),* $(,)?) => {$(
-        $(#[$m])*
-        #[derive(Debug)]
-        pub struct $name {
-            _lane: (),
-        }
-    )*};
-}
-
-opaque!(
-    /// Current schema's relations and equations (lane M0).
-    Catalogue,
-    /// Typed symbolic instance, one FD-normalized row per canonical key (lane M0).
-    Instance,
-    /// Verified scans and retained object resolution (lane P/E).
-    PinnedStore,
-    /// Result of a verified `scan_at` (lane M0).
-    VerifiedInstance,
-    /// Output of `check_pattern` (lane M0).
-    CheckedPattern,
-    /// Output of `check_template` (lane M0).
-    CheckedTemplate,
-);
-
-pub fn check_pattern(_s: &Catalogue, _p: Pattern) -> Result<CheckedPattern, InputError> {
-    unimplemented!("lane M0")
-}
-
-pub fn check_template(_s: &Catalogue, _t: Template) -> Result<CheckedTemplate, InputError> {
-    unimplemented!("lane M0")
-}
-
-pub fn scan_at(
-    _store: &PinnedStore,
-    _pin: Pin,
-    _expected: &WorldIds,
-    _m: &mut Meter,
-) -> Result<Run<VerifiedInstance>, Refusal> {
-    unimplemented!("lane M0")
-}
-
-pub fn find(
-    _i: &Instance,
-    _p: &CheckedPattern,
-    _q: &Query,
-    _e: Engine,
-    _m: &mut Meter,
-) -> Result<MatchResult, InputError> {
-    unimplemented!("lane M0")
-}
-
-pub fn instantiate(
-    _at: &Scoped,
-    _rows: &Rows,
-    _t: &CheckedTemplate,
-    _sel: &Selection,
-    _found: &MatchResult,
-    _m: &mut Meter,
-) -> Result<Run<Vec<Rule2>>, Refusal> {
-    unimplemented!("lane M0")
-}
-
-pub fn independent(
-    _p: &PinnedStore,
-    _base: Pin,
-    _a: &Rule2,
-    _b: &Rule2,
-    _mode: OrderMode,
-    _m: &mut Meter,
-) -> Result<Run<Indep>, Refusal> {
-    unimplemented!("lane M0")
-}
+pub use super::categorical::{
+    check_pattern, check_template, find, independent, instantiate, scan_at, Catalogue,
+    CheckedPattern, CheckedTemplate, Instance, PinnedStore, VerifiedInstance,
+};

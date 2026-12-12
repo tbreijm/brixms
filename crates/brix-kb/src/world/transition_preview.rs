@@ -236,7 +236,7 @@ pub fn preview(
     plan(&world, base, schema, rule)
 }
 
-fn pinned_snapshot(
+pub(in crate::world) fn pinned_snapshot(
     world: &WorldSession,
     base: Base,
     schema: &Schema,
@@ -420,7 +420,7 @@ impl Schema {
         publication::document_digest("brix.world.transition.schema@1", self)
     }
 
-    fn validate(&self) -> Result<(), PreviewError> {
+    pub(in crate::world) fn validate(&self) -> Result<(), PreviewError> {
         if self.relations.len() > MAX_RELATIONS || self.equations.len() > MAX_EQUATIONS {
             return Err(PreviewError::BudgetExceeded);
         }
@@ -486,7 +486,7 @@ impl Schema {
         Some(current)
     }
 
-    fn validate_rows(&self, rows: &Rows) -> Result<(), Box<Violation>> {
+    pub(in crate::world) fn validate_rows(&self, rows: &Rows) -> Result<(), Box<Violation>> {
         for (id, fields) in rows {
             let relation = self
                 .relations
@@ -556,7 +556,10 @@ impl Schema {
     }
 }
 
-fn scan(snapshot: &WorldSnapshot, schema: &Schema) -> Result<Rows, PreviewError> {
+pub(in crate::world) fn scan(
+    snapshot: &WorldSnapshot,
+    schema: &Schema,
+) -> Result<Rows, PreviewError> {
     let mut rows = Rows::new();
     let mut bytes = 0usize;
     for (name, relation) in &schema.relations {
@@ -661,7 +664,7 @@ fn check_scan_footprint(rows: &Rows, schema: &Schema) -> Result<(), PreviewError
     Ok(())
 }
 
-fn check_size(rows: &Rows) -> Result<(), PreviewError> {
+pub(in crate::world) fn check_size(rows: &Rows) -> Result<(), PreviewError> {
     if rows.len() > MAX_ROWS {
         return Err(PreviewError::BudgetExceeded);
     }

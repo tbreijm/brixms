@@ -6,6 +6,7 @@
 
 pub mod audit;
 pub mod batch;
+pub mod categorical;
 pub mod chunk_policy;
 pub mod codec;
 pub mod compact_deriv;
