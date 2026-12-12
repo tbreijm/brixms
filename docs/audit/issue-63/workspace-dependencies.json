@@ -23,6 +23,12 @@
       "soc-regimes",
       "unicode-normalization"
     ],
+    "brix-csets-oracle": [
+      "blake3",
+      "brix-canon",
+      "indexmap",
+      "unicode-normalization"
+    ],
     "brix-elaborate": [
       "blake3",
       "brix-canon",
@@ -130,6 +136,10 @@
       "to": "soc-regimes"
     },
     {
+      "from": "brix-csets-oracle",
+      "to": "brix-canon"
+    },
+    {
       "from": "brix-elaborate",
       "to": "brix-kernel"
     },
@@ -231,6 +241,7 @@
   "workspace_crates": [
     "brix-canon",
     "brix-cli",
+    "brix-csets-oracle",
     "brix-elaborate",
     "brix-kb",
     "brix-kernel",

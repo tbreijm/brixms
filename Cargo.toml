@@ -14,6 +14,7 @@ members = [
     "crates/brix-syntax",
     "crates/brix-lower",
     "crates/brix-kb",
+    "crates/brix-csets-oracle",
     "crates/brix-cli",
 ]
 

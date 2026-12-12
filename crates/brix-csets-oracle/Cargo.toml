@@ -1,0 +1,13 @@
+[package]
+name = "brix-csets-oracle"
+description = "Independent reference implementation (oracle) for the Beta 1 categorical-sets contract: its own canonical JSON codec, Cartesian matcher and set-theoretic DPO. Depends only on brix-canon (digest primitive); never on brix-kb."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+brix-canon = { workspace = true }
+
+[lints]
+workspace = true

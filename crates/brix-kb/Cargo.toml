@@ -17,6 +17,7 @@ serde = { workspace = true }
 
 [dev-dependencies]
 brix-canon = { workspace = true }
+brix-csets-oracle = { path = "../brix-csets-oracle" }
 proptest = { workspace = true }
 
 [lints]

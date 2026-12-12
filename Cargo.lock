@@ -105,6 +105,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "brix-csets-oracle"
+version = "0.1.0-alpha.12"
+dependencies = [
+ "brix-canon",
+]
+
+[[package]]
 name = "brix-elaborate"
 version = "0.1.0-alpha.12"
 dependencies = [
@@ -119,6 +126,7 @@ name = "brix-kb"
 version = "0.1.0-alpha.12"
 dependencies = [
  "brix-canon",
+ "brix-csets-oracle",
  "brix-lower",
  "brix-semantic",
  "brix-syntax",
