@@ -48,6 +48,7 @@
 //!
 //! Normative reference: `spec/archive/BrixMS_v9_0.md` Appendix G (canonical encoding).
 
+mod date;
 mod decimal;
 mod decimal_math;
 mod float;
@@ -55,6 +56,7 @@ mod int_codec;
 mod quantity;
 mod strict_ieee;
 
+pub use date::{days_in_month, is_leap_year, Date, ScalarError};
 pub use decimal::{read_decimal, Decimal};
 pub use decimal_math::{
     decimal_add, decimal_div_exact, decimal_div_round, decimal_format, decimal_from_i64,
