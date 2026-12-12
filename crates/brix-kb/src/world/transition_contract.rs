@@ -27,13 +27,15 @@
 //! * `Doc` digest: `write_tag(format)`, then `write_bytes(canonical_json(Doc))`,
 //!   digested in `Domain::Value` ([`doc_digest`]).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use brix_canon::{CanonWriter, Date, Digest, Domain};
-use serde::de::{DeserializeOwned, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde::de::{
+    DeserializeOwned, DeserializeSeed, IntoDeserializer, MapAccess, SeqAccess, Visitor,
+};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::transition_preview::{Base, RowId, Rows};
@@ -59,16 +61,18 @@ pub const FORMAT_REPLAY_PROFILE: &str = "brix.world.replay-profile@1";
 pub const FORMAT_PATTERN: &str = "brix.world.pattern@1";
 pub const FORMAT_TEMPLATE: &str = "brix.world.template@1";
 pub const FORMAT_MATCH_CERT: &str = "brix.world.match-cert@1";
+pub const FORMAT_MATCH: &str = "brix.world.match@1";
 pub const FORMAT_RULE2: &str = "brix.world.rule@2";
 pub const FORMAT_TEMPLATE_FRESH_KEY: &str = "brix.world.template-fresh-key@1";
 
 /// Every format tag introduced by F0/F1. Pairwise distinct and disjoint from
 /// the `brix_canon::Domain` tags (tested).
-pub const FORMAT_TAGS: [&str; 6] = [
+pub const FORMAT_TAGS: [&str; 7] = [
     FORMAT_REPLAY_PROFILE,
     FORMAT_PATTERN,
     FORMAT_TEMPLATE,
     FORMAT_MATCH_CERT,
+    FORMAT_MATCH,
     FORMAT_RULE2,
     FORMAT_TEMPLATE_FRESH_KEY,
 ];
@@ -331,8 +335,9 @@ impl<'de, T: Deserialize<'de> + Serialize + Ord> Deserialize<'de> for JsonSetOwn
     }
 }
 
-/// `Vec<Set<T>>` (an ordered array of sets): the array order is preserved,
-/// each member set follows the R-7 byte-sort rule.
+/// `Vec<Set<T>>` (a partition: a set of sets): groups are normalized to the
+/// canonical byte order of their JSON, each member set follows the R-7
+/// byte-sort rule.
 pub mod wire_set_json_vec {
     use super::*;
 
@@ -340,7 +345,19 @@ pub mod wire_set_json_vec {
         v: &[BTreeSet<T>],
         s: S,
     ) -> Result<S::Ok, S::Error> {
-        s.collect_seq(v.iter().map(JsonSetRef))
+        // The outer array is itself a set of groups: canonical order is the
+        // byte order of each group's canonical JSON.
+        let mut items: Vec<(Vec<u8>, serde_json::Value)> = Vec::with_capacity(v.len());
+        for group in v {
+            let value =
+                serde_json::to_value(JsonSetRef(group)).map_err(serde::ser::Error::custom)?;
+            let mut bytes = Vec::new();
+            write_canonical_value(&value, &mut bytes)
+                .map_err(|e| serde::ser::Error::custom(e.reason))?;
+            items.push((bytes, value));
+        }
+        items.sort_by(|a, b| a.0.cmp(&b.0));
+        s.collect_seq(items.into_iter().map(|(_, v)| v))
     }
 
     pub fn deserialize<'de, De, T>(de: De) -> Result<Vec<BTreeSet<T>>, De::Error>
@@ -348,10 +365,13 @@ pub mod wire_set_json_vec {
         De: Deserializer<'de>,
         T: Deserialize<'de> + Serialize + Ord,
     {
-        Ok(Vec::<JsonSetOwned<T>>::deserialize(de)?
-            .into_iter()
-            .map(|s| s.0)
-            .collect())
+        let mut groups: Vec<(Vec<u8>, BTreeSet<T>)> = Vec::new();
+        for g in Vec::<JsonSetOwned<T>>::deserialize(de)? {
+            let (bytes, _) = element_bytes(&JsonSetRef(&g.0)).map_err(serde::de::Error::custom)?;
+            groups.push((bytes, g.0));
+        }
+        groups.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(groups.into_iter().map(|(_, g)| g).collect())
     }
 }
 
@@ -400,15 +420,14 @@ pub struct WireLimits {
 }
 
 impl WireLimits {
-    /// Beta 1 profile: `document_bytes` and `json_depth` come from
-    /// [`ReplayProfile::BETA1`].
-    // CONTRACT-QUESTION: the contract gives versioned *byte and depth* limits
-    // through ReplayProfile but no numbers for node count or fan-out. Chosen:
-    // 262_144 nodes, 65_536 members per array/object.
+    /// Beta 1 profile: every bound comes from [`ReplayProfile::BETA1`], so the
+    /// profile identity commits to all of them.
+    // CONTRACT-QUESTION: the contract gives no numbers for node count or
+    // fan-out. Chosen: 262_144 nodes, 65_536 members per array/object.
     pub const V1: WireLimits = WireLimits {
         max_bytes: ReplayProfile::BETA1.document_bytes as usize,
-        max_nodes: 262_144,
-        max_fan_out: 65_536,
+        max_nodes: ReplayProfile::BETA1.json_nodes as usize,
+        max_fan_out: ReplayProfile::BETA1.json_fan_out as usize,
         max_depth: ReplayProfile::BETA1.json_depth as usize,
     };
 }
@@ -416,12 +435,22 @@ impl WireLimits {
 struct ParseBudget {
     limits: WireLimits,
     nodes: Cell<usize>,
+    /// Path of the first (deepest) error raised while parsing.
+    err_path: RefCell<Option<String>>,
 }
 
 impl ParseBudget {
-    fn node<E: serde::de::Error>(&self) -> Result<(), E> {
+    fn note(&self, path: &str) {
+        let mut slot = self.err_path.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(path.to_owned());
+        }
+    }
+
+    fn node<E: serde::de::Error>(&self, path: &str) -> Result<(), E> {
         let n = self.nodes.get() + 1;
         if n > self.limits.max_nodes {
+            self.note(path);
             return Err(E::custom("node limit exceeded"));
         }
         self.nodes.set(n);
@@ -429,26 +458,62 @@ impl ParseBudget {
     }
 }
 
+/// JSONPath-like child of an object member.
+fn child_key(path: &str, key: &str) -> String {
+    let plain = !key.is_empty()
+        && key
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-');
+    if plain {
+        format!("{path}.{key}")
+    } else {
+        format!(
+            "{path}[{}]",
+            serde_json::to_string(key).unwrap_or_else(|_| "\"?\"".into())
+        )
+    }
+}
+
+fn child_index(path: &str, index: usize) -> String {
+    format!("{path}[{index}]")
+}
+
 struct StrictSeed<'a> {
     budget: &'a ParseBudget,
     depth: usize,
+    path: String,
+    /// Zero-based member index inside an array: the fan-out limit is checked
+    /// at the member boundary, before descending into the member.
+    member: Option<usize>,
 }
 
 impl<'de> DeserializeSeed<'de> for StrictSeed<'_> {
     type Value = serde_json::Value;
 
     fn deserialize<De: Deserializer<'de>>(self, de: De) -> Result<Self::Value, De::Error> {
-        self.budget.node::<De::Error>()?;
-        de.deserialize_any(StrictVisitor {
+        if let Some(index) = self.member {
+            if index >= self.budget.limits.max_fan_out {
+                self.budget.note(&self.path);
+                return Err(serde::de::Error::custom("fan-out limit exceeded"));
+            }
+        }
+        self.budget.node::<De::Error>(&self.path)?;
+        let r = de.deserialize_any(StrictVisitor {
             budget: self.budget,
             depth: self.depth,
-        })
+            path: &self.path,
+        });
+        if r.is_err() {
+            self.budget.note(&self.path);
+        }
+        r
     }
 }
 
 struct StrictVisitor<'a> {
     budget: &'a ParseBudget,
     depth: usize,
+    path: &'a str,
 }
 
 impl<'de> Visitor<'de> for StrictVisitor<'_> {
@@ -471,6 +536,7 @@ impl<'de> Visitor<'de> for StrictVisitor<'_> {
     }
 
     fn visit_f64<E: serde::de::Error>(self, _v: f64) -> Result<Self::Value, E> {
+        self.budget.note(self.path);
         Err(E::custom("floating-point numbers are not allowed"))
     }
 
@@ -489,16 +555,18 @@ impl<'de> Visitor<'de> for StrictVisitor<'_> {
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
         let depth = self.depth + 1;
         if depth > self.budget.limits.max_depth {
+            self.budget.note(self.path);
             return Err(serde::de::Error::custom("depth limit exceeded"));
         }
         let mut out = Vec::new();
+        // The seed runs only when a member exists, and checks the fan-out
+        // limit before descending into it.
         while let Some(v) = seq.next_element_seed(StrictSeed {
             budget: self.budget,
             depth,
+            path: child_index(self.path, out.len()),
+            member: Some(out.len()),
         })? {
-            if out.len() >= self.budget.limits.max_fan_out {
-                return Err(serde::de::Error::custom("fan-out limit exceeded"));
-            }
             out.push(v);
         }
         Ok(serde_json::Value::Array(out))
@@ -507,14 +575,18 @@ impl<'de> Visitor<'de> for StrictVisitor<'_> {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let depth = self.depth + 1;
         if depth > self.budget.limits.max_depth {
+            self.budget.note(self.path);
             return Err(serde::de::Error::custom("depth limit exceeded"));
         }
         let mut out = serde_json::Map::new();
         while let Some(key) = map.next_key::<String>()? {
+            let path = child_key(self.path, &key);
             if out.len() >= self.budget.limits.max_fan_out {
+                self.budget.note(&path);
                 return Err(serde::de::Error::custom("fan-out limit exceeded"));
             }
             if out.contains_key(&key) {
+                self.budget.note(&path);
                 return Err(serde::de::Error::custom(format!(
                     "duplicate object key `{key}`"
                 )));
@@ -522,6 +594,8 @@ impl<'de> Visitor<'de> for StrictVisitor<'_> {
             let v = map.next_value_seed(StrictSeed {
                 budget: self.budget,
                 depth,
+                path,
+                member: None,
             })?;
             out.insert(key, v);
         }
@@ -530,7 +604,8 @@ impl<'de> Visitor<'de> for StrictVisitor<'_> {
 }
 
 /// Parse strict JSON: UTF-8, bounded, no floats, no duplicate object keys,
-/// no trailing content.
+/// no trailing content. Errors carry the JSONPath-like location of the
+/// offending member.
 pub fn parse_strict(bytes: &[u8], limits: &WireLimits) -> Result<serde_json::Value, InputError> {
     if bytes.len() > limits.max_bytes {
         return Err(InputError::new("$", "document byte limit exceeded"));
@@ -538,16 +613,305 @@ pub fn parse_strict(bytes: &[u8], limits: &WireLimits) -> Result<serde_json::Val
     let budget = ParseBudget {
         limits: *limits,
         nodes: Cell::new(0),
+        err_path: RefCell::new(None),
+    };
+    let fail = |e: serde_json::Error| {
+        let path = budget
+            .err_path
+            .borrow_mut()
+            .take()
+            .unwrap_or_else(|| "$".to_owned());
+        InputError::new(path, e.to_string())
     };
     let mut de = serde_json::Deserializer::from_slice(bytes);
     let v = StrictSeed {
         budget: &budget,
         depth: 0,
+        path: "$".to_owned(),
+        member: None,
     }
     .deserialize(&mut de)
-    .map_err(|e| InputError::new("$", e.to_string()))?;
+    .map_err(fail)?;
     de.end().map_err(|e| InputError::new("$", e.to_string()))?;
     Ok(v)
+}
+
+// ---------------------------------------------------------------------------
+// Typed decode with field paths
+// ---------------------------------------------------------------------------
+
+/// A `Deserializer` over an owned parsed value that remembers the path of the
+/// first (deepest) failing member. Shapes are also enforced here: a struct
+/// needs an object and a unit-only enum needs a string.
+struct PathDe<'a> {
+    v: serde_json::Value,
+    path: String,
+    cell: &'a RefCell<Option<String>>,
+}
+
+impl PathDe<'_> {
+    fn note(&self, path: String) {
+        let mut slot = self.cell.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(path);
+        }
+    }
+
+    fn error_path(&self, e: &serde_json::Error) -> String {
+        let msg = e.to_string();
+        if let Some(rest) = msg.strip_prefix("missing field `") {
+            if let Some(end) = rest.find('`') {
+                return child_key(&self.path, &rest[..end]);
+            }
+        }
+        self.path.clone()
+    }
+}
+
+struct PathSeq<'a> {
+    iter: std::iter::Enumerate<std::vec::IntoIter<serde_json::Value>>,
+    path: String,
+    cell: &'a RefCell<Option<String>>,
+}
+
+impl<'de> SeqAccess<'de> for PathSeq<'_> {
+    type Error = serde_json::Error;
+
+    fn next_element_seed<T: DeserializeSeed<'de>>(
+        &mut self,
+        seed: T,
+    ) -> Result<Option<T::Value>, Self::Error> {
+        let Some((i, v)) = self.iter.next() else {
+            return Ok(None);
+        };
+        let path = child_index(&self.path, i);
+        let r = seed.deserialize(PathDe {
+            v,
+            path: path.clone(),
+            cell: self.cell,
+        });
+        if r.is_err() {
+            let mut slot = self.cell.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(path);
+            }
+        }
+        r.map(Some)
+    }
+}
+
+struct PathMap<'a> {
+    iter: serde_json::map::IntoIter,
+    pending: Option<(String, serde_json::Value)>,
+    path: String,
+    cell: &'a RefCell<Option<String>>,
+}
+
+impl<'de> MapAccess<'de> for PathMap<'_> {
+    type Error = serde_json::Error;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, Self::Error> {
+        let Some((k, v)) = self.iter.next() else {
+            return Ok(None);
+        };
+        let kd: serde::de::value::StringDeserializer<serde_json::Error> =
+            k.clone().into_deserializer();
+        let r = seed.deserialize(kd);
+        if r.is_err() {
+            let mut slot = self.cell.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(child_key(&self.path, &k));
+            }
+        }
+        self.pending = Some((k, v));
+        r.map(Some)
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> Result<V::Value, Self::Error> {
+        let (k, v) = self
+            .pending
+            .take()
+            .ok_or_else(|| serde::de::Error::custom("value without key"))?;
+        let path = child_key(&self.path, &k);
+        let r = seed.deserialize(PathDe {
+            v,
+            path: path.clone(),
+            cell: self.cell,
+        });
+        if r.is_err() {
+            let mut slot = self.cell.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(path);
+            }
+        }
+        r
+    }
+}
+
+impl<'de> Deserializer<'de> for PathDe<'_> {
+    type Error = serde_json::Error;
+
+    fn deserialize_any<V: Visitor<'de>>(self, vis: V) -> Result<V::Value, Self::Error> {
+        use serde_json::Value as J;
+        let path = self.path.clone();
+        let cell = self.cell;
+        let probe = PathDe {
+            v: J::Null,
+            path: self.path.clone(),
+            cell,
+        };
+        let r = match self.v {
+            J::Null => vis.visit_unit(),
+            J::Bool(b) => vis.visit_bool(b),
+            J::Number(n) => {
+                if let Some(u) = n.as_u64() {
+                    vis.visit_u64(u)
+                } else if let Some(i) = n.as_i64() {
+                    vis.visit_i64(i)
+                } else {
+                    vis.visit_f64(n.as_f64().unwrap_or(0.0))
+                }
+            }
+            J::String(s) => vis.visit_string(s),
+            J::Array(a) => vis.visit_seq(PathSeq {
+                iter: a.into_iter().enumerate(),
+                path,
+                cell,
+            }),
+            J::Object(m) => vis.visit_map(PathMap {
+                iter: m.into_iter(),
+                pending: None,
+                path,
+                cell,
+            }),
+        };
+        if let Err(e) = &r {
+            probe.note(probe.error_path(e));
+        }
+        r
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(self, vis: V) -> Result<V::Value, Self::Error> {
+        if self.v.is_null() {
+            vis.visit_none()
+        } else {
+            vis.visit_some(self)
+        }
+    }
+
+    fn deserialize_newtype_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        vis: V,
+    ) -> Result<V::Value, Self::Error> {
+        vis.visit_newtype_struct(self)
+    }
+
+    fn deserialize_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _fields: &'static [&'static str],
+        vis: V,
+    ) -> Result<V::Value, Self::Error> {
+        if !self.v.is_object() {
+            self.note(self.path.clone());
+            return Err(serde::de::Error::custom("expected an object"));
+        }
+        self.deserialize_any(vis)
+    }
+
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _variants: &'static [&'static str],
+        vis: V,
+    ) -> Result<V::Value, Self::Error> {
+        let PathDe { v, path, cell } = self;
+        let me = PathDe {
+            v: serde_json::Value::Null,
+            path,
+            cell,
+        };
+        match v {
+            serde_json::Value::String(s) => {
+                let sd: serde::de::value::StringDeserializer<serde_json::Error> =
+                    s.into_deserializer();
+                vis.visit_enum(sd).inspect_err(|_| me.note(me.path.clone()))
+            }
+            _ => {
+                me.note(me.path.clone());
+                Err(serde::de::Error::custom("expected a string"))
+            }
+        }
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf unit unit_struct seq tuple tuple_struct map identifier
+        ignored_any
+    }
+}
+
+/// Order-insensitive view of a wire tree: every array sorted by the canonical
+/// bytes of its (normalized) members.
+fn normalize_wire(v: &serde_json::Value) -> serde_json::Value {
+    match v {
+        serde_json::Value::Array(items) => {
+            let mut keyed: Vec<(Vec<u8>, serde_json::Value)> = items
+                .iter()
+                .map(|i| {
+                    let n = normalize_wire(i);
+                    let mut bytes = Vec::new();
+                    let _ = write_canonical_value(&n, &mut bytes);
+                    (bytes, n)
+                })
+                .collect();
+            keyed.sort_by(|a, b| a.0.cmp(&b.0));
+            serde_json::Value::Array(keyed.into_iter().map(|(_, n)| n).collect())
+        }
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), normalize_wire(v)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn first_shape_diff(a: &serde_json::Value, b: &serde_json::Value, path: &str) -> String {
+    use serde_json::Value as J;
+    match (a, b) {
+        (J::Object(x), J::Object(y)) => {
+            for (k, xv) in x {
+                match y.get(k) {
+                    Some(yv) if xv == yv => {}
+                    Some(yv) => return first_shape_diff(xv, yv, &child_key(path, k)),
+                    None => return child_key(path, k),
+                }
+            }
+            for k in y.keys() {
+                if !x.contains_key(k) {
+                    return child_key(path, k);
+                }
+            }
+            path.to_owned()
+        }
+        (J::Array(x), J::Array(y)) if x.len() == y.len() => {
+            for (i, (xv, yv)) in x.iter().zip(y).enumerate() {
+                if xv != yv {
+                    return first_shape_diff(xv, yv, &child_index(path, i));
+                }
+            }
+            path.to_owned()
+        }
+        _ => path.to_owned(),
+    }
 }
 
 /// Write the canonical JSON of a parsed value: byte-sorted keys, compact,
@@ -608,12 +972,35 @@ pub fn canonical_json<T: Serialize>(v: &T) -> Result<Vec<u8>, InputError> {
 
 /// Admission decode: strict parse, typed decode (unknown fields and tags
 /// rejected, set arrays normalized).
-pub fn decode_admit<T: DeserializeOwned>(
+///
+/// Strictness beyond serde: the typed value is re-serialized and its wire
+/// tree must equal the input tree up to array order (set normalization). A
+/// positional struct, an object-shaped unit enum or a lenient digest spelling
+/// therefore never survive admission, wherever they occur.
+pub fn decode_admit<T: DeserializeOwned + Serialize>(
     bytes: &[u8],
     limits: &WireLimits,
 ) -> Result<T, InputError> {
     let value = parse_strict(bytes, limits)?;
-    serde_json::from_value(value).map_err(|e| InputError::new("$", e.to_string()))
+    let cell = RefCell::new(None);
+    let decoded = T::deserialize(PathDe {
+        v: value.clone(),
+        path: "$".to_owned(),
+        cell: &cell,
+    });
+    let t = decoded.map_err(|e| {
+        let path = cell.borrow_mut().take().unwrap_or_else(|| "$".to_owned());
+        InputError::new(path, e.to_string())
+    })?;
+    let out = serde_json::to_value(&t).map_err(|e| InputError::new("$", e.to_string()))?;
+    let (a, b) = (normalize_wire(&value), normalize_wire(&out));
+    if a != b {
+        return Err(InputError::new(
+            first_shape_diff(&a, &b, "$"),
+            "wire shape is not the declared shape",
+        ));
+    }
+    Ok(t)
 }
 
 /// Decode stored canonical output: admission decode, then re-encode and
@@ -693,13 +1080,16 @@ pub fn encode_doc<T: WireDoc>(body: &T) -> Result<Vec<u8>, InputError> {
     });
     let mut out = Vec::new();
     write_canonical_value(&value, &mut out)?;
+    // Validate on write: never emit bytes (or an identity) that the canonical
+    // decoder would reject.
+    decode_doc_canonical::<T>(&out, &WireLimits::V1)?;
     Ok(out)
 }
 
 fn check_format<T: WireDoc>(doc: Doc<T>) -> Result<T, InputError> {
     if doc.format != T::FORMAT {
         return Err(InputError::new(
-            "format",
+            "$.format",
             format!("expected `{}`, found `{}`", T::FORMAT, doc.format),
         ));
     }
@@ -784,6 +1174,8 @@ pub struct ReplayProfile {
     pub record_bytes: u64,
     pub document_bytes: u64,
     pub json_depth: u32,
+    pub json_nodes: u32,
+    pub json_fan_out: u32,
     pub pattern_rows: u32,
     pub pattern_vars: u32,
     pub tests: u32,
@@ -801,6 +1193,8 @@ impl ReplayProfile {
         record_bytes: 1_048_576,
         document_bytes: 8_388_608,
         json_depth: 64,
+        json_nodes: 262_144,
+        json_fan_out: 65_536,
         pattern_rows: 32,
         pattern_vars: 128,
         tests: 64,
@@ -991,8 +1385,6 @@ macro_rules! placeholder {
 
 placeholder!(
     /// F3 placeholder.
-    Obligation,
-    /// F3 placeholder.
     Conflict,
     /// F2 placeholder.
     ApplyReceipt,
@@ -1001,6 +1393,21 @@ placeholder!(
     /// F2 placeholder.
     Refusal,
 );
+
+/// F3 obligation (minimal real shape): an open obligation carries the identity
+/// of what must still be done, so an interrupted run preserves it. `{}` is
+/// rejected.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "value",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum Obligation {
+    /// The named row still has to be retired.
+    Retire(Id),
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1045,7 +1452,7 @@ pub enum Run<T> {
 /// Resource meter. Private counters; charging uses checked arithmetic
 /// **before** work (F0). A fresh standalone command constructs one, internal
 /// calls borrow it, a retry/replan sequence shares it.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Meter {
     limits: MeterLimits,
     used: MeterLimits,
@@ -1280,8 +1687,9 @@ pub struct Null {
     pub birth: D,
 }
 
-/// Constant before null (declaration order is the value order here).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+/// Value order: sort first, then constant before null, then the payload
+/// (constant order, or the full birth ID for nulls).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
     content = "value",
@@ -1291,6 +1699,34 @@ pub struct Null {
 pub enum Value {
     Const(Const),
     Null(Null),
+}
+
+impl Value {
+    pub fn sort(&self) -> &Sort {
+        match self {
+            Value::Const(c) => &c.sort,
+            Value::Null(n) => &n.sort,
+        }
+    }
+}
+
+impl Ord for Value {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.sort()
+            .cmp(other.sort())
+            .then_with(|| match (self, other) {
+                (Value::Const(a), Value::Const(b)) => a.cmp(b),
+                (Value::Const(_), Value::Null(_)) => Ordering::Less,
+                (Value::Null(_), Value::Const(_)) => Ordering::Greater,
+                (Value::Null(a), Value::Null(b)) => a.birth.cmp(&b.birth),
+            })
+    }
+}
+
+impl PartialOrd for Value {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -1375,6 +1811,10 @@ pub struct SymRow {
 pub struct Match {
     pub rows: Map<RowKey>,
     pub bindings: Map<Value>,
+}
+
+impl WireDoc for Match {
+    const FORMAT: &'static str = FORMAT_MATCH;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -1585,9 +2025,37 @@ pub struct Row {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Rule2 {
+    #[serde(with = "wire_rows")]
     pub left: Vec<Row>,
+    #[serde(with = "wire_rows")]
     pub interface: Vec<Row>,
+    #[serde(with = "wire_rows")]
     pub right: Vec<Row>,
+}
+
+/// A rule side is a row map: canonically sorted by `(relation, key)`, row IDs
+/// unique. Input order is normalized at admission; duplicates are rejected on
+/// read and on write.
+pub mod wire_rows {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(rows: &[Row], s: S) -> Result<S::Ok, S::Error> {
+        let mut sorted: Vec<&Row> = rows.iter().collect();
+        sorted.sort_by(|a, b| a.id.cmp(&b.id));
+        if sorted.windows(2).any(|w| w[0].id == w[1].id) {
+            return Err(serde::ser::Error::custom("duplicate row id"));
+        }
+        s.collect_seq(sorted)
+    }
+
+    pub fn deserialize<'de, De: Deserializer<'de>>(de: De) -> Result<Vec<Row>, De::Error> {
+        let mut rows = Vec::<Row>::deserialize(de)?;
+        rows.sort_by(|a, b| a.id.cmp(&b.id));
+        if rows.windows(2).any(|w| w[0].id == w[1].id) {
+            return Err(serde::de::Error::custom("duplicate row id"));
+        }
+        Ok(rows)
+    }
 }
 
 impl WireDoc for Rule2 {

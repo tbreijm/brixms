@@ -397,7 +397,7 @@ fn digest_vectors() {
         (
             "profile",
             doc_round_trip(&ReplayProfile::BETA1),
-            "3d88d17fde564e1ae136021328e8ee0d742230f59191218cfc392f4951533248",
+            "5df506c2658597dac1dc9bd56174c979538c5f07363f44ce38183aab37e95db2",
         ),
         (
             "pattern",
@@ -519,14 +519,14 @@ fn format_tags_are_disjoint() {
         .unwrap()
         .replace(FORMAT_RULE2, "brix.world.rule@3");
     let err = decode_doc_admit::<Rule2>(wrong.as_bytes(), &limits()).unwrap_err();
-    assert_eq!(err.path, "format");
+    assert_eq!(err.path, "$.format");
 }
 
 // ---------------------------------------------------------------------------
 // Strict rejection
 // ---------------------------------------------------------------------------
 
-fn admit<T: for<'de> Deserialize<'de>>(text: &str) -> Result<T, InputError> {
+fn admit<T: for<'de> Deserialize<'de> + Serialize>(text: &str) -> Result<T, InputError> {
     decode_admit(text.as_bytes(), &limits())
 }
 
@@ -906,12 +906,17 @@ fn replay_profile_beta1_values() {
             p.record_bytes,
             p.document_bytes,
             u64::from(p.json_depth),
+            u64::from(p.json_nodes),
+            u64::from(p.json_fan_out),
             u64::from(p.pattern_rows),
             u64::from(p.pattern_vars),
             u64::from(p.tests),
             u64::from(p.path_classes),
         ],
-        [64, 32, 16, 10_000, 8_388_608, 1_048_576, 8_388_608, 64, 32, 128, 64, 4_096]
+        [
+            64, 32, 16, 10_000, 8_388_608, 1_048_576, 8_388_608, 64, 262_144, 65_536, 32, 128, 64,
+            4_096
+        ]
     );
     assert_eq!(FORMAT_REPLAY_PROFILE, "brix.world.replay-profile@1");
     round_trip(&p);
