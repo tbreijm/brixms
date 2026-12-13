@@ -726,6 +726,8 @@ pub struct PinnedStore {
     /// The policy identity a world-backed store can attest. A world carries
     /// none, so a world store without one refuses every scan.
     policy: Option<D>,
+    /// Explicit caller-attested coordinates for controlled in-memory snapshots.
+    trusted_memory_ids: Option<WorldIds>,
 }
 
 impl std::fmt::Debug for PinnedStore {
@@ -740,6 +742,38 @@ impl PinnedStore {
             catalogue,
             source: Source::Memory(pins),
             policy: None,
+            trusted_memory_ids: None,
+        }
+    }
+
+    /// Construct a caller-trusted memory fixture with fixed world identities.
+    /// This attests only what the caller supplies; it is not durable provenance.
+    pub fn trusted_memory(
+        catalogue: Catalogue,
+        pins: Vec<(Pin, Rows)>,
+        ids: WorldIds,
+    ) -> Result<PinnedStore, InputError> {
+        if catalogue.digest() != ids.schema {
+            return Err(InputError::new(
+                "$.ids.schema",
+                "schema differs from catalogue",
+            ));
+        }
+        Ok(PinnedStore {
+            catalogue,
+            source: Source::Memory(pins),
+            policy: None,
+            trusted_memory_ids: Some(ids),
+        })
+    }
+
+    /// Stricter than matcher scans: chase requires every coordinate be attested.
+    pub(crate) fn verify_chase_scope(&self, ids: &WorldIds) -> bool {
+        match &self.source {
+            Source::Memory(_) => {
+                self.trusted_memory_ids.as_ref() == Some(ids) && self.verify_ids(ids)
+            }
+            Source::World(_) => self.verify_ids(ids),
         }
     }
 
@@ -748,6 +782,7 @@ impl PinnedStore {
             catalogue,
             source: Source::World(Box::new(world)),
             policy: None,
+            trusted_memory_ids: None,
         }
     }
 

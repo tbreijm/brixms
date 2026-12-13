@@ -1,0 +1,1083 @@
+//! Bounded, read-only constraint checking for a single pinned world.
+//!
+//! This deliberately narrow profile is not the F3 migration engine: it admits
+//! positive target TGDs, EGDs and denials only. It never writes a world,
+//! issues publication authority, or claims F3 migration completeness.
+use super::pattern::stop;
+use super::{check_pattern, find, scan_at, Catalogue, CheckedPattern, PinnedStore};
+use crate::world::transition_contract::{self as tc, *};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::io::{self, Write};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadOnlyEgd {
+    pub body: Pattern,
+    pub a: Term,
+    pub b: Term,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadOnlyTgd {
+    pub body: Pattern,
+    pub head: Pattern,
+    pub exists: BTreeMap<String, Sort>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadOnlySpec {
+    pub target: Vec<ReadOnlyTgd>,
+    pub denials: Vec<Pattern>,
+    pub equalities: Vec<ReadOnlyEgd>,
+}
+impl WireDoc for ReadOnlySpec {
+    const FORMAT: &'static str = "brix.world.read-only-constraints@1";
+}
+
+#[derive(Clone, Debug)]
+pub struct CheckedReadOnlySpec {
+    spec: ReadOnlySpec,
+    digest: D,
+    denials: Vec<CheckedPattern>,
+    equalities: Vec<CheckedPattern>,
+    rules: Vec<CheckedRule>,
+    catalogue: D,
+}
+#[derive(Clone, Debug)]
+struct CheckedRule {
+    body: CheckedPattern,
+    head: CheckedPattern,
+    id: D,
+    exists: BTreeMap<String, Sort>,
+}
+#[derive(Serialize, Deserialize)]
+struct ConstraintDoc {
+    kind: String,
+    body: ReadOnlyTgd,
+}
+impl WireDoc for ConstraintDoc {
+    const FORMAT: &'static str = "brix.world.constraint@1";
+}
+impl CheckedReadOnlySpec {
+    pub fn digest(&self) -> D {
+        self.digest
+    }
+}
+
+/// The specification accepts only positive patterns and same-sort equality.
+/// No unsupported constraint is silently dropped.
+fn admit_inner(
+    cat: &Catalogue,
+    mut spec: ReadOnlySpec,
+    m: &mut Meter,
+) -> Result<Run<CheckedReadOnlySpec>, InputError> {
+    if !cat.schema().equations.is_empty()
+        || cat
+            .schema()
+            .relations
+            .values()
+            .any(|r| !r.arrows.is_empty())
+    {
+        return Err(InputError::new(
+            "$.schema",
+            "read-only TGD profile currently admits arrow-free catalogues without path equations",
+        ));
+    }
+    let mut denials = Vec::new();
+    let mut equalities = Vec::new();
+    let mut rules = Vec::new();
+    for (i, rule) in spec.target.iter_mut().enumerate() {
+        if !rule.body.tests.is_empty() || !rule.head.tests.is_empty() {
+            return Err(InputError::new(
+                format!("$.target[{i}]"),
+                "TGD patterns must be positive atoms",
+            ));
+        }
+        let body = match check_pattern(cat, rule.body.clone(), m)? {
+            Run::Finished(x) => x,
+            Run::Unfinished(s) => return Ok(Run::Unfinished(s)),
+        };
+        let head = match check_pattern(cat, rule.head.clone(), m)? {
+            Run::Finished(x) => x,
+            Run::Unfinished(s) => return Ok(Run::Unfinished(s)),
+        };
+        if rule.head.rows.is_empty() {
+            return Err(InputError::new(
+                format!("$.target[{i}].head"),
+                "head must have at least one row",
+            ));
+        }
+        for (label, atom) in &rule.head.rows {
+            if atom
+                .fields
+                .keys()
+                .ne(cat.value_fields(&atom.relation).unwrap().keys())
+            {
+                return Err(InputError::new(
+                    format!("$.target[{i}].head.rows.{label}"),
+                    "head must give every field",
+                ));
+            }
+        }
+        for (var, sort) in &rule.head.vars {
+            if rule.exists.get(var).or_else(|| rule.body.vars.get(var)) != Some(sort) {
+                return Err(InputError::new(
+                    format!("$.target[{i}].head.vars.{var}"),
+                    "head variable is neither matching frontier nor existential",
+                ));
+            }
+            if rule.exists.contains_key(var) && rule.body.vars.contains_key(var) {
+                return Err(InputError::new(
+                    format!("$.target[{i}].exists.{var}"),
+                    "existential is also a body variable",
+                ));
+            }
+        }
+        if rule.exists.keys().any(|v| !rule.head.vars.contains_key(v)) {
+            return Err(InputError::new(
+                format!("$.target[{i}].exists"),
+                "existential must occur in the head",
+            ));
+        }
+        rule.body = body.pattern().clone();
+        rule.head = head.pattern().clone();
+        let id = doc_digest(&ConstraintDoc {
+            kind: "tgd".into(),
+            body: rule.clone(),
+        })?;
+        rules.push(CheckedRule {
+            body,
+            head,
+            id,
+            exists: rule.exists.clone(),
+        });
+    }
+    rules.sort_by_key(|r| (!r.exists.is_empty(), r.id));
+    for (i, p) in spec.denials.iter_mut().enumerate() {
+        if p.tests.iter().any(|t| !matches!(t, Test::Eq { .. })) {
+            return Err(InputError::new(
+                format!("$.denials[{i}]"),
+                "only positive equality tests are admitted",
+            ));
+        }
+        let checked = match check_pattern(cat, p.clone(), m)? {
+            Run::Finished(x) => x,
+            Run::Unfinished(s) => return Ok(Run::Unfinished(s)),
+        };
+        *p = checked.pattern().clone();
+        denials.push(checked);
+    }
+    for (i, e) in spec.equalities.iter_mut().enumerate() {
+        if e.body.tests.iter().any(|t| !matches!(t, Test::Eq { .. })) {
+            return Err(InputError::new(
+                format!("$.equalities[{i}].body"),
+                "only positive equality tests are admitted",
+            ));
+        }
+        // Admission of a synthetic equality independently validates both term
+        // sorts and bound variable use; it does not become a body condition.
+        let mut typecheck = e.body.clone();
+        typecheck.tests.insert(Test::Eq {
+            a: e.a.clone(),
+            b: e.b.clone(),
+        });
+        match check_pattern(cat, typecheck, m)? {
+            Run::Finished(_) => (),
+            Run::Unfinished(s) => return Ok(Run::Unfinished(s)),
+        }
+        let checked = match check_pattern(cat, e.body.clone(), m)? {
+            Run::Finished(x) => x,
+            Run::Unfinished(s) => return Ok(Run::Unfinished(s)),
+        };
+        e.body = checked.pattern().clone();
+        equalities.push(checked);
+    }
+    let declarations = spec.target.len() + spec.denials.len() + spec.equalities.len();
+    if let Err(l) = m.charge(Limit::Work, declarations as u64) {
+        return Ok(Run::Unfinished(stop(l, vec![])));
+    }
+    spec.target
+        .sort_by_cached_key(|r| canonical_json(r).expect("validated TGD serializes"));
+    // Keep each checked body with its declaration while sorting, especially
+    // EGDs whose canonical index also depends on the conclusion.
+    let mut admitted_denials: Vec<_> = spec.denials.into_iter().zip(denials).collect();
+    admitted_denials
+        .sort_by_cached_key(|(p, _)| canonical_json(p).expect("validated pattern serializes"));
+    (spec.denials, denials) = admitted_denials.into_iter().unzip();
+    let mut admitted_equalities: Vec<_> = spec.equalities.into_iter().zip(equalities).collect();
+    admitted_equalities
+        .sort_by_cached_key(|(e, _)| canonical_json(e).expect("validated EGD serializes"));
+    (spec.equalities, equalities) = admitted_equalities.into_iter().unzip();
+    let bytes = encode_doc(&spec)?;
+    if let Err(l) = m.charge(Limit::Bytes, bytes.len() as u64) {
+        return Ok(Run::Unfinished(stop(l, vec![])));
+    }
+    let digest = doc_digest_of_bytes(ReadOnlySpec::FORMAT, &bytes);
+    Ok(Run::Finished(CheckedReadOnlySpec {
+        spec,
+        digest,
+        denials,
+        equalities,
+        rules,
+        catalogue: cat.digest(),
+    }))
+}
+
+fn scope_stop<T>(run: Run<T>, input: Ref, phase: Phase) -> Run<T> {
+    match run {
+        Run::Unfinished(mut stop) => {
+            if stop.unsearched.is_empty() {
+                stop.unsearched.push(Cursor {
+                    phase,
+                    scope: WorkScope::Whole { input },
+                });
+            }
+            Run::Unfinished(stop)
+        }
+        other => other,
+    }
+}
+/// Admit the supported positive fragment and retain its authenticated identity.
+pub fn admit_read_only_spec(
+    cat: &Catalogue,
+    spec: ReadOnlySpec,
+    m: &mut Meter,
+) -> Result<Run<CheckedReadOnlySpec>, InputError> {
+    // Validate the caller's raw document before assigning its identity.
+    // Its wire limits are input validation, unlike a generated log's budget.
+    let input = Ref {
+        format: ReadOnlySpec::FORMAT.into(),
+        digest: doc_digest(&spec)?,
+    };
+    Ok(scope_stop(
+        admit_inner(cat, spec, m)?,
+        input,
+        Phase::Admission,
+    ))
+}
+
+/// A read-only profile goal binds one exact retained pin, specification and world.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadOnlyGoal {
+    pub pin: Pin,
+    pub ids: WorldIds,
+    pub spec: Ref,
+}
+impl WireDoc for ReadOnlyGoal {
+    const FORMAT: &'static str = "brix.world.read-only-goal@1";
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadOnlyBirth {
+    pub null: Null,
+    #[serde(with = "tc::digest_hex")]
+    pub rule: D,
+    pub slot: String,
+    pub frontier: BTreeMap<String, Value>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ReadOnlyEvent {
+    Keep {
+        pin: Pin,
+        row: Id,
+    },
+    Fire {
+        #[serde(with = "tc::digest_hex")]
+        rule: D,
+        witness: Match,
+        produced: Vec<SymRow>,
+        births: Vec<ReadOnlyBirth>,
+    },
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadOnlyLog {
+    pub goal: Ref,
+    pub events: Vec<ReadOnlyEvent>,
+}
+impl WireDoc for ReadOnlyLog {
+    const FORMAT: &'static str = "brix.world.read-only-log@1";
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReadOnlyIssue {
+    Tgd {
+        rule: D,
+        witness: Match,
+    },
+    Denial {
+        index: usize,
+        witness: Match,
+    },
+    Equality {
+        index: usize,
+        witness: Match,
+        a: Value,
+        b: Value,
+    },
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReadOnlyFinish {
+    Satisfied,
+    Remaining(Vec<ReadOnlyIssue>),
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadOnlyResult {
+    pub log: ReadOnlyLog,
+    pub target: Vec<SymRow>,
+    pub finish: ReadOnlyFinish,
+}
+
+fn matches_all(
+    instance: &super::Instance,
+    p: &CheckedPattern,
+    m: &mut Meter,
+) -> Result<Run<Vec<Match>>, InputError> {
+    let q = Query {
+        mode: Mode::Arbitrary,
+        require: Require::All,
+        seed: BTreeMap::new(),
+    };
+    Ok(match find(instance, p, &q, Engine::Indexed, m)?.result {
+        Run::Unfinished(s) => Run::Unfinished(s),
+        Run::Finished(Matches::NoMatch) => Run::Finished(vec![]),
+        Run::Finished(Matches::Exhaustive(v)) => Run::Finished(v),
+        _ => {
+            return Err(InputError::new(
+                "$",
+                "unexpected exhaustive matcher outcome",
+            ))
+        }
+    })
+}
+fn term(t: &Term, bindings: &BTreeMap<String, Value>) -> Option<Value> {
+    match t {
+        Term::Const(c) => Some(Value::Const(c.clone())),
+        Term::Var(v) => bindings.get(v).cloned(),
+    }
+}
+fn check_inputs(goal: &ReadOnlyGoal, spec: &CheckedReadOnlySpec) -> Result<Ref, InputError> {
+    if goal.spec.format != ReadOnlySpec::FORMAT
+        || goal.spec.digest != spec.digest
+        || goal.ids.schema != spec.catalogue
+    {
+        return Err(InputError::new(
+            "$.goal",
+            "goal specification or schema mismatch",
+        ));
+    }
+    Ok(Ref {
+        format: ReadOnlyGoal::FORMAT.into(),
+        digest: doc_digest(goal)?,
+    })
+}
+#[derive(Serialize, Deserialize)]
+struct NullDoc {
+    frontier: BTreeMap<String, Value>,
+    #[serde(with = "tc::digest_hex")]
+    rule: D,
+    slot: String,
+}
+impl WireDoc for NullDoc {
+    const FORMAT: &'static str = "brix.world.chase-null@1";
+}
+
+fn find_with_seed(
+    instance: &super::Instance,
+    p: &CheckedPattern,
+    seed: BTreeMap<String, Value>,
+    engine: Engine,
+    m: &mut Meter,
+) -> Result<Run<Vec<Match>>, InputError> {
+    let q = Query {
+        mode: Mode::Arbitrary,
+        require: Require::All,
+        seed,
+    };
+    Ok(match find(instance, p, &q, engine, m)?.result {
+        Run::Unfinished(s) => Run::Unfinished(s),
+        Run::Finished(Matches::NoMatch) => Run::Finished(vec![]),
+        Run::Finished(Matches::Exhaustive(v)) => Run::Finished(v),
+        _ => {
+            return Err(InputError::new(
+                "$",
+                "unexpected exhaustive matcher outcome",
+            ))
+        }
+    })
+}
+fn ground_rows(
+    cat: &Catalogue,
+    rows: &crate::world::transition_preview::Rows,
+) -> Result<Vec<SymRow>, InputError> {
+    rows.iter()
+        .map(|(id, fields)| {
+            let signature = cat
+                .value_fields(&id.relation)
+                .ok_or_else(|| InputError::new("$.rows", "unknown relation"))?;
+            let fields = fields
+                .iter()
+                .map(|(name, text)| {
+                    Ok((
+                        name.clone(),
+                        Value::Const(
+                            Const::new(signature[name].clone(), text.clone())
+                                .map_err(|e| InputError::new("$.rows", format!("{e}")))?,
+                        ),
+                    ))
+                })
+                .collect::<Result<_, InputError>>()?;
+            Ok(SymRow {
+                id: RowKey {
+                    relation: id.relation.clone(),
+                    key: Value::Const(Const::key(&id.relation, &id.key)),
+                },
+                fields,
+            })
+        })
+        .collect()
+}
+fn produce_head(
+    rule: &CheckedRule,
+    witness: &Match,
+    m: &Meter,
+) -> Result<Run<(Vec<SymRow>, Vec<ReadOnlyBirth>)>, InputError> {
+    let mut bindings = witness.bindings.clone();
+    let mut preimage = NullDoc {
+        frontier: rule
+            .head
+            .pattern()
+            .vars
+            .keys()
+            .filter_map(|v| witness.bindings.get(v).map(|x| (v.clone(), x.clone())))
+            .collect(),
+        rule: rule.id,
+        slot: String::new(),
+    };
+    let mut births = Vec::new();
+    for (slot, sort) in &rule.exists {
+        preimage.slot.clone_from(slot);
+        // Birth metadata is already charged in the final log. Preflight its
+        // digest input now, but do not charge the same metadata a second time.
+        let bytes = match encode_generated_doc(&preimage, m)? {
+            Run::Finished(bytes) => bytes,
+            Run::Unfinished(s) => return Ok(Run::Unfinished(s)),
+        };
+        let birth = doc_digest_of_bytes(NullDoc::FORMAT, &bytes);
+        let null = Null {
+            sort: sort.clone(),
+            birth,
+        };
+        bindings.insert(slot.clone(), Value::Null(null.clone()));
+        births.push(ReadOnlyBirth {
+            null,
+            rule: rule.id,
+            slot: slot.clone(),
+            frontier: preimage.frontier.clone(),
+        });
+    }
+    let mut rows = Vec::new();
+    for atom in rule.head.pattern().rows.values() {
+        let get = |t: &Term| {
+            term(t, &bindings).ok_or_else(|| InputError::new("$.head", "unbound head variable"))
+        };
+        rows.push(SymRow {
+            id: RowKey {
+                relation: atom.relation.clone(),
+                key: get(&atom.key)?,
+            },
+            fields: atom
+                .fields
+                .iter()
+                .map(|(f, t)| Ok((f.clone(), get(t)?)))
+                .collect::<Result<_, InputError>>()?,
+        });
+    }
+    rows.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(Run::Finished((rows, births)))
+}
+/// Derive one active trigger, respecting full-before-existential priority.
+fn next_trigger(
+    cat: &Catalogue,
+    rows: &[SymRow],
+    spec: &CheckedReadOnlySpec,
+    engine: Engine,
+    m: &mut Meter,
+) -> Result<Run<Option<(ReadOnlyEvent, Vec<SymRow>, Lease, Lease)>>, InputError> {
+    if let Err(l) = m.charge(Limit::Work, 1 + rows.len() as u64) {
+        return Ok(Run::Unfinished(stop(l, vec![])));
+    }
+    let _instance_lease = match m.reserve(Limit::Rows, rows.len() as u64) {
+        Ok(v) => v,
+        Err(l) => return Ok(Run::Unfinished(stop(l, vec![]))),
+    };
+    let instance = super::Instance::new(cat, rows.to_vec())?;
+    for rule in &spec.rules {
+        let matches = match find_with_seed(&instance, &rule.body, BTreeMap::new(), engine, m)? {
+            Run::Finished(v) => v,
+            Run::Unfinished(s) => return Ok(Run::Unfinished(s)),
+        };
+        for witness in matches {
+            let seed = rule
+                .head
+                .pattern()
+                .vars
+                .keys()
+                .filter_map(|v| witness.bindings.get(v).map(|x| (v.clone(), x.clone())))
+                .collect();
+            let head = match find_with_seed(&instance, &rule.head, seed, engine, m)? {
+                Run::Finished(v) => v,
+                Run::Unfinished(s) => return Ok(Run::Unfinished(s)),
+            };
+            if !head.is_empty() {
+                continue;
+            }
+            if let Err(l) = m.charge(Limit::Firings, 1) {
+                return Ok(Run::Unfinished(stop(l, vec![])));
+            }
+            let row_lease = match m.reserve(
+                Limit::Rows,
+                (rule.head.pattern().rows.len() as u64).saturating_mul(2),
+            ) {
+                Ok(v) => v,
+                Err(l) => return Ok(Run::Unfinished(stop(l, vec![]))),
+            };
+            let null_lease = match m.reserve(Limit::Nulls, rule.exists.len() as u64) {
+                Ok(v) => v,
+                Err(l) => return Ok(Run::Unfinished(stop(l, vec![]))),
+            };
+            let (produced, births) = match produce_head(rule, &witness, m)? {
+                Run::Finished(head) => head,
+                Run::Unfinished(s) => return Ok(Run::Unfinished(s)),
+            };
+            return Ok(Run::Finished(Some((
+                ReadOnlyEvent::Fire {
+                    rule: rule.id,
+                    witness,
+                    produced: produced.clone(),
+                    births,
+                },
+                produced,
+                row_lease,
+                null_lease,
+            ))));
+        }
+    }
+    Ok(Run::Finished(None))
+}
+// Independent, direct Cartesian matcher used by replay and pinned finish. It
+// does not call the production indexed/scan matcher or trust its results.
+fn independent_matches(
+    rows: &[SymRow],
+    p: &CheckedPattern,
+    seed: BTreeMap<String, Value>,
+    m: &mut Meter,
+) -> Result<Run<Vec<Match>>, InputError> {
+    fn walk(
+        rows: &[SymRow],
+        p: &Pattern,
+        labels: &[(&String, &Atom)],
+        index: usize,
+        bindings: BTreeMap<String, Value>,
+        selected: BTreeMap<String, RowKey>,
+        out: &mut Vec<Match>,
+        m: &mut Meter,
+    ) -> Result<(), Limit> {
+        m.charge(Limit::Work, 1)?;
+        if index == labels.len() {
+            for test in &p.tests {
+                m.charge(Limit::Work, 1)?;
+                if let Test::Eq { a, b } = test {
+                    if term(a, &bindings) != term(b, &bindings) {
+                        return Ok(());
+                    }
+                } else {
+                    return Ok(());
+                }
+            }
+            m.charge(Limit::Matches, 1)?;
+            out.push(Match {
+                rows: selected,
+                bindings,
+            });
+            return Ok(());
+        }
+        let (label, atom) = labels[index];
+        for row in rows {
+            // This matcher scans the whole slice; a row from an unrelated
+            // relation is scan work but is not a candidate assignment.
+            m.charge(Limit::Work, 1)?;
+            if row.id.relation != atom.relation {
+                continue;
+            }
+            m.charge(Limit::Attempts, 1)?;
+            let mut vars = bindings.clone();
+            let mut bind = |t: &Term, v: &Value| match t {
+                Term::Const(c) => v == &Value::Const(c.clone()),
+                Term::Var(n) => match vars.get(n) {
+                    Some(old) => old == v,
+                    None => {
+                        vars.insert(n.clone(), v.clone());
+                        true
+                    }
+                },
+            };
+            if !bind(&atom.key, &row.id.key)
+                || !atom
+                    .fields
+                    .iter()
+                    .all(|(f, t)| row.fields.get(f).is_some_and(|v| bind(t, v)))
+            {
+                continue;
+            }
+            let mut picked = selected.clone();
+            picked.insert(label.clone(), row.id.clone());
+            m.enter()?;
+            let result = walk(rows, p, labels, index + 1, vars, picked, out, m);
+            m.leave();
+            result?;
+        }
+        Ok(())
+    }
+    let labels: Vec<_> = p.pattern().rows.iter().collect();
+    let mut out = Vec::new();
+    if let Err(l) = walk(
+        rows,
+        p.pattern(),
+        &labels,
+        0,
+        seed,
+        BTreeMap::new(),
+        &mut out,
+        m,
+    ) {
+        return Ok(Run::Unfinished(stop(l, vec![])));
+    }
+    out.sort();
+    Ok(Run::Finished(out))
+}
+fn independent_next(
+    rows: &[SymRow],
+    spec: &CheckedReadOnlySpec,
+    charge_firing: bool,
+    m: &mut Meter,
+) -> Result<Run<Option<(ReadOnlyEvent, Vec<SymRow>, Lease, Lease)>>, InputError> {
+    for rule in &spec.rules {
+        let bodies = match independent_matches(rows, &rule.body, BTreeMap::new(), m)? {
+            Run::Finished(v) => v,
+            Run::Unfinished(s) => return Ok(Run::Unfinished(s)),
+        };
+        for witness in bodies {
+            let seed = rule
+                .head
+                .pattern()
+                .vars
+                .keys()
+                .filter_map(|v| witness.bindings.get(v).map(|x| (v.clone(), x.clone())))
+                .collect();
+            let heads = match independent_matches(rows, &rule.head, seed, m)? {
+                Run::Finished(v) => v,
+                Run::Unfinished(s) => return Ok(Run::Unfinished(s)),
+            };
+            if !heads.is_empty() {
+                continue;
+            }
+            if charge_firing {
+                if let Err(l) = m.charge(Limit::Firings, 1) {
+                    return Ok(Run::Unfinished(stop(l, vec![])));
+                }
+            }
+            let row_lease = match m.reserve(
+                Limit::Rows,
+                (rule.head.pattern().rows.len() as u64).saturating_mul(2),
+            ) {
+                Ok(v) => v,
+                Err(l) => return Ok(Run::Unfinished(stop(l, vec![]))),
+            };
+            let null_lease = match m.reserve(Limit::Nulls, rule.exists.len() as u64) {
+                Ok(v) => v,
+                Err(l) => return Ok(Run::Unfinished(stop(l, vec![]))),
+            };
+            let (produced, births) = match produce_head(rule, &witness, m)? {
+                Run::Finished(head) => head,
+                Run::Unfinished(s) => return Ok(Run::Unfinished(s)),
+            };
+            return Ok(Run::Finished(Some((
+                ReadOnlyEvent::Fire {
+                    rule: rule.id,
+                    witness,
+                    produced: produced.clone(),
+                    births,
+                },
+                produced,
+                row_lease,
+                null_lease,
+            ))));
+        }
+    }
+    Ok(Run::Finished(None))
+}
+fn finish_for_instance(
+    instance: &super::Instance,
+    spec: &CheckedReadOnlySpec,
+    m: &mut Meter,
+) -> Result<Run<ReadOnlyFinish>, InputError> {
+    let mut issues = Vec::new();
+    for (i, p) in spec.denials.iter().enumerate() {
+        let found = match matches_all(instance, p, m)? {
+            Run::Finished(v) => v,
+            Run::Unfinished(s) => return Ok(Run::Unfinished(s)),
+        };
+        for witness in found {
+            issues.push(ReadOnlyIssue::Denial { index: i, witness });
+        }
+    }
+    for (i, p) in spec.equalities.iter().enumerate() {
+        let found = match matches_all(instance, p, m)? {
+            Run::Finished(v) => v,
+            Run::Unfinished(s) => return Ok(Run::Unfinished(s)),
+        };
+        for witness in found {
+            if let Err(l) = m.charge(Limit::Work, 1) {
+                return Ok(Run::Unfinished(stop(l, vec![])));
+            }
+            let a = term(&spec.spec.equalities[i].a, &witness.bindings)
+                .ok_or_else(|| InputError::new("$.equality", "unbound term"))?;
+            let b = term(&spec.spec.equalities[i].b, &witness.bindings)
+                .ok_or_else(|| InputError::new("$.equality", "unbound term"))?;
+            if a != b {
+                issues.push(ReadOnlyIssue::Equality {
+                    index: i,
+                    witness,
+                    a,
+                    b,
+                });
+            }
+        }
+    }
+    Ok(Run::Finished(if issues.is_empty() {
+        ReadOnlyFinish::Satisfied
+    } else {
+        ReadOnlyFinish::Remaining(issues)
+    }))
+}
+fn independent_finish(
+    rows: &[SymRow],
+    spec: &CheckedReadOnlySpec,
+    mut issues: Vec<ReadOnlyIssue>,
+    m: &mut Meter,
+) -> Result<Run<ReadOnlyFinish>, InputError> {
+    for (i, p) in spec.denials.iter().enumerate() {
+        let found = match independent_matches(rows, p, BTreeMap::new(), m)? {
+            Run::Finished(v) => v,
+            Run::Unfinished(s) => return Ok(Run::Unfinished(s)),
+        };
+        for witness in found {
+            issues.push(ReadOnlyIssue::Denial { index: i, witness });
+        }
+    }
+    for (i, p) in spec.equalities.iter().enumerate() {
+        let found = match independent_matches(rows, p, BTreeMap::new(), m)? {
+            Run::Finished(v) => v,
+            Run::Unfinished(s) => return Ok(Run::Unfinished(s)),
+        };
+        for witness in found {
+            if let Err(l) = m.charge(Limit::Work, 1) {
+                return Ok(Run::Unfinished(stop(l, vec![])));
+            }
+            let a = term(&spec.spec.equalities[i].a, &witness.bindings)
+                .ok_or_else(|| InputError::new("$.equality", "unbound term"))?;
+            let b = term(&spec.spec.equalities[i].b, &witness.bindings)
+                .ok_or_else(|| InputError::new("$.equality", "unbound term"))?;
+            if a != b {
+                issues.push(ReadOnlyIssue::Equality {
+                    index: i,
+                    witness,
+                    a,
+                    b,
+                });
+            }
+        }
+    }
+    Ok(Run::Finished(if issues.is_empty() {
+        ReadOnlyFinish::Satisfied
+    } else {
+        ReadOnlyFinish::Remaining(issues)
+    }))
+}
+
+/// Check the byte budget of an internal chase document before allocating its
+/// canonical encoding. For the log and null preimage, compact JSON uses the
+/// same escaping and tokens; sorting keys changes order, not length.
+/// Only an interruption from this counting sink is a byte stop.
+fn encode_generated_doc<T: WireDoc>(body: &T, m: &Meter) -> Result<Run<Vec<u8>>, InputError> {
+    struct BoundedSize {
+        remaining: usize,
+        exhausted: bool,
+    }
+
+    impl Write for BoundedSize {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let Some(remaining) = self.remaining.checked_sub(buf.len()) else {
+                self.exhausted = true;
+                return Err(io::Error::other("generated log byte limit exceeded"));
+            };
+            self.remaining = remaining;
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let remaining = m.limits().bytes - m.used().bytes;
+    let cap = remaining.min(WireLimits::V1.max_bytes as u64) as usize;
+    let mut size = BoundedSize {
+        remaining: cap,
+        exhausted: false,
+    };
+    match serde_json::to_writer(
+        &mut size,
+        &Doc {
+            format: T::FORMAT.into(),
+            body,
+        },
+    ) {
+        Ok(()) => (),
+        Err(e) if size.exhausted && e.is_io() => {
+            return Ok(Run::Unfinished(stop(Limit::Bytes, vec![])));
+        }
+        Err(e) => return Err(InputError::new("$", e.to_string())),
+    }
+
+    // Preserve the canonical codec's strict validation for in-bound documents.
+    let bytes = encode_doc(body)?;
+    debug_assert_eq!(bytes.len(), cap - size.remaining);
+    Ok(Run::Finished(bytes))
+}
+
+fn run(
+    store: &PinnedStore,
+    goal: &ReadOnlyGoal,
+    spec: &CheckedReadOnlySpec,
+    proposal: Option<&ReadOnlyLog>,
+    engine: Engine,
+    m: &mut Meter,
+) -> Result<Run<ReadOnlyResult>, InputError> {
+    let goal_ref = check_inputs(goal, spec)?;
+    if !store.verify_chase_scope(&goal.ids) {
+        return Err(InputError::new(
+            "$.goal.ids",
+            "world identities are not attested by this store",
+        ));
+    }
+    if proposal.is_some_and(|p| p.goal != goal_ref) {
+        return Err(InputError::new("$.log.goal", "goal mismatch"));
+    }
+    let verified = match scan_at(store, goal.pin, &goal.ids, m)
+        .map_err(|_| InputError::new("$.goal.pin", "pin or world identity was not authenticated"))?
+    {
+        Run::Finished(x) => x,
+        Run::Unfinished(s) => return Ok(Run::Unfinished(s)),
+    };
+    let _initial_lease = match m.reserve(Limit::Rows, verified.rows().len() as u64) {
+        Ok(v) => v,
+        Err(l) => return Ok(Run::Unfinished(stop(l, vec![]))),
+    };
+    let mut rows = ground_rows(store.catalogue(), verified.rows())?;
+    let mut events: Vec<ReadOnlyEvent> = verified
+        .rows()
+        .keys()
+        .cloned()
+        .map(|row| ReadOnlyEvent::Keep { pin: goal.pin, row })
+        .collect();
+    if proposal.is_some_and(|p| p.events.get(..events.len()) != Some(events.as_slice())) {
+        return Err(InputError::new(
+            "$.log.events",
+            "frame differs from pinned world",
+        ));
+    }
+    let mut leases = Vec::new();
+    loop {
+        let candidate = if proposal.is_some() {
+            independent_next(&rows, spec, true, m)?
+        } else {
+            next_trigger(store.catalogue(), &rows, spec, engine, m)?
+        };
+        let next = match candidate {
+            Run::Finished(v) => v,
+            Run::Unfinished(s) => return Ok(Run::Unfinished(s)),
+        };
+        let Some((event, produced, row_lease, null_lease)) = next else {
+            break;
+        };
+        leases.push(row_lease);
+        leases.push(null_lease);
+        if proposal.is_some_and(|p| p.events.get(events.len()) != Some(&event)) {
+            return Err(InputError::new(
+                "$.log.events",
+                "missing, incorrect or out-of-priority firing",
+            ));
+        }
+        let mut existing: BTreeMap<_, _> = rows
+            .iter()
+            .map(|r| (r.id.clone(), r.fields.clone()))
+            .collect();
+        let mut additions = Vec::new();
+        for row in produced {
+            if let Some(fields) = existing.get(&row.id) {
+                if fields != &row.fields {
+                    return Err(InputError::new(
+                        "$.target",
+                        "divergent same-key head requires unsupported FD equality closure",
+                    ));
+                }
+            } else {
+                existing.insert(row.id.clone(), row.fields.clone());
+                additions.push(row);
+            }
+        }
+        rows.extend(additions);
+        rows.sort_by(|a, b| a.id.cmp(&b.id));
+        events.push(event);
+    }
+    if proposal.is_some_and(|p| p.events.len() != events.len()) {
+        return Err(InputError::new(
+            "$.log.events",
+            "extra events after saturation",
+        ));
+    }
+    let checked_finish = if proposal.is_some() {
+        independent_finish(&rows, spec, Vec::new(), m)?
+    } else {
+        if let Err(l) = m.charge(Limit::Work, 1 + rows.len() as u64) {
+            return Ok(Run::Unfinished(stop(l, vec![])));
+        }
+        let _finish_lease = match m.reserve(Limit::Rows, rows.len() as u64) {
+            Ok(v) => v,
+            Err(l) => return Ok(Run::Unfinished(stop(l, vec![]))),
+        };
+        let instance = super::Instance::new(store.catalogue(), rows.clone())?;
+        finish_for_instance(&instance, spec, m)?
+    };
+    let finish = match checked_finish {
+        Run::Finished(v) => v,
+        Run::Unfinished(s) => return Ok(Run::Unfinished(s)),
+    };
+    let log = ReadOnlyLog {
+        goal: goal_ref,
+        events,
+    };
+    let bytes = match encode_generated_doc(&log, m)? {
+        Run::Finished(bytes) => bytes,
+        Run::Unfinished(s) => return Ok(Run::Unfinished(s)),
+    };
+    if let Err(l) = m.charge(Limit::Bytes, bytes.len() as u64) {
+        return Ok(Run::Unfinished(stop(l, vec![])));
+    }
+    Ok(Run::Finished(ReadOnlyResult {
+        log,
+        target: rows,
+        finish,
+    }))
+}
+/// Produce a bounded symbolic target. It is not a publication authority.
+pub fn read_only_chase(
+    store: &PinnedStore,
+    goal: &ReadOnlyGoal,
+    spec: &CheckedReadOnlySpec,
+    m: &mut Meter,
+) -> Result<Run<ReadOnlyResult>, InputError> {
+    let input = check_inputs(goal, spec)?;
+    Ok(scope_stop(
+        run(store, goal, spec, None, Engine::Indexed, m)?,
+        input,
+        Phase::TargetBody,
+    ))
+}
+/// Check a proposed log against separately supplied goal and pin, re-enumerating every trigger.
+pub fn verify_read_only_log(
+    store: &PinnedStore,
+    goal: &ReadOnlyGoal,
+    spec: &CheckedReadOnlySpec,
+    log: &ReadOnlyLog,
+    m: &mut Meter,
+) -> Result<Run<ReadOnlyResult>, InputError> {
+    let input = check_inputs(goal, spec)?;
+    Ok(scope_stop(
+        run(store, goal, spec, Some(log), Engine::Scan, m)?,
+        input,
+        Phase::TargetBody,
+    ))
+}
+/// Check the exact pinned rows, without treating a simulated target as published.
+fn check_goal_inner(
+    store: &PinnedStore,
+    goal: &ReadOnlyGoal,
+    spec: &CheckedReadOnlySpec,
+    m: &mut Meter,
+) -> Result<Run<ReadOnlyFinish>, InputError> {
+    check_inputs(goal, spec)?;
+    if !store.verify_chase_scope(&goal.ids) {
+        return Err(InputError::new(
+            "$.goal.ids",
+            "world identities are not attested by this store",
+        ));
+    }
+    let verified = match scan_at(store, goal.pin, &goal.ids, m)
+        .map_err(|_| InputError::new("$.goal.pin", "pin or world identity was not authenticated"))?
+    {
+        Run::Finished(x) => x,
+        Run::Unfinished(s) => return Ok(Run::Unfinished(s)),
+    };
+    let _rows_lease = match m.reserve(Limit::Rows, verified.rows().len() as u64) {
+        Ok(v) => v,
+        Err(l) => return Ok(Run::Unfinished(stop(l, vec![]))),
+    };
+    let rows = ground_rows(store.catalogue(), verified.rows())?;
+    let mut issues = Vec::new();
+    for rule in &spec.rules {
+        let bodies = match independent_matches(&rows, &rule.body, BTreeMap::new(), m)? {
+            Run::Finished(v) => v,
+            Run::Unfinished(s) => return Ok(Run::Unfinished(s)),
+        };
+        for witness in bodies {
+            let seed = rule
+                .head
+                .pattern()
+                .vars
+                .keys()
+                .filter_map(|v| witness.bindings.get(v).map(|x| (v.clone(), x.clone())))
+                .collect();
+            let heads = match independent_matches(&rows, &rule.head, seed, m)? {
+                Run::Finished(v) => v,
+                Run::Unfinished(s) => return Ok(Run::Unfinished(s)),
+            };
+            if heads.is_empty() {
+                issues.push(ReadOnlyIssue::Tgd {
+                    rule: rule.id,
+                    witness,
+                });
+            }
+        }
+    }
+    independent_finish(&rows, spec, issues, m)
+}
+/// Independently check all admitted constraints against the actual pinned rows.
+pub fn check_read_only_goal(
+    store: &PinnedStore,
+    goal: &ReadOnlyGoal,
+    spec: &CheckedReadOnlySpec,
+    m: &mut Meter,
+) -> Result<Run<ReadOnlyFinish>, InputError> {
+    let input = check_inputs(goal, spec)?;
+    Ok(scope_stop(
+        check_goal_inner(store, goal, spec, m)?,
+        input,
+        Phase::Finish,
+    ))
+}

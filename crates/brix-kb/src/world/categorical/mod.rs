@@ -1,5 +1,4 @@
-//! Lane M0: homomorphism matcher and concrete DPO checks over the Beta 1
-//! frozen F1 types.
+//! Categorical operations over the Beta 1 frozen F1 types.
 //!
 //! * [`pattern`]: the catalogue, pattern admission and normalization;
 //! * [`match_search`]: the typed symbolic [`Instance`], the deterministic
@@ -8,7 +7,11 @@
 //!   [`Rule2`](super::transition_contract::Rule2) values;
 //! * [`dpo`]: the pure row fragment of DPO (complement, gluing, dangling,
 //!   identification) and sequential independence.
+//! * [`chase`]: bounded constraint checking and deterministic replay for a
+//!   pinned, arrow-free world. Replay takes the expected goal separately from
+//!   the proposed log and proves nothing about publication.
 
+pub mod chase;
 pub mod dpo;
 pub mod match_search;
 pub mod pattern;
