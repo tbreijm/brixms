@@ -571,10 +571,9 @@ impl DecisionExplanation {
             "calendar_key": self.calendar_key.map(|k| format!("phase={},priority={},tiebreak={}", k.phase, k.priority, k.tiebreak.to_hex())),
             "candidates": self.candidates.iter().map(|c| c.to_json()).collect::<Vec<_>>(),
             "contributing_facts": self.contributing_facts.iter().map(|(rel, key)| {
-                let key_repr = std::str::from_utf8(key.as_bytes()).map(|s| s.to_string()).unwrap_or_else(|_| key.to_hex());
                 serde_json::json!({
                     "relation": rel,
-                    "key": key_repr,
+                    "key": key.to_string(),
                 })
             }).collect::<Vec<_>>(),
             "upstream_settlements": self.upstream_settlements.iter().map(|s| serde_json::json!({
@@ -6812,72 +6811,84 @@ impl WorldNetwork {
         Ok(())
     }
 
-    /// Recursively resolve contributing base facts for a derivation, expanding through Distinct operators.
+    /// Find the left row's correlation key. Lowered parent counts bind a relation with
+    /// a single declared key, so normal session queries can recover it directly from
+    /// the input derivation and the pinned base facts.
+    fn parent_count_key(
+        &self,
+        left: &DerivationId,
+        field: &FieldRef,
+        left_side: &JoinSide,
+        base: Option<&BaseLookup<'_>>,
+    ) -> Result<ValueList, WorldError> {
+        if let DerivationId::Unary { op, parent } = left {
+            if matches!(self.dag.nodes.get(op.0), Some(OperatorNode::Bind { .. })) {
+                match parent.as_ref() {
+                    DerivationId::Base { relation, key }
+                        if self.base_resident || base.is_some() =>
+                    {
+                        let empty_schemas = BTreeMap::new();
+                        let schemas = self
+                            .program_env
+                            .as_ref()
+                            .map_or(&empty_schemas, |env| &env.schemas);
+                        let values = typed_declared_source_key(
+                            &self.dag,
+                            &self.decides,
+                            schemas,
+                            &BTreeMap::new(),
+                            &self.base_relations,
+                            base,
+                            relation,
+                            key,
+                        )
+                        .map_err(WorldError::NetworkError)?;
+                        return Ok(ValueList(values));
+                    }
+                    DerivationId::Distinct { tuple_key, .. } => {
+                        let tuple = IntermediateTuple::state_from_bytes(tuple_key)
+                            .map_err(|e| WorldError::from(StateError::from(e)))?;
+                        return tuple_index_key(&tuple, std::slice::from_ref(field));
+                    }
+                    DerivationId::Group { op, group_key }
+                        if matches!(
+                            self.dag.nodes.get(op.0),
+                            Some(OperatorNode::DisjointUnion { .. })
+                        ) =>
+                    {
+                        return Ok(ValueList(group_key.clone()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // A standalone restored network has the operator indexes but no base lookup.
+        let id = CompactDeriv::from_derivation(left).digest();
+        let mut cursor = None;
+        loop {
+            let (page, next) = left_side.outer.page(cursor.as_ref(), 256, &self.state)?;
+            for (key, _) in page {
+                if let Some(bucket) = left_side.read(&key, &self.state)? {
+                    if bucket.get(&id, &self.state)?.is_some() {
+                        return Ok(key);
+                    }
+                }
+            }
+            cursor = next;
+            if cursor.is_none() {
+                return Err(corrupt_derivation());
+            }
+        }
+    }
+
+    /// Resolve contributing base facts for a derivation.
     pub fn collect_base_facts_for_derivation(
         &self,
         deriv: &DerivationId,
         out: &mut BTreeSet<(String, WorldKey)>,
     ) -> Result<(), WorldError> {
-        match deriv {
-            DerivationId::Base { relation, key } => {
-                if let Some(decide) = self.decides.get(relation) {
-                    let entity_id = std::str::from_utf8(key.as_bytes())
-                        .ok()
-                        .and_then(|s| {
-                            super::decision_codec::decode_entity_id(s, &decide.per_types)
-                                .ok()
-                                .map(|vals| super::decision_codec::encode_entity_id(&vals))
-                        })
-                        .unwrap_or_else(|| {
-                            std::str::from_utf8(key.as_bytes())
-                                .map(|s| s.to_string())
-                                .unwrap_or_else(|_| key.to_hex())
-                        });
-                    if let Some(settlement) = self.get_settlement(relation, &entity_id)? {
-                        if let Some(bucket) = self
-                            .candidate_frontier
-                            .bucket(&FrontierKey::new(relation, &entity_id), &self.state)?
-                        {
-                            if let Some(rec) = bucket.0.get(&settlement.candidate_name) {
-                                let supports = self.candidate_frontier.supports_of(
-                                    &CandKey::new(relation, &entity_id, &settlement.candidate_name),
-                                    rec,
-                                );
-                                let items = supports.members(&self.state)?;
-                                for parent in self.expand_supports(&items)? {
-                                    self.collect_base_facts_for_derivation(&parent, out)?;
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    out.insert((relation.clone(), key.clone()));
-                }
-            }
-            DerivationId::Unary { parent, .. } => {
-                self.collect_base_facts_for_derivation(parent, out)?;
-            }
-            DerivationId::Join { left, right, .. } => {
-                self.collect_base_facts_for_derivation(left, out)?;
-                self.collect_base_facts_for_derivation(right, out)?;
-            }
-            DerivationId::Distinct { op, tuple_key } => {
-                if let Some(
-                    OperatorState::Distinct { supports, .. }
-                    | OperatorState::UnionDistinct { supports, .. },
-                ) = self.operator_states.get(&op.0)
-                {
-                    let tuple = IntermediateTuple::state_from_bytes(tuple_key)
-                        .map_err(|e| WorldError::from(StateError::from(e)))?;
-                    let items = supports.read(&tuple, &self.state)?.members(&self.state)?;
-                    for p in self.expand_supports(&items)? {
-                        self.collect_base_facts_for_derivation(&p, out)?;
-                    }
-                }
-            }
-            DerivationId::Group { .. } => {}
-        }
-        Ok(())
+        self.collect_derivation_provenance(deriv.clone(), None, out, &mut BTreeSet::new())
     }
 
     pub fn collect_upstream_settlements_for_derivation(
@@ -6885,9 +6896,24 @@ impl WorldNetwork {
         deriv: &DerivationId,
         out: &mut BTreeSet<UpstreamSettlementLink>,
     ) -> Result<(), WorldError> {
-        match deriv {
-            DerivationId::Base { relation, key } => {
-                if let Some(decide) = self.decides.get(relation) {
+        self.collect_derivation_provenance(deriv.clone(), None, &mut BTreeSet::new(), out)
+    }
+
+    fn collect_derivation_provenance(
+        &self,
+        deriv: DerivationId,
+        base: Option<&BaseLookup<'_>>,
+        base_facts: &mut BTreeSet<(String, WorldKey)>,
+        settlements: &mut BTreeSet<UpstreamSettlementLink>,
+    ) -> Result<(), WorldError> {
+        let mut pending = vec![deriv];
+        while let Some(deriv) = pending.pop() {
+            match deriv {
+                DerivationId::Base { relation, key } => {
+                    let Some(decide) = self.decides.get(&relation) else {
+                        base_facts.insert((relation, key));
+                        continue;
+                    };
                     let entity_id = std::str::from_utf8(key.as_bytes())
                         .ok()
                         .and_then(|s| {
@@ -6900,54 +6926,67 @@ impl WorldNetwork {
                                 .map(|s| s.to_string())
                                 .unwrap_or_else(|_| key.to_hex())
                         });
-                    if let Some(settlement) = self.get_settlement(relation, &entity_id)? {
-                        out.insert(UpstreamSettlementLink {
-                            decide: relation.clone(),
-                            entity_id: entity_id.clone(),
-                            candidate: settlement.candidate_name.clone(),
-                            revision: self.current_revision,
-                            is_composite: decide.per_types.len() > 1,
-                        });
-                        if let Some(bucket) = self
-                            .candidate_frontier
-                            .bucket(&FrontierKey::new(relation, &entity_id), &self.state)?
-                        {
-                            if let Some(rec) = bucket.0.get(&settlement.candidate_name) {
-                                let supports = self.candidate_frontier.supports_of(
-                                    &CandKey::new(relation, &entity_id, &settlement.candidate_name),
-                                    rec,
-                                );
-                                let items = supports.members(&self.state)?;
-                                for parent in self.expand_supports(&items)? {
-                                    self.collect_upstream_settlements_for_derivation(&parent, out)?;
-                                }
-                            }
+                    let Some(settlement) = self.get_settlement(&relation, &entity_id)? else {
+                        continue;
+                    };
+                    if let Some(bucket) = self
+                        .candidate_frontier
+                        .bucket(&FrontierKey::new(&relation, &entity_id), &self.state)?
+                    {
+                        if let Some(rec) = bucket.0.get(&settlement.candidate_name) {
+                            let supports = self.candidate_frontier.supports_of(
+                                &CandKey::new(&relation, &entity_id, &settlement.candidate_name),
+                                rec,
+                            );
+                            pending.extend(self.expand_supports(&supports.members(&self.state)?)?);
                         }
                     }
+                    settlements.insert(UpstreamSettlementLink {
+                        decide: relation,
+                        entity_id,
+                        candidate: settlement.candidate_name,
+                        revision: self.current_revision,
+                        is_composite: decide.per_types.len() > 1,
+                    });
                 }
-            }
-            DerivationId::Unary { parent, .. } => {
-                self.collect_upstream_settlements_for_derivation(parent, out)?;
-            }
-            DerivationId::Join { left, right, .. } => {
-                self.collect_upstream_settlements_for_derivation(left, out)?;
-                self.collect_upstream_settlements_for_derivation(right, out)?;
-            }
-            DerivationId::Distinct { op, tuple_key } => {
-                if let Some(
-                    OperatorState::Distinct { supports, .. }
-                    | OperatorState::UnionDistinct { supports, .. },
-                ) = self.operator_states.get(&op.0)
-                {
-                    let tuple = IntermediateTuple::state_from_bytes(tuple_key)
-                        .map_err(|e| WorldError::from(StateError::from(e)))?;
-                    let items = supports.read(&tuple, &self.state)?.members(&self.state)?;
-                    for p in self.expand_supports(&items)? {
-                        self.collect_upstream_settlements_for_derivation(&p, out)?;
+                DerivationId::Unary { op, parent } => {
+                    if let Some(OperatorState::ParentCount {
+                        left_key,
+                        left_side,
+                        right_side,
+                        ..
+                    }) = self.operator_states.get(&op.0)
+                    {
+                        let key = self.parent_count_key(&parent, left_key, left_side, base)?;
+                        for entry in indexed_side_rows(right_side, &key, &self.state, None)? {
+                            pending.push(
+                                entry
+                                    .deriv
+                                    .expand(&self.dag)
+                                    .map_err(|e| WorldError::from(StateError::from(e)))?,
+                            );
+                        }
+                    }
+                    pending.push(*parent);
+                }
+                DerivationId::Join { left, right, .. } => {
+                    pending.push(*right);
+                    pending.push(*left);
+                }
+                DerivationId::Distinct { op, tuple_key } => {
+                    if let Some(
+                        OperatorState::Distinct { supports, .. }
+                        | OperatorState::UnionDistinct { supports, .. },
+                    ) = self.operator_states.get(&op.0)
+                    {
+                        let tuple = IntermediateTuple::state_from_bytes(&tuple_key)
+                            .map_err(|e| WorldError::from(StateError::from(e)))?;
+                        let items = supports.read(&tuple, &self.state)?.members(&self.state)?;
+                        pending.extend(self.expand_supports(&items)?);
                     }
                 }
+                DerivationId::Group { .. } => {}
             }
-            DerivationId::Group { .. } => {}
         }
         Ok(())
     }
@@ -6957,8 +6996,16 @@ impl WorldNetwork {
         &self,
         entity_id: &str,
     ) -> Result<Option<DecisionExplanation>, WorldError> {
+        self.explain_decision_with_base(entity_id, None)
+    }
+
+    pub(super) fn explain_decision_with_base(
+        &self,
+        entity_id: &str,
+        base: Option<&BaseLookup<'_>>,
+    ) -> Result<Option<DecisionExplanation>, WorldError> {
         for decide_name in self.decides.keys() {
-            if let Some(exp) = self.explain_decision_for(decide_name, entity_id)? {
+            if let Some(exp) = self.explain_decision_for_with_base(decide_name, entity_id, base)? {
                 return Ok(Some(exp));
             }
         }
@@ -6970,6 +7017,15 @@ impl WorldNetwork {
         &self,
         decide_name: &str,
         entity_id: &str,
+    ) -> Result<Option<DecisionExplanation>, WorldError> {
+        self.explain_decision_for_with_base(decide_name, entity_id, None)
+    }
+
+    pub(super) fn explain_decision_for_with_base(
+        &self,
+        decide_name: &str,
+        entity_id: &str,
+        base: Option<&BaseLookup<'_>>,
     ) -> Result<Option<DecisionExplanation>, WorldError> {
         let _scope = self.state.trace_scope("query");
         let norm_entity = self.normalize_entity_for(decide_name, entity_id);
@@ -6999,9 +7055,10 @@ impl WorldNetwork {
                 .supports_of(&CandKey::new(decide_name, entity_id, cand_name), rec);
             let items = supports.members(&self.state)?;
             for deriv in self.expand_supports(&items)? {
-                self.collect_base_facts_for_derivation(&deriv, &mut contributing_base)?;
-                self.collect_upstream_settlements_for_derivation(
-                    &deriv,
+                self.collect_derivation_provenance(
+                    deriv,
+                    base,
+                    &mut contributing_base,
                     &mut upstream_settlements,
                 )?;
             }

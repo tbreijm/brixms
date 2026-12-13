@@ -180,7 +180,16 @@ fn play(key: &str) -> Value {
 fn same_count_member_replacement_changes_the_reported_aggregate_contributors() {
     let dir = Scratch::new("group");
     let mut world = with_song(&dir);
-    world.apply_batch(batch(1, json!([play("first")]))).unwrap();
+    world
+        .apply_batch(batch(
+            1,
+            json!([
+                play("first"),
+                {"op":"upsert","relation":"root::songs","key":"other","tuple":{"id":"other"}},
+                {"op":"upsert","relation":"root::plays","key":"unrelated","tuple":{"id":"unrelated","song":"other"}}
+            ]),
+        ))
+        .unwrap();
     let before = world
         .explain_decision_for("root::total", "s")
         .unwrap()
@@ -213,6 +222,21 @@ fn same_count_member_replacement_changes_the_reported_aggregate_contributors() {
         [plays(&before), plays(&after)],
         [vec!["first"], vec!["second"]]
     );
+
+    drop(world);
+    let restored = WorldSession::open_for_inspection(&dir.0).unwrap();
+    for (revision, expected) in [(1, vec![]), (2, vec!["first"]), (3, vec!["second"])] {
+        let historical = restored
+            .historical_explain_decision_for(revision, "root::total", "s")
+            .unwrap()
+            .unwrap();
+        assert_eq!(plays(&historical.to_json()), expected);
+    }
+    let reopened = restored
+        .explain_decision_for("root::total", "s")
+        .unwrap()
+        .unwrap();
+    assert_eq!(plays(&reopened.to_json()), vec!["second"]);
 }
 
 #[test]

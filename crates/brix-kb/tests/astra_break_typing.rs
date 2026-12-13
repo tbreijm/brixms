@@ -1,4 +1,4 @@
-use brix_kb::world::{WorldBatch, WorldSession};
+use brix_kb::world::{WorldBatch, WorldKey, WorldSession};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, fs};
 
@@ -22,9 +22,9 @@ fn batch(base: u64, operations: Value) -> WorldBatch {
     .unwrap()
 }
 
-// KNOWN GAP A-3: documents current behaviour (stable value, expired receipt).
+// Receipts remain pinned to their revision when a disjoint edit preserves the value.
 #[test]
-fn disjoint_delta_preserves_value_but_invalidates_receipt_and_missing_group_support() {
+fn disjoint_delta_preserves_value_but_invalidates_receipt() {
     let dir = std::env::temp_dir().join(format!("astra-break-deps-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let sources = BTreeMap::from([("root".into(), SOURCE.into())]);
@@ -87,8 +87,7 @@ fn disjoint_delta_preserves_value_but_invalidates_receipt_and_missing_group_supp
         .unwrap();
     assert!(group
         .contributing_facts
-        .iter()
-        .all(|(r, _)| r != "root::plays"));
+        .contains(&("root::plays".into(), WorldKey::from_str("p"))));
     let counted = world
         .decision_target(3, "root::total", "s", vec![])
         .unwrap();

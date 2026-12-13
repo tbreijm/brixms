@@ -4347,7 +4347,10 @@ impl WorldSession {
         entity_key: &str,
     ) -> Result<Option<DecisionExplanation>, WorldError> {
         match self.network.as_ref() {
-            Some(n) => n.explain_decision(entity_key),
+            Some(n) => n.explain_decision_with_base(
+                entity_key,
+                Some(&|relation, key| self.get(relation, key)),
+            ),
             None => Ok(None),
         }
     }
@@ -4359,7 +4362,11 @@ impl WorldSession {
         entity_key: &str,
     ) -> Result<Option<DecisionExplanation>, WorldError> {
         match self.network.as_ref() {
-            Some(n) => n.explain_decision_for(decide_name, entity_key),
+            Some(n) => n.explain_decision_for_with_base(
+                decide_name,
+                entity_key,
+                Some(&|relation, key| self.get(relation, key)),
+            ),
             None => Ok(None),
         }
     }
