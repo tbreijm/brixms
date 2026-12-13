@@ -1109,10 +1109,14 @@ pub fn validate_deps(j: &J, path: &str) -> Result<(), OErr> {
         validate_locus(sv[0], &child(&p, "locus"))?;
         match kind_of(sv[1], &child(&p, "extent"))? {
             "all" => {
-                variant(sv[1], &child(&p, "extent"), &["relation"])?;
+                let fields = variant(sv[1], &child(&p, "extent"), &["relation"])?;
+                string(fields[0], &child(&child(&p, "extent"), "relation"))?;
             }
             "incoming" => {
-                variant(sv[1], &child(&p, "extent"), &["relation", "arrow", "key"])?;
+                let fields = variant(sv[1], &child(&p, "extent"), &["relation", "arrow", "key"])?;
+                for (value, name) in fields.iter().zip(["relation", "arrow", "key"]) {
+                    string(value, &child(&child(&p, "extent"), name))?;
+                }
             }
             _ => {
                 return Err(OErr::new(
@@ -1160,7 +1164,12 @@ fn validate_locus(j: &J, path: &str) -> Result<(), OErr> {
             digest(x[1], &child(&ap, "logical"))?;
             match x[2] {
                 J::Null => Ok(()),
-                other => u64_of(other, &child(&ap, "step")).map(|_| ()),
+                other => {
+                    let n = u64_of(other, &child(&ap, "step"))?;
+                    u32::try_from(n)
+                        .map(|_| ())
+                        .map_err(|_| OErr::new(child(&ap, "step"), "step exceeds u32"))
+                }
             }
         }
         "simulated" => {
@@ -1252,10 +1261,7 @@ pub fn dec_template(j: &J, path: &str) -> Result<Template, OErr> {
         &["left", "keep", "set_attrs", "add", "preserved_alias_groups"],
     )?;
     let gp = child(path, "preserved_alias_groups");
-    let mut groups = Vec::new();
-    for (i, g) in array(v[4], &gp)?.iter().enumerate() {
-        groups.push(dec_string_set(g, &format!("{gp}[{i}]"))?);
-    }
+    let groups = dec_set(v[4], &gp, dec_string_set, |group| enc_string_set(group))?;
     Ok(Template {
         left: dec_pattern(v[0], &child(path, "left"))?,
         keep: dec_string_set(v[1], &child(path, "keep"))?,

@@ -88,23 +88,26 @@ impl OSchema {
         }
         if let Some(J::Arr(eqs)) = j.get("equations") {
             for e in eqs {
-                let strs = |k: &str| -> Vec<String> {
-                    match e.get(k) {
-                        Some(J::Arr(a)) => a
-                            .iter()
-                            .filter_map(|x| match x {
-                                J::Str(s) => Some(s.clone()),
-                                _ => None,
-                            })
-                            .collect(),
-                        _ => Vec::new(),
-                    }
+                let strs = |k: &str| -> Result<Vec<String>, OErr> {
+                    let Some(J::Arr(items)) = e.get(k) else {
+                        return Err(OErr::new("$.equations", format!("{k} must be an array")));
+                    };
+                    items
+                        .iter()
+                        .map(|item| match item {
+                            J::Str(value) => Ok(value.clone()),
+                            _ => Err(OErr::new(
+                                "$.equations",
+                                format!("{k} path element must be a string"),
+                            )),
+                        })
+                        .collect()
                 };
                 let src = match e.get("source") {
                     Some(J::Str(s)) => s.clone(),
                     _ => return Err(OErr::new("$.equations", "equation needs a source")),
                 };
-                out.eqs.push((src, strs("left"), strs("right")));
+                out.eqs.push((src, strs("left")?, strs("right")?));
             }
         }
         Ok(out)

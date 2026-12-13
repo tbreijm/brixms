@@ -3,7 +3,7 @@
 
 mod common;
 
-use brix_csets_oracle::matcher::{all_matches, find, Inst};
+use brix_csets_oracle::matcher::{all_matches, find, find_checked, FindOutcome, Inst};
 use brix_csets_oracle::model::*;
 use common::*;
 
@@ -185,9 +185,12 @@ fn test_semantics_with_labelled_nulls() {
             &[("a", atom("R", var("x"), &[("n", var("v"))]))],
             tests,
         );
-        all_matches(&i, &p, &query(Mode::Arbitrary, Require::All))
-            .unwrap()
-            .len()
+        match find_checked(&i, &p, &query(Mode::Arbitrary, Require::All)).unwrap() {
+            FindOutcome::Undecided(matches)
+            | FindOutcome::Certified(Matches::Exhaustive(matches)) => matches.len(),
+            FindOutcome::Certified(Matches::NoMatch) => 0,
+            other => panic!("unexpected outcome: {other:?}"),
+        }
     };
     assert_eq!(count(vec![]), 5);
     // Eq is identity: only the constant 5 (one row); and nulls by identity.
@@ -238,9 +241,12 @@ fn constants_in_atoms_and_missing_fields() {
         vec![],
     );
     assert_eq!(
-        all_matches(&i, &p, &query(Mode::Arbitrary, Require::All))
-            .unwrap()
-            .len(),
+        match find_checked(&i, &p, &query(Mode::Arbitrary, Require::All)).unwrap() {
+            FindOutcome::Undecided(matches)
+            | FindOutcome::Certified(Matches::Exhaustive(matches)) => matches.len(),
+            FindOutcome::Certified(Matches::NoMatch) => 0,
+            other => panic!("unexpected outcome: {other:?}"),
+        },
         1
     );
     let p = pat(
@@ -252,9 +258,12 @@ fn constants_in_atoms_and_missing_fields() {
         vec![],
     );
     assert_eq!(
-        all_matches(&i, &p, &query(Mode::Arbitrary, Require::All))
-            .unwrap()
-            .len(),
+        match find_checked(&i, &p, &query(Mode::Arbitrary, Require::All)).unwrap() {
+            FindOutcome::Undecided(matches)
+            | FindOutcome::Certified(Matches::Exhaustive(matches)) => matches.len(),
+            FindOutcome::Certified(Matches::NoMatch) => 0,
+            other => panic!("unexpected outcome: {other:?}"),
+        },
         0
     );
     // A field the row does not carry never matches.

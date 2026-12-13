@@ -6985,7 +6985,26 @@ impl WorldNetwork {
                         pending.extend(self.expand_supports(&items)?);
                     }
                 }
-                DerivationId::Group { .. } => {}
+                DerivationId::Group { op, group_key } => {
+                    if let Some(OperatorState::DisjointUnion {
+                        left_side,
+                        right_side,
+                        ..
+                    }) = self.operator_states.get(&op.0)
+                    {
+                        let key = ValueList(group_key);
+                        for side in [left_side, right_side] {
+                            for entry in indexed_side_rows(side, &key, &self.state, None)? {
+                                pending.push(
+                                    entry
+                                        .deriv
+                                        .expand(&self.dag)
+                                        .map_err(|e| WorldError::from(StateError::from(e)))?,
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
         Ok(())

@@ -824,15 +824,40 @@ impl PinnedStore {
     }
 }
 
-/// Result of a verified [`scan_at`].
+/// Result of a verified [`scan_at`]. Its pin, rows and typed instance cannot
+/// be replaced independently after verification.
+///
+/// ```compile_fail
+/// use brix_kb::world::categorical::VerifiedInstance;
+/// fn forge(v: &mut VerifiedInstance, rows: brix_kb::world::transition_preview::Rows) {
+///     v.rows = rows;
+/// }
+/// ```
 #[derive(Clone, Debug)]
 pub struct VerifiedInstance {
-    pub pin: Pin,
-    pub rows: Rows,
-    pub instance: Instance,
+    pin: Pin,
+    rows: Rows,
+    instance: Instance,
     /// Live-row allowance held while this instance exists; released when the
     /// last clone is dropped.
     _rows_lease: Arc<Lease>,
+}
+
+impl VerifiedInstance {
+    /// Revision whose rows were checked.
+    pub fn pin(&self) -> Pin {
+        self.pin
+    }
+
+    /// The exact ground rows validated at the pinned revision.
+    pub fn rows(&self) -> &Rows {
+        &self.rows
+    }
+
+    /// The typed instance derived from the validated rows.
+    pub fn instance(&self) -> &Instance {
+        &self.instance
+    }
 }
 
 /// F1 `scan_at`: scan the pinned revision, verify the catalogue against

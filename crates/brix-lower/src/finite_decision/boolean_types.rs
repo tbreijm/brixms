@@ -444,6 +444,15 @@ impl Checker<'_> {
         self.charge(depth)?;
         Ok(match base.as_ref() {
             Type::Record(fields) => fields.get(field).cloned().unwrap_or_else(unknown),
+            Type::Known(L3ValueType::Record(name)) if self.plan.schemas.contains_key(name) => {
+                match &self.plan.schemas[name].body {
+                    L3SchemaBody::Record(fields) => fields
+                        .get(field)
+                        .map(|ty| self.schema_shape(ty))
+                        .unwrap_or_else(unknown),
+                    _ => unknown(),
+                }
+            }
             Type::Known(L3ValueType::Record(name)) => match self.configs.get(name.as_str()) {
                 Some(ast::ConfigBody::Record(fields)) => fields
                     .iter()

@@ -676,6 +676,8 @@ pub fn instantiate_detailed(
         if let Err(limit) = m.charge(Limit::Firings, 1) {
             return Ok(Run::Unfinished(stop(limit, Vec::new())));
         }
+        let current = Instance::from_rows(cat, &cursor).map_err(DpoRefusal::Input)?;
+        verify_match(&current, t.left(), q, mt).map_err(DpoRefusal::MatchInvalid)?;
         let ctx = Ctx {
             ct: t,
             rows: &cursor,

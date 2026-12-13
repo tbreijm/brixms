@@ -137,7 +137,11 @@ fn check_seed(pat: &Pattern, q: &Query) -> Result<(), OErr> {
 
 /// Every match, sorted in F1 order, by walking the full Cartesian product.
 pub fn all_matches(inst: &Inst, pat: &Pattern, q: &Query) -> Result<Vec<Match>, OErr> {
-    Ok(all_matches_checked(inst, pat, q)?.0)
+    let (matches, undecided) = all_matches_checked(inst, pat, q)?;
+    if undecided {
+        return Err(OErr::new("$", "symbolic match outcome is undecided"));
+    }
+    Ok(matches)
 }
 
 fn all_matches_checked(inst: &Inst, pat: &Pattern, q: &Query) -> Result<(Vec<Match>, bool), OErr> {
@@ -262,7 +266,10 @@ pub fn classify(require: Require, mut all: Vec<Match>) -> Matches {
 
 /// Oracle `match` operation.
 pub fn find(inst: &Inst, pat: &Pattern, q: &Query) -> Result<Matches, OErr> {
-    Ok(classify(q.require, all_matches(inst, pat, q)?))
+    match find_checked(inst, pat, q)? {
+        FindOutcome::Certified(result) => Ok(result),
+        FindOutcome::Undecided(_) => Err(OErr::new("$", "symbolic match outcome is undecided")),
+    }
 }
 
 /// Oracle `match` operation reporting symbolic uncertainty separately from

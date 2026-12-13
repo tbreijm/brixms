@@ -1705,7 +1705,7 @@ fn scan_at_verifies_schema_and_rows() {
     ids.schema = cat().digest();
     let v = scan_at(&store, pin(3), &ids, &mut meter()).unwrap();
     let Run::Finished(vi) = v else { panic!() };
-    assert_eq!(vi.instance.len(), 5);
+    assert_eq!(vi.instance().len(), 5);
     ids.schema = dg(0);
     assert!(scan_at(&store, pin(3), &ids, &mut meter()).is_err());
     ids.schema = cat().digest();

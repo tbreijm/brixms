@@ -202,10 +202,11 @@ pub fn apply_rule2(schema: &Schema, rows: &Rows, rule: &Rule2) -> Result<Rows, D
         }
     }
     // Complement before gluing.
-    let mut result = rows.clone();
-    for id in left.keys().filter(|i| !iface.contains_key(*i)) {
-        result.remove(id);
-    }
+    let mut result: Rows = rows
+        .iter()
+        .filter(|(id, _)| !left.contains_key(*id) || iface.contains_key(*id))
+        .map(|(id, fields)| (id.clone(), fields.clone()))
+        .collect();
     schema
         .validate_rows(&result)
         .map_err(|v| DpoRefusal::from_violation(DpoStage::Complement, *v))?;
@@ -306,47 +307,84 @@ pub fn independent_rows(
     b: &Rule2,
     mode: OrderMode,
 ) -> Indep {
+    independent_rows_metered(schema, rows, a, b, mode, None)
+        .expect("unmetered independence cannot exhaust a limit")
+}
+
+fn independent_rows_metered(
+    schema: &Schema,
+    rows: &Rows,
+    a: &Rule2,
+    b: &Rule2,
+    mode: OrderMode,
+    mut meter: Option<&mut Meter>,
+) -> Result<Indep, Limit> {
+    let mut leases = Vec::new();
+    macro_rules! apply {
+        ($base:expr, $rule:expr) => {{
+            if let Some(m) = meter.as_deref_mut() {
+                let deleted = deleted_ids($rule);
+                let added: BTreeSet<_> = $rule.right.iter().map(|r| r.id.clone()).collect();
+                let remaining = $base.keys().filter(|id| !deleted.contains(*id)).count();
+                let new = added
+                    .iter()
+                    .filter(|id| !$base.contains_key(*id) || deleted.contains(*id))
+                    .count();
+                leases.push(m.reserve(Limit::Rows, remaining.saturating_add(new) as u64)?);
+            }
+            apply_rule2(schema, $base, $rule)
+        }};
+    }
     let freed_a = deleted_ids(a);
     let freed_b = deleted_ids(b);
-    let r1 = match apply_rule2(schema, rows, a) {
+    let r1 = match apply!(rows, a) {
         Ok(r) => r,
-        Err(e) => return conflict("first_not_applicable", e.rows()),
+        Err(e) => return Ok(conflict("first_not_applicable", e.rows())),
     };
     if let Err(e) = check_gates(schema, rows, &r1) {
-        return conflict("first_gate_failed", gate_conflict_rows(&e, a));
+        return Ok(conflict("first_gate_failed", gate_conflict_rows(&e, a)));
     }
-    let ab = match apply_rule2(schema, &r1, b) {
+    let ab = match apply!(&r1, b) {
         Ok(r) => r,
         Err(e) => {
             let reason = swap_reason(&e, &freed_a, "second_not_applicable_after_first");
-            return conflict(reason, e.rows());
+            return Ok(conflict(reason, e.rows()));
         }
     };
     if let Err(e) = check_gates(schema, &r1, &ab) {
-        return conflict("second_gate_failed_after_first", gate_conflict_rows(&e, b));
+        return Ok(conflict(
+            "second_gate_failed_after_first",
+            gate_conflict_rows(&e, b),
+        ));
     }
-    let s1 = match apply_rule2(schema, rows, b) {
+    let s1 = match apply!(rows, b) {
         Ok(r) => r,
         Err(e) => {
             // `b` alone cannot run at the base: its swap needs `a` first.
             let mut ids = e.rows();
             ids.extend(freed_a.iter().cloned());
             let reason = swap_reason(&e, &freed_a, "swap_not_applicable");
-            return conflict(reason, ids);
+            return Ok(conflict(reason, ids));
         }
     };
     if let Err(e) = check_gates(schema, rows, &s1) {
-        return conflict("swap_first_gate_failed", gate_conflict_rows(&e, b));
+        return Ok(conflict(
+            "swap_first_gate_failed",
+            gate_conflict_rows(&e, b),
+        ));
     }
-    let ba = match apply_rule2(schema, &s1, a) {
+    let ba = match apply!(&s1, a) {
         Ok(r) => r,
         Err(e) => {
             let reason = swap_reason(&e, &freed_b, "swap_not_applicable");
-            return conflict(reason, e.rows());
+            return Ok(conflict(reason, e.rows()));
         }
     };
     if let Err(e) = check_gates(schema, &s1, &ba) {
-        return conflict("swap_second_gate_failed", gate_conflict_rows(&e, a));
+        return Ok(conflict(
+            "swap_second_gate_failed",
+            gate_conflict_rows(&e, a),
+        ));
     }
     if ab != ba {
         let ids: BTreeSet<Id> = ab
@@ -355,7 +393,7 @@ pub fn independent_rows(
             .filter(|i| ab.get(*i) != ba.get(*i))
             .cloned()
             .collect();
-        return conflict("order_dependent", ids);
+        return Ok(conflict("order_dependent", ids));
     }
     if mode == OrderMode::Parallel {
         let (wa, wb) = (write_ids(a), write_ids(b));
@@ -365,10 +403,10 @@ pub fn independent_rows(
         overlap.extend(wa.intersection(&rb).cloned());
         overlap.extend(wb.intersection(&ra).cloned());
         if !overlap.is_empty() {
-            return conflict("write_overlap", overlap);
+            return Ok(conflict("write_overlap", overlap));
         }
     }
-    Indep::Confirmed
+    Ok(Indep::Confirmed)
 }
 
 /// F1 `independent`: resolve the rows at `base` through the pinned store
@@ -393,11 +431,8 @@ pub fn independent(
     if let Err(limit) = m.charge(Limit::Work, cost) {
         return Ok(Run::Unfinished(stop(limit, Vec::new())));
     }
-    Ok(Run::Finished(independent_rows(
-        p.catalogue().schema(),
-        &rows,
-        a,
-        b,
-        mode,
-    )))
+    match independent_rows_metered(p.catalogue().schema(), &rows, a, b, mode, Some(m)) {
+        Ok(result) => Ok(Run::Finished(result)),
+        Err(limit) => Ok(Run::Unfinished(stop(limit, Vec::new()))),
+    }
 }

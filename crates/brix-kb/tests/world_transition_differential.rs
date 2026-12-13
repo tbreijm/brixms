@@ -1047,12 +1047,32 @@ fn run_property(cases: u32, gated: bool, min_ready_pct: usize) {
             rejected * 20 >= total,
             "too few Rejected cases: {rejected}/{total}"
         );
-    } else {
-        assert!(
-            stats.0.keys().any(|k| k == "blocked/Gate"),
-            "gate never denied"
-        );
     }
+}
+
+#[test]
+fn gated_removal_is_denied_deterministically() {
+    let schema = gated_schema();
+    let parent = rid("r0", "parent");
+    let child = rid("r1", "child");
+    let rows = Rows::from([
+        (parent.clone(), BTreeMap::new()),
+        (
+            child.clone(),
+            BTreeMap::from([("a0".into(), "1".into()), ("w0".into(), "parent".into())]),
+        ),
+    ]);
+    let kept = Rows::from([(parent, BTreeMap::new())]);
+    let rule = Rule {
+        left: rows.clone(),
+        interface: kept.clone(),
+        right: kept,
+    };
+    assert!(matches!(
+        reference::evaluate(&schema, &rows, &rule, Some(&GATE)),
+        Outcome::Blocked(Cat::Gate, _)
+    ));
+    run_case(&schema, &rows, &rule, Some(&GATE), &mut Stats::default()).unwrap();
 }
 
 #[test]
