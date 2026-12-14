@@ -10,6 +10,7 @@
 
 pub mod chase;
 pub mod dpo;
+pub mod equality;
 pub mod json;
 pub mod matcher;
 pub mod model;
