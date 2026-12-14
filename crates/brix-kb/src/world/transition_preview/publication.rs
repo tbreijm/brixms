@@ -1,3 +1,5 @@
+pub mod proof;
+
 use super::{
     gate, pinned_snapshot, plan, record, result_digest, scan, validate_rule, Base, GateReport,
     Preview, PreviewError, Rule, Schema,

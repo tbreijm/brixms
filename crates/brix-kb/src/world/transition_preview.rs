@@ -26,6 +26,7 @@ pub use gate::{
     AuditedGate, DecisionGate, GateInput, GateReport, GateScalar, GateSnapshot, GateSource,
     GateTrigger,
 };
+pub use publication::proof as proof_publication;
 pub(in crate::world) use publication::CheckedTransition;
 pub use publication::{apply, current_base, init, verify, TransitionRequest};
 
@@ -188,7 +189,23 @@ pub enum PreviewError {
     ResultMismatch,
     InvalidRecord,
     InvalidRequestKey,
-    GateInconclusive { gate: String, reason: String },
+    GateInconclusive {
+        gate: String,
+        reason: String,
+    },
+    PolicyDenied {
+        subject: RowId,
+        change: &'static str,
+    },
+    ProofViolated {
+        gate: String,
+        subject: RowId,
+    },
+    DeliveryIndeterminate {
+        base: Base,
+        request_key: String,
+        request_digest: Digest,
+    },
     Document(String),
     MatchMismatch(RowId),
     KeyOccupied(RowId),
@@ -243,7 +260,18 @@ pub(in crate::world) fn pinned_snapshot(
     schema: &Schema,
 ) -> Result<WorldSnapshot, PreviewError> {
     schema.validate()?;
-    if schema.digest()? != world.manifest().program_digest {
+    pinned_snapshot_with_program(world, base, schema, schema.digest()?)
+}
+
+// The proof publication profile uses its admitted policy envelope as the
+// program anchor. Both profiles still verify the exact same catalogue and pin.
+fn pinned_snapshot_with_program(
+    world: &WorldSession,
+    base: Base,
+    schema: &Schema,
+    expected_program: Digest,
+) -> Result<WorldSnapshot, PreviewError> {
+    if expected_program != world.manifest().program_digest {
         return Err(PreviewError::IncompleteCatalogue);
     }
     if world.manifest().digest() != base.manifest_digest {

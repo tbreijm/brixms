@@ -19,6 +19,10 @@ impl WorldPaths {
         self.root.join("world.json")
     }
 
+    pub(in crate::world) fn transition_proof_policy_file(&self) -> PathBuf {
+        self.root.join("transition-proof-policy.json")
+    }
+
     pub fn program_file(&self) -> PathBuf {
         self.root.join("program.json")
     }

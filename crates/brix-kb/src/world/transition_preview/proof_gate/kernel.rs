@@ -40,6 +40,19 @@ pub struct GateKernelEvidence {
     pub term_hex: String,
 }
 
+fn proof_depth(leaves: usize) -> usize {
+    (usize::BITS - (leaves - 1).leading_zeros() + 1) as usize
+}
+
+pub(super) fn proof_steps(witness_count: usize) -> usize {
+    let leaves = witness_count.max(1);
+    // Visit the entire proposition and then the leftmost proof path.
+    leaves
+        .saturating_mul(2)
+        .saturating_sub(1)
+        .saturating_add(proof_depth(leaves))
+}
+
 pub(super) fn prove(
     input: &KernelGateInput,
     budget: Budget,
@@ -48,12 +61,8 @@ pub(super) fn prove(
     // extent it grounds to TOP. Otherwise its dual is the canonical balanced
     // sum of one TOP per witness. The leftmost witness determines the term.
     let leaves = input.incoming_rows.len().max(1);
-    let depth = (usize::BITS - (leaves - 1).leading_zeros() + 1) as usize;
-    // The kernel visits the entire proposition and then the leftmost proof path.
-    let steps = leaves
-        .saturating_mul(2)
-        .saturating_sub(1)
-        .saturating_add(depth);
+    let depth = proof_depth(leaves);
+    let steps = proof_steps(input.incoming_rows.len());
     if steps > budget.max_steps.min(CONTEXT_STEPS as usize)
         || depth > budget.max_depth.min(CONTEXT_DEPTH as usize)
     {
@@ -165,6 +174,10 @@ impl GateArtifacts {
         });
         binding.write_bytes(subject.digest(Domain::Value).as_bytes());
         binding.write_bytes(extent.digest(Domain::Value).as_bytes());
+        if let Some(request) = input.publication_request {
+            binding.write_tag("brix.world.proof-gate.publication-request@1");
+            binding.write_bytes(request.as_bytes());
+        }
 
         Self {
             program: artifact(PROGRAM_KIND, program.finish()),

@@ -1501,12 +1501,29 @@ impl WorldSession {
                 "ordinary world creation requires {WORLD_SCHEMA}"
             )));
         }
-        Self::create_inner(root.as_ref(), manifest)
+        Self::create_inner(root.as_ref(), manifest, None)
     }
 
     pub(super) fn create_transition(
         root: &Path,
+        manifest: WorldManifest,
+    ) -> Result<(), WorldError> {
+        Self::create_managed_transition(root, manifest, None)
+    }
+
+    pub(super) fn create_proof_transition(
+        root: &Path,
+        manifest: WorldManifest,
+        policy_bytes: &[u8],
+    ) -> Result<(), WorldError> {
+        check_managed_metadata_size(policy_bytes)?;
+        Self::create_managed_transition(root, manifest, Some(policy_bytes))
+    }
+
+    fn create_managed_transition(
+        root: &Path,
         mut manifest: WorldManifest,
+        proof_policy: Option<&[u8]>,
     ) -> Result<(), WorldError> {
         if manifest.program_required {
             return Err(WorldError::InvalidSchema(
@@ -1515,10 +1532,14 @@ impl WorldSession {
         }
         manifest.schema = TRANSITION_WORLD_SCHEMA.into();
         manifest.profile = TRANSITION_WORLD_SCHEMA.into();
-        Self::create_inner(root, manifest).map(|_| ())
+        Self::create_inner(root, manifest, proof_policy).map(|_| ())
     }
 
-    fn create_inner(root: &Path, manifest: WorldManifest) -> Result<Self, WorldError> {
+    fn create_inner(
+        root: &Path,
+        manifest: WorldManifest,
+        proof_policy: Option<&[u8]>,
+    ) -> Result<Self, WorldError> {
         manifest.validate()?;
         let root = root.to_path_buf();
         if root.exists() && (root.join("world.json").exists() || root.join("HEAD").exists()) {
@@ -1536,6 +1557,9 @@ impl WorldSession {
             let lock = WorldLockGuard::acquire(&root)?;
             if has_existing_world(&root) {
                 return Err(WorldError::WorldAlreadyExists);
+            }
+            if let Some(policy_bytes) = proof_policy {
+                atomic_write(&paths.transition_proof_policy_file(), policy_bytes)?;
             }
             atomic_write(&paths.world_json(), &manifest_bytes)?;
             Some(lock)
