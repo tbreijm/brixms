@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use brix_canon::Digest;
 use brix_kb::world::categorical::chase::{
     admit_read_only_spec, check_read_only_goal, read_only_chase, verify_read_only_log,
-    ReadOnlyBirth, ReadOnlyEvent, ReadOnlyFinish, ReadOnlyGoal, ReadOnlyIssue, ReadOnlyLog,
-    ReadOnlySpec, ReadOnlyTgd,
+    CheckedReadOnlySpec, ReadOnlyBirth, ReadOnlyEqualityCause, ReadOnlyEvent, ReadOnlyFinish,
+    ReadOnlyGoal, ReadOnlyIssue, ReadOnlyLog, ReadOnlyOrigin, ReadOnlyResult, ReadOnlySpec,
+    ReadOnlyTgd,
 };
 use brix_kb::world::categorical::{scan_at, Catalogue, PinnedStore};
 use brix_kb::world::transition_contract::{
@@ -16,7 +17,7 @@ use brix_kb::world::transition_contract::{
     Atom, Attr, Const, Doc, Id, Limit, Meter, MeterLimits, Null, Pattern, Pin, Ref, ReplayProfile,
     RowKey, Run, Sort, SymRow, Term, Value as SymValue, WireDoc, WireLimits, WorldIds,
 };
-use brix_kb::world::transition_preview::{AttrType, Relation, Schema};
+use brix_kb::world::transition_preview::{AttrType, PathEquation, Relation, Schema};
 use brix_kb::world::{RelationDecl, WorldBatch, WorldManifest, WorldSession};
 use serde_json::{json, Value};
 
@@ -640,7 +641,9 @@ fn check_disk_output_budget(existential: bool) {
 }
 
 #[test]
-fn admission_refuses_generated_arrow_obligations_outside_the_profile() {
+fn generated_arrow_obligations_remain_until_a_rule_supplies_the_target() {
+    let dir = WorldDir::new();
+    let root = dir.0.join("world");
     let mut schema = key_only_catalogue().schema().clone();
     schema
         .relations
@@ -649,13 +652,25 @@ fn admission_refuses_generated_arrow_obligations_outside_the_profile() {
         .arrows
         .insert("ref".into(), "source".into());
     let catalogue = Catalogue::new(schema).unwrap();
+    let mut world = create_world(&root, &catalogue);
+    write_batch(
+        &mut world,
+        "seed",
+        json!({"op":"upsert","relation":"source","key":"s","tuple":{"id":"s"}}),
+    );
+    let pin = current_pin(&world);
+    let ids = world_ids(&world, &catalogue);
+    drop(world);
+    let head_path = root.join("HEAD");
+    let head_bytes = fs::read(&head_path).unwrap();
+    let store = reopen_store(&root, catalogue, ids);
     let mut head = key_pattern("target", "generated");
     head.rows
         .get_mut("row")
         .unwrap()
         .fields
         .insert("ref".into(), Term::Const(Const::key("source", "absent")));
-    let spec = ReadOnlySpec {
+    let mut declaration = ReadOnlySpec {
         target: vec![ReadOnlyTgd {
             body: key_pattern("source", "s"),
             head,
@@ -665,9 +680,257 @@ fn admission_refuses_generated_arrow_obligations_outside_the_profile() {
         equalities: Vec::new(),
     };
     assert_eq!(
-        admit_read_only_spec(&catalogue, spec, &mut meter())
-            .unwrap_err()
-            .path,
-        "$.schema",
+        chase_references(&store, pin, ids, declaration.clone())
+            .2
+            .finish,
+        ReadOnlyFinish::Remaining(vec![ReadOnlyIssue::DanglingArrow {
+            source: row_key("target", "generated"),
+            arrow: "ref".into(),
+            target: row_key("source", "absent"),
+        }]),
     );
+    declaration.target.push(ReadOnlyTgd {
+        body: key_pattern("target", "generated"),
+        head: key_pattern("source", "absent"),
+        exists: BTreeMap::new(),
+    });
+    assert_eq!(
+        chase_references(&store, pin, ids, declaration).2.finish,
+        ReadOnlyFinish::Satisfied,
+    );
+    assert_eq!(fs::read(head_path).unwrap(), head_bytes);
+}
+
+fn row_key(relation: &str, key: &str) -> RowKey {
+    RowKey {
+        relation: relation.into(),
+        key: SymValue::Const(Const::key(relation, key)),
+    }
+}
+
+fn chase_references(
+    store: &PinnedStore,
+    pin: Pin,
+    ids: WorldIds,
+    declaration: ReadOnlySpec,
+) -> (ReadOnlyGoal, CheckedReadOnlySpec, ReadOnlyResult) {
+    let Run::Finished(spec) =
+        admit_read_only_spec(store.catalogue(), declaration, &mut meter()).unwrap()
+    else {
+        panic!("expected spec");
+    };
+    let goal = ReadOnlyGoal {
+        pin,
+        ids,
+        spec: Ref {
+            format: ReadOnlySpec::FORMAT.into(),
+            digest: spec.digest(),
+        },
+    };
+    let Run::Finished(result) = read_only_chase(store, &goal, &spec, &mut meter()).unwrap() else {
+        panic!("expected bounded result");
+    };
+    let bytes = encode_doc(&result.log).unwrap();
+    let log = decode_doc_canonical::<ReadOnlyLog>(&bytes, &WireLimits::V1).unwrap();
+    assert_eq!(
+        verify_read_only_log(store, &goal, &spec, &log, &mut meter()).unwrap(),
+        Run::Finished(result.clone()),
+    );
+    (goal, spec, result)
+}
+
+#[test]
+fn path_equation_merge_rewrites_arrows_and_replay_checks_every_hop() {
+    let dir = WorldDir::new();
+    let root = dir.0.join("world");
+    let relation = |arrows: &[(&str, &str)]| Relation {
+        key_field: "id".into(),
+        attributes: BTreeMap::new(),
+        arrows: arrows
+            .iter()
+            .map(|(field, target)| ((*field).into(), (*target).into()))
+            .collect(),
+    };
+    let equation = PathEquation {
+        source: "span".into(),
+        left: vec!["via".into(), "endpoint".into()],
+        right: vec!["direct".into()],
+    };
+    let catalogue = Catalogue::new(Schema {
+        relations: BTreeMap::from([
+            ("seed".into(), relation(&[])),
+            ("node".into(), relation(&[])),
+            ("bridge".into(), relation(&[("endpoint", "node")])),
+            (
+                "span".into(),
+                relation(&[("direct", "node"), ("via", "bridge")]),
+            ),
+        ]),
+        equations: vec![equation.clone()],
+        gates: BTreeMap::new(),
+    })
+    .unwrap();
+    let mut world = create_world(&root, &catalogue);
+    for (name, key) in [("seed", "s"), ("node", "n")] {
+        write_batch(
+            &mut world,
+            name,
+            json!({"op":"upsert","relation":name,"key":key,"tuple":{"id":key}}),
+        );
+    }
+    let pin = current_pin(&world);
+    let ids = world_ids(&world, &catalogue);
+    drop(world);
+    let head_path = root.join("HEAD");
+    let head_bytes = fs::read(&head_path).unwrap();
+    let store = reopen_store(&root, catalogue, ids);
+    let endpoint = Sort::Key {
+        relation: "node".into(),
+    };
+    let var = Term::Var("endpoint".into());
+    let atom = |relation: &str, key, fields| Atom {
+        relation: relation.into(),
+        key,
+        fields,
+    };
+    let key = |relation: &str, key: &str| Term::Const(Const::key(relation, key));
+    let mut declaration = ReadOnlySpec {
+        target: vec![ReadOnlyTgd {
+            body: key_pattern("seed", "s"),
+            head: Pattern {
+                vars: BTreeMap::from([("endpoint".into(), endpoint.clone())]),
+                rows: BTreeMap::from([
+                    ("node".into(), atom("node", var.clone(), BTreeMap::new())),
+                    (
+                        "bridge".into(),
+                        atom(
+                            "bridge",
+                            key("bridge", "b"),
+                            BTreeMap::from([("endpoint".into(), var)]),
+                        ),
+                    ),
+                    (
+                        "span".into(),
+                        atom(
+                            "span",
+                            key("span", "s"),
+                            BTreeMap::from([
+                                ("direct".into(), key("node", "n")),
+                                ("via".into(), key("bridge", "b")),
+                            ]),
+                        ),
+                    ),
+                ]),
+                tests: Default::default(),
+            },
+            exists: BTreeMap::from([("endpoint".into(), endpoint)]),
+        }],
+        equalities: Vec::new(),
+        denials: Vec::new(),
+    };
+    let (goal, spec, result) = chase_references(&store, pin, ids, declaration.clone());
+    let Some(ReadOnlyEvent::Merge {
+        cause:
+            ReadOnlyEqualityCause::PathEquation {
+                equation: id,
+                source,
+                left,
+                right,
+                support,
+            },
+        representative,
+        ..
+    }) = result.log.events.last()
+    else {
+        panic!("expected a path merge");
+    };
+    let bytes =
+        canonical_json(&json!({"format": "brix.world.path-equation@1", "body": equation})).unwrap();
+    assert_eq!(
+        *id,
+        doc_digest_of_bytes("brix.world.path-equation@1", &bytes)
+    );
+    assert_eq!(*source, row_key("span", "s"));
+    assert_eq!(&left[..2], &[row_key("span", "s"), row_key("bridge", "b")]);
+    assert!(matches!(left.last().unwrap().key, SymValue::Null(_)));
+    assert_eq!(right, &[row_key("span", "s"), row_key("node", "n")]);
+    assert_eq!(
+        support,
+        &[(0, "~frame"), (2, "bridge"), (2, "node"), (2, "span")].map(|(event, label)| {
+            ReadOnlyOrigin {
+                event,
+                label: label.into(),
+            }
+        }),
+    );
+    assert_eq!(*representative, row_key("node", "n").key);
+    assert_eq!(result.finish, ReadOnlyFinish::Satisfied);
+    let bridge = result
+        .target
+        .iter()
+        .find(|r| r.id == row_key("bridge", "b"))
+        .unwrap();
+    assert_eq!(bridge.fields["endpoint"], row_key("node", "n").key);
+
+    let mut changed = result.log.clone();
+    let Some(ReadOnlyEvent::Merge {
+        cause: ReadOnlyEqualityCause::PathEquation { left, .. },
+        ..
+    }) = changed.events.last_mut()
+    else {
+        unreachable!();
+    };
+    left.remove(1);
+    assert!(verify_read_only_log(&store, &goal, &spec, &changed, &mut meter()).is_err());
+    changed.events.pop();
+    assert!(verify_read_only_log(&store, &goal, &spec, &changed, &mut meter()).is_err());
+    let mut no_unions = Meter::new(MeterLimits {
+        unions: 0,
+        ..limits()
+    });
+    let Run::Unfinished(stop) = read_only_chase(&store, &goal, &spec, &mut no_unions).unwrap()
+    else {
+        panic!("path merge needs a union");
+    };
+    assert_eq!(stop.limit, Limit::Unions);
+
+    let mut rigid = declaration.clone();
+    let rigid_rule = &mut rigid.target[0];
+    rigid_rule.exists.clear();
+    rigid_rule.head.vars.clear();
+    rigid_rule.head.rows.get_mut("node").unwrap().key = key("node", "other");
+    rigid_rule
+        .head
+        .rows
+        .get_mut("bridge")
+        .unwrap()
+        .fields
+        .insert("endpoint".into(), key("node", "other"));
+    let (_, _, conflict) = chase_references(&store, pin, ids, rigid);
+    assert!(matches!(
+        conflict.finish,
+        ReadOnlyFinish::Contradicted { cause: ReadOnlyEqualityCause::PathEquation { .. }, a, b, .. }
+            if a.text == "n" && b.text == "other"
+    ));
+
+    // Removing the intermediate leaves a typed arrow obligation.
+    let head = &mut declaration.target[0].head;
+    head.rows.remove("bridge");
+    head.rows.remove("node");
+    head.vars.clear();
+    declaration.target[0].exists.clear();
+    let (_, _, partial) = chase_references(&store, pin, ids, declaration);
+    assert_eq!(
+        partial.finish,
+        ReadOnlyFinish::Remaining(vec![ReadOnlyIssue::DanglingArrow {
+            source: row_key("span", "s"),
+            arrow: "via".into(),
+            target: row_key("bridge", "b"),
+        }])
+    );
+    assert!(partial.log.events.iter().all(|event| matches!(
+        event,
+        ReadOnlyEvent::Keep { .. } | ReadOnlyEvent::Fire { .. }
+    )));
+    assert_eq!(fs::read(head_path).unwrap(), head_bytes);
 }

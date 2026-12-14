@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 
+mod references;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReadOnlyEgd {
@@ -42,6 +44,7 @@ pub struct CheckedReadOnlySpec {
     digest: D,
     denials: Vec<CheckedPattern>,
     equalities: Vec<CheckedPattern>,
+    equations: Vec<references::CheckedEquation>,
     rules: Vec<CheckedRule>,
     catalogue: D,
 }
@@ -73,18 +76,10 @@ fn admit_inner(
     mut spec: ReadOnlySpec,
     m: &mut Meter,
 ) -> Result<Run<CheckedReadOnlySpec>, InputError> {
-    if !cat.schema().equations.is_empty()
-        || cat
-            .schema()
-            .relations
-            .values()
-            .any(|r| !r.arrows.is_empty())
-    {
-        return Err(InputError::new(
-            "$.schema",
-            "read-only TGD profile currently admits arrow-free catalogues without path equations",
-        ));
-    }
+    let equations = match references::admit(cat, m)? {
+        Run::Finished(equations) => equations,
+        Run::Unfinished(stop) => return Ok(Run::Unfinished(stop)),
+    };
     let mut denials = Vec::new();
     let mut equalities = Vec::new();
     let mut rules = Vec::new();
@@ -220,6 +215,7 @@ fn admit_inner(
         digest,
         denials,
         equalities,
+        equations,
         rules,
         catalogue: cat.digest(),
     }))
@@ -294,6 +290,14 @@ pub enum ReadOnlyEqualityCause {
         field: String,
         support: Vec<ReadOnlyOrigin>,
     },
+    PathEquation {
+        #[serde(with = "tc::digest_hex")]
+        equation: D,
+        source: RowKey,
+        left: Vec<RowKey>,
+        right: Vec<RowKey>,
+        support: Vec<ReadOnlyOrigin>,
+    },
     Egd {
         #[serde(with = "tc::digest_hex")]
         constraint: D,
@@ -346,6 +350,11 @@ impl WireDoc for ReadOnlyLog {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReadOnlyIssue {
+    DanglingArrow {
+        source: RowKey,
+        arrow: String,
+        target: RowKey,
+    },
     Tgd {
         rule: D,
         witness: Match,
@@ -771,9 +780,9 @@ fn independent_next(
 fn finish_for_instance(
     instance: &super::Instance,
     spec: &CheckedReadOnlySpec,
+    mut issues: Vec<ReadOnlyIssue>,
     m: &mut Meter,
 ) -> Result<Run<ReadOnlyFinish>, InputError> {
-    let mut issues = Vec::new();
     for (i, p) in spec.denials.iter().enumerate() {
         let found = match matches_all(instance, p, m)? {
             Run::Finished(v) => v,
@@ -1326,22 +1335,35 @@ fn run(
             Run::Finished(v) => v,
             Run::Unfinished(s) => return Ok(Run::Unfinished(s)),
         };
-        let equality = if fd.is_some() {
-            fd
-        } else {
+        let mut equality = fd;
+        if equality.is_none() {
             rows = materialize(&occurrences)?;
-            match egd_candidate(
+            equality = match references::next_equation(
                 store.catalogue(),
                 &rows,
                 &occurrences,
-                spec,
-                proposal.is_some(),
+                &spec.equations,
                 m,
-            )? {
+            ) {
                 Run::Finished(v) => v,
-                Run::Unfinished(s) => return Ok(Run::Unfinished(s)),
+                Run::Unfinished(s) => {
+                    return Ok(scope_stop(Run::Unfinished(s), goal_ref, Phase::Equality));
+                }
+            };
+            if equality.is_none() {
+                equality = match egd_candidate(
+                    store.catalogue(),
+                    &rows,
+                    &occurrences,
+                    spec,
+                    proposal.is_some(),
+                    m,
+                )? {
+                    Run::Finished(v) => v,
+                    Run::Unfinished(s) => return Ok(Run::Unfinished(s)),
+                };
             }
-        };
+        }
         if let Some(eq) = equality {
             let event = match (&eq.a, &eq.b) {
                 (Value::Const(a), Value::Const(b)) => ReadOnlyEvent::Conflict {
@@ -1440,24 +1462,32 @@ fn run(
             "extra events after saturation",
         ));
     }
-    let checked_finish = if let Some(c) = contradiction {
-        Run::Finished(c)
-    } else if proposal.is_some() {
-        independent_finish(&rows, spec, Vec::new(), m)?
+    let finish = if let Some(contradiction) = contradiction {
+        contradiction
     } else {
-        if let Err(l) = m.charge(Limit::Work, 1 + rows.len() as u64) {
-            return Ok(Run::Unfinished(stop(l, vec![])));
-        }
-        let _finish_lease = match m.reserve(Limit::Rows, rows.len() as u64) {
-            Ok(v) => v,
-            Err(l) => return Ok(Run::Unfinished(stop(l, vec![]))),
+        let issues = match references::missing_targets(store.catalogue(), &rows, m) {
+            Run::Finished(issues) => issues,
+            Run::Unfinished(s) => {
+                return Ok(scope_stop(Run::Unfinished(s), goal_ref, Phase::Finish));
+            }
         };
-        let instance = super::Instance::new(store.catalogue(), rows.clone())?;
-        finish_for_instance(&instance, spec, m)?
-    };
-    let finish = match checked_finish {
-        Run::Finished(v) => v,
-        Run::Unfinished(s) => return Ok(Run::Unfinished(s)),
+        let checked_finish = if proposal.is_some() {
+            independent_finish(&rows, spec, issues, m)?
+        } else {
+            if let Err(l) = m.charge(Limit::Work, 1 + rows.len() as u64) {
+                return Ok(Run::Unfinished(stop(l, vec![])));
+            }
+            let _finish_lease = match m.reserve(Limit::Rows, rows.len() as u64) {
+                Ok(v) => v,
+                Err(l) => return Ok(Run::Unfinished(stop(l, vec![]))),
+            };
+            let instance = super::Instance::new(store.catalogue(), rows.clone())?;
+            finish_for_instance(&instance, spec, issues, m)?
+        };
+        match checked_finish {
+            Run::Finished(v) => v,
+            Run::Unfinished(s) => return Ok(Run::Unfinished(s)),
+        }
     };
     let log = ReadOnlyLog {
         goal: goal_ref,
