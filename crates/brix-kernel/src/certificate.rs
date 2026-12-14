@@ -55,6 +55,28 @@ pub fn native_verifier() -> VerifierId {
     VerifierId::named(NATIVE_VERIFIER_NAME)
 }
 
+/// Separate certificate issuer and checker profile for ground gate proofs.
+pub const GATE_PROFILE_V1: &str = "brix.kernel.gate@1";
+
+pub fn gate_verifier() -> VerifierId {
+    VerifierId::named(GATE_PROFILE_V1)
+}
+
+pub(crate) fn gate_certificate_id(
+    context: &ContextId,
+    proposition: &Prop,
+    term: &ExplicitTerm,
+) -> CertificateId {
+    let mut writer = CanonWriter::new();
+    writer.write_bytes(b"brix.kernel.gate-certificate");
+    writer.write_uint(1);
+    gate_verifier().canon_write(&mut writer);
+    context.canon_write(&mut writer);
+    writer.write_bytes(&proposition.canon_bytes());
+    writer.write_bytes(&term.canon_bytes());
+    CertificateId::from_canon(&writer.finish())
+}
+
 /// The exact artifacts a v1 certificate is bound to.
 ///
 /// Borrowed rather than owned: the encoder runs on the kernel's acceptance path

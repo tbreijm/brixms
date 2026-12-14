@@ -12,7 +12,7 @@ use brix_semantic::{
 
 use crate::check::acceptance_with_gamma;
 use crate::term::{ExplicitTerm, ObjectTerm, Prop};
-use crate::{Budget, Verdict, KERNEL_PROFILE_V1};
+use crate::{gate_check, Budget, Verdict, GATE_PROFILE_V1, KERNEL_PROFILE_V1};
 
 /// Schema tag accepted by the built-in validator for canonical kernel propositions.
 pub const KERNEL_PROP_SCHEMA_V1: &str = "brix.kernel.prop@1";
@@ -54,6 +54,7 @@ pub enum ContextAcceptanceError {
     UnsupportedRegimeProfile,
     UnsupportedAxiomProfile,
     ModeMismatch,
+    InvalidGateContext,
 }
 
 /// Revalidate materialized v2 bytes against caller-supplied identity and all
@@ -70,9 +71,11 @@ pub fn acceptance_in_context<R: ContextResolverV2>(
     term: &ExplicitTerm,
     budget: Budget,
 ) -> Result<ContextAcceptance, ContextAcceptanceError> {
-    if expected_dimensions.kernel_profile != KERNEL_PROFILE_V1 {
-        return Err(ContextAcceptanceError::UnsupportedKernelProfile);
-    }
+    let gate = match expected_dimensions.kernel_profile.as_str() {
+        KERNEL_PROFILE_V1 => false,
+        GATE_PROFILE_V1 => true,
+        _ => return Err(ContextAcceptanceError::UnsupportedKernelProfile),
+    };
     if expected_dimensions.regime_profile != PROOF_REGIME_PROFILE_V1 {
         return Err(ContextAcceptanceError::UnsupportedRegimeProfile);
     }
@@ -81,6 +84,9 @@ pub fn acceptance_in_context<R: ContextResolverV2>(
     }
     if expected_dimensions.scenario_mode != requested_mode {
         return Err(ContextAcceptanceError::ModeMismatch);
+    }
+    if gate && !is_gate_context(expected_dimensions) {
+        return Err(ContextAcceptanceError::InvalidGateContext);
     }
     let checked = validate_context_model_v2(
         bytes,
@@ -93,6 +99,17 @@ pub fn acceptance_in_context<R: ContextResolverV2>(
     .map_err(ContextAcceptanceError::Model)?;
 
     let id = checked.id();
+    let budget = effective_budget(budget, expected_dimensions);
+    if gate {
+        if !checked.model().assumptions().is_empty() {
+            return Err(ContextAcceptanceError::InvalidGateContext);
+        }
+        let verdict = gate_check::check(id, proposition, term, budget);
+        return Ok(ContextAcceptance {
+            checked_context: checked,
+            verdict,
+        });
+    }
     let gamma = checked
         .assumptions_in_scope()
         .into_iter()
@@ -107,7 +124,7 @@ pub fn acceptance_in_context<R: ContextResolverV2>(
         &id,
         proposition,
         term,
-        effective_budget(budget, expected_dimensions),
+        budget,
         gamma,
         context_verifier(),
         || context_certificate_id(&id, proposition, term),
@@ -116,6 +133,61 @@ pub fn acceptance_in_context<R: ContextResolverV2>(
         checked_context: checked,
         verdict,
     })
+}
+
+/// Verify a ground gate proof at a caller-reconstructed production context.
+/// The resolver authenticates artifact ownership. The returned inner verdict
+/// must establish the exact expected proposition before it carries evidence.
+pub fn check_gate_term<R: ContextResolverV2>(
+    bytes: &[u8],
+    expected_id: ContextId,
+    expected_dimensions: &ContextDimensionsV2,
+    proposition: &Prop,
+    term: &ExplicitTerm,
+    resolver: &R,
+    budget: Budget,
+) -> Result<ContextAcceptance, ContextAcceptanceError> {
+    if expected_dimensions.kernel_profile != GATE_PROFILE_V1 {
+        return Err(ContextAcceptanceError::UnsupportedKernelProfile);
+    }
+    acceptance_in_context(
+        bytes,
+        expected_id,
+        expected_dimensions,
+        ScenarioModeV2::Production,
+        ModelLimits::default(),
+        resolver,
+        proposition,
+        term,
+        budget,
+    )
+}
+
+fn is_gate_context(d: &ContextDimensionsV2) -> bool {
+    d.parent.is_none()
+        && d.scenario_mode == ScenarioModeV2::Production
+        && d.branch.is_none()
+        && d.transaction_time.is_none()
+        && d.correction_time.is_none()
+        && d.simulation_time.is_none()
+        && (d.valid_time_start, d.valid_time_end) == (0, u64::MAX)
+        && (d.validity_start, d.validity_end) == (0, u64::MAX)
+        && d.program
+            .as_ref()
+            .is_some_and(|p| p.kind == "brix.world.gate-program-summary@1")
+        && d.world
+            .as_ref()
+            .is_some_and(|p| p.kind == "brix.world.gate-binding@1")
+        && [
+            &d.namespace,
+            &d.tenant,
+            &d.principal,
+            &d.capability_view,
+            &d.observation_profile,
+            &d.redaction_profile,
+        ]
+        .into_iter()
+        .all(|dimension| dimension == "brix.world.transition")
 }
 
 /// Kernel-owned semantic typing hook. Values must be exact canonical Prop bytes.

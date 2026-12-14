@@ -29,13 +29,20 @@ impl Budget {
 }
 
 /// Internal execution state for resource tracking.
-struct CheckerState {
+pub(crate) struct CheckerState {
     steps: usize,
     depth: usize,
 }
 
 impl CheckerState {
-    fn step(&mut self) -> Result<(), Verdict> {
+    pub(crate) fn new(budget: Budget) -> Self {
+        Self {
+            steps: budget.max_steps,
+            depth: budget.max_depth,
+        }
+    }
+
+    pub(crate) fn step(&mut self) -> Result<(), Verdict> {
         if self.steps == 0 {
             return Err(Verdict::ResourceExhausted(
                 ResourceBudgetReason::StepLimitExceeded,
@@ -52,7 +59,7 @@ impl CheckerState {
     /// in this checker that recurses as deep as a program is large, and the
     /// two call sites hold the unit across a loop or a call that must not be
     /// inside another frame.
-    fn enter_depth(&mut self) -> Result<(), Verdict> {
+    pub(crate) fn enter_depth(&mut self) -> Result<(), Verdict> {
         if self.depth == 0 {
             return Err(Verdict::ResourceExhausted(
                 ResourceBudgetReason::DepthLimitExceeded,
@@ -63,7 +70,7 @@ impl CheckerState {
     }
 
     /// Give back `n` depth units taken by [`CheckerState::enter_depth`].
-    fn leave_depth(&mut self, n: usize) {
+    pub(crate) fn leave_depth(&mut self, n: usize) {
         self.depth += n;
     }
 }
@@ -116,10 +123,7 @@ pub(crate) fn acceptance_with_gamma(
             term_context: term.context,
         };
     }
-    let mut state = CheckerState {
-        steps: budget.max_steps,
-        depth: budget.max_depth,
-    };
+    let mut state = CheckerState::new(budget);
 
     // 2. Bidirectional type check of term against proposition
     match check_type(&mut state, &mut gamma, &term.kind, proposition) {
@@ -700,6 +704,12 @@ fn infer_rule(
 
         // (RealizesId) Structural identity realization (ADR-0025 §10.1)
         TermKind::RealizesId(t) => infer_realizes_id(state, t),
+
+        TermKind::PrimScalarCmp { .. } => {
+            Err(Verdict::Unsupported(UnsupportedConstruct::Construct(
+                "PrimScalarCmp requires the gate kernel profile".into(),
+            )))
+        }
 
         // Out-of-slice unsupported construct placeholder
         TermKind::Unsupported(msg) => Err(Verdict::Unsupported(UnsupportedConstruct::Construct(

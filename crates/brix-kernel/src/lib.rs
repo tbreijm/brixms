@@ -6,22 +6,28 @@
 mod certificate;
 mod check;
 mod context_validation;
+mod gate_check;
+mod gate_scalar;
 mod prim_pinned;
 mod prim_registry;
 mod prim_schema;
 mod term;
+mod used_hypotheses;
 mod verdict;
 
 pub use certificate::{
-    certificate_id_v1, decode_material_v1, encode_material_v1, native_verifier,
+    certificate_id_v1, decode_material_v1, encode_material_v1, gate_verifier, native_verifier,
     validate_material_v1, CertificateFormatError, CertificateMaterialV1, DecodedMaterialV1,
-    CERTIFICATE_FORMAT_V1, CERTIFICATE_MARKER, KERNEL_PROFILE_V1, NATIVE_VERIFIER_NAME,
+    CERTIFICATE_FORMAT_V1, CERTIFICATE_MARKER, GATE_PROFILE_V1, KERNEL_PROFILE_V1,
+    NATIVE_VERIFIER_NAME,
 };
 pub use check::{acceptance, Budget};
 pub use context_validation::{
-    acceptance_in_context, ContextAcceptance, ContextAcceptanceError, KernelAssumptionValidator,
-    CONTEXT_VERIFIER_NAME_V1, KERNEL_PROP_SCHEMA_V1, NO_AXIOMS_PROFILE_V1, PROOF_REGIME_PROFILE_V1,
+    acceptance_in_context, check_gate_term, ContextAcceptance, ContextAcceptanceError,
+    KernelAssumptionValidator, CONTEXT_VERIFIER_NAME_V1, KERNEL_PROP_SCHEMA_V1,
+    NO_AXIOMS_PROFILE_V1, PROOF_REGIME_PROFILE_V1,
 };
+pub use gate_scalar::{cmp_pred, scalar_id, Scalar, ScalarOp, ScalarSort};
 pub use prim_pinned::{
     PinnedArithOp, PinnedNumericTy, ARITH_OP_ADD, ARITH_OP_DIV, ARITH_OP_MUL, ARITH_OP_SUB,
     PINNED_ENDPOINT_MANIFEST_V1, PINNED_ENDPOINT_VERSION_V1, TY_CON_COMPLEX, TY_CON_FLOAT,
@@ -39,6 +45,7 @@ pub use prim_schema::{
     NUMERIC_RESULT_TYPE_MARKER_V1, NUMERIC_RESULT_TYPE_VERSION_V1,
 };
 pub use term::{instantiate, ExplicitTerm, ObjectTerm, Prop, TermKind, Var};
+pub use used_hypotheses::{used_hypotheses, UsedSet};
 pub use verdict::{
     Certificate, RejectionReason, ResourceBudgetReason, UnsupportedConstruct, Verdict,
 };
