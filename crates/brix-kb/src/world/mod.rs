@@ -12,6 +12,7 @@ pub mod codec;
 pub mod compact_deriv;
 pub mod cost_profile;
 pub mod decision_codec;
+pub mod decision_deps;
 pub mod decision_evidence;
 pub mod error;
 pub mod gc;

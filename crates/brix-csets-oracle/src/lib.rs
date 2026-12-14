@@ -9,6 +9,7 @@
 //! on the `brix-kb` side.
 
 pub mod chase;
+pub mod decision_deps;
 pub mod dpo;
 pub mod equality;
 pub mod json;
