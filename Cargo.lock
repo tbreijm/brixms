@@ -127,6 +127,7 @@ version = "0.1.0-alpha.12"
 dependencies = [
  "brix-canon",
  "brix-csets-oracle",
+ "brix-kernel",
  "brix-lower",
  "brix-semantic",
  "brix-syntax",

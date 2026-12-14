@@ -25,6 +25,7 @@ digraph brixms_workspace {
   "brix-elaborate" -> "brix-kernel";
   "brix-elaborate" -> "brix-semantic";
   "brix-kb" -> "brix-canon";
+  "brix-kb" -> "brix-kernel";
   "brix-kb" -> "brix-lower";
   "brix-kb" -> "brix-semantic";
   "brix-kb" -> "brix-syntax";

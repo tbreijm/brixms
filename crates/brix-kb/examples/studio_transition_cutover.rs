@@ -3,12 +3,17 @@
 //! `cargo run -p brix-kb --example studio_transition_cutover -- STUDIO_ROOT NEW_DIR`
 
 use brix_canon::Digest;
+use brix_kb::world::transition_preview::proof_gate::{
+    record_proof_gate, verify_proof_gate, ProofGatePolarity, ProofGatePolicy, ProofGateReport,
+    ProofGateRole,
+};
 use brix_kb::world::transition_preview::{
     apply, current_base, init, preview, verify, AttrType, Base, DecisionGate, GateInput,
     GateReport, GateScalar, GateSnapshot, GateSource, GateTrigger, Preview, Relation, RowId, Rows,
     Rule, Schema, Violation,
 };
 use brix_kb::world::{TupleRecord, WorldBatch, WorldBatchOp, WorldKey, WorldSession};
+use brix_kernel::Budget;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -303,6 +308,52 @@ fn retire_canonical() -> Rule {
     }
 }
 
+fn replay_retirement_proof(
+    root: &Path,
+    base: Base,
+    schema: &Schema,
+    rule: &Rule,
+) -> ProofGateReport {
+    let policy = ProofGatePolicy {
+        name: "retire_only_unreferenced_motifs".into(),
+        trigger_relation: MOTIFS.into(),
+        role: ProofGateRole::Authorization,
+        incoming_relation: USES.into(),
+        incoming_arrow: "motif".into(),
+    };
+    let expected_policy = policy.digest().expect("Studio proof policy identity");
+    let subject = row(MOTIFS, OLD);
+    let budget = Budget::new(32_768, 32);
+    let report = record_proof_gate(
+        root,
+        base,
+        schema,
+        rule,
+        expected_policy,
+        &policy,
+        &subject,
+        budget,
+    )
+    .expect("ground and check Studio's incoming-use proposition")
+    .expect("proof check completed");
+    let replayed = verify_proof_gate(
+        root,
+        base,
+        schema,
+        rule,
+        expected_policy,
+        &policy,
+        &subject,
+        budget,
+        &report,
+    )
+    .expect("reopen and replay the proof against the exact Studio catalogue parent")
+    .expect("proof replay completed");
+    assert_eq!(replayed.report(), &report);
+    assert_eq!(current_base(root).unwrap(), base);
+    report
+}
+
 fn run(studio: &Path, scratch: &Path) {
     let sources = load_studio(studio);
     std::fs::create_dir(scratch).expect("scratch directory must be new");
@@ -422,6 +473,12 @@ fn run(studio: &Path, scratch: &Path) {
     };
     assert_eq!(sneaked_row, row(MOTIFS, OLD));
     println!("Gate {GATE} denied retiring {MOTIFS}/{OLD} together with its uses: the count binds to the parent.");
+    let blocked_proof = replay_retirement_proof(&managed_root, base, &schema, &sneaky);
+    assert_eq!(blocked_proof.proof.polarity, ProofGatePolarity::DualHolds);
+    assert_eq!(
+        blocked_proof.incoming_rows,
+        CURATED_MEMBERS.map(|(_, old_use, _)| row(USES, old_use))
+    );
 
     let rewire_rule = rewire(CURATED_MEMBERS.len());
     let (rewired, rewire_operations, _) = ready(&managed_root, base, &schema, &rewire_rule);
@@ -448,6 +505,10 @@ fn run(studio: &Path, scratch: &Path) {
     );
     let base = current_base(&managed_root).unwrap();
     let complete = retire_old(0);
+    let ready_proof = replay_retirement_proof(&managed_root, base, &schema, &complete);
+    assert_eq!(ready_proof.proof.polarity, ProofGatePolarity::Holds);
+    assert!(ready_proof.incoming_rows.is_empty());
+    println!("The read-only kernel gate replayed two incoming uses at the original parent and an empty extent after rewiring.");
     let (result, retire_operations, reports) = ready(&managed_root, base, &schema, &complete);
     let studio_operations = studio_projection(
         rewire_operations

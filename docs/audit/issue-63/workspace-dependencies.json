@@ -153,6 +153,10 @@
     },
     {
       "from": "brix-kb",
+      "to": "brix-kernel"
+    },
+    {
+      "from": "brix-kb",
       "to": "brix-lower"
     },
     {

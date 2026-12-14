@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 mod gate;
+pub mod proof_gate;
 mod publication;
 pub use gate::{
     AuditedGate, DecisionGate, GateInput, GateReport, GateScalar, GateSnapshot, GateSource,
@@ -279,16 +280,22 @@ pub(in crate::world) fn pinned_snapshot(
     Ok(snapshot)
 }
 
-fn plan(
-    world: &WorldSession,
-    base: Base,
+struct StagedTransition {
+    before: Rows,
+    after: Rows,
+    operations: Vec<WorldBatchOp>,
+}
+
+/// Shared structural stage. This reconstructs the candidate; it grants no
+/// authorization, and callers decide which independent gate policy to check.
+fn stage_snapshot(
+    snapshot: &WorldSnapshot,
     schema: &Schema,
     rule: &Rule,
-) -> Result<Preview, PreviewError> {
-    let snapshot = pinned_snapshot(world, base, schema)?;
+) -> Result<StagedTransition, PreviewError> {
     validate_rule(schema, rule)?;
 
-    let mut rows = scan(&snapshot, schema)?;
+    let mut rows = scan(snapshot, schema)?;
     schema
         .validate_rows(&rows)
         .map_err(PreviewError::InvalidSnapshot)?;
@@ -327,7 +334,7 @@ fn plan(
         );
     }
     if let Err(violation) = schema.validate_rows(&rows) {
-        return Ok(Preview::Blocked(*violation));
+        return Err(PreviewError::Blocked(violation));
     }
 
     // Glue R to the complement along K. Fresh keys keep this union injective.
@@ -348,18 +355,37 @@ fn plan(
     // would refuse there, so Ready (and apply) never outruns verify.
     check_scan_footprint(&rows, schema)?;
     if let Err(violation) = schema.validate_rows(&rows) {
-        return Ok(Preview::Blocked(*violation));
+        return Err(PreviewError::Blocked(violation));
     }
 
-    let gate_reports = match gate::check(schema, &before_rows, &rows) {
+    Ok(StagedTransition {
+        before: before_rows,
+        after: rows,
+        operations: operations.into_values().collect(),
+    })
+}
+
+fn plan(
+    world: &WorldSession,
+    base: Base,
+    schema: &Schema,
+    rule: &Rule,
+) -> Result<Preview, PreviewError> {
+    let snapshot = pinned_snapshot(world, base, schema)?;
+    let staged = match stage_snapshot(&snapshot, schema, rule) {
+        Ok(staged) => staged,
+        Err(PreviewError::Blocked(violation)) => return Ok(Preview::Blocked(*violation)),
+        Err(error) => return Err(error),
+    };
+    let gate_reports = match gate::check(schema, &staged.before, &staged.after) {
         Ok(reports) => reports,
         Err(PreviewError::Blocked(violation)) => return Ok(Preview::Blocked(*violation)),
         Err(error) => return Err(error),
     };
     Ok(Preview::Ready {
         base,
-        result_digest: result_digest(&rows, schema),
-        operations: operations.into_values().collect(),
+        result_digest: result_digest(&staged.after, schema),
+        operations: staged.operations,
         gate_reports,
     })
 }
