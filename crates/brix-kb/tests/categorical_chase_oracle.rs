@@ -160,7 +160,9 @@ fn firings(log: &ReadOnlyLog) -> Vec<Fire> {
     log.events
         .iter()
         .filter_map(|event| match event {
-            ReadOnlyEvent::Keep { .. } => None,
+            ReadOnlyEvent::Keep { .. }
+            | ReadOnlyEvent::Merge { .. }
+            | ReadOnlyEvent::Conflict { .. } => None,
             ReadOnlyEvent::Fire {
                 rule,
                 witness,

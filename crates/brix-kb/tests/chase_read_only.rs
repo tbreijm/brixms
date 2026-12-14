@@ -410,7 +410,9 @@ fn canonical_denials_and_distinct_egd_bodies_are_checked_at_finish() {
     assert_eq!(pinned[1..], issues);
 
     let result = finished(read_only_chase(&store, &goal, &spec, &mut meter()).unwrap());
-    assert_eq!(result.finish, ReadOnlyFinish::Remaining(issues));
+    // A rigid EGD clash is now detected during closure before denials or
+    // later TGD firings; the pinned finish above still reports every issue.
+    assert!(matches!(result.finish, ReadOnlyFinish::Contradicted { .. }));
     assert_eq!(
         verify_read_only_log(&store, &goal, &reversed, &result.log, &mut meter()).unwrap(),
         Run::Finished(result.clone())

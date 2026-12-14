@@ -7,7 +7,7 @@ use super::pattern::stop;
 use super::{check_pattern, find, scan_at, Catalogue, CheckedPattern, PinnedStore};
 use crate::world::transition_contract::{self as tc, *};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,7 +33,7 @@ pub struct ReadOnlySpec {
     pub equalities: Vec<ReadOnlyEgd>,
 }
 impl WireDoc for ReadOnlySpec {
-    const FORMAT: &'static str = "brix.world.read-only-constraints@1";
+    const FORMAT: &'static str = "brix.world.read-only-constraints@2";
 }
 
 #[derive(Clone, Debug)]
@@ -267,7 +267,7 @@ pub struct ReadOnlyGoal {
     pub spec: Ref,
 }
 impl WireDoc for ReadOnlyGoal {
-    const FORMAT: &'static str = "brix.world.read-only-goal@1";
+    const FORMAT: &'static str = "brix.world.read-only-goal@2";
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -278,9 +278,51 @@ pub struct ReadOnlyBirth {
     pub slot: String,
     pub frontier: BTreeMap<String, Value>,
 }
+/// Immutable source of a staged head occurrence (or pinned frame row).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadOnlyOrigin {
+    pub event: u64,
+    pub label: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ReadOnlyEqualityCause {
+    KeyFd {
+        relation: String,
+        key: Value,
+        field: String,
+        support: Vec<ReadOnlyOrigin>,
+    },
+    Egd {
+        #[serde(with = "tc::digest_hex")]
+        constraint: D,
+        witness: Match,
+        support: Vec<ReadOnlyOrigin>,
+    },
+}
+/// A clash is scoped to the exact authenticated read-only goal and target.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadOnlyConflictScope {
+    pub goal: Ref,
+    pub target: Pin,
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ReadOnlyEvent {
+    Merge {
+        cause: ReadOnlyEqualityCause,
+        a: Value,
+        b: Value,
+        representative: Value,
+    },
+    Conflict {
+        scope: ReadOnlyConflictScope,
+        cause: ReadOnlyEqualityCause,
+        a: Const,
+        b: Const,
+    },
     Keep {
         pin: Pin,
         row: Id,
@@ -300,7 +342,7 @@ pub struct ReadOnlyLog {
     pub events: Vec<ReadOnlyEvent>,
 }
 impl WireDoc for ReadOnlyLog {
-    const FORMAT: &'static str = "brix.world.read-only-log@1";
+    const FORMAT: &'static str = "brix.world.read-only-log@2";
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReadOnlyIssue {
@@ -322,6 +364,12 @@ pub enum ReadOnlyIssue {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReadOnlyFinish {
     Satisfied,
+    Contradicted {
+        scope: ReadOnlyConflictScope,
+        cause: ReadOnlyEqualityCause,
+        a: Const,
+        b: Const,
+    },
     Remaining(Vec<ReadOnlyIssue>),
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -860,6 +908,355 @@ fn encode_generated_doc<T: WireDoc>(body: &T, m: &Meter) -> Result<Run<Vec<u8>>,
     Ok(Run::Finished(bytes))
 }
 
+#[derive(Clone)]
+struct Occurrence {
+    row: SymRow,
+    support: BTreeSet<ReadOnlyOrigin>,
+}
+#[derive(Serialize, Deserialize)]
+struct EgdConstraintDoc {
+    kind: String,
+    body: ReadOnlyEgd,
+}
+impl WireDoc for EgdConstraintDoc {
+    const FORMAT: &'static str = "brix.world.constraint@1";
+}
+fn ordered_support(support: BTreeSet<ReadOnlyOrigin>) -> Vec<ReadOnlyOrigin> {
+    let mut support: Vec<_> = support.into_iter().collect();
+    support.sort_by_cached_key(|origin| canonical_json(origin).expect("origin is serializable"));
+    support
+}
+#[derive(Clone)]
+struct EqualityCandidate {
+    cause: ReadOnlyEqualityCause,
+    a: Value,
+    b: Value,
+}
+
+/// Rebuild FD candidates from all labelled occurrences, including collisions
+/// created by earlier re-keying. The support includes prior substitutions.
+fn fd_candidate(
+    occ: &[Occurrence],
+    m: &mut Meter,
+) -> Result<Run<Option<EqualityCandidate>>, InputError> {
+    let mut best: Option<(
+        (String, Value, String, Value, Value, Vec<u8>),
+        EqualityCandidate,
+    )> = None;
+    let mut groups: BTreeMap<&RowKey, Vec<&Occurrence>> = BTreeMap::new();
+    for o in occ {
+        if let Err(l) = m.charge(Limit::Work, 1) {
+            return Ok(Run::Unfinished(stop(l, vec![])));
+        }
+        groups.entry(&o.row.id).or_default().push(o);
+    }
+    for group in groups.values() {
+        for (i, left) in group.iter().enumerate() {
+            for right in &group[i + 1..] {
+                if let Err(l) = m.charge(Limit::Work, 1) {
+                    return Ok(Run::Unfinished(stop(l, vec![])));
+                }
+                for (field, a) in &left.row.fields {
+                    let Some(b) = right.row.fields.get(field) else {
+                        return Err(InputError::new("$.target", "same-key rows differ in shape"));
+                    };
+                    if a == b {
+                        continue;
+                    }
+                    if a.sort() != b.sort() {
+                        return Err(InputError::new(
+                            "$.target",
+                            "equality operands have different sorts",
+                        ));
+                    }
+                    let (a, b) = if a < b {
+                        (a.clone(), b.clone())
+                    } else {
+                        (b.clone(), a.clone())
+                    };
+                    if let Err(l) = m.charge(
+                        Limit::Work,
+                        1 + (left.support.len() + right.support.len()) as u64,
+                    ) {
+                        return Ok(Run::Unfinished(stop(l, vec![])));
+                    }
+                    let support: BTreeSet<_> =
+                        left.support.union(&right.support).cloned().collect();
+                    let support = ordered_support(support);
+                    let bytes = canonical_json(&support)?;
+                    let key = (
+                        left.row.id.relation.clone(),
+                        left.row.id.key.clone(),
+                        field.clone(),
+                        a.clone(),
+                        b.clone(),
+                        bytes,
+                    );
+                    let candidate = EqualityCandidate {
+                        cause: ReadOnlyEqualityCause::KeyFd {
+                            relation: left.row.id.relation.clone(),
+                            key: left.row.id.key.clone(),
+                            field: field.clone(),
+                            support,
+                        },
+                        a,
+                        b,
+                    };
+                    if best.as_ref().is_none_or(|(old, _)| key < *old) {
+                        best = Some((key, candidate));
+                    }
+                }
+            }
+        }
+    }
+    Ok(Run::Finished(best.map(|(_, v)| v)))
+}
+// Replay rebuilds an independently grouped FD index from the retained
+// occurrences, instead of using the producer's pairwise traversal.
+fn independent_fd(
+    occ: &[Occurrence],
+    m: &mut Meter,
+) -> Result<Run<Option<EqualityCandidate>>, InputError> {
+    let mut groups: BTreeMap<(String, Value, String), Vec<(&Value, &BTreeSet<ReadOnlyOrigin>)>> =
+        BTreeMap::new();
+    for o in occ {
+        for (field, value) in &o.row.fields {
+            if let Err(l) = m.charge(Limit::Work, 1) {
+                return Ok(Run::Unfinished(stop(l, vec![])));
+            }
+            groups
+                .entry((
+                    o.row.id.relation.clone(),
+                    o.row.id.key.clone(),
+                    field.clone(),
+                ))
+                .or_default()
+                .push((value, &o.support));
+        }
+    }
+    for ((relation, key, field), items) in groups {
+        let mut best: Option<(Value, Value, Vec<u8>, Vec<ReadOnlyOrigin>)> = None;
+        for (i, (a, sa)) in items.iter().enumerate() {
+            for (b, sb) in &items[i + 1..] {
+                if let Err(l) = m.charge(Limit::Work, 1) {
+                    return Ok(Run::Unfinished(stop(l, vec![])));
+                }
+                if a == b {
+                    continue;
+                }
+                if a.sort() != b.sort() {
+                    return Err(InputError::new(
+                        "$.target",
+                        "equality operands have different sorts",
+                    ));
+                }
+                let (a, b) = if a < b {
+                    ((*a).clone(), (*b).clone())
+                } else {
+                    ((*b).clone(), (*a).clone())
+                };
+                if let Err(l) = m.charge(Limit::Work, 1 + (sa.len() + sb.len()) as u64) {
+                    return Ok(Run::Unfinished(stop(l, vec![])));
+                }
+                let support: BTreeSet<_> = sa.union(sb).cloned().collect();
+                let support = ordered_support(support);
+                let candidate = (a, b, canonical_json(&support)?, support);
+                if best.as_ref().is_none_or(|old| {
+                    (&candidate.0, &candidate.1, &candidate.2) < (&old.0, &old.1, &old.2)
+                }) {
+                    best = Some(candidate);
+                }
+            }
+        }
+        if let Some((a, b, _, support)) = best {
+            return Ok(Run::Finished(Some(EqualityCandidate {
+                cause: ReadOnlyEqualityCause::KeyFd {
+                    relation,
+                    key,
+                    field,
+                    support,
+                },
+                a,
+                b,
+            })));
+        }
+    }
+    Ok(Run::Finished(None))
+}
+fn materialize(occ: &[Occurrence]) -> Result<Vec<SymRow>, InputError> {
+    let mut map = BTreeMap::<RowKey, SymRow>::new();
+    for o in occ {
+        if let Some(old) = map.get(&o.row.id) {
+            if old != &o.row {
+                return Err(InputError::new("$.target", "FD closure incomplete"));
+            }
+        } else {
+            map.insert(o.row.id.clone(), o.row.clone());
+        }
+    }
+    Ok(map.into_values().collect())
+}
+fn egd_candidate(
+    cat: &Catalogue,
+    rows: &[SymRow],
+    occ: &[Occurrence],
+    spec: &CheckedReadOnlySpec,
+    independent: bool,
+    m: &mut Meter,
+) -> Result<Run<Option<EqualityCandidate>>, InputError> {
+    let _instance_lease = if independent {
+        None
+    } else {
+        Some(match m.reserve(Limit::Rows, rows.len() as u64) {
+            Ok(v) => v,
+            Err(l) => return Ok(Run::Unfinished(stop(l, vec![]))),
+        })
+    };
+    let instance = if independent {
+        None
+    } else {
+        Some(super::Instance::new(cat, rows.to_vec())?)
+    };
+    let mut best: Option<((D, Match), EqualityCandidate)> = None;
+    for (i, body) in spec.equalities.iter().enumerate() {
+        let decl = &spec.spec.equalities[i];
+        let id = doc_digest(&EgdConstraintDoc {
+            kind: "egd".into(),
+            body: decl.clone(),
+        })?;
+        let witnesses = if independent {
+            independent_matches(rows, body, BTreeMap::new(), m)?
+        } else {
+            find_with_seed(
+                instance.as_ref().unwrap(),
+                body,
+                BTreeMap::new(),
+                Engine::Indexed,
+                m,
+            )?
+        };
+        let witnesses = match witnesses {
+            Run::Finished(v) => v,
+            Run::Unfinished(s) => return Ok(Run::Unfinished(s)),
+        };
+        for witness in witnesses {
+            if let Err(l) = m.charge(Limit::Work, 1) {
+                return Ok(Run::Unfinished(stop(l, vec![])));
+            }
+            let a = term(&decl.a, &witness.bindings)
+                .ok_or_else(|| InputError::new("$.egd", "unbound term"))?;
+            let b = term(&decl.b, &witness.bindings)
+                .ok_or_else(|| InputError::new("$.egd", "unbound term"))?;
+            if a == b {
+                continue;
+            }
+            if a.sort() != b.sort() {
+                return Err(InputError::new("$.egd", "unequal sorts"));
+            }
+            let (a, b) = if a < b { (a, b) } else { (b, a) };
+            if let Err(l) = m.charge(Limit::Work, 1 + occ.len() as u64) {
+                return Ok(Run::Unfinished(stop(l, vec![])));
+            }
+            let ids: BTreeSet<_> = witness.rows.values().cloned().collect();
+            let mut support = BTreeSet::new();
+            for o in occ.iter().filter(|o| ids.contains(&o.row.id)) {
+                support.extend(o.support.iter().cloned());
+            }
+            let key = (id, witness.clone());
+            let candidate = EqualityCandidate {
+                cause: ReadOnlyEqualityCause::Egd {
+                    constraint: id,
+                    witness,
+                    support: ordered_support(support),
+                },
+                a,
+                b,
+            };
+            if best.as_ref().is_none_or(|(old, _)| key < *old) {
+                best = Some((key, candidate));
+            }
+        }
+    }
+    Ok(Run::Finished(best.map(|(_, v)| v)))
+}
+fn staged_head(
+    spec: &CheckedReadOnlySpec,
+    event: &ReadOnlyEvent,
+    index: u64,
+) -> Result<Vec<Occurrence>, InputError> {
+    let ReadOnlyEvent::Fire {
+        rule,
+        witness,
+        produced,
+        births,
+    } = event
+    else {
+        return Err(InputError::new("$.event", "expected firing"));
+    };
+    let checked = spec
+        .rules
+        .iter()
+        .find(|r| r.id == *rule)
+        .ok_or_else(|| InputError::new("$.event.rule", "unknown rule"))?;
+    let mut bindings = witness.bindings.clone();
+    for b in births {
+        bindings.insert(b.slot.clone(), Value::Null(b.null.clone()));
+    }
+    let mut labelled = Vec::new();
+    for (label, atom) in &checked.head.pattern().rows {
+        let get = |t: &Term| {
+            term(t, &bindings).ok_or_else(|| InputError::new("$.event", "unbound head term"))
+        };
+        let row = SymRow {
+            id: RowKey {
+                relation: atom.relation.clone(),
+                key: get(&atom.key)?,
+            },
+            fields: atom
+                .fields
+                .iter()
+                .map(|(f, t)| Ok((f.clone(), get(t)?)))
+                .collect::<Result<_, InputError>>()?,
+        };
+        labelled.push((row, label.clone()));
+    }
+    labelled.sort_by(|(a, la), (b, lb)| a.id.cmp(&b.id).then_with(|| la.cmp(lb)));
+    if labelled.iter().map(|(r, _)| r).ne(produced.iter()) {
+        return Err(InputError::new("$.event", "head occurrence mismatch"));
+    }
+    Ok(labelled
+        .into_iter()
+        .map(|(row, label)| Occurrence {
+            row,
+            support: BTreeSet::from([ReadOnlyOrigin {
+                event: index,
+                label,
+            }]),
+        })
+        .collect())
+}
+fn substitute(occ: &mut [Occurrence], from: &Value, to: &Value, event: u64) {
+    for o in occ {
+        let mut changed = false;
+        if &o.row.id.key == from {
+            o.row.id.key = to.clone();
+            changed = true;
+        }
+        for value in o.row.fields.values_mut() {
+            if value == from {
+                *value = to.clone();
+                changed = true;
+            }
+        }
+        if changed {
+            o.support.insert(ReadOnlyOrigin {
+                event,
+                label: "~merge".into(),
+            });
+        }
+    }
+}
+
 fn run(
     store: &PinnedStore,
     goal: &ReadOnlyGoal,
@@ -902,7 +1299,113 @@ fn run(
         ));
     }
     let mut leases = Vec::new();
+    let occurrence_lease = match m.reserve(Limit::Rows, rows.len() as u64) {
+        Ok(v) => v,
+        Err(l) => return Ok(Run::Unfinished(stop(l, vec![]))),
+    };
+    leases.push(occurrence_lease);
+    let mut occurrences: Vec<Occurrence> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| Occurrence {
+            row: row.clone(),
+            support: BTreeSet::from([ReadOnlyOrigin {
+                event: i as u64,
+                label: "~frame".into(),
+            }]),
+        })
+        .collect();
+    let mut contradiction: Option<ReadOnlyFinish> = None;
     loop {
+        let pending_fd = if proposal.is_some() {
+            independent_fd(&occurrences, m)?
+        } else {
+            fd_candidate(&occurrences, m)?
+        };
+        let fd = match pending_fd {
+            Run::Finished(v) => v,
+            Run::Unfinished(s) => return Ok(Run::Unfinished(s)),
+        };
+        let equality = if fd.is_some() {
+            fd
+        } else {
+            rows = materialize(&occurrences)?;
+            match egd_candidate(
+                store.catalogue(),
+                &rows,
+                &occurrences,
+                spec,
+                proposal.is_some(),
+                m,
+            )? {
+                Run::Finished(v) => v,
+                Run::Unfinished(s) => return Ok(Run::Unfinished(s)),
+            }
+        };
+        if let Some(eq) = equality {
+            let event = match (&eq.a, &eq.b) {
+                (Value::Const(a), Value::Const(b)) => ReadOnlyEvent::Conflict {
+                    scope: ReadOnlyConflictScope {
+                        goal: goal_ref.clone(),
+                        target: goal.pin,
+                    },
+                    cause: eq.cause.clone(),
+                    a: a.clone(),
+                    b: b.clone(),
+                },
+                _ => {
+                    let representative = if matches!(&eq.a, Value::Const(_)) {
+                        eq.a.clone()
+                    } else if matches!(&eq.b, Value::Const(_)) {
+                        eq.b.clone()
+                    } else {
+                        eq.a.clone().min(eq.b.clone())
+                    };
+                    ReadOnlyEvent::Merge {
+                        cause: eq.cause.clone(),
+                        a: eq.a.clone(),
+                        b: eq.b.clone(),
+                        representative,
+                    }
+                }
+            };
+            if proposal.is_some_and(|p| p.events.get(events.len()) != Some(&event)) {
+                return Err(InputError::new(
+                    "$.log.events",
+                    "missing, incorrect or out-of-priority equality",
+                ));
+            }
+            match &event {
+                ReadOnlyEvent::Conflict { scope, cause, a, b } => {
+                    contradiction = Some(ReadOnlyFinish::Contradicted {
+                        scope: scope.clone(),
+                        cause: cause.clone(),
+                        a: a.clone(),
+                        b: b.clone(),
+                    });
+                    events.push(event);
+                    break;
+                }
+                ReadOnlyEvent::Merge {
+                    a,
+                    b,
+                    representative,
+                    ..
+                } => {
+                    if let Err(l) = m.charge(Limit::Unions, 1) {
+                        return Ok(Run::Unfinished(stop(l, vec![])));
+                    }
+                    if let Err(l) = m.charge(Limit::Work, 1 + occurrences.len() as u64) {
+                        return Ok(Run::Unfinished(stop(l, vec![])));
+                    }
+                    let from = if a == representative { b } else { a };
+                    substitute(&mut occurrences, from, representative, events.len() as u64);
+                }
+                _ => unreachable!(),
+            }
+            events.push(event);
+            continue;
+        }
         let candidate = if proposal.is_some() {
             independent_next(&rows, spec, true, m)?
         } else {
@@ -923,26 +1426,12 @@ fn run(
                 "missing, incorrect or out-of-priority firing",
             ));
         }
-        let mut existing: BTreeMap<_, _> = rows
-            .iter()
-            .map(|r| (r.id.clone(), r.fields.clone()))
-            .collect();
-        let mut additions = Vec::new();
-        for row in produced {
-            if let Some(fields) = existing.get(&row.id) {
-                if fields != &row.fields {
-                    return Err(InputError::new(
-                        "$.target",
-                        "divergent same-key head requires unsupported FD equality closure",
-                    ));
-                }
-            } else {
-                existing.insert(row.id.clone(), row.fields.clone());
-                additions.push(row);
-            }
-        }
-        rows.extend(additions);
-        rows.sort_by(|a, b| a.id.cmp(&b.id));
+        let occ_lease = match m.reserve(Limit::Rows, produced.len() as u64) {
+            Ok(v) => v,
+            Err(l) => return Ok(Run::Unfinished(stop(l, vec![]))),
+        };
+        leases.push(occ_lease);
+        occurrences.extend(staged_head(spec, &event, events.len() as u64)?);
         events.push(event);
     }
     if proposal.is_some_and(|p| p.events.len() != events.len()) {
@@ -951,7 +1440,9 @@ fn run(
             "extra events after saturation",
         ));
     }
-    let checked_finish = if proposal.is_some() {
+    let checked_finish = if let Some(c) = contradiction {
+        Run::Finished(c)
+    } else if proposal.is_some() {
         independent_finish(&rows, spec, Vec::new(), m)?
     } else {
         if let Err(l) = m.charge(Limit::Work, 1 + rows.len() as u64) {
