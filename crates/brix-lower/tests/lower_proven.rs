@@ -1060,3 +1060,650 @@ fn test_bool_is_a_declarable_type() {
         "an Int where Bool is declared must be refused"
     );
 }
+
+// ===========================================================================
+// Beta 1 lane T: occurrence-scoped comparison typing (contract F5, C-13,
+// owner D-CMP-1). `TypingCmpV1` closes a comparison *occurrence* over a uniform
+// sort under `brix.typing.cmp@1`; that certifies `HasType`, never truth.
+// ===========================================================================
+
+mod lane_t {
+    use brix_kernel::{TermKind, TypingProfile};
+    use brix_lower::{check_module, check_module_in, CheckResult};
+    use brix_semantic::Outcome;
+    use brix_syntax::parse;
+    use soc_regimes::type_realization::{bool_ty, g_cmp, Ty, TyCtx};
+
+    type Checked = Result<CheckResult, (String, brix_lower::LowerError)>;
+
+    fn run(src: &str, profile: TypingProfile, ctx: TyCtx) -> Vec<Checked> {
+        check_module_in(&parse(src).expect("parse"), profile, ctx)
+    }
+
+    fn last_ok(results: Vec<Checked>) -> CheckResult {
+        results
+            .into_iter()
+            .last()
+            .expect("one result")
+            .unwrap_or_else(|(n, e)| panic!("'{n}' should check, got {e:?}"))
+    }
+
+    /// The statuses of every comparison occurrence in an accepted proof.
+    fn cmp_closed(cr: &CheckResult) -> Vec<bool> {
+        cr.typing_proof
+            .occurrences()
+            .iter()
+            .filter(|o| *o.generator() == g_cmp())
+            .map(|o| o.is_closed())
+            .collect()
+    }
+
+    fn term_mentions_scalar_cmp(kind: &TermKind) -> bool {
+        match kind {
+            TermKind::PrimScalarCmp { .. } => true,
+            TermKind::Lam { body, .. } => term_mentions_scalar_cmp(body),
+            TermKind::RealizesComp { left, right } | TermKind::RealizesTensor { left, right } => {
+                term_mentions_scalar_cmp(left) || term_mentions_scalar_cmp(right)
+            }
+            _ => false,
+        }
+    }
+
+    const OPS: [&str; 6] = ["<", "<=", ">", ">=", "==", "!="];
+
+    /// Typed inputs `a_<sort>`, `b_<sort>` for every sort the matrix probes.
+    fn inputs() -> (TyCtx, Vec<(&'static str, bool)>) {
+        let rec = Ty::Rec(
+            "L".into(),
+            Box::new(Ty::Sum(
+                "L".into(),
+                vec![
+                    ("Nil".into(), vec![]),
+                    ("Cons".into(), vec![Ty::Con("Int"), Ty::RecVar("L".into())]),
+                ],
+            )),
+        );
+        let sorts: Vec<(&'static str, Ty, bool)> = vec![
+            ("Nat", Ty::Con("Nat"), true),
+            ("Int", Ty::Con("Int"), true),
+            ("Rat", Ty::Con("Rat"), true),
+            ("Real", Ty::Con("Real"), true),
+            ("Float", Ty::Con("Float"), true),
+            ("Str", Ty::Con("Str"), true),
+            ("Date", Ty::NativeDate, true),
+            // Capped: Complex has no order, Bool ordering is excluded, and the
+            // raw `Con("Date")` is not the native sort.
+            ("Complex", Ty::Con("Complex"), false),
+            ("Bool", bool_ty(), false),
+            ("RawDate", Ty::Con("Date"), false),
+            ("Rec", Ty::Record(vec![("n".into(), Ty::Con("Int"))]), false),
+            (
+                "Fn",
+                Ty::Fn(Box::new(Ty::Con("Int")), Box::new(Ty::Con("Int"))),
+                false,
+            ),
+            ("List", rec, false),
+        ];
+        let mut ctx = TyCtx::new();
+        let mut table = Vec::new();
+        for (name, ty, closes) in sorts {
+            ctx = ctx
+                .extend(format!("a_{name}"), ty.clone())
+                .extend(format!("b_{name}"), ty);
+            table.push((name, closes));
+        }
+        (ctx, table)
+    }
+
+    #[test]
+    fn opaque_cmp_leaf_closes_only_uniform_sorts() {
+        let (ctx, table) = inputs();
+        for (sort, closes) in &table {
+            for op in OPS {
+                let src = format!("let r = a_{sort} {op} b_{sort}");
+                let legacy = last_ok(run(&src, TypingProfile::Legacy, ctx.clone()));
+                assert_eq!(
+                    cmp_closed(&legacy),
+                    vec![false],
+                    "{sort} {op}: the legacy profile never closes a comparison"
+                );
+                assert_eq!(legacy.outcome, Outcome::Audited, "{sort} {op} legacy");
+
+                let native = last_ok(run(&src, TypingProfile::CmpV1, ctx.clone()));
+                assert_eq!(native.ty, Some(bool_ty()), "{sort} {op}");
+                assert_eq!(
+                    cmp_closed(&native),
+                    vec![*closes],
+                    "{sort} {op}: closure must hold exactly for uniform sorts"
+                );
+                assert_eq!(
+                    native.outcome,
+                    if *closes {
+                        Outcome::Proven
+                    } else {
+                        Outcome::Audited
+                    },
+                    "{sort} {op}"
+                );
+                // The derivation never changes with the profile; only the
+                // proof built over it does.
+                assert_eq!(native.tree_derivation.id(), legacy.tree_derivation.id());
+                assert_eq!(native.context, legacy.context);
+                if *closes {
+                    assert_ne!(native.proposition, legacy.proposition, "{sort} {op}");
+                    assert_ne!(native.certificate, legacy.certificate, "{sort} {op}");
+                } else {
+                    assert_eq!(native.proposition, legacy.proposition, "{sort} {op}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exhaustive_comparison_matrix_through_production_elaboration() {
+        let (ctx, table) = inputs();
+        let g = |s: &str| format!("a_{s}");
+
+        // Failed mixed endpoints: every pairing of distinct sorts is refused at
+        // elaboration (no promotion), in both profiles.
+        for (x, _) in &table {
+            for (y, _) in &table {
+                if x == y {
+                    continue;
+                }
+                let src = format!("let r = {} <= b_{y}", g(x));
+                for profile in [TypingProfile::Legacy, TypingProfile::CmpV1] {
+                    let res = run(&src, profile, ctx.clone());
+                    let (_, err) = res[0].as_ref().expect_err("mixed endpoints must fail");
+                    assert!(
+                        matches!(err, brix_lower::LowerError::TypeError(_)),
+                        "{x} vs {y}: {err:?}"
+                    );
+                }
+            }
+        }
+        // Same through plain literals.
+        for src in [
+            "let r = 1 <= \"a\"",
+            "let r = \"a\" == 1.5",
+            "let r = 1 < 1.5",
+        ] {
+            let res = run(src, TypingProfile::CmpV1, TyCtx::new());
+            assert!(res[0].is_err(), "{src}");
+        }
+
+        // The full sort x operator matrix reaches the same decision in the
+        // *exhaustive* form: no sort/op pair is closed by anything but its sort.
+        let mut closed_pairs = 0;
+        for (sort, closes) in &table {
+            for op in OPS {
+                let src = format!("let r = a_{sort} {op} b_{sort}");
+                let cr = last_ok(run(&src, TypingProfile::CmpV1, ctx.clone()));
+                assert_eq!(cmp_closed(&cr), vec![*closes]);
+                closed_pairs += usize::from(*closes);
+            }
+        }
+        assert_eq!(closed_pairs, 7 * 6, "7 uniform sorts x 6 operators");
+
+        // Bool sum: a comparison over booleans stays capped, including the
+        // literal forms.
+        for src in ["let r = true == false", "let r = true < false"] {
+            let cr = last_ok(run(src, TypingProfile::CmpV1, TyCtx::new()));
+            assert_eq!(cmp_closed(&cr), vec![false], "{src}");
+            assert_eq!(cr.outcome, Outcome::Audited, "{src}");
+        }
+
+        // Literal Int, Float and Str comparisons close; their legacy twins do
+        // not, and keep their bytes.
+        for src in [
+            "let r = 1 <= 2",
+            "let r = 1.5 >= 2.5",
+            "let r = \"a\" < \"b\"",
+        ] {
+            let native = last_ok(run(src, TypingProfile::CmpV1, TyCtx::new()));
+            assert_eq!(cmp_closed(&native), vec![true], "{src}");
+            assert_eq!(native.outcome, Outcome::Proven, "{src}");
+        }
+
+        // Functions: a comparison under a lambda closes for a uniform sort,
+        // and an unresolved inference variable never closes.
+        let lam = last_ok(run(
+            "fn le(x: Int, y: Int) = x <= y\nlet r = le(1, 2)",
+            TypingProfile::CmpV1,
+            TyCtx::new(),
+        ));
+        assert_eq!(cmp_closed(&lam), vec![true]);
+        let poly = run(
+            "fn same(x, y) = x == y\nlet r = same(1, 2)",
+            TypingProfile::CmpV1,
+            TyCtx::new(),
+        );
+        let poly = last_ok(poly);
+        // `x == y` is inferred at Int by the call, so this one closes; the
+        // uninstantiated polymorphic function value does not close anything.
+        assert_eq!(cmp_closed(&poly), vec![true]);
+        let open_fn = run(
+            "fn same(x, y) = x == y\nlet r = same",
+            TypingProfile::CmpV1,
+            TyCtx::new(),
+        );
+        if let Some(Ok(cr)) = open_fn.last() {
+            assert!(
+                cmp_closed(cr).iter().all(|closed| !closed),
+                "an uninstantiated comparison must stay open"
+            );
+        }
+
+        // Recursion: the comparison inside a recursive function still closes
+        // at Int, and the `Fix` leaf is not a comparison.
+        let rec = last_ok(run(
+            "fn count(n: Int): Int = match n <= 0 { true => 0  false => count(n - 1) }\n\
+             let r = count(3)",
+            TypingProfile::CmpV1,
+            TyCtx::new(),
+        ));
+        assert!(
+            cmp_closed(&rec).iter().all(|c| *c) && !cmp_closed(&rec).is_empty(),
+            "every comparison occurrence in the recursive body is an Int comparison"
+        );
+
+        // Catch-all: closing the comparison does not discharge the catch-all
+        // obligation, so the grade stays capped.
+        let catch = last_ok(run(
+            "let r = match 1 <= 2 { true => 1  _ => 2 }",
+            TypingProfile::CmpV1,
+            TyCtx::new(),
+        ));
+        assert_eq!(cmp_closed(&catch), vec![true]);
+        assert_eq!(
+            catch.outcome,
+            Outcome::Audited,
+            "a closed comparison must not launder the catch-all arm"
+        );
+        let legacy_catch = last_ok(run(
+            "let r = match 1 <= 2 { true => 1  _ => 2 }",
+            TypingProfile::Legacy,
+            TyCtx::new(),
+        ));
+        assert_eq!(cmp_closed(&legacy_catch), vec![false]);
+
+        // Truth vs HasType: the closure certifies typing only. The accepted
+        // proposition is the HasType conditional, its term contains no scalar
+        // comparison proof, and it is a different artifact from the gate-profile
+        // truth predicate of the same operands.
+        let cr = last_ok(run("let r = 1 <= 2", TypingProfile::CmpV1, TyCtx::new()));
+        let proof = &cr.typing_proof;
+        assert_eq!(proof.profile(), TypingProfile::CmpV1);
+        assert!(!term_mentions_scalar_cmp(&proof.term().kind));
+        let truth = brix_kernel::cmp_pred(brix_kernel::ScalarOp::Le, brix_kernel::ScalarSort::Int);
+        assert_ne!(proof.proposition_id(), truth);
+        assert!(matches!(
+            proof.proposition(),
+            brix_kernel::Prop::Impl(..) | brix_kernel::Prop::Realizes(..)
+        ));
+        // The comparison would be *false* for `2 <= 1`; typing is identical in
+        // shape (still closed, still Proven) because it never evaluated it.
+        let falsy = last_ok(run("let r = 2 <= 1", TypingProfile::CmpV1, TyCtx::new()));
+        assert_eq!(cmp_closed(&falsy), vec![true]);
+        assert_eq!(falsy.outcome, Outcome::Proven);
+    }
+
+    /// Frozen from the pre-lane-T tree (`816fe91`): proposition, context,
+    /// certificate, derivation and kernel certificate ids of comparison-bearing
+    /// and control programs under the legacy profile.
+    const FROZEN: &[(&str, &str, &str, &str, &str)] = &[
+        (
+            "let a = 1 <= 2",
+            "Audited",
+            "45d445bca6cc5525bedee00e21236fe20bfd3ea50801d8bcf229507ce889d0be",
+            "342109d9b594ddcc80eee1d3149354f89ea2e8af0e82f84814ddf0037f5612fa",
+            "fd27b24e1587cd36e2d85539b0a06d3f0dcd6fd3f3ffe1ca67468b6d950b7e7f",
+        ),
+        (
+            "let a = 1 == 2",
+            "Audited",
+            "5351537ba2c7582ee3d4a6c0de4581eb9211fc703d3c5752ebd5ed9cbc1858c4",
+            "10b83aa26cfc3ae183521c0279b95571ba82cd9846803233fc2bfc8ebe7f2043",
+            "6134fc82675e446538865c63378816dc55cfd6e3acdb34acd1d85ac4682f4fb2",
+        ),
+        (
+            "let a = \"a\" < \"b\"",
+            "Audited",
+            "5dfb13e0a7f815812730da00160fc343e276194770bd5c3a954fd56d1b658506",
+            "9d127dace8570f3d677133784f5a2b141a8aa4331bdb48fdf38b94b73aa5d815",
+            "4e03b0871290e14fd05af50939e47a2867bb02af79207bcc78887facd3887451",
+        ),
+        (
+            "let a = 1.5 >= 2.5",
+            "Audited",
+            "2a8a899427c208e746892bad10ca81f311c68fb4687938ff8d07b13afaee10d3",
+            "21881c1ac64dc43fbecc8c337b20aa3577968c9557244acf3ede5778d296ef19",
+            "58ae230ab6fa8e2464a6aec87620dfefc9b3061eceaaf8526a2ecc2e55d55b08",
+        ),
+        (
+            "let a = true == false",
+            "Audited",
+            "8d9d9ada17a53e54e36e3d49d360a377548271867881c8664a3b3c5b0c98d3b7",
+            "4ea4498dcf0930e75a0e4936cdb83b6ea9500295f79f9da9ba1242035ae32ef8",
+            "a876fec110c5e8247af5569890c875e18cbd255c79dba94d7d5131fdea77b76a",
+        ),
+        (
+            "let a = 1 + 2",
+            "Proven",
+            "d4a2debdbb0da68ed56c6d650930ec41e96011c567076b6f5a4f37aea8476530",
+            "9630908345b0098fc352c578e406819f27810e524afb8fcec2271a7a9b26ccad",
+            "19d39adb296481a0c4f69d8a0332a1aa9d175951f7eb20df452e25501b144f0f",
+        ),
+        (
+            "let a = 42",
+            "Proven",
+            "5342435a4f8cc1b96e83c31a0833d122f042a990d3a59c7ba3091e4ec63892c1",
+            "19005b0f990b405af02815511c6f4093e15384de26daf5f067c087871e696b5f",
+            "a16119c787eff59169a6d03bba57df174b0bf4223314bdb263d8e4bdfe21f52d",
+        ),
+        (
+            "fn gt(x: Int, y: Int) = x > y\nlet a = gt(3, 2)",
+            "Audited",
+            "938b34f5b16377657357a49d49e04f6ba86c87587f45478e3ab12545ecb2e1a4",
+            "f1a23a9007fdd830a03e0852493789aceb7e562800a2a22fb5030d6473d70950",
+            "c623382870d7bfb40ecf911e138b2502e657d61359f08e89789f5b4a4459e6bc",
+        ),
+    ];
+    const FROZEN_CONTEXT: &str = "a7d1f9a56c727ac00ad5dd6dd97d4af1e943df9f605efcc265248c2c7b355c5c";
+
+    #[test]
+    fn legacy_cmp_proposition_and_derivation_remain_byte_identical() {
+        for (src, outcome, proposition, derivation, kernel_cert) in FROZEN {
+            let module = parse(src).expect("parse");
+            // The historical entry point and the explicit-profile one agree.
+            let via_old = check_module(&module);
+            let via_new = check_module_in(&module, TypingProfile::Legacy, TyCtx::new());
+            for results in [via_old, via_new] {
+                let cr = results.last().unwrap().as_ref().expect("checks");
+                assert_eq!(format!("{:?}", cr.outcome), *outcome, "{src}");
+                assert_eq!(cr.proposition.to_hex(), *proposition, "{src}: proposition");
+                assert_eq!(cr.context.to_hex(), FROZEN_CONTEXT, "{src}: context");
+                assert_eq!(
+                    cr.tree_derivation.id().to_hex(),
+                    *derivation,
+                    "{src}: derivation"
+                );
+                assert_eq!(
+                    cr.typing_proof.certificate().certificate_id.to_hex(),
+                    *kernel_cert,
+                    "{src}: kernel certificate"
+                );
+                assert_eq!(cr.typing_proof.profile(), TypingProfile::Legacy);
+            }
+        }
+        // The native profile leaves the derivation, context and every
+        // non-closing program byte-identical; only a newly closed comparison
+        // gets its own proposition, term, certificate and grade.
+        let mut moved = 0;
+        for (src, _, proposition, derivation, kernel_cert) in FROZEN {
+            let module = parse(src).expect("parse");
+            let cr = check_module_in(&module, TypingProfile::CmpV1, TyCtx::new())
+                .pop()
+                .unwrap()
+                .expect("checks");
+            assert_eq!(cr.tree_derivation.id().to_hex(), *derivation, "{src}");
+            assert_eq!(cr.context.to_hex(), FROZEN_CONTEXT, "{src}");
+            if cr.proposition.to_hex() == *proposition {
+                // A non-closing proof is still *issued* under the new verifier,
+                // so its kernel certificate is a new artifact while the
+                // published proposition is unchanged.
+                assert_ne!(
+                    cr.typing_proof.certificate().certificate_id.to_hex(),
+                    *kernel_cert,
+                    "{src}: a profile-issued certificate never reuses a legacy id"
+                );
+            } else {
+                moved += 1;
+            }
+        }
+        // 1<=2, 1==2, "a"<"b", 1.5>=2.5 and gt(3,2) close; Bool/arith/literal do not.
+        assert_eq!(moved, 5, "exactly the uniform-sort comparisons move");
+    }
+
+    /// A materialized native context: a typed input whose assumption bytes use
+    /// the native Date tag, decoded only under `brix.typing.cmp@1`.
+    mod native_input {
+        use super::*;
+        use brix_semantic::{
+            encode_context_model_v2, ArtifactRefV2, ContextDimensionsV2, ContextModelV2,
+            ContextResolverV2, ModelLimits, ScenarioModeV2,
+        };
+        use soc_regimes::context_validation::{
+            decode_closed_ty, decode_closed_ty_in_profile, encode_closed_ty,
+            ty_context_from_model_v2, typed_assumption, TyDecodeError, TyDecodeLimits,
+        };
+
+        pub fn dims(kernel_profile: &str) -> ContextDimensionsV2 {
+            ContextDimensionsV2 {
+                parent: None,
+                program: None,
+                world: None,
+                namespace: "n".into(),
+                tenant: "t".into(),
+                principal: "p".into(),
+                capability_view: "c".into(),
+                scenario_mode: ScenarioModeV2::Production,
+                branch: None,
+                valid_time_start: 1,
+                valid_time_end: 9,
+                transaction_time: None,
+                correction_time: None,
+                simulation_time: None,
+                observation_profile: "obs@1".into(),
+                redaction_profile: "redact@1".into(),
+                kernel_profile: kernel_profile.into(),
+                regime_profile: "brix.type@1".into(),
+                axiom_profile: "none".into(),
+                validity_start: 1,
+                validity_end: 9,
+                step_budget: 1000,
+                depth_budget: 64,
+            }
+        }
+
+        pub struct NoResolver;
+        impl ContextResolverV2 for NoResolver {
+            fn context_bytes(&self, _: &brix_semantic::ContextId) -> Option<Vec<u8>> {
+                None
+            }
+            fn artifact_bytes(&self, _: &ArtifactRefV2) -> Option<Vec<u8>> {
+                None
+            }
+        }
+
+        /// Materialize `start: Date`, `due: Date` under the given kernel profile.
+        pub fn materialize(profile: &str) -> Result<TyCtx, String> {
+            let d = dims(profile);
+            let model = ContextModelV2::new(
+                d.clone(),
+                vec![
+                    typed_assumption("start", &Ty::NativeDate),
+                    typed_assumption("due", &Ty::NativeDate),
+                ],
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            ty_context_from_model_v2(
+                &encode_context_model_v2(&model),
+                model.id(),
+                &d,
+                ModelLimits::default(),
+                &NoResolver,
+            )
+            .map_err(|e| format!("{e:?}"))
+        }
+
+        #[test]
+        fn native_input_closes_only_in_the_new_profile() {
+            let ctx = materialize("brix.typing.cmp@1").expect("native context");
+            assert_eq!(ctx.get("start"), Some(&Ty::NativeDate));
+            for op in OPS {
+                let src = format!("let r = start {op} due");
+                let legacy = last_ok(run(&src, TypingProfile::Legacy, ctx.clone()));
+                assert_eq!(cmp_closed(&legacy), vec![false], "{op}");
+                assert_eq!(legacy.outcome, Outcome::Audited);
+                let native = last_ok(run(&src, TypingProfile::CmpV1, ctx.clone()));
+                assert_eq!(cmp_closed(&native), vec![true], "{op}");
+                assert_eq!(native.outcome, Outcome::Proven, "{op}");
+                // The materialized context identity is the proof's context.
+                assert_eq!(native.context, ctx.context());
+                native
+                    .typing_proof
+                    .recheck(
+                        &native.tree_derivation,
+                        &ctx.context(),
+                        brix_kernel::Budget::new(10_000, 256),
+                    )
+                    .expect("independent re-verification under the new profile");
+            }
+            // The legacy context kernel profile refuses the native assumption.
+            assert!(materialize("brix.kernel@1").is_err());
+        }
+
+        #[test]
+        fn native_bytes_are_distinct_and_decode_only_under_the_native_profile() {
+            let native = encode_closed_ty(&Ty::NativeDate);
+            let raw = encode_closed_ty(&Ty::Con("Date"));
+            let nominal = encode_closed_ty(&Ty::Sum("Date".into(), vec![("D".into(), vec![])]));
+            assert_ne!(native, raw);
+            assert_ne!(native, nominal);
+            assert_ne!(raw, nominal);
+            let limits = TyDecodeLimits::default();
+            assert_eq!(
+                decode_closed_ty(&native, limits),
+                Err(TyDecodeError::UnknownType(9)),
+                "legacy decoder must not admit ordinal 9"
+            );
+            assert_eq!(
+                decode_closed_ty_in_profile(&native, limits, TypingProfile::CmpV1),
+                Ok(Ty::NativeDate)
+            );
+            // The raw constant is not a legacy-decodable constant either (it was
+            // never one of the frozen scalar constants), and never becomes the
+            // native type under any profile.
+            assert!(matches!(
+                decode_closed_ty_in_profile(&raw, limits, TypingProfile::CmpV1),
+                Err(TyDecodeError::UnknownConstant(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn legacy_raw_date_atom_and_nominal_date_cannot_close_native_cmp() {
+        // 1. Public Rust TyCtx carrying the raw `Ty::Con("Date")` atom.
+        let raw = TyCtx::new()
+            .extend("a", Ty::Con("Date"))
+            .extend("b", Ty::Con("Date"));
+        for profile in [TypingProfile::Legacy, TypingProfile::CmpV1] {
+            let cr = last_ok(run("let r = a <= b", profile, raw.clone()));
+            assert_eq!(cmp_closed(&cr), vec![false], "raw atom, {profile:?}");
+            assert_eq!(cr.outcome, Outcome::Audited);
+        }
+
+        // 2. A source `config Date`: nominal in every profile, so the native
+        //    fallback is never consulted and nothing closes.
+        let nominal = "config Date = { day: Int }\n\
+                       let a = Date { day: 1 }\n\
+                       let b = Date { day: 2 }\n\
+                       let r = a <= b";
+        for profile in [TypingProfile::Legacy, TypingProfile::CmpV1] {
+            let results = run(nominal, profile, TyCtx::new());
+            let cr = results.last().unwrap().as_ref().expect("checks");
+            assert_eq!(cmp_closed(cr), vec![false], "nominal config, {profile:?}");
+            assert_ne!(
+                cr.ty.as_ref().map(|_| ()),
+                None,
+                "the program still type checks"
+            );
+        }
+        // A function parameter typed with the nominal config stays nominal.
+        let nominal_fn = "config Date = { day: Int }\n\
+                          fn before(x: Date, y: Date) = x < y\n\
+                          let r = before(Date { day: 1 }, Date { day: 2 })";
+        let cr = last_ok(run(nominal_fn, TypingProfile::CmpV1, TyCtx::new()));
+        assert_eq!(cmp_closed(&cr), vec![false]);
+
+        // 3. A type parameter named `Date` shadows the native sort: the use
+        //    site binds it to Int, and the comparison closes *as Int*.
+        let param = "config Box<Date> = Box(Date)\n\
+                     let boxed = Box(5)\n\
+                     let r = match boxed { Box(d) => d <= 3 }";
+        let results = run(param, TypingProfile::CmpV1, TyCtx::new());
+        let cr = results.last().unwrap().as_ref().expect("checks");
+        assert_eq!(cmp_closed(cr), vec![true]);
+        let rendered = format!("{:?}", results[0].as_ref().unwrap().ty);
+        assert!(
+            !rendered.contains("NativeDate") && rendered.contains("Int"),
+            "the type parameter Date must bind to Int, got {rendered}"
+        );
+
+        // 4. A real native input closes in the new profile only.
+        let ctx = native_input::materialize("brix.typing.cmp@1").expect("native context");
+        let legacy = last_ok(run(
+            "let r = start <= due",
+            TypingProfile::Legacy,
+            ctx.clone(),
+        ));
+        let native = last_ok(run("let r = start <= due", TypingProfile::CmpV1, ctx));
+        assert_eq!(cmp_closed(&legacy), vec![false]);
+        assert_eq!(cmp_closed(&native), vec![true]);
+
+        // 5. Native Date resolves only in the new profile: the same type name
+        //    is an unknown type under the legacy resolver, in a parameter
+        //    annotation and in a `let` annotation alike.
+        let ctx = native_input::materialize("brix.typing.cmp@1").expect("native context");
+        let decl = "fn before(x: Date, y: Date) = x <= y\nlet r = before(start, due)";
+        let legacy = run(decl, TypingProfile::Legacy, ctx.clone());
+        assert!(
+            legacy.iter().any(|r| r.is_err()),
+            "an unbound type name Date must stay an error in the legacy profile"
+        );
+        let cr = last_ok(run(decl, TypingProfile::CmpV1, ctx.clone()));
+        assert_eq!(cmp_closed(&cr), vec![true]);
+        let annotated = "let d: Date = start";
+        assert!(run(annotated, TypingProfile::Legacy, ctx.clone())[0].is_err());
+        let cr = last_ok(run(annotated, TypingProfile::CmpV1, ctx));
+        assert_eq!(cr.ty, Some(Ty::NativeDate));
+    }
+
+    /// The typing-control half of lane D's execution test of the same stem:
+    /// a user function named `date` is a callable, not the native literal, and
+    /// a nominal `Date` is a distinct type, in both profiles.
+    #[test]
+    fn declared_date_function_keeps_call_and_program_identity_typing_control() {
+        let src = "fn date(s: Str): Int = 7\nlet r = date(\"2024-02-29\")";
+        let legacy = last_ok(run(src, TypingProfile::Legacy, TyCtx::new()));
+        let native = last_ok(run(src, TypingProfile::CmpV1, TyCtx::new()));
+        assert_eq!(legacy.ty, Some(Ty::Con("Int")));
+        assert_eq!(native.ty, Some(Ty::Con("Int")), "call keeps its value type");
+        assert_eq!(
+            legacy.tree_derivation.id(),
+            native.tree_derivation.id(),
+            "the historic call keeps its derivation bytes in both profiles"
+        );
+        assert_eq!(legacy.proposition, native.proposition);
+        assert_eq!(cmp_closed(&native), Vec::<bool>::new());
+
+        // Nominal-Date control: the nominal type and the call coexist, and the
+        // nominal type never becomes the native one.
+        let nominal = "config Date = Epoch | Later(Int)\n\
+                       fn date(s: Str): Int = 7\n\
+                       let r = date(\"x\")\n\
+                       let moment = Later(r)";
+        for profile in [TypingProfile::Legacy, TypingProfile::CmpV1] {
+            let results = run(nominal, profile, TyCtx::new());
+            for res in &results {
+                res.as_ref().expect("checks");
+            }
+            let moment = results.last().unwrap().as_ref().unwrap();
+            assert!(
+                !format!("{:?}", moment.ty).contains("NativeDate"),
+                "{profile:?}"
+            );
+        }
+    }
+}

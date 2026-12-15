@@ -34,9 +34,9 @@
 use std::sync::OnceLock;
 
 use brix_kernel::{
-    acceptance, resolve_primitive_relation, typing_arith_input_v1, typing_arith_v2,
-    typing_arith_v3, Budget, Certificate, ExplicitTerm, JudgmentKind, ObjectTerm,
-    PrimitiveRelationId, Prop, TermKind, Var, Verdict,
+    acceptance_in_profile, close_cmp, resolve_in_profile, typing_arith_input_v1, typing_arith_v2,
+    typing_arith_v3, typing_cmp_v1, Budget, Certificate, ExplicitTerm, JudgmentKind, ObjectTerm,
+    PrimitiveRelationId, Prop, TermKind, TypingProfile, Var, Verdict,
 };
 use brix_semantic::{
     ContextId, GeneratorId, PropositionId, RealizesTree, TreeDerivation, TreeDerivationId, TreeObj,
@@ -137,9 +137,16 @@ pub struct AcceptedTreeProof {
     certificate: Certificate,
     derivation: TreeDerivationId,
     occurrences: Vec<LeafOccurrence>,
+    profile: TypingProfile,
 }
 
 impl AcceptedTreeProof {
+    /// The verification profile this proof was accepted under. A proof closing
+    /// a comparison occurrence is `CmpV1`; every historical proof is `Legacy`.
+    pub fn profile(&self) -> TypingProfile {
+        self.profile
+    }
+
     /// The context the proof was accepted in.
     pub fn context(&self) -> &ContextId {
         &self.context
@@ -214,7 +221,8 @@ impl AcceptedTreeProof {
         context: &ContextId,
         budget: Budget,
     ) -> Result<(), TreeProofError> {
-        let again = verify_tree_proof(derivation, context, &self.term, budget)?;
+        let again =
+            verify_tree_proof_in_profile(self.profile, derivation, context, &self.term, budget)?;
         if again == *self {
             Ok(())
         } else {
@@ -225,16 +233,28 @@ impl AcceptedTreeProof {
 
 /// The primitive relations a leaf may be closed by, in the order they are
 /// tried. Resolved once: a relation id is content-derived, and
-/// deriving it walks the whole row set.
-fn closing_candidates() -> &'static [PrimitiveRelationId] {
-    static CANDIDATES: OnceLock<[PrimitiveRelationId; 3]> = OnceLock::new();
-    CANDIDATES.get_or_init(|| {
-        [
-            typing_arith_v3(),
-            typing_arith_input_v1(),
-            typing_arith_v2(),
-        ]
-    })
+/// deriving it walks the whole row set. `TypingCmpV1` is a candidate under
+/// `brix.typing.cmp@1` only.
+fn closing_candidates(profile: TypingProfile) -> &'static [PrimitiveRelationId] {
+    static LEGACY: OnceLock<[PrimitiveRelationId; 3]> = OnceLock::new();
+    static CMP: OnceLock<[PrimitiveRelationId; 4]> = OnceLock::new();
+    match profile {
+        TypingProfile::Legacy => LEGACY.get_or_init(|| {
+            [
+                typing_arith_v3(),
+                typing_arith_input_v1(),
+                typing_arith_v2(),
+            ]
+        }),
+        TypingProfile::CmpV1 => CMP.get_or_init(|| {
+            [
+                typing_arith_v3(),
+                typing_arith_input_v1(),
+                typing_arith_v2(),
+                typing_cmp_v1(),
+            ]
+        }),
+    }
 }
 
 /// Whether `relation` may close the leaf `(generator, src, dst)`.
@@ -245,12 +265,13 @@ fn closing_candidates() -> &'static [PrimitiveRelationId] {
 /// caller), and the leaf's own endpoints must be exact members. Membership is
 /// asked of the kernel's relation, not of a table kept here.
 fn relation_closes(
+    profile: TypingProfile,
     relation: &PrimitiveRelationId,
     generator: &GeneratorId,
     src: &TreeObj,
     dst: &TreeObj,
 ) -> bool {
-    let Some(resolved) = resolve_primitive_relation(relation) else {
+    let Some(resolved) = resolve_in_profile(profile, relation) else {
         return false;
     };
     if resolved.judgment_kind != JudgmentKind::Typing || resolved.generator != *generator {
@@ -279,13 +300,22 @@ fn relation_closes(
 
 /// The deterministic closure choice for one leaf occurrence.
 fn classify_leaf(
+    profile: TypingProfile,
     generator: &GeneratorId,
     src: &TreeObj,
     dst: &TreeObj,
 ) -> Option<PrimitiveRelationId> {
-    closing_candidates()
+    if let Some(relation) = close_cmp(
+        profile,
+        generator,
+        &tree_obj_to_object_term(src),
+        &tree_obj_to_object_term(dst),
+    ) {
+        return Some(relation);
+    }
+    closing_candidates(profile)
         .iter()
-        .find(|relation| relation_closes(relation, generator, src, dst))
+        .find(|relation| relation_closes(profile, relation, generator, src, dst))
         .copied()
 }
 
@@ -316,11 +346,11 @@ fn leaf_triples(tree: &RealizesTree) -> Option<Vec<(GeneratorId, &TreeObj, &Tree
 
 /// The deterministic closure choice for every leaf of `tree`, in traversal
 /// order.
-fn classify(tree: &RealizesTree) -> Option<Closures> {
+fn classify(profile: TypingProfile, tree: &RealizesTree) -> Option<Closures> {
     leaf_triples(tree).map(|leaves| {
         leaves
             .into_iter()
-            .map(|(generator, src, dst)| classify_leaf(&generator, src, dst))
+            .map(|(generator, src, dst)| classify_leaf(profile, &generator, src, dst))
             .collect()
     })
 }
@@ -439,9 +469,13 @@ pub(crate) struct Candidate {
 
 /// Classify `tree` and construct the candidate proof, or `None` if the tree is
 /// malformed or empty.
-pub(crate) fn candidate(tree: &RealizesTree, context: ContextId) -> Option<Candidate> {
+pub(crate) fn candidate(
+    profile: TypingProfile,
+    tree: &RealizesTree,
+    context: ContextId,
+) -> Option<Candidate> {
     let leaves = leaf_triples(tree)?;
-    let closures = classify(tree)?;
+    let closures = classify(profile, tree)?;
     let (proposition, term) = build_proof(tree, &leaves, &closures, context);
     Some(Candidate {
         proposition,
@@ -453,6 +487,7 @@ pub(crate) fn candidate(tree: &RealizesTree, context: ContextId) -> Option<Candi
 /// Mint the artifact from an **accepted** candidate. The only caller passes a
 /// certificate it got from `Verdict::Accepted`.
 pub(crate) fn accepted(
+    profile: TypingProfile,
     derivation: &TreeDerivation,
     context: ContextId,
     candidate: Candidate,
@@ -488,6 +523,7 @@ pub(crate) fn accepted(
         certificate,
         derivation: derivation.id(),
         occurrences,
+        profile,
     }
 }
 
@@ -551,6 +587,20 @@ pub fn verify_tree_proof(
     term: &ExplicitTerm,
     budget: Budget,
 ) -> Result<AcceptedTreeProof, TreeProofError> {
+    verify_tree_proof_in_profile(TypingProfile::Legacy, derivation, context, term, budget)
+}
+
+/// [`verify_tree_proof`] under an explicit typing profile. A comparison
+/// closure is admitted only under [`TypingProfile::CmpV1`]; under `Legacy` the
+/// same term is `PrimitiveNotAdmitted`, and the kernel never resolves its
+/// relation.
+pub fn verify_tree_proof_in_profile(
+    profile: TypingProfile,
+    derivation: &TreeDerivation,
+    context: &ContextId,
+    term: &ExplicitTerm,
+    budget: Budget,
+) -> Result<AcceptedTreeProof, TreeProofError> {
     if !derivation.is_structure_verified() {
         return Err(TreeProofError::DerivationNotVerified);
     }
@@ -569,7 +619,7 @@ pub fn verify_tree_proof(
 
     for (index, (closure, (generator, src, dst))) in closures.iter().zip(&leaves).enumerate() {
         if let Some(relation) = closure {
-            if !relation_closes(relation, generator, src, dst) {
+            if !relation_closes(profile, relation, generator, src, dst) {
                 return Err(TreeProofError::PrimitiveNotAdmitted { index });
             }
         }
@@ -582,8 +632,9 @@ pub fn verify_tree_proof(
         return Err(TreeProofError::NonCanonicalTerm);
     }
 
-    match acceptance(context, &proposition, term, budget) {
+    match acceptance_in_profile(profile, context, &proposition, term, budget) {
         Verdict::Accepted(certificate) => Ok(accepted(
+            profile,
             derivation,
             *context,
             Candidate {

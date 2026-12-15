@@ -5,7 +5,7 @@
 //! parameters, and free recursion variables are not admissible assumptions.
 
 use brix_canon::{CanonError, CanonReader};
-use brix_kernel::KERNEL_PROFILE_V1;
+use brix_kernel::{TypingProfile, KERNEL_PROFILE_V1, TYPING_CMP_PROFILE_V1};
 
 use brix_semantic::{
     validate_context_model_v2, AssumptionValidatorV2, CheckedContextV2, ContextDimensionsV2,
@@ -72,7 +72,20 @@ pub enum TyDecodeError {
 }
 
 /// Decode one complete canonical `Ty`, accepting only bounded closed types.
+///
+/// This is the **legacy** decoder: it never admits the native Date tag (9),
+/// which is `UnknownType(9)` here exactly as before it existed.
 pub fn decode_closed_ty(bytes: &[u8], limits: TyDecodeLimits) -> Result<Ty, TyDecodeError> {
+    decode_closed_ty_in_profile(bytes, limits, TypingProfile::Legacy)
+}
+
+/// [`decode_closed_ty`] under an explicit typing profile. The native Date tag
+/// (append-only ordinal 9) decodes only under [`TypingProfile::CmpV1`].
+pub fn decode_closed_ty_in_profile(
+    bytes: &[u8],
+    limits: TyDecodeLimits,
+    profile: TypingProfile,
+) -> Result<Ty, TyDecodeError> {
     let limits = TyDecodeLimits {
         max_bytes: limits.max_bytes.min(HARD_MAX_TY_BYTES),
         max_nodes: limits.max_nodes.min(HARD_MAX_TY_NODES),
@@ -85,6 +98,7 @@ pub fn decode_closed_ty(bytes: &[u8], limits: TyDecodeLimits) -> Result<Ty, TyDe
     let mut decoder = Decoder {
         reader: CanonReader::new(bytes),
         limits,
+        profile,
         nodes: 0,
         binders: Vec::new(),
     };
@@ -98,6 +112,7 @@ pub fn decode_closed_ty(bytes: &[u8], limits: TyDecodeLimits) -> Result<Ty, TyDe
 struct Decoder<'a> {
     reader: CanonReader<'a>,
     limits: TyDecodeLimits,
+    profile: TypingProfile,
     nodes: usize,
     binders: Vec<(String, bool)>,
 }
@@ -205,6 +220,7 @@ impl Decoder<'_> {
                 Box::new(self.ty(depth + 1)?),
                 Box::new(self.ty(depth + 1)?),
             )),
+            9 if self.profile == TypingProfile::CmpV1 => Ok(Ty::NativeDate),
             other => Err(TyDecodeError::UnknownType(other)),
         }
     }
@@ -229,11 +245,23 @@ impl Decoder<'_> {
     }
 }
 
-/// Validator for closed native type assumptions in a V2 semantic context.
+/// Validator for closed native type assumptions in a V2 semantic context
+/// (legacy profile: the native Date tag is rejected).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ClosedTyAssumptionValidator;
 
 impl AssumptionValidatorV2 for ClosedTyAssumptionValidator {
+    fn validate(&self, schema: &str, value: &[u8], budget: &mut usize) -> bool {
+        ProfileTyAssumptionValidator(TypingProfile::Legacy).validate(schema, value, budget)
+    }
+}
+
+/// [`ClosedTyAssumptionValidator`] dispatching on an explicit typing profile.
+/// Under [`TypingProfile::CmpV1`] the native Date tag is admitted.
+#[derive(Clone, Copy, Debug)]
+pub struct ProfileTyAssumptionValidator(pub TypingProfile);
+
+impl AssumptionValidatorV2 for ProfileTyAssumptionValidator {
     fn validate(&self, schema: &str, value: &[u8], budget: &mut usize) -> bool {
         if schema != TYPE_ASSUMPTION_SCHEMA_V1 || value.len() > *budget {
             return false;
@@ -242,7 +270,7 @@ impl AssumptionValidatorV2 for ClosedTyAssumptionValidator {
             max_bytes: value.len(),
             ..TyDecodeLimits::default()
         };
-        if decode_closed_ty(value, limits).is_err() {
+        if decode_closed_ty_in_profile(value, limits, self.0).is_err() {
             return false;
         }
         *budget -= value.len();
@@ -273,14 +301,14 @@ pub fn ty_context_from_model_v2<R: ContextResolverV2>(
     limits: ModelLimits,
     resolver: &R,
 ) -> Result<TyCtx, ContextTypeError> {
-    check_supported_profiles(expected_dimensions)?;
+    let profile = check_supported_profiles(expected_dimensions)?;
     let checked = validate_context_model_v2(
         bytes,
         expected_id,
         expected_dimensions,
         limits,
         resolver,
-        &ClosedTyAssumptionValidator,
+        &ProfileTyAssumptionValidator(profile),
     )
     .map_err(ContextTypeError::Context)?;
     ty_context_from_checked_v2(&checked)
@@ -288,27 +316,46 @@ pub fn ty_context_from_model_v2<R: ContextResolverV2>(
 
 /// Materialize an already-checked context, preserving its identity and shadowing rules.
 pub fn ty_context_from_checked_v2(checked: &CheckedContextV2) -> Result<TyCtx, ContextTypeError> {
-    check_supported_profiles(checked.model().dimensions())?;
+    let profile = check_supported_profiles(checked.model().dimensions())?;
     let mut bindings = std::collections::BTreeMap::new();
     for (name, assumption) in checked.assumptions_in_scope() {
         if assumption.schema != TYPE_ASSUMPTION_SCHEMA_V1 {
             return Err(ContextTypeError::InvalidAssumption(name));
         }
-        let ty = decode_closed_ty(&assumption.canonical_value, TyDecodeLimits::default())
-            .map_err(|_| ContextTypeError::InvalidAssumption(name.clone()))?;
+        let ty = decode_closed_ty_in_profile(
+            &assumption.canonical_value,
+            TyDecodeLimits::default(),
+            profile,
+        )
+        .map_err(|_| ContextTypeError::InvalidAssumption(name.clone()))?;
         bindings.insert(name, ty);
     }
     Ok(TyCtx::from_validated(bindings, checked.id()))
 }
 
-fn check_supported_profiles(dimensions: &ContextDimensionsV2) -> Result<(), ContextTypeError> {
+/// The typing profile a materialized context's dimensions select: the kernel
+/// profile `brix.kernel@1` is the legacy decoder and elaboration, and
+/// `brix.typing.cmp@1` selects the native one (native Date, `TypingCmpV1`).
+/// Any other profile is unsupported.
+pub fn typing_profile_of(
+    dimensions: &ContextDimensionsV2,
+) -> Result<TypingProfile, ContextTypeError> {
+    check_supported_profiles(dimensions)
+}
+
+fn check_supported_profiles(
+    dimensions: &ContextDimensionsV2,
+) -> Result<TypingProfile, ContextTypeError> {
     if dimensions.regime_profile != TYPE_REGIME_PROFILE_V1
-        || dimensions.kernel_profile != KERNEL_PROFILE_V1
         || dimensions.axiom_profile != NO_AXIOM_PROFILE_V1
     {
         return Err(ContextTypeError::UnsupportedProfile);
     }
-    Ok(())
+    match dimensions.kernel_profile.as_str() {
+        KERNEL_PROFILE_V1 => Ok(TypingProfile::Legacy),
+        TYPING_CMP_PROFILE_V1 => Ok(TypingProfile::CmpV1),
+        _ => Err(ContextTypeError::UnsupportedProfile),
+    }
 }
 
 /// Run native inference using a semantically checked V2 context.

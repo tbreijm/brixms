@@ -3,7 +3,7 @@
 use brix_semantic::{ContextId, PropositionId};
 
 use crate::certificate::{certificate_id_v1, native_verifier, CertificateMaterialV1};
-use crate::prim_registry;
+use crate::prim_registry::{self, TypingProfile};
 use crate::term::{instantiate, ExplicitTerm, ObjectTerm, Prop, TermKind, Var};
 use crate::verdict::{
     Certificate, RejectionReason, ResourceBudgetReason, UnsupportedConstruct, Verdict,
@@ -32,13 +32,21 @@ impl Budget {
 pub(crate) struct CheckerState {
     steps: usize,
     depth: usize,
+    /// Which primitive relations a `PrimRealizes` may name. `Legacy` unless the
+    /// caller entered through a profile-selecting entry point.
+    profile: TypingProfile,
 }
 
 impl CheckerState {
     pub(crate) fn new(budget: Budget) -> Self {
+        Self::with_profile(budget, TypingProfile::Legacy)
+    }
+
+    pub(crate) fn with_profile(budget: Budget, profile: TypingProfile) -> Self {
         Self {
             steps: budget.max_steps,
             depth: budget.max_depth,
+            profile,
         }
     }
 
@@ -113,9 +121,32 @@ pub(crate) fn acceptance_with_gamma(
     proposition: &Prop,
     term: &ExplicitTerm,
     budget: Budget,
+    gamma: Vec<(Option<String>, Prop)>,
+    verifier: brix_semantic::VerifierId,
+    certificate_id: impl FnOnce() -> brix_semantic::CertificateId,
+) -> Verdict {
+    acceptance_with_gamma_in_profile(
+        context,
+        proposition,
+        term,
+        budget,
+        gamma,
+        verifier,
+        certificate_id,
+        TypingProfile::Legacy,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn acceptance_with_gamma_in_profile(
+    context: &ContextId,
+    proposition: &Prop,
+    term: &ExplicitTerm,
+    budget: Budget,
     mut gamma: Vec<(Option<String>, Prop)>,
     verifier: brix_semantic::VerifierId,
     certificate_id: impl FnOnce() -> brix_semantic::CertificateId,
+    profile: TypingProfile,
 ) -> Verdict {
     if term.context != *context {
         return Verdict::ContextMismatch {
@@ -123,7 +154,7 @@ pub(crate) fn acceptance_with_gamma(
             term_context: term.context,
         };
     }
-    let mut state = CheckerState::new(budget);
+    let mut state = CheckerState::with_profile(budget, profile);
 
     // 2. Bidirectional type check of term against proposition
     match check_type(&mut state, &mut gamma, &term.kind, proposition) {
@@ -799,7 +830,7 @@ fn infer_prim_realizes(
     src: &ObjectTerm,
     dst: &ObjectTerm,
 ) -> Result<Prop, Verdict> {
-    let Some(resolved) = prim_registry::resolve(relation) else {
+    let Some(resolved) = prim_registry::resolve_in_profile(state.profile, relation) else {
         // Absence, not refutation (§8.8): the kernel has not introduced
         // the fact, which says nothing about its negation.
         return Err(Verdict::Rejected(

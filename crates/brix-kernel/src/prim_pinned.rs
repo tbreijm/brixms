@@ -92,6 +92,18 @@ pub const TY_CON_COMPLEX: [u8; 32] =
 pub const TY_CON_FLOAT: [u8; 32] =
     hexlit("97edda5c8bcde1bdc8d1afdaea131de5bd66cd90b8df65cf7db6ccc9f757c5e7");
 
+/// `Ty::Con("Str")` (comparison profile `brix.typing.cmp@1`).
+pub const TY_CON_STR: [u8; 32] =
+    hexlit("521cac29faa76efb02d4d131274c52bb9283898ee3fdbe29e138278888bbd3ba");
+/// The existing Bool sum, `bool_ty()` — the destination of every comparison
+/// leaf (comparison profile `brix.typing.cmp@1`).
+pub const TY_BOOL_SUM: [u8; 32] =
+    hexlit("0ca37e4878defd2767cda09a40c82168ab06a336f4f151b34344d094978c1491");
+/// `Ty::NativeDate`, the nullary L2 constructor at append-only ordinal 9
+/// (contract F5, AR-8). Not `Ty::Con("Date")`.
+pub const TY_NATIVE_DATE: [u8; 32] =
+    hexlit("86ce69d33c0bfd37fe2b0b603a3ebcf4bd41d2f00a8a05ab908e990a56204fdb");
+
 /// `ArithOp::Add`.
 pub const ARITH_OP_ADD: [u8; 32] =
     hexlit("c9c095a7d8969fb90d592c5c7926c2251d1fb04db1357d053ee7acf281b8d9ea");
@@ -165,6 +177,64 @@ impl PinnedNumericTy {
             PinnedNumericTy::Float => TY_CON_FLOAT,
         }))
     }
+}
+
+/// The uniform comparison sorts of `TypingCmpV1` (owner D-CMP-1, C-13): the
+/// five ordered numeric sorts, Str under bytewise order, and native Date under
+/// validated ISO order. `Complex` and `Bool` are deliberately absent.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum PinnedCmpSort {
+    Nat,
+    Int,
+    Rat,
+    Real,
+    Float,
+    Str,
+    NativeDate,
+}
+
+impl PinnedCmpSort {
+    /// Every comparison sort, in declaration order.
+    pub const ALL: [PinnedCmpSort; 7] = [
+        PinnedCmpSort::Nat,
+        PinnedCmpSort::Int,
+        PinnedCmpSort::Rat,
+        PinnedCmpSort::Real,
+        PinnedCmpSort::Float,
+        PinnedCmpSort::Str,
+        PinnedCmpSort::NativeDate,
+    ];
+
+    /// The readable name used in the frozen manifest.
+    pub const fn name(self) -> &'static str {
+        match self {
+            PinnedCmpSort::Nat => "Nat",
+            PinnedCmpSort::Int => "Int",
+            PinnedCmpSort::Rat => "Rat",
+            PinnedCmpSort::Real => "Real",
+            PinnedCmpSort::Float => "Float",
+            PinnedCmpSort::Str => "Str",
+            PinnedCmpSort::NativeDate => "NativeDate",
+        }
+    }
+
+    /// The pinned type identity of this sort.
+    pub fn proposition_id(self) -> PropositionId {
+        match self {
+            PinnedCmpSort::Nat => PinnedNumericTy::Nat.proposition_id(),
+            PinnedCmpSort::Int => PinnedNumericTy::Int.proposition_id(),
+            PinnedCmpSort::Rat => PinnedNumericTy::Rat.proposition_id(),
+            PinnedCmpSort::Real => PinnedNumericTy::Real.proposition_id(),
+            PinnedCmpSort::Float => PinnedNumericTy::Float.proposition_id(),
+            PinnedCmpSort::Str => PropositionId(Digest::from_bytes(TY_CON_STR)),
+            PinnedCmpSort::NativeDate => PropositionId(Digest::from_bytes(TY_NATIVE_DATE)),
+        }
+    }
+}
+
+/// The pinned identity of the Bool sum, the destination of a comparison leaf.
+pub fn pinned_bool_sum() -> PropositionId {
+    PropositionId(Digest::from_bytes(TY_BOOL_SUM))
 }
 
 impl PinnedArithOp {
