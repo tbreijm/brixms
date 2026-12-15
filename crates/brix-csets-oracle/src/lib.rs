@@ -10,8 +10,13 @@
 
 pub mod chase;
 pub mod decision_deps;
+pub mod delta;
 pub mod dpo;
 pub mod equality;
+pub mod iso;
 pub mod json;
 pub mod matcher;
 pub mod model;
+pub mod morphism;
+pub mod pi;
+pub mod sigma;
