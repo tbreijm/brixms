@@ -12,13 +12,21 @@
 //!   the proposed log and proves nothing about publication.
 
 pub mod chase;
+pub mod compose;
 pub mod dpo;
+pub mod independence;
 pub mod match_search;
 pub mod migration;
 pub mod pattern;
 pub mod template;
 
-pub use dpo::{apply_rule2, independent, independent_rows, DpoRefusal, DpoStage};
+pub use compose::{compose_sequence, Composition, Guard};
+pub use dpo::{apply_rule2, DpoRefusal, DpoStage};
+pub use independence::{
+    independent, independent_checked, independent_rows, prove_independence, qualify_sequence,
+    verify_independence_proof, verify_sequence_proof, IndependenceProof, SequenceProof,
+    SequenceVerdict,
+};
 pub use match_search::{
     find, find_ordered, scan_at, verify_match, Instance, JoinOrder, PinnedStore, VerifiedInstance,
 };
