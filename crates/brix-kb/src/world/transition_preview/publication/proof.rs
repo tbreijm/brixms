@@ -27,6 +27,8 @@ use std::path::Path;
 
 #[cfg(test)]
 mod disk_tests;
+pub mod v2;
+pub(in crate::world) use v2::{load_any, AnyPolicy};
 
 const POLICY_TAG: &str = "brix.world.proof-world-policy@1";
 const RECORD_FORMAT: &str = "brix.world.proof-transition-record@1";
@@ -716,8 +718,10 @@ pub fn verify(
     mut budget: Budget,
 ) -> Result<VerifiedProofPublication, PreviewError> {
     let world = WorldSession::open_transition_for_views(root)?;
-    let policy = load_policy(&world)?;
-    verify_committed(&world, &policy, expected, &mut budget)?;
+    match load_any(&world)? {
+        AnyPolicy::V1(policy) => verify_committed(&world, &policy, expected, &mut budget)?,
+        AnyPolicy::V2(policy) => v2::verify_committed(&world, &policy, expected, &mut budget)?,
+    }
     Ok(VerifiedProofPublication {
         receipt: expected.clone(),
     })

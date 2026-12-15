@@ -794,8 +794,8 @@ impl PinnedStore {
     /// the world identities from the retained manifest and admitted catalogue.
     pub(super) fn open_proof_world(root: &Path) -> Result<(Self, WorldIds), PreviewError> {
         let world = WorldSession::open_transition_for_views(root)?;
-        let policy = proof_publication::load_policy(&world)?;
-        let catalogue = Catalogue::new(policy.schema)
+        let policy = proof_publication::load_any(&world)?;
+        let catalogue = Catalogue::new(policy.schema().clone())
             .map_err(|error| PreviewError::Document(error.to_string()))?;
         let program = world.manifest().program_digest;
         let profile = doc_digest(&ReplayProfile::BETA1)

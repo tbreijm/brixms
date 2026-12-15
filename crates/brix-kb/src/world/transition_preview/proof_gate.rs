@@ -11,7 +11,9 @@ use brix_kernel::Budget;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+pub mod instantiate;
 mod kernel;
+pub mod prop;
 pub use kernel::{GateKernelEvidence, ProofGatePolarity};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

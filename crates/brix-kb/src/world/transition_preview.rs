@@ -323,10 +323,21 @@ fn stage_snapshot(
 ) -> Result<StagedTransition, PreviewError> {
     validate_rule(schema, rule)?;
 
-    let mut rows = scan(snapshot, schema)?;
+    let rows = scan(snapshot, schema)?;
     schema
         .validate_rows(&rows)
         .map_err(PreviewError::InvalidSnapshot)?;
+    stage_rows(rows, schema, rule)
+}
+
+/// Apply one rule to already validated rows (a snapshot, or an intermediate
+/// result of an earlier step of the same unit).
+fn stage_rows(
+    mut rows: Rows,
+    schema: &Schema,
+    rule: &Rule,
+) -> Result<StagedTransition, PreviewError> {
+    validate_rule(schema, rule)?;
     for (id, fields) in &rule.left {
         if rows.get(id) != Some(fields) {
             return Err(PreviewError::MatchMismatch(id.clone()));
