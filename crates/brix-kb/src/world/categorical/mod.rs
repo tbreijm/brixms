@@ -14,6 +14,7 @@
 pub mod chase;
 pub mod dpo;
 pub mod match_search;
+pub mod migration;
 pub mod pattern;
 pub mod template;
 

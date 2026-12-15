@@ -150,7 +150,9 @@ pub fn init(root: &Path, world_id: &str, policy: &ProofWorldPolicy) -> Result<Ba
     WorldSession::create_proof_transition(root, manifest, &bytes)?;
     head_base(&WorldSession::open_transition_for_views(root)?)
 }
-fn load_policy(world: &WorldSession) -> Result<ProofWorldPolicy, PreviewError> {
+pub(in crate::world) fn load_policy(
+    world: &WorldSession,
+) -> Result<ProofWorldPolicy, PreviewError> {
     let bytes = read_document(&world.paths.transition_proof_policy_file())?;
     let policy: ProofWorldPolicy = decode_document(&bytes)?;
     if encode_document(&policy)? != bytes || policy.digest()? != world.manifest().program_digest {

@@ -24,10 +24,13 @@ use super::super::transition_contract::{
     Matches, Meter, Mode, Phase, Pin, Query, ReadMode, Ref, ReplayProfile, Require, RowKey, Run,
     ScanRead, Sort, SymRow, Term, Test, Value, WorkScope, WorldIds, D, FORMAT_PATTERN,
 };
-use super::super::transition_preview::{pinned_snapshot, scan, RowId, Rows};
+use super::super::transition_preview::{
+    pinned_snapshot, pinned_snapshot_with_program, proof_publication, scan, PreviewError, RowId,
+    Rows,
+};
 use super::super::WorldSession;
 use super::pattern::{stop_with, Catalogue, CheckedPattern};
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 /// Tagged document for a complete [`Match`] (`brix.world.match@1`); its `Doc`
 /// digest is the `Selection::Explicit` member ID.
@@ -716,6 +719,7 @@ pub fn verify_match(i: &Instance, p: &CheckedPattern, q: &Query, mt: &Match) -> 
 enum Source {
     Memory(Vec<(Pin, Rows)>),
     World(Box<WorldSession>),
+    ProofWorld(Box<WorldSession>),
 }
 
 /// Verified scans and retained object resolution. Backed either by a real
@@ -773,7 +777,7 @@ impl PinnedStore {
             Source::Memory(_) => {
                 self.trusted_memory_ids.as_ref() == Some(ids) && self.verify_ids(ids)
             }
-            Source::World(_) => self.verify_ids(ids),
+            Source::World(_) | Source::ProofWorld(_) => self.verify_ids(ids),
         }
     }
 
@@ -784,6 +788,79 @@ impl PinnedStore {
             policy: None,
             trusted_memory_ids: None,
         }
+    }
+
+    /// Open a managed world through its authenticated proof policy and obtain
+    /// the world identities from the retained manifest and admitted catalogue.
+    pub(super) fn open_proof_world(root: &Path) -> Result<(Self, WorldIds), PreviewError> {
+        let world = WorldSession::open_transition_for_views(root)?;
+        let policy = proof_publication::load_policy(&world)?;
+        let catalogue = Catalogue::new(policy.schema)
+            .map_err(|error| PreviewError::Document(error.to_string()))?;
+        let program = world.manifest().program_digest;
+        let profile = doc_digest(&ReplayProfile::BETA1)
+            .map_err(|error| PreviewError::Document(error.to_string()))?;
+        let ids = WorldIds {
+            schema: catalogue.digest(),
+            policy: program,
+            program,
+            profile,
+        };
+        Ok((
+            Self {
+                catalogue,
+                source: Source::ProofWorld(Box::new(world)),
+                policy: None,
+                trusted_memory_ids: None,
+            },
+            ids,
+        ))
+    }
+
+    /// Check both pins in the history named by the HEAD captured when this
+    /// reader opened. Historical plans remain verifiable for exact retries.
+    pub(super) fn verify_proof_history(
+        &self,
+        origin: Pin,
+        target: Pin,
+        m: &mut Meter,
+    ) -> Result<Run<()>, InputError> {
+        let Source::ProofWorld(world) = &self.source else {
+            return Err(InputError::new("$.origin", "expected a proof-policy world"));
+        };
+        let manifest = world.manifest().digest();
+        if origin.manifest_digest != manifest
+            || target.manifest_digest != manifest
+            || origin.revision_seq > target.revision_seq
+            || target.revision_seq > world.current_revision()
+        {
+            return Err(InputError::new(
+                "$.target",
+                "pins are outside the admitted history",
+            ));
+        }
+        let mut next = world.current_revision_digest();
+        for seq in (origin.revision_seq..=world.current_revision()).rev() {
+            if let Err(limit) = m.charge(Limit::Work, 1) {
+                return Ok(Run::Unfinished(stop_with(limit, Vec::new(), Vec::new())));
+            }
+            let revision = world
+                .pin_revision(seq)
+                .map_err(|error| InputError::new("$.target", error.to_string()))?
+                .revision;
+            let digest = revision.revision_digest;
+            if next != Some(digest)
+                || (seq == target.revision_seq && target.revision_digest != digest)
+                || (seq == origin.revision_seq && origin.revision_digest != digest)
+            {
+                return Err(InputError::new(
+                    "$.target",
+                    "pin is not on the authenticated journal",
+                ));
+            }
+            next = revision.previous_revision_digest;
+        }
+        Ok(Run::Finished(()))
     }
 
     /// Bind the policy identity this store attests for world-backed scans.
@@ -804,6 +881,11 @@ impl PinnedStore {
                 expected.program == world.manifest().program_digest
                     && doc_digest(&ReplayProfile::BETA1).is_ok_and(|d| d == expected.profile)
                     && self.policy == Some(expected.policy)
+            }
+            Source::ProofWorld(world) => {
+                expected.program == world.manifest().program_digest
+                    && expected.policy == expected.program
+                    && doc_digest(&ReplayProfile::BETA1).is_ok_and(|d| d == expected.profile)
             }
         }
     }
@@ -835,10 +917,19 @@ impl PinnedStore {
                 }
                 Ok(Ok((rows.clone(), lease)))
             }
-            Source::World(world) => {
-                let base = *pin;
-                let snapshot = pinned_snapshot(world, base, self.catalogue.schema())
-                    .map_err(|e| e.to_string())?;
+            Source::World(world) | Source::ProofWorld(world) => {
+                let schema = self.catalogue.schema();
+                let snapshot = if matches!(&self.source, Source::ProofWorld(_)) {
+                    pinned_snapshot_with_program(
+                        world,
+                        *pin,
+                        schema,
+                        world.manifest().program_digest,
+                    )
+                } else {
+                    pinned_snapshot(world, *pin, schema)
+                }
+                .map_err(|e| e.to_string())?;
                 let total: u64 = snapshot
                     .revision
                     .relation_cardinalities

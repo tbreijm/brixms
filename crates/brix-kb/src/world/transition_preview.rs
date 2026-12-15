@@ -265,7 +265,7 @@ pub(in crate::world) fn pinned_snapshot(
 
 // The proof publication profile uses its admitted policy envelope as the
 // program anchor. Both profiles still verify the exact same catalogue and pin.
-fn pinned_snapshot_with_program(
+pub(in crate::world) fn pinned_snapshot_with_program(
     world: &WorldSession,
     base: Base,
     schema: &Schema,
