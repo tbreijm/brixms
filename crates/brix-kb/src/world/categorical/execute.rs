@@ -1505,10 +1505,19 @@ pub fn check_goal_with(
             } else {
                 items.push(CheckItem {
                     item: format!("st:{}/{}/{}", tgd.name, t.source.relation, t.source.key),
-                    satisfied: inputs
-                        .now
-                        .iter()
-                        .any(|(id, f)| id.relation == tgd.head_relation && has(f)),
+                    satisfied: match &t.key {
+                        Some(key) => inputs
+                            .now
+                            .get(&RowId {
+                                relation: tgd.head_relation.clone(),
+                                key: key.clone(),
+                            })
+                            .is_some_and(has),
+                        None => inputs
+                            .now
+                            .iter()
+                            .any(|(id, f)| id.relation == tgd.head_relation && has(f)),
+                    },
                 });
             }
         }

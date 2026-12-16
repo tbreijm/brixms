@@ -1400,3 +1400,37 @@ fn golden_constraint_plan_digest_is_checked_in() {
         "plan bytes changed: never edit a vector to pass"
     );
 }
+
+#[test]
+fn finish_requires_the_exact_source_derived_key() {
+    let w = world(vec![
+        dir_simple("d1", "s1", "A"),
+        (id("succ", "other"), fields(&[("value", "A")])),
+    ]);
+    let goal = goal_of(&w, vec![studio()], vec![], vec![], vec![]);
+    let root = w.fx.root();
+    let Plot::Ready(plan) = plot_at(&w, &goal) else {
+        panic!("the exact successor is still missing")
+    };
+    let Finish::Remaining(items) = fin(check_goal(&root, &goal, w.p, &[], &mut big()).unwrap())
+    else {
+        panic!("the equal fields on the wrong key cannot satisfy the goal")
+    };
+    assert!(items
+        .iter()
+        .any(|item| item.item.starts_with("st:") && !item.satisfied));
+    let receipt = fin(brix_kb::world::categorical::execute::execute_next(
+        &root,
+        &goal,
+        &intent(&goal),
+        w.p,
+        &plan,
+        &mut big(),
+        budget(),
+    )
+    .unwrap());
+    assert!(matches!(
+        fin(check_goal(&root, &goal, receipt.child, &[], &mut big()).unwrap()),
+        Finish::Satisfied(_)
+    ));
+}

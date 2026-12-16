@@ -246,6 +246,26 @@ impl VerifiedJudgment {
     }
 }
 
+/// A gate judgment at its semantic read point. A publication child, if any,
+/// identifies the verified edge independently of the read locus.
+#[derive(Clone, Debug, Serialize)]
+pub struct VerifiedGateJudgment {
+    at: Point,
+    published_child: Option<Pin>,
+    #[serde(flatten)]
+    judgment: v2::GateJudgment,
+}
+
+impl VerifiedGateJudgment {
+    pub fn at(&self) -> &Point {
+        &self.at
+    }
+
+    pub fn judgment(&self) -> &v2::GateJudgment {
+        &self.judgment
+    }
+}
+
 /// A verified denial: checked binding, read locus, witness and polarity; no
 /// lattice grade.
 #[derive(Clone, Debug)]
@@ -254,6 +274,7 @@ pub struct VerifiedViolation {
     locus: Locus,
     witness: Ref,
     polarity: &'static str,
+    gate: Option<Box<VerifiedGateJudgment>>,
 }
 impl VerifiedViolation {
     pub fn binding(&self) -> &ClaimKey {
@@ -268,11 +289,16 @@ impl VerifiedViolation {
     pub fn polarity(&self) -> &str {
         self.polarity
     }
+
+    pub fn gate(&self) -> Option<&VerifiedGateJudgment> {
+        self.gate.as_deref()
+    }
 }
 
 #[derive(Clone, Debug)]
 pub enum Recheck {
     Established(VerifiedJudgment),
+    EstablishedGate(Box<VerifiedGateJudgment>),
     Violated(VerifiedViolation),
     Pending { reason: String },
 }
@@ -1068,6 +1094,7 @@ pub fn recheck_at_with(
             }),
             witness: target_ref(&w),
             polarity: "dual_holds",
+            gate: None,
         }),
     }))
 }
@@ -1085,30 +1112,44 @@ fn gate_key(gate: &str, subject: Option<&Id>) -> ClaimKey {
     }
 }
 
-fn gate_outcome(j: v2::GateJudgment, at: Pin) -> Recheck {
-    if j.positive {
-        Recheck::Established(VerifiedJudgment {
-            grade: AtGrade {
-                at,
-                target: j.binding,
-                issuer: j.issuer.to_hex(),
-                grade: j.grade.unwrap_or_else(|| "proven".into()),
-                evidence: j.evidence,
-            },
-        })
-    } else {
-        use super::super::transition_preview::proof_gate::wire::Side;
-        Recheck::Violated(VerifiedViolation {
-            binding: gate_key(&j.gate, j.subject.as_ref()),
-            locus: Locus {
-                side: match j.judged_at.side {
-                    Side::Parent => super::classify::ReadSide::Parent,
-                    Side::Result => super::classify::ReadSide::Result,
+fn gate_outcome(judgment: v2::GateJudgment, published_child: Option<Pin>) -> Recheck {
+    use super::super::transition_preview::proof_gate::wire::Side;
+    use super::classify::ReadSide;
+    let (side, at) = match judgment.judged_at.side {
+        Side::Parent => (
+            ReadSide::Parent,
+            Point::Published(judgment.judged_at.parent),
+        ),
+        Side::Result => (
+            ReadSide::Result,
+            Point::Candidate {
+                parent: judgment.judged_at.parent,
+                logical: judgment.judged_at.rows,
+                step: match judgment.site {
+                    Site::Step { index } => Some(index),
+                    Site::Net | Site::Finish => None,
                 },
-                at: Point::Published(j.judged_at.parent),
             },
-            witness: j.evidence,
-            polarity: "dual_holds",
+        ),
+    };
+    let gate = Box::new(VerifiedGateJudgment {
+        at: at.clone(),
+        published_child,
+        judgment,
+    });
+    if gate.judgment.positive {
+        Recheck::EstablishedGate(gate)
+    } else {
+        Recheck::Violated(VerifiedViolation {
+            binding: gate_key(&gate.judgment.gate, gate.judgment.subject.as_ref()),
+            locus: Locus { side, at },
+            witness: gate.judgment.evidence.clone(),
+            polarity: if gate.judgment.proposition.is_some() {
+                "dual_holds"
+            } else {
+                "decision_denied"
+            },
+            gate: Some(gate),
         })
     }
 }
@@ -1150,7 +1191,7 @@ fn recheck_applied(
         Ok(None) => Ok(Run::Finished(Recheck::Pending {
             reason: "no_such_gate_at_site".into(),
         })),
-        Ok(Some(j)) => Ok(Run::Finished(gate_outcome(j, edge.child))),
+        Ok(Some(j)) => Ok(Run::Finished(gate_outcome(j, Some(edge.child)))),
         Err(e) => gate_error(e),
     }
 }
@@ -1194,7 +1235,7 @@ pub fn recheck_proposed_gate_at(
     }
     match v2::recheck_proposed_gate(root, request, site, gate, subject.as_ref(), budget) {
         Ok(v2::ProposedGate::Holds(j)) | Ok(v2::ProposedGate::Violated(j)) => {
-            Ok(Run::Finished(gate_outcome(j, request.base)))
+            Ok(Run::Finished(gate_outcome(j, None)))
         }
         Ok(v2::ProposedGate::Unresolved(reason)) => Ok(Run::Finished(Recheck::Pending { reason })),
         Err(e) => gate_error(e),

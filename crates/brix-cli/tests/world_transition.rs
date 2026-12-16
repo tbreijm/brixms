@@ -1556,3 +1556,117 @@ fn refused_first_unit_after_foreign_write_preserves_head_on_wire() {
     assert_eq!(pin_json(current_base(&w.root).unwrap()), pin_json(f.child));
     assert_eq!(tree(&w.root), before);
 }
+
+#[test]
+fn missing_claim_inventory_reports_unknown_and_returns_the_committed_receipt() {
+    let w = world(permissive(), &[("a", "draft", "one")], &["draft"], false);
+    let (_, plan) = plotted(&w);
+    let mut request = exec_input(&w, w.seeded, &plan, 0);
+    request["claims"] = json!(w.dir.join("no-inventory.json"));
+    let result = run(&w, "execute-next", &request, &[]);
+
+    assert_eq!(result.code, 0, "{:?}", result.json);
+    assert_eq!(result.value()["impact"]["kind"], "unknown");
+    assert_eq!(
+        result.value()["impact"]["reason"],
+        "claim_source_unavailable"
+    );
+    assert_eq!(
+        result.body()["run"]["committed"],
+        json!([result.value()["receipt"]])
+    );
+    let receipt: v2::ApplyReceipt =
+        serde_json::from_value(result.value()["receipt"].clone()).unwrap();
+    assert_eq!(current_base(&w.root).unwrap(), receipt.edge.child);
+    v2::verify_edge(&w.root, &receipt.edge, kb_budget()).unwrap();
+}
+
+#[test]
+fn gate_rechecks_separate_the_parent_and_simulated_result_from_the_publication() {
+    let mut p = permissive();
+    p.actions.get_mut("grant").unwrap().add = Grant::RequireProof;
+    let all = Scope::All {
+        relation: "grant".into(),
+    };
+    p.gates.insert(
+        "first".into(),
+        GateV2::kernel(
+            GateOn::Row {
+                relation: "grant".into(),
+                change: Change::Add,
+            },
+            ProofGateRole::Authorization,
+            Formula::ForAll {
+                var: "g".into(),
+                scope: all.clone(),
+                body: Box::new(Formula::False),
+            },
+            limits64(),
+        ),
+    );
+    p.gates.insert(
+        "nonempty".into(),
+        GateV2::kernel(
+            GateOn::Row {
+                relation: "grant".into(),
+                change: Change::Add,
+            },
+            ProofGateRole::Integrity,
+            Formula::Exists {
+                var: "g".into(),
+                scope: all,
+                body: Box::new(Formula::True),
+            },
+            limits64(),
+        ),
+    );
+    let w = world(p, &[], &["draft"], false);
+    let req = v2::preview_unit(
+        &w.root,
+        w.seeded,
+        vec![add_rule(vec![(
+            rid("grant", "g"),
+            flds(&[("for_row", "draft")]),
+        )])],
+        "first",
+        Purpose::Direct,
+        kb_budget(),
+    )
+    .unwrap();
+    let file = w.dir.join("request.json");
+    fs::write(&file, serde_json::to_vec(&req).unwrap()).unwrap();
+    let proposed = run(
+        &w,
+        "recheck-claim",
+        &json!({"target":{"kind":"proposed_gate","request":{"format":"brix.world.transition.request@2","digest":req.digest().unwrap().to_hex()},"site":{"kind":"step","index":0},"gate":"nonempty","subject":null}}),
+        &["--artifact", file.to_str().unwrap()],
+    );
+    let pin = v2::apply_unit(&w.root, &req, kb_budget()).unwrap().child;
+    let applied = run(
+        &w,
+        "recheck-claim",
+        &json!({"target":{"kind":"applied_gate","edge":{"parent":pin_json(w.seeded),"child":pin_json(pin)},"site":{"kind":"step","index":0},"gate":"first","subject":null}}),
+        &[],
+    );
+    assert_eq!(applied.code, 0, "{:?}", applied.json);
+    let authorization = &applied.value()["grade"];
+    assert_eq!(
+        authorization["at"],
+        json!({"kind": "published", "value": pin_json(w.seeded)})
+    );
+    assert_eq!(authorization["published_child"], pin_json(pin));
+    assert_eq!(authorization["role"], "authorization");
+    assert_eq!(proposed.code, 0, "{:?}", proposed.json);
+    let integrity = &proposed.value()["grade"];
+    assert_eq!(
+        integrity["at"],
+        json!({
+            "kind": "candidate",
+            "parent": pin_json(w.seeded),
+            "logical": integrity["judged_at"]["rows"],
+            "step": 0,
+        })
+    );
+    assert_eq!(integrity["role"], "integrity");
+    assert!(integrity["published_child"].is_null());
+}

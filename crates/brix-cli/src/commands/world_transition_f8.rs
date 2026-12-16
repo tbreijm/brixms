@@ -874,37 +874,46 @@ fn cmd_execute_next(cx: &mut Cx) -> Result<Out, Fail> {
     let applied: Vec<ApplyReceipt> = receipts.iter().map(ApplyReceipt::from).collect();
     // A valid commit with incomplete impact reporting still returns the
     // committed receipt, and says what could not be established.
-    let claims = claim_source(&req.claims)?;
     let scope = req.scope.clone().unwrap_or(InventoryScope::RegisteredWorld);
     let (from, to) = (receipts[0].parent, receipts[receipts.len() - 1].child);
-    let impact_value = match verify_delta(&store, from, to, &mut cx.meter) {
-        Err(e) => json!({"kind": "unknown", "reason": format!("{e:?}")}),
-        Ok(Run::Unfinished(stop)) => json!({"kind": "unfinished", "value": stop}),
-        Ok(Run::Finished(delta)) => match impact(
-            &store,
-            &Extractors::new(),
-            &delta,
-            &claims,
-            &scope,
-            &mut cx.meter,
-        ) {
-            Ok(Run::Finished(report)) => json!({
-                "kind": "finished",
-                "value": EdgeImpact {
-                    parent: from,
-                    child: Point::Published(to),
-                    sites: vec![SiteImpact { site: GateSite::Net, report }],
-                }
-            }),
-            Ok(Run::Unfinished(stop)) => json!({"kind": "unfinished", "value": stop}),
+    let impact_value = match claim_source(&req.claims) {
+        Err(failure) => json!({
+            "kind": "unknown",
+            "reason": "claim_source_unavailable",
+            "error": failure.error,
+        }),
+        Ok(claims) => match verify_delta(&store, from, to, &mut cx.meter) {
             Err(e) => json!({"kind": "unknown", "reason": format!("{e:?}")}),
+            Ok(Run::Unfinished(stop)) => json!({"kind": "unfinished", "value": stop}),
+            Ok(Run::Finished(delta)) => match impact(
+                &store,
+                &Extractors::new(),
+                &delta,
+                &claims,
+                &scope,
+                &mut cx.meter,
+            ) {
+                Ok(Run::Finished(report)) => json!({
+                    "kind": "finished",
+                    "value": EdgeImpact {
+                        parent: from,
+                        child: Point::Published(to),
+                        sites: vec![SiteImpact { site: GateSite::Net, report }],
+                    }
+                }),
+                Ok(Run::Unfinished(stop)) => json!({"kind": "unfinished", "value": stop}),
+                Err(e) => json!({"kind": "unknown", "reason": format!("{e:?}")}),
+            },
         },
     };
     let mut body = json!({"receipt": applied[applied.len() - 1], "impact": impact_value});
     if req.continue_units > 0 {
         body["receipts"] = json!(applied);
         if let Some(c) = &completion {
-            body["completion"] = embedded(c)?;
+            body["completion"] = embedded(c).map_err(|mut failure| {
+                failure.committed = applied.clone();
+                failure
+            })?;
         }
     }
     let mut out = Out::finished(&body)
@@ -1496,6 +1505,10 @@ fn cmd_recheck(cx: &mut Cx) -> Result<Out, Fail> {
             "kind": "established",
             "grade": j.at_grade(),
         })),
+        Recheck::EstablishedGate(gate) => Out::finished(&json!({
+            "kind": "established",
+            "grade": gate,
+        })),
         Recheck::Violated(v) => Out::raw(
             json!({"kind": "finished", "value": {
                 "kind": "violated",
@@ -1504,6 +1517,7 @@ fn cmd_recheck(cx: &mut Cx) -> Result<Out, Fail> {
                 "locus": v.locus(),
                 "witness": v.witness(),
                 "polarity": v.polarity(),
+                "gate_judgment": v.gate(),
             }}),
             EXIT_REJECTED_OR_UNKNOWN,
         ),

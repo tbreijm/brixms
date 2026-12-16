@@ -292,9 +292,13 @@ fn recheck_applied_gate_establishes_from_the_replayed_record_and_fails_closed() 
     assert_eq!(grade["grade"], "proven");
     assert_eq!(
         grade["at"],
-        pin_json(w.p2),
-        "graded at the edge's child pin"
+        json!({"kind": "published", "value": pin_json(w.p1)}),
+        "authorization was checked at the parent"
     );
+    assert_eq!(grade["published_child"], pin_json(w.p2));
+    assert_eq!(grade["role"], "authorization");
+    assert!(grade["context"].as_str().is_some());
+    assert!(grade["proposition"].as_str().is_some());
     assert_eq!(
         grade["evidence"]["format"],
         "brix.world.publication-record@2"
@@ -483,7 +487,11 @@ fn recheck_proposed_gate_replays_an_unpublished_unit_and_never_publishes() {
     );
     assert_eq!(e.code, 0, "{}", e.stdout);
     assert_eq!(e.value()["kind"], "established");
-    assert_eq!(e.value()["grade"]["at"], pin_json(p3));
+    assert_eq!(
+        e.value()["grade"]["at"],
+        json!({"kind": "published", "value": pin_json(p3)})
+    );
+    assert!(e.value()["grade"]["published_child"].is_null());
     assert_eq!(fs::read(w.root.join("HEAD")).unwrap(), head_before);
     assert_eq!(tree(&w.root), before_good, "nothing was published");
     // The document must be the one the target names.

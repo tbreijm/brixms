@@ -1673,7 +1673,7 @@ fn rebuild(request: &UnitRequest) -> Result<UnitRequest, PreviewError> {
 
 /// One gate's judgment as replayed from a unit (lane P: `recheck_at` gate
 /// targets). `positive` is false only for a verified dual.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct GateJudgment {
     pub gate: String,
     pub site: Site,
@@ -1682,9 +1682,14 @@ pub struct GateJudgment {
     pub positive: bool,
     /// `proven` for a kernel proof, `allowed` for an audited decision bundle.
     pub grade: Option<String>,
+    #[serde(with = "digest_json")]
     pub issuer: Digest,
     /// Digest of the gate binding that was judged.
+    #[serde(rename = "target", with = "digest_json")]
     pub binding: Digest,
+    pub context: String,
+    pub proposition: Option<String>,
+    pub trusted_components: Vec<String>,
     /// Where the judgment was made (side plus exact parent pin).
     pub judged_at: super::super::super::proof_gate::wire::Locus,
     /// The retained record (published) or the violation blob (refused).
@@ -1692,12 +1697,23 @@ pub struct GateJudgment {
 }
 
 fn judgment_of(report: &GateReport2, site: &Site, evidence: Ref) -> GateJudgment {
-    let (grade, issuer, binding) = match &report.evidence {
-        GateEvidence::Kernel { proof } => (proof.grade.clone(), proof.verifier, proof.binding),
+    let (grade, issuer, binding, context, proposition, trusted_components) = match &report.evidence
+    {
+        GateEvidence::Kernel { proof } => (
+            proof.grade.clone(),
+            proof.verifier,
+            proof.binding,
+            proof.context_id.to_hex(),
+            Some(proof.proposition_id.to_hex()),
+            proof.trusted_components.clone(),
+        ),
         GateEvidence::Decision { proof } => (
             proof.allowed.then(|| "allowed".to_owned()),
             proof.expected_program,
             proof.binding,
+            proof.decision_context.to_hex(),
+            None,
+            Vec::new(),
         ),
     };
     GateJudgment {
@@ -1709,6 +1725,9 @@ fn judgment_of(report: &GateReport2, site: &Site, evidence: Ref) -> GateJudgment
         grade,
         issuer,
         binding,
+        context,
+        proposition,
+        trusted_components,
         judged_at: report.judged_at.clone(),
         evidence,
     }
