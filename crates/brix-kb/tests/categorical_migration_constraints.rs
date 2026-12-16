@@ -1579,3 +1579,411 @@ fn publisher_refuses_a_final_unit_that_violates_a_goal_denial() {
     );
     assert_eq!(fs::read(root.join("HEAD")).unwrap(), head);
 }
+
+#[test]
+fn review2_finish_weaker_than_plan() {
+    use brix_kb::world::categorical::execute::unit_request_key;
+    use brix_kb::world::categorical::plot::Revision;
+    use brix_kb::world::transition_contract::{Row, Rule2};
+    let w = world(vec![
+        dir_simple("d", "s", "ok"),
+        (id("succ", "s"), fields(&[("value", "ok")])),
+        (id("mirror", "m"), fields(&[("value", "old")])),
+    ]);
+    let denial = Denial {
+        name: "no-bad".into(),
+        body: vec![atom("mirror", c("m"), &[("value", c("bad"))])],
+    };
+    let mut goal = goal_of(&w, vec![studio()], vec![], vec![], vec![denial.clone()]);
+    goal.spec.revise.push(Revision {
+        row: id("mirror", "m"),
+        set: fields(&[("value", "good")]),
+    });
+    let root = w.fx.root();
+    let Plot::Ready(p) = plot_at(&w, &goal) else {
+        panic!()
+    };
+    let key = unit_request_key(&p.id().unwrap());
+    let spec = fin(finish_spec(&root, &goal, w.p, &mut big()).unwrap());
+    let row = |v: &str| Row {
+        id: id("mirror", "m"),
+        fields: fields(&[("value", v)]),
+    };
+    let step = v2::StepDto::Rule2(Rule2 {
+        left: vec![row("old")],
+        interface: vec![Row {
+            id: id("mirror", "m"),
+            fields: fields(&[]),
+        }],
+        right: vec![row("bad")],
+    });
+    let request = |goal| {
+        v2::unchecked_steps(
+            &root,
+            w.p,
+            vec![step.clone()],
+            &key,
+            Purpose::Finish {
+                spec: spec.clone(),
+                goal,
+            },
+        )
+        .unwrap()
+    };
+    // With the denial present the same update is refused at the writer.
+    let full = request(FinalGoal {
+        denials: vec![denial],
+        ..Default::default()
+    });
+    assert!(matches!(
+        v2::apply_unit(&root, &full, budget()),
+        Err(brix_kb::world::transition_preview::PreviewError::FinishViolated { .. })
+    ));
+    assert_eq!(current_base(&root).unwrap(), w.p);
+    // Keep the plan key and the actual generated ReadOnlySpec. Omit FinalGoal.
+    if let Ok(receipt) = v2::apply2(&root, &request(FinalGoal::default()), budget()) {
+        let q = receipt.edge.child;
+        let record = v2::RecordV2::from_json(
+            &fs::read(
+                root.join("revisions")
+                    .join(format!("{}.transition", q.revision_seq)),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let checked = fin(check_goal(&root, &goal, q, &[], &mut big()).unwrap());
+        eprintln!("retained {:?}, actual {checked:?}", record.finish);
+        assert!(
+            v2::verify_edge(&root, &receipt.edge, budget()).is_err()
+                || matches!(checked, Finish::Satisfied(_)),
+            "verified a weaker Finish"
+        );
+    }
+    assert_eq!(current_base(&root).unwrap(), w.p);
+}
+
+#[test]
+fn review2_frame_cannot_start_after_foreign_delete() {
+    use brix_kb::world::categorical::execute::{verify_completion, Completion};
+    let row = (id("mirror", "protected"), fields(&[("value", "A")]));
+    let w = world(vec![
+        dir_simple("d", "s", "ok"),
+        (id("succ", "s"), fields(&[("value", "ok")])),
+        row.clone(),
+    ]);
+    let mut g = goal_of(&w, vec![studio()], vec![], vec![], vec![]);
+    let root = w.fx.root();
+    let del = Rule {
+        left: Rows::from([row]),
+        interface: Rows::new(),
+        right: Rows::new(),
+    };
+    let req =
+        v2::preview_unit(&root, w.p, vec![del], "foreign", Purpose::Direct, budget()).unwrap();
+    let q = v2::apply_unit(&root, &req, budget()).unwrap().child;
+    assert!(matches!(
+        fin(check_goal(&root, &g, q, &[], &mut big()).unwrap()),
+        Finish::Remaining(_)
+    ));
+    g.dest_origin = q;
+    if let Ok(Run::Finished(Finish::Satisfied(check))) = check_goal(&root, &g, q, &[], &mut big()) {
+        let forged = Completion {
+            target: q,
+            check: *check,
+            adoption_docs: vec![],
+        };
+        assert!(
+            verify_completion(&root, &g, &intent(&g), q, &forged, &mut big()).is_err(),
+            "in-place goal dropped its protected frame at revision {}",
+            q.revision_seq
+        );
+    }
+    assert!(g.validate().is_err());
+}
+
+#[test]
+fn review2_constraint_unknown_field_is_not_absence() {
+    let w = world(vec![
+        dir_simple("d", "s", "bad"),
+        (id("succ", "s"), fields(&[("value", "bad")])),
+    ]);
+    let g = goal_of(
+        &w,
+        vec![studio()],
+        vec![],
+        vec![],
+        vec![Denial {
+            name: "no-bad".into(),
+            body: vec![atom("succ", c("s"), &[("vaule", c("bad"))])],
+        }],
+    );
+    let r = plot(&w.fx.root(), &g, w.p, &[], &mut big(), budget());
+    assert!(
+        r.is_err(),
+        "ill-typed denial must fail admission, got {r:?}"
+    );
+}
+
+#[test]
+fn review2_ground_tgd_and_egd_and_denials() {
+    let w = world(vec![
+        dir_simple("d", "s", "A"),
+        (id("succ", "s"), fields(&[("value", "A")])),
+        (id("mirror", "other"), fields(&[("value", "A")])),
+    ]);
+    let mut t = mirror_tgd();
+    t.head[0].key = c("required");
+    let g = goal_of(&w, vec![studio()], vec![t.clone()], vec![], vec![]);
+    let check = |goal| fin(check_goal(&w.fx.root(), goal, w.p, &[], &mut big()).unwrap());
+    assert!(matches!(check(&g), Finish::Remaining(_)));
+    assert!(matches!(plot_at(&w, &g), Plot::Ready(_)));
+    let denied = goal_of(
+        &w,
+        vec![studio()],
+        vec![t],
+        vec![],
+        vec![Denial {
+            name: "no-required".into(),
+            body: vec![atom("mirror", c("required"), &[])],
+        }],
+    );
+    assert!(matches!(plot_at(&w, &denied), Plot::Blocked { .. }));
+    let e = TargetEgd {
+        name: "exact".into(),
+        body: vec![atom("mirror", v("k"), &[])],
+        a: v("k"),
+        b: c("required"),
+    };
+    let g = goal_of(&w, vec![studio()], vec![], vec![e], vec![]);
+    assert!(matches!(check(&g), Finish::Remaining(_)));
+    assert!(matches!(plot_at(&w, &g), Plot::Contradicted { .. }));
+    let w = world(vec![dir("d", "s", "-", "G", "x", "y")]);
+    let merged = goal_of(
+        &w,
+        vec![merge_a(), merge_b_ground()],
+        vec![],
+        vec![one_row_per_group()],
+        vec![Denial {
+            name: "no-merged".into(),
+            body: vec![atom("msucc", c("s"), &[("x", c("x")), ("y", c("y"))])],
+        }],
+    );
+    assert!(matches!(plot_at(&w, &merged), Plot::Blocked { .. }));
+    assert_eq!(current_base(&w.fx.root()).unwrap(), w.p);
+}
+
+#[test]
+fn review2_repair_before_egd() {
+    use brix_kb::world::categorical::plot::Revision;
+    use brix_kb::world::transition_contract::{Row, Rule2};
+    let w = world(vec![
+        dir_simple("d", "s", "ok"),
+        (id("succ", "s"), fields(&[("value", "ok")])),
+        (id("mirror", "m"), fields(&[("value", "before")])),
+    ]);
+    let e = TargetEgd {
+        name: "fixed".into(),
+        body: vec![atom("mirror", c("m"), &[("value", v("x"))])],
+        a: v("x"),
+        b: c("after"),
+    };
+    let mut g = goal_of(&w, vec![studio()], vec![], vec![e], vec![]);
+    g.spec.revise.push(Revision {
+        row: id("mirror", "m"),
+        set: fields(&[("value", "after")]),
+    });
+    let result = plot_at(&w, &g);
+    let r = |f| Row {
+        id: id("mirror", "m"),
+        fields: f,
+    };
+    let step = v2::StepDto::Rule2(Rule2 {
+        left: vec![r(fields(&[("value", "before")]))],
+        interface: vec![r(fields(&[]))],
+        right: vec![r(fields(&[("value", "after")]))],
+    });
+    let root = w.fx.root();
+    let request =
+        v2::preview_steps(&root, w.p, vec![step], "repair", Purpose::Direct, budget()).unwrap();
+    let q = v2::apply_unit(&root, &request, budget()).unwrap().child;
+    assert!(matches!(
+        fin(check_goal(&root, &g, q, &[], &mut big()).unwrap()),
+        Finish::Satisfied(_)
+    ));
+    assert!(
+        matches!(result, Plot::Ready(_)),
+        "the specified update suffices: {result:?}"
+    );
+}
+
+#[test]
+fn review2_same_firing_fd_clash() {
+    // The head keys coincide only under this particular body match.
+    let w = world(vec![dir_simple("d", "s", "a")]);
+    let mut t = mirror_tgd();
+    t.head.push(atom("mirror", c("s"), &[("value", c("b"))]));
+    let g = goal_of(&w, vec![studio()], vec![t], vec![], vec![]);
+    let result = plot(&w.fx.root(), &g, w.p, &[], &mut big(), budget());
+    assert!(
+        matches!(result, Ok(Run::Finished(Plot::Contradicted { .. }))),
+        "two forced rigid values require a witnessed FD clash: {result:?}"
+    );
+}
+
+#[test]
+fn review2_st_firings_need_credit() {
+    let w = world(vec![dir_simple("d", "s", "A")]);
+    let g = goal_of(&w, vec![studio()], vec![], vec![], vec![]);
+    let mut limits = *big().limits();
+    limits.firings = 0;
+    let mut m = Meter::new(limits);
+    let r = plot(&w.fx.root(), &g, w.p, &[], &mut m, budget()).unwrap();
+    if let Run::Finished(Plot::Ready(p)) = &r {
+        eprintln!(
+            "used {} firings, events {:?}",
+            m.used().firings,
+            p.migration.as_ref().unwrap().log.events
+        );
+    }
+    assert!(
+        matches!(r,Run::Unfinished(ref stop) if stop.limit == Limit::Firings && !stop.unsearched.is_empty())
+    );
+}
+
+#[test]
+fn review2_generated_key_collision_is_not_contradiction() {
+    use brix_kb::world::categorical::migrate_chase::{generated_key, target_birth};
+    let mut t = mirror_tgd();
+    t.head[0].key = v("n");
+    t.exists = BTreeMap::from([("n".into(), "m-".into())]);
+    let frontier = fields(&[("v", "ok")]);
+    let birth = target_birth(t.id().unwrap(), "n", &frontier).unwrap();
+    let occupied = generated_key("m-", &birth);
+    let w = world(vec![
+        dir_simple("d", "s", "ok"),
+        (id("mirror", &occupied), fields(&[("value", "busy")])),
+    ]);
+    let g = goal_of(&w, vec![studio()], vec![t], vec![], vec![]);
+    let outcome = plot_at(&w, &g);
+    // A solution exists at a different physical key, without changing the existing row.
+    let root = w.fx.root();
+    let req = v2::preview_unit(
+        &root,
+        w.p,
+        vec![add_rule(&[
+            (id("succ", "s"), fields(&[("value", "ok")])),
+            (id("mirror", "free"), fields(&[("value", "ok")])),
+        ])],
+        "solution",
+        Purpose::Direct,
+        budget(),
+    )
+    .unwrap();
+    let q = v2::apply_unit(&root, &req, budget()).unwrap().child;
+    assert!(matches!(
+        fin(check_goal(&root, &g, q, &[], &mut big()).unwrap()),
+        Finish::Satisfied(_)
+    ));
+    assert!(
+        matches!(outcome, Plot::Blocked { .. } | Plot::NeedsBindings { .. }),
+        "a physical name collision requires rebinding, got {outcome:?}"
+    );
+}
+
+#[test]
+fn review2_continue_temporary_denial() {
+    use brix_kb::world::categorical::execute::execute_next;
+    use brix_kb::world::categorical::plot::Revision;
+    use brix_kb::world::transition_preview::proof_gate::{
+        prop::{Formula, ProofLimits, Scope},
+        ProofGateRole,
+    };
+    use v2::{Change, GateOn, GateV2};
+    let mut pol = policy();
+    pol.actions.get_mut("mirror").unwrap().update = Grant::RequireProof;
+    pol.gates.insert(
+        "prior-succ".into(),
+        GateV2::kernel(
+            GateOn::Row {
+                relation: "mirror".into(),
+                change: Change::Update,
+            },
+            ProofGateRole::Authorization,
+            Formula::Exists {
+                var: "s".into(),
+                scope: Scope::All {
+                    relation: "succ".into(),
+                },
+                body: Box::new(Formula::True),
+            },
+            ProofLimits {
+                nodes: 4096,
+                extent_rows: 256,
+                bytes: 65536,
+                steps: 100000,
+                depth: 64,
+            },
+        ),
+    );
+    let fx = Fx::new();
+    let root = fx.root();
+    let g = v2::init(&root, "w", &pol).unwrap();
+    let rows = vec![
+        dir_simple("d", "s", "ok"),
+        (id("mirror", "m"), fields(&[("value", "old")])),
+    ];
+    let req = v2::preview_unit(
+        &root,
+        g,
+        vec![add_rule(&rows)],
+        "seed",
+        Purpose::Direct,
+        budget(),
+    )
+    .unwrap();
+    let w = W {
+        fx,
+        p: v2::apply_unit(&root, &req, budget()).unwrap().child,
+        rows: rows.into_iter().collect(),
+    };
+    let mut goal = goal_of(&w, vec![studio()], vec![], vec![], vec![]);
+    goal.spec.revise.push(Revision {
+        row: id("mirror", "m"),
+        set: fields(&[("value", "good")]),
+    });
+    let mut guarded = goal.clone();
+    guarded.spec.denials.push(Denial {
+        name: "temporary".into(),
+        body: vec![
+            atom("succ", c("s"), &[]),
+            atom("mirror", c("m"), &[("value", c("old"))]),
+        ],
+    });
+    let result = plot_at(&w, &guarded);
+    // Construct the two legal units and check both actual pins against guarded.
+    let Plot::Ready(p) = plot_at(&w, &goal) else {
+        panic!("expected two-step control")
+    };
+    assert_eq!(p.units.len(), 2);
+    let r = fin(execute_next(&root, &goal, &intent(&goal), w.p, &p, &mut big(), budget()).unwrap());
+    v2::verify_edge(&root, &v2::ApplyReceipt::from(&r).edge, budget()).unwrap();
+    let Finish::Remaining(items) =
+        fin(check_goal(&root, &guarded, r.child, &[], &mut big()).unwrap())
+    else {
+        panic!()
+    };
+    assert!(items
+        .iter()
+        .any(|i| i.item == "denial:temporary" && !i.satisfied));
+    let report = drive(&root, &goal, &intent(&goal), &mut big(), budget(), 4).unwrap();
+    let end = current_base(&root).unwrap();
+    assert_eq!(end.revision_seq, r.child.revision_seq + 1, "{report:?}");
+    assert!(matches!(
+        fin(check_goal(&root, &guarded, end, &[], &mut big()).unwrap()),
+        Finish::Satisfied(_)
+    ));
+    assert!(
+        matches!(result, Plot::Ready(_)),
+        "temporary spec denial prevents a valid two-unit repair: {result:?}"
+    );
+}

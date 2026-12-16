@@ -1027,3 +1027,131 @@ fn incoming_selection_hits_only_the_unaccounted_members_it_selects() {
         FootprintImpact::Stable
     );
 }
+
+#[test]
+fn review2_reader_cannot_relabel_attested_rows() {
+    struct Supplied(MemoryProgram);
+    impl ProgramReader for Supplied {
+        fn rows_at(&self, pin: &Pin, m: &mut Meter) -> Result<Run<Rows>, DepError> {
+            self.0.rows_at(pin, m)
+        }
+        fn provenance(&self) -> Provenance {
+            WorldProgram {
+                root: PathBuf::new(),
+            }
+            .provenance()
+        }
+    }
+    let fx = fixture("attested");
+    let map = map();
+    // Serve rows under real program pins where the journal actually differs.
+    let mut t = target(&fx, &map);
+    t.program_before = fx.q_mig;
+    t.program_after = fx.q_head;
+    let (store, _) = PinnedStore::open_proof_world(&fx.root).unwrap();
+    let mut mem = memory_with(&fx, |_| {});
+    mem.0[0].0 = t.program_before;
+    mem.0[1].0 = t.program_after;
+    let reader = Supplied(mem);
+    let receipt = fin(build_projection_receipt(
+        &store,
+        &reader,
+        &map,
+        t.source,
+        t.program_before,
+        t.program_after,
+        &mut meter(),
+    )
+    .unwrap());
+    assert!(verify(&fx, &t, &receipt, &map).is_err());
+    if let Ok(Run::Finished(v)) =
+        verify_projection(&store, &reader, &t, &receipt, &map, &mut meter())
+    {
+        assert!(
+            !v.authenticated_pin_evidence(),
+            "caller-chosen rows labeled {:?}",
+            v.program_evidence()
+        );
+    }
+}
+
+#[test]
+fn review2_stable_unmapped_selection_real_pins() {
+    use brix_kb::world::impact::delta::diff_edits;
+    let mut fx = fixture("uncovered-selector");
+    let mut m = map();
+    m.relations[0].dropped_fields.clear();
+    m.relations[0]
+        .fields
+        .insert("status".into(), "state".into());
+    let root = fx._dir.0.join("program-extra");
+    let program = PROGRAM
+        .replace("motifs: { id: Str }", "motifs: { id: Str, state: Str }")
+        .replace("songs: { id: Str }", "songs: { id: Str, owner: Str }");
+    let mut world = WorldSession::from_program_with_sources(
+        &root,
+        "root",
+        &BTreeMap::from([("root".into(), program)]),
+    )
+    .unwrap();
+    let actual = |pin| {
+        let mut rows = m
+            .apply(fin(read_managed_rows(&fx.root, pin, &mut meter()).unwrap()).rows())
+            .rows;
+        for key in ["song-a", "song-b"] {
+            rows.get_mut(&id("root::songs", key))
+                .unwrap()
+                .insert("owner".into(), "draft".into());
+        }
+        rows
+    };
+    let (b, a) = (actual(fx.p_seed), actual(fx.p_mig));
+    world
+        .apply_batch(WorldBatch::new(
+            0,
+            "seed",
+            ops_of(&diff_edits(&Rows::new(), &b)),
+        ))
+        .unwrap();
+    fx.q_seed = pin_of(&world);
+    world
+        .apply_batch(WorldBatch::new(1, "mig", ops_of(&diff_edits(&b, &a))))
+        .unwrap();
+    fx.q_mig = pin_of(&world);
+    drop(world);
+    fx.prog_root = root;
+    let v = verify(&fx, &target(&fx, &m), &build(&fx, &m), &m).unwrap();
+    assert!(v.authenticated_pin_evidence());
+    let select = |r: &str, field: &str| Extent::Incoming {
+        relation: r.into(),
+        arrow: field.into(),
+        key: "draft".into(),
+    };
+    assert_eq!(
+        v.classify_reads(&[], &[select("root::motifs", "state")]),
+        FootprintImpact::Stable
+    );
+    let count = |rows: &Rows| {
+        rows.values()
+            .filter(|f| f.get("owner").is_some_and(|x| x == "draft"))
+            .count()
+    };
+    for (p, q) in [(fx.p_seed, fx.q_seed), (fx.p_mig, fx.q_mig)] {
+        assert_eq!(
+            count(fin(read_program_rows(&fx.prog_root, q, &mut meter()).unwrap()).rows()),
+            2
+        );
+        assert_eq!(
+            count(
+                &m.apply(fin(read_managed_rows(&fx.root, p, &mut meter()).unwrap()).rows())
+                    .rows
+            ),
+            0
+        );
+    }
+    let hit = v.classify_reads(&[], &[select("root::songs", "owner")]);
+    assert!(
+        matches!(hit, FootprintImpact::Unknown { .. }),
+        "owner=draft selects 2 actual vs 0 mapped at both pins: {hit:?}"
+    );
+}

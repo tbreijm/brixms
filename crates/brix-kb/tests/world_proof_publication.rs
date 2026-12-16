@@ -392,3 +392,14 @@ fn receipt_replays_from_an_independent_process_without_proposal_files() {
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains("PROOF_PUBLICATION_CHILD_REPLAY_OK"));
 }
+
+#[test]
+fn review2_legacy_receipt_cannot_be_v2() {
+    let (world, _, base) = init_seeded();
+    let req = preview(&world, base, &add_motif("m3"), "legacy");
+    let receipt = publish(&world, &req);
+    proof::verify(&world.root(), &receipt, budget()).unwrap();
+    let edge = proof::v2::ApplyReceipt::from(&receipt).edge;
+    assert!(proof::v2::verify_edge(&world.root(), &edge, budget()).is_err());
+    assert_eq!(current_base(&world.root()).unwrap(), receipt.child);
+}

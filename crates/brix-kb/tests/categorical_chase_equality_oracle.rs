@@ -650,3 +650,66 @@ fn null_to_constant_egd_merge_restarts_into_secondary_fd_conflict() {
     assert_eq!(stop.limit, tc::Limit::Unions);
     assert!(!stop.unsearched.is_empty());
 }
+
+#[test]
+fn review2_egd_priority_uses_canonical_match_bytes() {
+    // Match rows sort by key, but canonical JSON begins with bindings.
+    // Key a binds z, key b binds b. The latter must go first under C-6.
+    let make = |k: &str, x: &str| om::SymRow {
+        id: om::RowKey {
+            relation: "R".into(),
+            key: om::Value::Const(om::Const {
+                sort: key_sort("R"),
+                text: k.into(),
+            }),
+        },
+        fields: BTreeMap::from([(
+            "x".into(),
+            om::Value::Const(om::Const {
+                sort: str_sort(),
+                text: x.into(),
+            }),
+        )]),
+    };
+    let input = Inst {
+        rows: vec![make("a", "z"), make("b", "b")],
+    };
+    let body = ptn(
+        [("k", key_sort("R")), ("a", str_sort())],
+        [("r", atom("R", v("k"), [("x", v("a"))]))],
+    );
+    let e = OracleEgd::new(body.clone(), v("a"), c(str_sort(), "fixed"));
+    let p = Prod::new(&input, &[], &[e]);
+    let tc::Run::Finished(r) = p.chase(10).unwrap() else {
+        panic!()
+    };
+    let ReadOnlyEvent::Conflict {
+        cause: ReadOnlyEqualityCause::Egd { witness, .. },
+        ..
+    } = r.log.events.last().unwrap()
+    else {
+        panic!()
+    };
+    let query = om::Query {
+        mode: om::Mode::Arbitrary,
+        require: om::Require::All,
+        seed: BTreeMap::new(),
+    };
+    let all = oracle_matcher::all_matches(&input, &body, &query).unwrap();
+    let want = all
+        .iter()
+        .map(|m| brix_csets_oracle::json::canon(&om::enc_match(m)))
+        .min()
+        .unwrap();
+    let got = tc::canonical_json(witness).unwrap();
+    let accepted = matches!(p.verify(&r.log), Ok(tc::Run::Finished(_)));
+    eprintln!(
+        "first={} expected={} replay={accepted}",
+        String::from_utf8_lossy(&got),
+        String::from_utf8_lossy(&want)
+    );
+    assert!(
+        got == want,
+        "the first conflict must minimize canonical Match bytes"
+    );
+}

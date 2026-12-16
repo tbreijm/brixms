@@ -3390,3 +3390,41 @@ fn verify_migrate_log_directly_accepts_genuine_and_rejects_every_tamper() {
         "bindings"
     );
 }
+
+#[test]
+fn review2_bound_key_lost_at_completion() {
+    let w = mworld(&["t1"]);
+    let root = w.fx.root();
+    let goal = mgoal(&w, vec![credit_tgd(KeyPolicy::Operator)]);
+    let (_, birth) = rule_of(&goal, "t1");
+    let it = mintent(&goal, vec![bind_to("credit", birth, "chosen")], vec![]);
+    let Plot::Ready(first) = mplan(&root, &goal, w.p0, &it, &[]) else {
+        panic!()
+    };
+    assert!(first
+        .steps
+        .iter()
+        .any(|s| s.body.rule.right.contains_key(&id("credit", "chosen"))));
+    let q = publish(
+        &root,
+        w.p0,
+        vec![add_credit("other", "t1", "mix")],
+        "foreign",
+    );
+    let replot = plot_with(&root, &goal, q, &it, &[], &mut big(), budget());
+    eprintln!("replot: {replot:?}");
+    if let Ok(Run::Finished(Finish::Satisfied(check))) =
+        check_goal_with(&root, &goal, q, &it, &[], &mut big())
+    {
+        let c = Completion {
+            target: q,
+            check: *check,
+            adoption_docs: vec![],
+        };
+        assert!(
+            verify_completion(&root, &goal, &it, q, &c, &mut big()).is_err(),
+            "verified chosen despite only other existing"
+        );
+        panic!("bound completion must remain open");
+    }
+}

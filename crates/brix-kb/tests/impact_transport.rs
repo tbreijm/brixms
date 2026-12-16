@@ -1324,3 +1324,84 @@ decide choose for p in eligible per id {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+fn review2_violated_source_has_no_grade() {
+    struct Denied;
+    impl ClaimEvaluator for Denied {
+        fn kind(&self) -> ClaimKind {
+            ClaimKind::Decision
+        }
+        fn identity(&self) -> Digest {
+            d(123)
+        }
+        fn enumerate(&self, r: &Rows) -> Option<Vec<ClaimKey>> {
+            CountIn.enumerate(r)
+        }
+        fn evaluate(&self, k: &ClaimKey, view: &mut ReadView<'_>) -> Evaluated {
+            if view.get("item", &k.entity).is_some() {
+                Evaluated::Violated(d(23))
+            } else {
+                Evaluated::Absent
+            }
+        }
+    }
+    let mut ex = Extractors::new();
+    ex.register(Box::new(Denied));
+    let before = rows(&[item("a", "1")]);
+    let st = store(vec![before.clone(), before.clone()]);
+    let mut hints = Hints::default();
+    for at in [p(0), p(1)] {
+        hints.retain(&ex, &before, &at);
+    }
+    let delta = fin(verify_delta(&st, pin(0), pin(1), &mut meter()));
+    let r = fin(impact(&st, &ex, &delta, &hints, &REG, &mut meter()));
+    let c = claim(&r, "a");
+    assert!(matches!(c.destination, Destination::Violated { .. }));
+    assert!(
+        c.source_grade.is_none(),
+        "same violation acquired a source grade: {:?}",
+        c.source_grade
+    );
+}
+
+#[test]
+fn review2_incomplete_deps_do_not_establish() {
+    struct Partial;
+    impl ClaimEvaluator for Partial {
+        fn kind(&self) -> ClaimKind {
+            ClaimKind::Decision
+        }
+        fn identity(&self) -> Digest {
+            d(88)
+        }
+        fn exhaustive(&self) -> bool {
+            false
+        }
+        fn enumerate(&self, r: &Rows) -> Option<Vec<ClaimKey>> {
+            CountIn.enumerate(r)
+        }
+        fn evaluate(&self, k: &ClaimKey, view: &mut ReadView<'_>) -> Evaluated {
+            CountIn.evaluate(k, view)
+        }
+    }
+    let mut ex = Extractors::new();
+    ex.register(Box::new(Partial));
+    let before = rows(&[item("a", "1")]);
+    let after = rows(&[item("a", "2")]);
+    let st = store(vec![before.clone(), after.clone()]);
+    let mut hints = Hints::default();
+    hints.retain(&ex, &before, &p(0));
+    hints.retain(&ex, &after, &p(1));
+    let delta = fin(verify_delta(&st, pin(0), pin(1), &mut meter()));
+    let report = fin(impact(&st, &ex, &delta, &hints, &REG, &mut meter()));
+    let c = claim(&report, "a");
+    eprintln!(
+        "value {:?}, destination {:?}",
+        c.value_impact, c.destination
+    );
+    assert!(
+        matches!(c.value_impact, ValueImpact::Unknown { .. }),
+        "extraction is incomplete"
+    );
+}

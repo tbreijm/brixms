@@ -1425,3 +1425,54 @@ fn dto_matches_checked_morphism() {
         other => panic!("{other:?}"),
     }
 }
+
+#[test]
+fn review2_pi_empty_carrier_dependencies() {
+    let c = cat(&[("A", &[], &[])], &[]);
+    let k = checked(&c, &c, &morph(&c, &c, &[("A", "A")], &[], &[]));
+    let empty = computed(pi(&k, &inst(&c, Rows::new()), &mut meter()).unwrap());
+    let one = computed(pi(&k, &inst(&c, rows(&[("A", "a", &[])])), &mut meter()).unwrap());
+    assert_eq!((empty.families.len(), one.families.len()), (0, 1));
+    assert!(
+        !empty.deps.complete
+            || empty.deps.scans.iter().any(|s| s.extent
+                == Extent::All {
+                    relation: "A".into()
+                }),
+        "an insertion changes the entire view, deps={:?}",
+        empty.deps
+    );
+}
+
+#[test]
+fn review2_empty_delta_no_free_scan() {
+    let c = cat(&[("A", &[], &[])], &[]);
+    let k = checked(&c, &c, &morph(&c, &c, &[("A", "A")], &[], &[]));
+    let input = inst(&c, Rows::new());
+    let mut m = Meter::new(MeterLimits { work: 0, ..big() });
+    let result = delta_view(&k, &input, &mut m).unwrap();
+    assert!(
+        matches!(result, Run::Unfinished(_)),
+        "zero work produced {result:?}"
+    );
+}
+
+#[test]
+fn review2_mapping_zero_byte_budget() {
+    let c = cat(&[("A", &[], &[])], &[]);
+    let k = checked(&c, &c, &morph(&c, &c, &[("A", "A")], &[], &[]));
+    let input = inst(&c, rows(&[("A", "a", &[])]));
+    let zero = || Meter::new(MeterLimits { bytes: 0, ..big() });
+    let stopped = [
+        matches!(
+            delta_view(&k, &input, &mut zero()).unwrap(),
+            Run::Unfinished(_)
+        ),
+        matches!(sigma(&k, &input, &mut zero()).unwrap(), Run::Unfinished(_)),
+        matches!(pi(&k, &input, &mut zero()).unwrap(), Run::Unfinished(_)),
+    ];
+    assert_eq!(
+        stopped, [true; 3],
+        "each construction copies or encodes nonempty rows"
+    );
+}

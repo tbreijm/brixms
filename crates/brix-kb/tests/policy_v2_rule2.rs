@@ -681,3 +681,41 @@ fn denial_pattern_is_checked_on_intermediate_rule2_results() {
     v2::verify_edge(&root, &receipt.edge, budget()).unwrap();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn review2_impact_replays_published_steps_only() {
+    use brix_kb::world::categorical::PinnedStore;
+    use brix_kb::world::impact::delta::VerifiedEdge;
+    use brix_kb::world::transition_contract::{Meter, MeterLimits, Run};
+    let (dir, root, base) = world("real-steps", &permissive(BTreeMap::new(), vec![]));
+    let req = v2::preview_steps(
+        &root,
+        base,
+        vec![update_m1("a", "b"), update_m1("b", "a")],
+        "real",
+        Purpose::Direct,
+        budget(),
+    )
+    .unwrap();
+    let rec = v2::apply2(&root, &req, budget()).unwrap();
+    v2::verify_edge(&root, &rec.edge, budget()).unwrap();
+    assert_eq!(record_at(&root, &rec.edge).request.steps.len(), 2);
+    let (store, _) = PinnedStore::open_proof_world(&root).unwrap();
+    let x = row("motif", "fake", &[("label", "z")]);
+    let fake = vec![add(std::slice::from_ref(&x)), del(&[x])];
+    let mut m = Meter::new(MeterLimits {
+        work: 10_000_000,
+        rows: 10000,
+        bytes: 10_000_000,
+        ..Default::default()
+    });
+    let replay = VerifiedEdge::replay(&store, base, Some(rec.edge.child), &fake, &mut m);
+    drop(store);
+    fs::remove_dir_all(&dir).unwrap();
+    if let Ok(Run::Finished(edge)) = replay {
+        assert!(
+            !edge.rows(1).contains_key(&id("motif", "fake")),
+            "a different trace with the same net was authenticated for the published pins"
+        );
+    }
+}

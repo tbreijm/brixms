@@ -861,3 +861,23 @@ fn verify_projection_without_a_world_is_a_usage_error() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
 }
+
+#[test]
+fn review2_cli_inventory_and_provenance() {
+    let pw = proj_world();
+    let map = proj_map();
+    let call = |input: &Value| run(&pw.dir.0, &pw.managed, "verify-projection", input, &[]);
+    let key = json!({"kind":"data_claim","name":"read","entity":"draft","params":"0".repeat(64)});
+    let r = call(&proj_input(&pw, &map, |v| {
+        v["target"]["required_scope"] = json!({"kind":"explicit","keys":[key]})
+    }));
+    assert_eq!(r.code, 1, "{}", r.stdout);
+    for endpoint in ["before", "after"] {
+        assert_eq!(r.value()["expected_inventory"][endpoint]["complete"], false);
+    }
+    let mut wrong = proj_input(&pw, &map, |_| {});
+    wrong["program_world"] = json!(pw.managed);
+    let r = call(&wrong);
+    assert_ne!(r.code, 0, "{}", r.stdout);
+    assert_ne!(r.value()["program_evidence"], "authenticated_pin");
+}

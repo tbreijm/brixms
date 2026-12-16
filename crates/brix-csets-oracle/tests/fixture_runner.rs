@@ -237,3 +237,133 @@ fn malformed_missing_tampered_and_unimplemented_are_explicit() {
     // An unknown operation is malformed, not unsupported.
     assert_eq!(run(&fixture("nonsense", vec![], vec![])).1, 2);
 }
+
+#[test]
+fn review2_oracle_dispatches_required_operations() {
+    // Even absent arguments must exercise the operation's input validation.
+    let mut missing = vec![];
+    for op in [
+        "swap",
+        "plot",
+        "verify_log",
+        "verify_plan",
+        "goal",
+        "gate",
+        "impact",
+        "record",
+    ] {
+        let (answer, code, _) = run(&fixture(op, vec![], vec![]));
+        if code == 0 && body(&answer).get("status") == Some(&J::s("unsupported")) {
+            missing.push(op);
+        }
+    }
+    assert!(missing.is_empty(), "operation not dispatched: {missing:?}");
+}
+
+#[test]
+fn review2_oracle_unresolved_ref() {
+    let (pr, po) = object(
+        "brix.world.pattern@1",
+        &j(
+            r#"{"vars":{"k":{"kind":"key","relation":"A"}},"rows":{"x":{"relation":"A","key":{"kind":"var","value":"k"},"fields":{}}},"tests":[]}"#,
+        ),
+    );
+    let (qr, qo) = object(
+        "brix.oracle.query@1",
+        &j(r#"{"mode":"arbitrary","require":"all","seed":{}}"#),
+    );
+    let (ir, io) = a_instance();
+    let (sr, _) = object("brix.oracle.schema@1", &j("{}"));
+    let input = fixture(
+        "match",
+        vec![
+            ("pattern", pr),
+            ("query", qr),
+            ("instance", ir),
+            ("schema", sr),
+        ],
+        vec![po, qo, io],
+    );
+    let (answer, code, _) = run(&input);
+    assert_eq!(
+        code,
+        2,
+        "missing referenced schema object, status {:?}",
+        body(&answer).get("status")
+    );
+}
+
+#[test]
+fn review2_oracle_zero_work() {
+    let (pr, po) = object(
+        "brix.world.pattern@1",
+        &j(
+            r#"{"vars":{"k":{"kind":"key","relation":"A"}},"rows":{"x":{"relation":"A","key":{"kind":"var","value":"k"},"fields":{}}},"tests":[]}"#,
+        ),
+    );
+    let (qr, qo) = object(
+        "brix.oracle.query@1",
+        &j(r#"{"mode":"arbitrary","require":"all","seed":{}}"#),
+    );
+    let (ir, io) = a_instance();
+    let mut doc = parse(
+        &fixture(
+            "match",
+            vec![("pattern", pr), ("query", qr), ("instance", ir)],
+            vec![po, qo, io],
+        ),
+        &Limits::BETA1,
+    )
+    .unwrap();
+    let J::Obj(fields) = &mut doc else {
+        unreachable!()
+    };
+    let J::Obj(inner) = &mut fields.iter_mut().find(|(k, _)| k == "body").unwrap().1 else {
+        unreachable!()
+    };
+    inner.iter_mut().find(|(k, _)| k == "limits").unwrap().1 = j(
+        r#"{"work":0,"bytes":100000,"firings":100,"unions":100,"rows":100,"nulls":100,"depth":64,"matches":100,"attempts":100}"#,
+    );
+    let (answer, code, _) = run(&canon(&doc));
+    assert_eq!(code, 0);
+    assert_eq!(body(&answer).get("status"), Some(&J::s("unfinished")));
+}
+
+#[test]
+fn review2_oracle_same_key() {
+    let (rr, ro) = object(
+        "brix.oracle.rules@1",
+        &j(r#"{"rules":[{
+        "body":{"vars":{"k":{"kind":"key","relation":"A"}},"rows":{"x":{"relation":"A","key":{"kind":"var","value":"k"},"fields":{}}},"tests":[]},
+        "head":{"vars":{},"rows":{
+          "y":{"relation":"B","key":{"kind":"const","value":{"sort":{"kind":"key","relation":"B"},"text":"made"}},"fields":{"v":{"kind":"const","value":{"sort":{"kind":"attr","ty":"str"},"text":"a"}}}},
+          "z":{"relation":"B","key":{"kind":"const","value":{"sort":{"kind":"key","relation":"B"},"text":"made"}},"fields":{"v":{"kind":"const","value":{"sort":{"kind":"attr","ty":"str"},"text":"b"}}}}
+        },"tests":[]}, "exists":{}}]}"#),
+    );
+    let (ir, io) = a_instance();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_brix-csets-oracle"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&fixture(
+            "chase",
+            vec![("rules", rr), ("instance", ir)],
+            vec![ro, io],
+        ))
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        matches!(out.status.code(), Some(0 | 2)),
+        "exit {}, stderr {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let answer = j(String::from_utf8(out.stdout).unwrap().trim_end());
+    assert!(body(&answer).get("status").is_some());
+}

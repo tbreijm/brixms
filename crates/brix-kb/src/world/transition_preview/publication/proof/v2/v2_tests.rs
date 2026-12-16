@@ -2423,3 +2423,112 @@ fn checked_constructor_and_writer_have_no_sibling_callers() {
     assert!(!publication_rs.contains("pub fn new(\n        parent_seq"));
     assert!(!publication_rs.contains("pub(in crate::world) fn new(\n        parent_seq"));
 }
+
+#[test]
+fn review2_guard_requires_the_exact_rule() {
+    let policy = guarded_policy(guard(Require::All, Selection::ForEach));
+    let (dir, base) = seeded(&policy);
+    let root = dir.root();
+    let parent = unit(&root, base, vec![add(&[old("x")])], "more")
+        .unwrap()
+        .child;
+    preview_unit(
+        &root,
+        parent,
+        vec![del(&[old("x")])],
+        "valid",
+        Purpose::Direct,
+        budget(),
+    )
+    .unwrap();
+    // The pinned template only deletes x. This different Rule2 also
+    // requires an unrelated motif m1 as a match and preserved interface.
+    use crate::world::transition_contract::Row;
+    let as_row = |(id, fields)| Row { id, fields };
+    let context = as_row(r("motif", "m1", &[("label", "a")]));
+    let rule = Rule2 {
+        left: vec![context.clone(), as_row(old("x"))],
+        interface: vec![context.clone()],
+        right: vec![context],
+    };
+    let req = unchecked_steps(
+        &root,
+        parent,
+        vec![StepDto::Rule2(rule)],
+        "extra",
+        Purpose::Direct,
+    )
+    .unwrap();
+    if let Ok(receipt) = apply2(&root, &req, budget()) {
+        verify_edge(&root, &receipt.edge, budget()).unwrap();
+        panic!(
+            "extra context authorized and verified at {}",
+            receipt.edge.child.revision_seq
+        );
+    }
+    assert_eq!(current_base(&root).unwrap(), parent);
+}
+
+#[test]
+fn review2_guard_seed_admitted_before_init() {
+    let mut g = guard(Require::Unique, Selection::Unique);
+    g.query.seed.insert(
+        "k".into(),
+        crate::world::transition_contract::Value::Const(
+            Const::new(Sort::Attr { ty: Attr::Str }, "old").unwrap(),
+        ),
+    );
+    let dir = TestDir::new();
+    let init_result = init(&dir.root(), "bad-seed", &guarded_policy(g));
+    assert!(
+        init_result.is_err(),
+        "k is a motif key, got {init_result:?}"
+    );
+}
+
+#[test]
+fn review2_rehashed_record_drops_final_goal() {
+    use crate::world::categorical::final_goal::FinalRow;
+    let policy = ProofPolicyV2::new(
+        schema(),
+        actions(Grant::Permit, Grant::Permit),
+        BTreeMap::new(),
+        vec![],
+    );
+    let (dir, base) = seeded(&policy);
+    let root = dir.root();
+    let obligation = FinalRow {
+        relation: "motif".into(),
+        key: "m1".into(),
+        fields: Some(BTreeMap::from([("label".into(), "a".into())])),
+    };
+    let good = unit_with(
+        &root,
+        base,
+        vec![add(&[r("grant", "g1", &[("for_motif", "m1")])])],
+        "finish",
+        Purpose::Finish {
+            spec: finish_spec(),
+            goal: FinalGoal {
+                revisions: vec![obligation],
+                ..Default::default()
+            },
+        },
+    );
+    verify(&root, &good, budget()).unwrap();
+    let mut weaker = rewrite(&root, &good, |record| {
+        let Purpose::Finish { goal, .. } = &mut record.request.purpose else {
+            panic!()
+        };
+        goal.revisions.clear();
+    });
+    let updated = record_of(&root, &weaker);
+    assert!(verify(&root, &good, budget()).is_err());
+    weaker.request_digest = updated.request.digest().unwrap();
+    assert_ne!(weaker.request_digest, good.request_digest);
+    assert!(
+        verify(&root, &weaker, budget()).is_err(),
+        "unchanged FinishCheck {:?} verified for a weaker record",
+        updated.finish
+    );
+}

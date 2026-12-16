@@ -1716,3 +1716,34 @@ fn scan_at_verifies_schema_and_rows() {
         Run::Unfinished(_)
     ));
 }
+
+#[test]
+fn review2_match_seed_sort_and_empty_frontier() {
+    let p = checked(Pattern {
+        vars: BTreeMap::from([(s("k"), ksort("B"))]),
+        rows: BTreeMap::from([(s("row"), atom("B", var("k"), &[]))]),
+        tests: BTreeSet::new(),
+    });
+    let i = ground();
+    for e in [Engine::Scan, Engine::Indexed] {
+        let mut q = query(Mode::Monic, Require::All);
+        q.seed.insert(s("k"), vconst(Const::key("A", "a0")));
+        assert!(find(&i, &p, &q, e, &mut meter()).is_err());
+        q.seed.insert(s("k"), vconst(Const::key("B", "absent")));
+        assert!(matches!(
+            finished(run_find(&i, &p, &q, e, &mut meter())),
+            Matches::NoMatch
+        ));
+        let res = run_find(
+            &i,
+            &p,
+            &q,
+            e,
+            &mut Meter::new(MeterLimits { work: 0, ..big() }),
+        );
+        assert!(
+            matches!(res,Run::Unfinished(ref stop) if !stop.unsearched.is_empty()),
+            "{res:?}"
+        );
+    }
+}

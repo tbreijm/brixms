@@ -1907,3 +1907,937 @@ fn read_finish_replays_the_named_gate_and_a_false_gate_blocks_every_path() {
     assert_ne!(wrong.value()["kind"], "violated");
     assert_eq!(head(&w), before);
 }
+
+#[test]
+fn review2_read_finish_distinguishes_goals() {
+    use brix_kb::world::categorical::execute::BoundIntent;
+    let mut p = permissive();
+    p.gates.insert(
+        "ok".into(),
+        GateV2::kernel(
+            GateOn::FinishIntegrity,
+            ProofGateRole::Integrity,
+            Formula::True,
+            limits64(),
+        ),
+    );
+    let w = world(p, &[], &["a", "b"], false);
+    let mut a = w.goal.clone();
+    a.spec.rewires.remove(0);
+    let mut b = w.goal.clone();
+    b.spec.rewires.pop();
+    let bind = |goal: &Goal| BoundIntent {
+        goal: doc_ref(goal).unwrap(),
+        bindings: vec![],
+        adoptions: vec![],
+    };
+    let (a, b) = (bind(&a), bind(&b));
+    assert_ne!(a.intent_ref().unwrap(), b.intent_ref().unwrap());
+    let file = w.dir.join("intent.json");
+    let recheck = |named: &BoundIntent, supplied: &BoundIntent| {
+        fs::write(&file, serde_json::to_vec(supplied).unwrap()).unwrap();
+        run(
+            &w,
+            "recheck-claim",
+            &json!({"target":{"kind":"read_finish","target":w.seeded,
+            "intent":{"intent":named.intent_ref().unwrap()},"gate":"ok"}}),
+            &["--artifact", path(&file)],
+        )
+    };
+    assert_ne!(recheck(&a, &b).code, 0);
+    let (x, y) = (recheck(&a, &a), recheck(&b, &b));
+    for r in [&x, &y] {
+        assert_eq!(r.code, 0, "{}", r.json);
+        assert_eq!(r.value()["grade"]["at"]["value"], pin_json(w.seeded));
+        eprintln!(
+            "target={} context={} evidence={}",
+            r.value()["grade"]["target"],
+            r.value()["grade"]["context"],
+            r.value()["grade"]["evidence"]
+        );
+    }
+    assert_ne!(
+        x.value()["grade"]["target"],
+        y.value()["grade"]["target"],
+        "two different named goals must have distinct GateBindings"
+    );
+    assert_ne!(x.value()["grade"]["context"], y.value()["grade"]["context"]);
+}
+
+#[test]
+fn review2_read_finish_dual_at_new_pin() {
+    use brix_kb::world::categorical::execute::BoundIntent;
+    let mut p = permissive();
+    let empty = Formula::ForAll {
+        var: "g".into(),
+        scope: Scope::All {
+            relation: "grant".into(),
+        },
+        body: Box::new(Formula::False),
+    };
+    p.gates.insert(
+        "empty".into(),
+        GateV2::kernel(
+            GateOn::FinishIntegrity,
+            ProofGateRole::Integrity,
+            empty,
+            limits64(),
+        ),
+    );
+    let w = world(p, &[], &["draft"], false);
+    let bound: BoundIntent = serde_json::from_value(intent(&w)).unwrap();
+    let file = w.dir.join("intent.json");
+    fs::write(&file, canon(&intent(&w))).unwrap();
+    let recheck = |at| {
+        run(
+            &w,
+            "recheck-claim",
+            &json!({"target":{"kind":"read_finish","target":at,
+        "intent":{"intent":bound.intent_ref().unwrap()},"gate":"empty"}}),
+            &["--artifact", path(&file)],
+        )
+    };
+    let direct = v2::preview_unit(
+        &w.root,
+        w.seeded,
+        vec![
+            add_rule(vec![(rid("grant", "g"), flds(&[("for_row", "draft")]))]),
+            Rule {
+                left: Rows::from([(rid("motif", "draft"), flds(&[]))]),
+                interface: Rows::new(),
+                right: Rows::new(),
+            },
+        ],
+        "change",
+        Purpose::Direct,
+        kb_budget(),
+    )
+    .unwrap();
+    let q = v2::apply_unit(&w.root, &direct, kb_budget()).unwrap().child;
+    let old = recheck(w.seeded);
+    assert_eq!(old.code, 0);
+    assert_eq!(old.value()["grade"]["at"]["value"], pin_json(w.seeded));
+    let before = tree(&w.root);
+    let bad = recheck(q);
+    assert_eq!(bad.code, 1);
+    assert_eq!(bad.value()["kind"], "violated");
+    assert_eq!(bad.value()["locus"]["at"]["value"], pin_json(q));
+    assert!(bad.value()["gate_judgment"]["grade"].is_null());
+    assert_ne!(run(&w, "finish", &plot_input(&w, q), &[]).code, 0);
+    assert_eq!(current_base(&w.root).unwrap(), q);
+    eprintln!(
+        "witness={} world unchanged={}",
+        bad.value()["witness"],
+        before == tree(&w.root)
+    );
+    assert_eq!(
+        bad.value()["witness"]["format"],
+        "brix.world.gate-violation@1",
+        "retain a replayable violation, not just the digest of a synthetic request"
+    );
+}
+
+#[test]
+fn review2_finish_honors_kernel_limit() {
+    use brix_kb::world::categorical::execute::BoundIntent;
+    let mut p = permissive();
+    p.gates.insert(
+        "ok".into(),
+        GateV2::kernel(
+            GateOn::FinishIntegrity,
+            ProofGateRole::Integrity,
+            Formula::True,
+            limits64(),
+        ),
+    );
+    let w = world(p, &[], &["draft"], false);
+    let (_, plan) = plotted(&w);
+    let applied = run(&w, "execute-next", &exec_input(&w, w.seeded, &plan, 0), &[]);
+    assert_eq!(applied.code, 0);
+    let q = current_base(&w.root).unwrap();
+    let valid = run(&w, "finish", &plot_input(&w, q), &[]);
+    assert_eq!(valid.code, 0);
+    let limited = ["--limit", "kernel_steps=1"];
+    let zero = run(&w, "plot", &plot_input(&w, q), &limited);
+    let fin = run(&w, "finish", &plot_input(&w, q), &limited);
+    let verify = run(
+        &w,
+        "verify-completion",
+        &json!({"goal":goal_doc(&w),"intent":intent(&w),
+        "target":q, "completion":valid.value()["completion"]}),
+        &limited,
+    );
+    let bound: BoundIntent = serde_json::from_value(intent(&w)).unwrap();
+    let file = w.dir.join("intent.json");
+    fs::write(&file, canon(&intent(&w))).unwrap();
+    let recheck = run(
+        &w,
+        "recheck-claim",
+        &json!({"target":{"kind":"read_finish","target":q,
+        "intent":{"intent":bound.intent_ref().unwrap()},"gate":"ok"}}),
+        &["--artifact", path(&file), "--limit", "kernel_steps=1"],
+    );
+    assert_eq!(recheck.code, 1);
+    assert_eq!(recheck.body()["outcome"]["kind"], "unfinished");
+    assert_eq!(
+        [zero.code, fin.code, verify.code],
+        [1, 1, 1],
+        "plot/finish/verify-completion must honor the same kernel limit as ReadFinish"
+    );
+}
+
+#[test]
+fn review2_managed_writer_mints_own_grant() {
+    let w = world(grant_policy(), &[], &["draft"], false);
+    let remove = Rule {
+        left: Rows::from([(rid("motif", "draft"), flds(&[]))]),
+        interface: Rows::new(),
+        right: Rows::new(),
+    };
+    let first = v2::unchecked_request(
+        &w.root,
+        w.seeded,
+        vec![remove.clone()],
+        "early",
+        Purpose::Direct,
+    )
+    .unwrap();
+    assert!(matches!(
+        v2::apply2(&w.root, &first, kb_budget()),
+        Err(ApplyError::Refused(_))
+    ));
+    let issue = v2::unchecked_request(
+        &w.root,
+        w.seeded,
+        vec![add_rule(vec![(
+            rid("grant", "mine"),
+            flds(&[("for_row", "draft")]),
+        )])],
+        "self-issue",
+        Purpose::Direct,
+    )
+    .unwrap();
+    if let Ok(one) = v2::apply2(&w.root, &issue, kb_budget()) {
+        v2::verify_edge(&w.root, &one.edge, kb_budget()).unwrap();
+        let second = v2::unchecked_request(
+            &w.root,
+            one.edge.child,
+            vec![remove],
+            "consume",
+            Purpose::Direct,
+        )
+        .unwrap();
+        if let Ok(two) = v2::apply2(&w.root, &second, kb_budget()) {
+            v2::verify_edge(&w.root, &two.edge, kb_budget()).unwrap();
+            panic!(
+                "ordinary grant write at {} authorized previously denied removal at {}",
+                one.edge.child.revision_seq, two.edge.child.revision_seq
+            );
+        }
+    }
+}
+
+#[test]
+fn review2_continue_keeps_intent_and_retries() {
+    let w = world(
+        two_unit_policy(),
+        &[("a", "draft", "one"), ("b", "draft", "two")],
+        &["draft"],
+        false,
+    );
+    let (_, artifact) = plotted(&w);
+    assert_eq!(artifact["body"]["units"].as_array().unwrap().len(), 2);
+    let first = exec_input(&w, w.seeded, &artifact, 0);
+    let r = run(&w, "execute-next", &first, &[]);
+    assert_eq!(r.code, 0, "{}", r.json);
+    let q = current_base(&w.root).unwrap();
+    let foreign = v2::preview_unit(
+        &w.root,
+        q,
+        vec![add_rule(vec![(
+            rid("grant", "foreign"),
+            flds(&[("for_row", "x")]),
+        )])],
+        "foreign",
+        Purpose::Direct,
+        kb_budget(),
+    )
+    .unwrap();
+    let newer = v2::apply_unit(&w.root, &foreign, kb_budget())
+        .unwrap()
+        .child;
+    assert_eq!(newer.revision_seq, q.revision_seq + 1);
+    let before = tree(&w.root);
+    let retry = run(&w, "execute-next", &first, &[]);
+    assert_eq!(retry.code, 0, "{}", retry.json);
+    assert_eq!(retry.value()["receipt"]["replay"], true);
+    assert_eq!(
+        retry.value()["receipt"]["edge"],
+        r.value()["receipt"]["edge"]
+    );
+    assert_eq!(tree(&w.root), before);
+    let bytes = fs::read(
+        w.root
+            .join(format!("revisions/{}.transition", q.revision_seq)),
+    )
+    .unwrap();
+    let record: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(record["finish"].is_null());
+    assert_eq!(record["request"]["purpose"]["kind"], "continue");
+    assert_eq!(record["request"]["purpose"]["goal"], intent(&w)["goal"]);
+}
+
+#[test]
+fn review2_execute_reports_step_impacts() {
+    let w = world(permissive(), &[("a", "draft", "one")], &["draft"], false);
+    let (_, plan) = plotted(&w);
+    let steps = plan["body"]["units"][0]["steps"].as_array().unwrap().len();
+    let mut req = exec_input(&w, w.seeded, &plan, 0);
+    req["scope"] = json!({"kind":"explicit","keys":[]});
+    let r = run(&w, "execute-next", &req, &[]);
+    assert_eq!(r.code, 0, "{}", r.json);
+    assert_eq!(r.body()["run"]["committed"], json!([r.value()["receipt"]]));
+    let retry = run(&w, "execute-next", &req, &[]);
+    assert_eq!(retry.code, 0);
+    assert_eq!(retry.value()["receipt"]["replay"], true);
+    eprintln!(
+        "fresh={} retry={}",
+        r.value()["impact"],
+        retry.value()["impact"]["kind"]
+    );
+    assert_eq!(retry.value()["impact"]["kind"], "finished");
+    let sites = retry.value()["impact"]["value"]["sites"]
+        .as_array()
+        .unwrap();
+    assert_eq!(sites.last().unwrap()["site"]["kind"], "net");
+    assert_eq!(sites.len(), steps + 1, "need all step sites plus net");
+}
+
+#[test]
+fn review2_preview_unfinished_exit() {
+    let w = world(permissive(), &[], &["draft"], false);
+    let r = run(
+        &w,
+        "preview",
+        &json!({"base":w.seeded,"request_key":"propose","steps":[
+        add_rule(vec![(rid("grant","g"),flds(&[("for_row","draft")]))])]}),
+        &["--limit", "work=0"],
+    );
+    assert_eq!(current_base(&w.root).unwrap(), w.seeded);
+    assert!(
+        r.code != 0 || r.value()["impact"]["kind"] != "unfinished",
+        "unfinished preview reported success: {}",
+        r.value()["impact"]
+    );
+}
+
+#[test]
+fn review2_independent_must_respect_denied_order() {
+    // A grant and the draft motif must never coexist at a step result.
+    use brix_kb::world::transition_contract::{Atom, Const, Pattern, Row, Rule2, Term};
+    let mut p = permissive();
+    let cat = Catalogue::new(p.schema.clone()).unwrap();
+    let atom = |rel: &str, key: &str| Atom {
+        relation: rel.into(),
+        key: Term::Const(Const::new(cat.key_sort(rel), key).unwrap()),
+        fields: BTreeMap::new(),
+    };
+    p.denials.push(Pattern {
+        vars: BTreeMap::new(),
+        tests: Default::default(),
+        rows: BTreeMap::from([
+            ("a".into(), atom("motif", "draft")),
+            ("b".into(), atom("grant", "g")),
+        ]),
+    });
+    let w = world(p, &[], &["draft"], false);
+    let a = Rule2 {
+        left: vec![Row {
+            id: rid("motif", "draft"),
+            fields: flds(&[]),
+        }],
+        interface: vec![],
+        right: vec![],
+    };
+    let b = Rule2 {
+        left: vec![],
+        interface: vec![],
+        right: vec![Row {
+            id: rid("grant", "g"),
+            fields: flds(&[("for_row", "draft")]),
+        }],
+    };
+    let preview = |x, y| {
+        v2::preview_steps(
+            &w.root,
+            w.seeded,
+            vec![v2::StepDto::Rule2(x), v2::StepDto::Rule2(y)],
+            "order",
+            Purpose::Direct,
+            kb_budget(),
+        )
+    };
+    preview(a.clone(), b.clone()).unwrap();
+    assert!(preview(b.clone(), a.clone()).is_err());
+    let result = run(
+        &w,
+        "independence",
+        &json!({"pin":w.seeded,"mode":"sequential",
+        "a":doc_json(&a),"b":doc_json(&b)}),
+        &[],
+    );
+    assert_eq!(result.code, 1, "only A then B is legal: {}", result.value());
+}
+
+#[test]
+fn review2_duplicate_scope_rejected_before_publication() {
+    let w = world(permissive(), &[], &["draft"], false);
+    let (_, plan) = plotted(&w);
+    let mut req = exec_input(&w, w.seeded, &plan, 0);
+    let key = json!({"kind":"data_claim","name":"read","entity":"draft","params":"0".repeat(64)});
+    req["scope"] = json!({"kind":"explicit","keys":[key,key]});
+    let r = run(&w, "execute-next", &req, &[]);
+    let q = current_base(&w.root).unwrap();
+    assert!(
+        r.code != 0 && q == w.seeded,
+        "duplicate set member: exit {} HEAD {} -> {}",
+        r.code,
+        w.seeded.revision_seq,
+        q.revision_seq
+    );
+}
+
+#[test]
+fn review2_malformed_claims_preserve_prefix() {
+    let w = world(
+        two_unit_policy(),
+        &[("a", "draft", "one"), ("b", "draft", "two")],
+        &["draft"],
+        false,
+    );
+    let (_, plan) = plotted(&w);
+    let mut req = exec_input(&w, w.seeded, &plan, 3);
+    let file = w.dir.join("claims.json");
+    fs::write(&file, b"{\"inventories\":[],\"inventories\":[]}").unwrap();
+    req["claims"] = json!(file);
+    let r = run(&w, "execute-next", &req, &[]);
+    assert_eq!(r.code, 0, "{}", r.json);
+    assert_eq!(r.value()["impact"]["kind"], "unknown");
+    let receipts = r.body()["run"]["committed"].as_array().unwrap();
+    assert_eq!(receipts.len(), 2);
+    assert_eq!(
+        receipts[1]["edge"]["child"],
+        pin_json(current_base(&w.root).unwrap())
+    );
+    for receipt in receipts {
+        let rec: v2::ApplyReceipt = serde_json::from_value(receipt.clone()).unwrap();
+        v2::verify_edge(&w.root, &rec.edge, kb_budget()).unwrap();
+    }
+}
+
+#[test]
+fn review2_role_and_site_matrix() {
+    let mut p = permissive();
+    p.actions.get_mut("grant").unwrap().add = Grant::RequireProof;
+    let add = GateOn::Row {
+        relation: "grant".into(),
+        change: Change::Add,
+    };
+    for (name, on, role) in [
+        ("row-a", add.clone(), ProofGateRole::Authorization),
+        ("row-i", add, ProofGateRole::Integrity),
+        ("unit-a", GateOn::EveryUnit, ProofGateRole::Authorization),
+        ("unit-i", GateOn::EveryUnit, ProofGateRole::Integrity),
+        ("finish", GateOn::FinishIntegrity, ProofGateRole::Integrity),
+    ] {
+        p.gates.insert(
+            name.into(),
+            GateV2::kernel(on, role, Formula::True, limits64()),
+        );
+    }
+    let w = world(p, &[], &["draft"], false);
+    let make = |k| add_rule(vec![(rid("grant", k), flds(&[("for_row", "draft")]))]);
+    let req = v2::preview_unit(
+        &w.root,
+        w.seeded,
+        vec![make("a"), make("b")],
+        "sites",
+        Purpose::Finish {
+            spec: brix_kb::world::categorical::chase::ReadOnlySpec {
+                target: vec![],
+                denials: vec![],
+                equalities: vec![],
+            },
+            goal: Default::default(),
+        },
+        kb_budget(),
+    )
+    .unwrap();
+    let file = w.dir.join("sites.json");
+    fs::write(&file, serde_json::to_vec(&req).unwrap()).unwrap();
+    let receipt = v2::apply2(&w.root, &req, kb_budget()).unwrap();
+    let child = receipt.edge.child;
+    let bytes = fs::read(
+        w.root
+            .join(format!("revisions/{}.transition", child.revision_seq)),
+    )
+    .unwrap();
+    let rec = v2::RecordV2::from_json(&bytes).unwrap();
+    assert_eq!(rec.sites.len(), 4);
+    assert_ne!(rec.sites[0].after, rec.sites[1].after);
+    v2::verify_edge(&w.root, &receipt.edge, kb_budget()).unwrap();
+    let counts: Vec<_> = rec.sites.iter().map(|s| s.reports.len()).collect();
+    let mut checks = 0;
+    for site in rec.sites {
+        for report in site.reports {
+            let b = report.target;
+            for applied in [false, true] {
+                let mut target = json!({"gate":b.gate,"subject":b.subject,"site":site.site});
+                let args = if applied {
+                    target["kind"] = json!("applied_gate");
+                    target["edge"] = json!({"parent":w.seeded,"child":child});
+                    vec![]
+                } else {
+                    target["kind"] = json!("proposed_gate");
+                    target["request"] = json!({"format":"brix.world.transition.request@2",
+                        "digest":req.digest().unwrap().to_hex()});
+                    vec!["--artifact", path(&file)]
+                };
+                let result = run(&w, "recheck-claim", &json!({"target":target}), &args);
+                assert_eq!(result.code, 0, "{}", result.json);
+                let j = &result.value()["grade"];
+                checks += 1;
+                assert_eq!(j["judged_at"], json!(report.judged_at));
+                assert_eq!(j["trusted_components"], json!(["brix-kernel", "inst"]));
+                assert_eq!(
+                    j["published_child"],
+                    if applied {
+                        pin_json(child)
+                    } else {
+                        Value::Null
+                    }
+                );
+                if b.gate.ends_with("-a") {
+                    assert_eq!(j["at"], json!({"kind":"published","value":w.seeded}));
+                } else {
+                    assert_eq!(j["judged_at"]["rows"], site.after.to_hex());
+                    if !applied || site.after != receipt.edge.result {
+                        assert_eq!(j["at"]["kind"], "candidate");
+                    }
+                    if j["at"]["kind"] == "published" {
+                        assert_eq!(j["at"]["value"], pin_json(child));
+                    } else {
+                        assert_eq!(j["at"]["parent"], pin_json(w.seeded));
+                        assert_eq!(j["at"]["logical"], site.after.to_hex());
+                        assert_eq!(j["at"]["step"], json!(site.site)["index"]);
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("checked {checks} proposed and applied judgments");
+    // Two changes each require row authorization and integrity again at Net.
+    // The two EveryUnit gates and one FinishIntegrity gate are independent.
+    assert_eq!(counts, [2, 2, 6, 1]);
+    assert_eq!(checks, 22);
+}
+
+#[test]
+fn review2_finish_policy_inconclusive() {
+    use brix_kb::world::categorical::execute::BoundIntent;
+    let mut p = permissive();
+    let mut cap = limits64();
+    cap.extent_rows = 1;
+    p.gates.insert(
+        "all-songs".into(),
+        GateV2::kernel(
+            GateOn::FinishIntegrity,
+            ProofGateRole::Integrity,
+            Formula::ForAll {
+                var: "s".into(),
+                scope: Scope::All {
+                    relation: "song".into(),
+                },
+                body: Box::new(Formula::True),
+            },
+            cap,
+        ),
+    );
+    let w = world(p, &[], &["draft"], false);
+    let req = v2::preview_unit(
+        &w.root,
+        w.seeded,
+        vec![Rule {
+            left: Rows::from([(rid("motif", "draft"), flds(&[]))]),
+            interface: Rows::new(),
+            right: Rows::new(),
+        }],
+        "direct",
+        Purpose::Direct,
+        kb_budget(),
+    )
+    .unwrap();
+    let q = v2::apply_unit(&w.root, &req, kb_budget()).unwrap().child;
+    let bound: BoundIntent = serde_json::from_value(intent(&w)).unwrap();
+    let file = w.dir.join("intent.json");
+    fs::write(&file, canon(&intent(&w))).unwrap();
+    let before = tree(&w.root);
+    for cmd in ["plot", "finish"] {
+        let r = run(&w, cmd, &plot_input(&w, q), &[]);
+        eprintln!("{cmd}: {}", r.json);
+        assert_ne!(r.code, 0);
+        assert!(r.value()["completion"].is_null());
+    }
+    let r = run(
+        &w,
+        "recheck-claim",
+        &json!({"target":{"kind":"read_finish","target":q,
+        "intent":{"intent":bound.intent_ref().unwrap()},"gate":"all-songs"}}),
+        &["--artifact", path(&file)],
+    );
+    assert_eq!(before, tree(&w.root));
+    assert_ne!(r.code, 0);
+    assert_eq!(r.value()["kind"], "pending", "{}", r.json);
+}
+
+#[test]
+fn review2_plot_ignores_simulation_key_in_history() {
+    for key in ["control", "sim/4"] {
+        let w = world(
+            two_unit_policy(),
+            &[("b", "draft", "two")],
+            &["draft"],
+            false,
+        );
+        let req = v2::preview_unit(
+            &w.root,
+            w.seeded,
+            vec![add_rule(vec![(
+                rid("grant", "g"),
+                flds(&[("for_row", "unrelated")]),
+            )])],
+            key,
+            Purpose::Direct,
+            kb_budget(),
+        )
+        .unwrap();
+        let base = v2::apply_unit(&w.root, &req, kb_budget()).unwrap().child;
+        let before = tree(&w.root);
+        let r = run(&w, "plot", &plot_input(&w, base), &[]);
+        assert_eq!(tree(&w.root), before);
+        assert_eq!(r.code, 0, "{}", r.json);
+        assert_eq!(r.value()["kind"], "ready");
+        assert_eq!(
+            r.value()["artifact"]["body"]["units"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+}
+
+#[test]
+fn review2_verify_log_accepts_migration_contract() {
+    use brix_kb::world::categorical::migrate_chase::{HeadVal, KeyPolicy, MigrateLog, StTgd};
+    let mut w = world(permissive(), &[], &[], false);
+    w.goal.spec.st.push(StTgd {
+        name: "copy-songs".into(),
+        source_relation: "song".into(),
+        head_relation: "grant".into(),
+        slot: "k".into(),
+        key: KeyPolicy::Source { field: None },
+        fields: BTreeMap::from([("for_row".into(), HeadVal::SourceKey)]),
+    });
+    let (plan_ref, plan) = plotted(&w);
+    let log: MigrateLog = serde_json::from_value(plan["body"]["migration"]["log"].clone()).unwrap();
+    assert_eq!(log.current, w.seeded);
+    assert_eq!(log.goal, doc_ref(&w.goal).unwrap());
+    assert!(!log.events.is_empty());
+    let file = w.dir.join("artifact.json");
+    let check = |command, artifact: &Value| {
+        run(
+            &w,
+            command,
+            &json!({"goal":goal_doc(&w),"intent":intent(&w),
+        "target":w.seeded,"artifact":artifact}),
+            &["--artifact", path(&file)],
+        )
+    };
+    fs::write(&file, canon(&plan)).unwrap();
+    assert_eq!(check("verify-plan", &plan_ref).code, 0);
+    fs::write(&file, encode_doc(&log).unwrap()).unwrap();
+    let r = check("verify-log", &json!(doc_ref(&log).unwrap()));
+    assert_eq!(r.code, 0, "{}", r.json);
+    assert_eq!(r.value()["verified_at"], pin_json(w.seeded));
+}
+
+#[test]
+fn review2_continue_checks_policy_but_spec_is_final() {
+    use brix_kb::world::categorical::migrate_chase::{KeyPolicy, StTgd};
+    use brix_kb::world::categorical::migrate_constraints::{Denial, PAtom, PTerm};
+    use brix_kb::world::transition_contract::{Atom, Const, Pattern, Term};
+    let setup = |p| {
+        let mut w = world(
+            p,
+            &[("a", "draft", "one"), ("b", "draft", "two")],
+            &["draft"],
+            false,
+        );
+        w.goal.spec.st.push(StTgd {
+            name: "keep".into(),
+            source_relation: "song".into(),
+            head_relation: "song".into(),
+            slot: "k".into(),
+            key: KeyPolicy::Source { field: None },
+            fields: BTreeMap::new(),
+        });
+        let k = |s: &str| PTerm::Const { value: s.into() };
+        w.goal.spec.denials.push(Denial {
+            name: "temporary".into(),
+            body: vec![
+                PAtom {
+                    relation: "motif".into(),
+                    key: k("draft"),
+                    fields: BTreeMap::new(),
+                },
+                PAtom {
+                    relation: "use".into(),
+                    key: PTerm::Var { name: "u".into() },
+                    fields: BTreeMap::from([
+                        ("motif".into(), k("canonical")),
+                        ("song".into(), k("two")),
+                    ]),
+                },
+            ],
+        });
+        w
+    };
+    let w = setup(two_unit_policy());
+    let (_, plan) = plotted(&w);
+    assert_eq!(plan["body"]["units"].as_array().unwrap().len(), 2);
+    let r = run(&w, "execute-next", &exec_input(&w, w.seeded, &plan, 0), &[]);
+    assert_eq!(r.code, 0, "{}", r.json);
+    let middle = current_base(&w.root).unwrap();
+    let f = run(&w, "finish", &plot_input(&w, middle), &[]);
+    assert_eq!(f.code, 1);
+    assert!(f.body()["residual"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|i| i["item"] == "denial:temporary" && i["satisfied"] == false));
+    let end = run(&w, "execute-next", &exec_input(&w, w.seeded, &plan, 4), &[]);
+    if end.code != 0 {
+        assert_eq!(
+            end.body()["run"]["committed"][0]["edge"],
+            r.value()["receipt"]["edge"]
+        );
+        assert_eq!(
+            end.body()["residual"]["blockers"][0]["constraint"],
+            "temporary"
+        );
+        assert_eq!(current_base(&w.root).unwrap(), middle);
+    }
+    let mut p = two_unit_policy();
+    let cat = Catalogue::new(p.schema.clone()).unwrap();
+    let key = |rel: &str, k: &str| Term::Const(Const::new(cat.key_sort(rel), k).unwrap());
+    p.denials.push(Pattern {
+        vars: BTreeMap::from([("u".into(), cat.key_sort("use"))]),
+        tests: Default::default(),
+        rows: BTreeMap::from([
+            (
+                "draft".into(),
+                Atom {
+                    relation: "motif".into(),
+                    key: key("motif", "draft"),
+                    fields: BTreeMap::new(),
+                },
+            ),
+            (
+                "use".into(),
+                Atom {
+                    relation: "use".into(),
+                    key: Term::Var("u".into()),
+                    fields: BTreeMap::from([
+                        ("motif".into(), key("motif", "canonical")),
+                        ("song".into(), key("song", "two")),
+                    ]),
+                },
+            ),
+        ]),
+    });
+    let locked = setup(p);
+    let r = run(&locked, "plot", &plot_input(&locked, locked.seeded), &[]);
+    assert_eq!(r.code, 1, "{}", r.json);
+    assert_eq!(current_base(&locked.root).unwrap(), locked.seeded);
+    assert_eq!(end.code, 0, "{}", end.json);
+    let last = current_base(&w.root).unwrap();
+    assert_eq!(last.revision_seq, middle.revision_seq + 1);
+    assert_eq!(run(&w, "finish", &plot_input(&w, last), &[]).code, 0);
+}
+
+#[test]
+fn review2_stdout_failure_after_commit() {
+    let w = world(permissive(), &[], &["draft"], false);
+    let (_, plan) = plotted(&w);
+    let request = exec_input(&w, w.seeded, &plan, 0);
+    let file = w.dir.join("delivery.json");
+    fs::write(&file, canon(&request)).unwrap();
+    // Deterministic output I/O failure, independent of pipe buffer size or scheduling.
+    let sink = w.dir.join("closed-output");
+    fs::write(&sink, b"").unwrap();
+    let out = Command::new(brix_bin())
+        .args(["world", "transition", "execute-next", "--world"])
+        .arg(&w.root)
+        .arg("--input")
+        .arg(&file)
+        .stdout(fs::File::open(&sink).unwrap())
+        .output()
+        .unwrap();
+    let child = current_base(&w.root).unwrap();
+    assert_eq!(child.revision_seq, w.seeded.revision_seq + 1);
+    assert!(fs::read(&sink).unwrap().is_empty());
+    let retry = run(&w, "execute-next", &request, &[]);
+    assert_eq!(retry.code, 0);
+    assert_eq!(retry.value()["receipt"]["replay"], true);
+    assert_eq!(retry.value()["receipt"]["edge"]["child"], pin_json(child));
+    assert_eq!(current_base(&w.root).unwrap(), child);
+    let key = retry.value()["receipt"]["request_key"].as_str().unwrap();
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && error.contains(key),
+        "lost delivery of {key} at revision {}, exit {}, stderr {error:?}",
+        child.revision_seq,
+        out.status
+    );
+}
+
+#[test]
+fn review2_cli_edge_impact() {
+    let w = world(permissive(), &[("a", "draft", "one")], &["draft"], false);
+    let (_, plan) = plotted(&w);
+    let applied = run(&w, "execute-next", &exec_input(&w, w.seeded, &plan, 0), &[]);
+    assert_eq!(applied.code, 0);
+    let edge = &applied.value()["receipt"]["edge"];
+    assert_eq!(run(&w, "verify", &json!({"edge":edge}), &[]).code, 0);
+    let scope = json!({"kind":"explicit","keys":[]});
+    let pins = run(
+        &w,
+        "impact",
+        &json!({"from":edge["parent"],"to":edge["child"],"scope":scope}),
+        &[],
+    );
+    assert_eq!(pins.code, 0, "{}", pins.json);
+    let published = run(&w, "impact", &json!({"edge":edge,"scope":scope}), &[]);
+    assert_eq!(published.code, 0, "{}", published.json);
+}
+
+#[test]
+fn review2_net_integrity_must_run_after_last_step() {
+    use brix_kb::world::transition_preview::proof_gate::prop::PropScalar;
+    let mut p = permissive();
+    let draft_exists = Formula::Exists {
+        var: "m".into(),
+        scope: Scope::All {
+            relation: "motif".into(),
+        },
+        body: Box::new(Formula::Cmp {
+            op: PropOp::Eq,
+            lhs: PropTerm::Field {
+                var: VarRef::Bound { name: "m".into() },
+                arrows: vec![],
+                field: "id".into(),
+            },
+            rhs: PropTerm::Lit {
+                value: PropScalar::Str {
+                    value: "draft".into(),
+                },
+            },
+        }),
+    };
+    p.actions.get_mut("grant").unwrap().add = Grant::RequireProof;
+    p.gates.insert(
+        "issue".into(),
+        GateV2::kernel(
+            GateOn::Row {
+                relation: "grant".into(),
+                change: Change::Add,
+            },
+            ProofGateRole::Authorization,
+            Formula::True,
+            limits64(),
+        ),
+    );
+    p.gates.insert(
+        "draft-exists".into(),
+        GateV2::kernel(
+            GateOn::Row {
+                relation: "grant".into(),
+                change: Change::Add,
+            },
+            ProofGateRole::Integrity,
+            draft_exists,
+            limits64(),
+        ),
+    );
+    let w = world(p, &[], &["draft"], false);
+    let insert = add_rule(vec![(rid("grant", "g"), flds(&[("for_row", "draft")]))]);
+    let remove = Rule {
+        left: Rows::from([(rid("motif", "draft"), flds(&[]))]),
+        interface: Rows::new(),
+        right: Rows::new(),
+    };
+    let request =
+        |steps, key| v2::unchecked_request(&w.root, w.seeded, steps, key, Purpose::Direct).unwrap();
+    let reversed = request(vec![remove.clone(), insert.clone()], "reversed");
+    assert!(matches!(v2::apply_unit(&w.root,&reversed,kb_budget()),Err(
+        brix_kb::world::transition_preview::PreviewError::ProofViolated{ref gate,..}) if gate=="draft-exists"));
+    assert_eq!(current_base(&w.root).unwrap(), w.seeded);
+    let forward = request(vec![insert, remove], "forward");
+    if let Ok(receipt) = v2::apply2(&w.root, &forward, kb_budget()) {
+        v2::verify_edge(&w.root, &receipt.edge, kb_budget()).unwrap();
+        let data = fs::read(w.root.join(format!(
+            "revisions/{}.transition",
+            receipt.edge.child.revision_seq
+        )))
+        .unwrap();
+        let record = v2::RecordV2::from_json(&data).unwrap();
+        assert!(record.sites[0]
+            .reports
+            .iter()
+            .any(|r| r.target.gate == "draft-exists"));
+        assert_eq!(record.sites[2].site, v2::Site::Net);
+        panic!(
+            "same final rows verified at {}, Net reports {:?}",
+            receipt.edge.child.revision_seq, record.sites[2].reports
+        );
+    }
+    assert_eq!(current_base(&w.root).unwrap(), w.seeded);
+}
+
+#[test]
+fn review2_rule2_preview_has_impact_sites() {
+    use brix_kb::world::transition_contract::{Row, Rule2};
+    let w = world(permissive(), &[], &["draft"], false);
+    let insert = v2::StepDto::Rule2(Rule2 {
+        left: vec![],
+        interface: vec![],
+        right: vec![Row {
+            id: rid("grant", "g"),
+            fields: flds(&[("for_row", "draft")]),
+        }],
+    });
+    let r = run(
+        &w,
+        "preview",
+        &json!({"base":w.seeded,"request_key":"rule2-preview",
+        "scope":{"kind":"explicit","keys":[]},"steps":[insert]}),
+        &[],
+    );
+    assert_eq!(r.code, 0, "{}", r.json);
+    assert_eq!(r.value()["request"]["steps"][0]["form"], "rule2");
+    assert_eq!(current_base(&w.root).unwrap(), w.seeded);
+    let impact = &r.value()["impact"];
+    assert_eq!(impact["kind"], "finished", "{impact}");
+    assert_eq!(impact["value"].as_array().unwrap().len(), 2);
+}

@@ -336,3 +336,32 @@ fn relation_id_binds_the_row_set() {
     relation.rows.remove(&dropped);
     assert_ne!(relation.id(), typing_cmp_v1());
 }
+
+#[test]
+fn review2_cmp_checks_term_and_expected_proposition_independently() {
+    for a in PinnedCmpSort::ALL {
+        let (goal, term) = prim(uniform(a), bool_sum());
+        assert!(matches!(
+            acceptance_in_profile(TypingProfile::CmpV1, &ctx(), &goal, &term, budget()),
+            Verdict::Accepted(_)
+        ));
+        assert!(matches!(
+            acceptance(&ctx(), &goal, &term, budget()),
+            Verdict::Rejected(_)
+        ));
+        for b in PinnedCmpSort::ALL {
+            if a == b {
+                continue;
+            }
+            let (other, other_term) = prim(uniform(b), bool_sum());
+            let (mixed, mixed_term) =
+                prim(pair(a.proposition_id(), b.proposition_id()), bool_sum());
+            for (p, t) in [(&other, &term), (&goal, &other_term), (&mixed, &mixed_term)] {
+                assert!(matches!(
+                    acceptance_in_profile(TypingProfile::CmpV1, &ctx(), p, t, budget()),
+                    Verdict::Rejected(_)
+                ));
+            }
+        }
+    }
+}
