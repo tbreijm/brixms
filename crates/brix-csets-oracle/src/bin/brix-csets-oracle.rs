@@ -1,0 +1,30 @@
+//! `brix-csets-oracle`: reads ONE `brix.oracle.fixture@1` document on stdin and
+//! writes ONE `brix.oracle.answer@1` document on stdout.
+//!
+//! Exit codes: 0 answered (any status), 2 unreadable or malformed fixture
+//! (a refusal answer is still printed).
+
+use std::io::{Read, Write};
+
+fn main() {
+    let mut input = Vec::new();
+    if std::io::stdin()
+        .take(16 * 1024 * 1024 + 1)
+        .read_to_end(&mut input)
+        .is_err()
+        || input.len() > 16 * 1024 * 1024
+    {
+        eprintln!("brix-csets-oracle: cannot read the fixture (unreadable or larger than 16 MiB)");
+        std::process::exit(2);
+    }
+    let (bytes, code) = brix_csets_oracle::fixture::answer_bytes(&input);
+    let mut out = std::io::stdout();
+    if out
+        .write_all(&bytes)
+        .and_then(|()| out.write_all(b"\n"))
+        .is_err()
+    {
+        std::process::exit(2);
+    }
+    std::process::exit(code);
+}

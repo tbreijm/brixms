@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use brix_lower::evidence::{self, Disposition};
 use brix_lower::finite_decision::{FiniteDecisionStop, FINITE_DECISION_PROFILE};
-use brix_lower::{check_module, evaluate_let_module, render_ty, LetEvalOutcome};
+use brix_lower::{check_module_in, evaluate_let_module, render_ty, LetEvalOutcome};
 use brix_syntax::ast::Item;
 
 use crate::cli::{EXIT_REJECTED_OR_UNKNOWN, EXIT_SUCCESS, EXIT_USAGE_OR_IO};
@@ -25,6 +25,7 @@ pub fn execute_check(
     package_paths: &[PathBuf],
     input_paths: &[PathBuf],
     deny_pruned_inputs: bool,
+    cmp1: bool,
 ) -> u8 {
     let invocation = match crate::request_evidence::InvocationEvidenceContext::from_environment() {
         Ok(context) => context,
@@ -36,6 +37,7 @@ pub fn execute_check(
         package_paths,
         input_paths,
         deny_pruned_inputs,
+        cmp1,
         &invocation,
     )
 }
@@ -48,6 +50,7 @@ pub fn execute_check_with_context(
     package_paths: &[PathBuf],
     input_paths: &[PathBuf],
     deny_pruned_inputs: bool,
+    cmp1: bool,
     invocation: &crate::request_evidence::InvocationEvidenceContext,
 ) -> u8 {
     let file_display = file.display().to_string();
@@ -351,7 +354,16 @@ pub fn execute_check_with_context(
     } else {
         resolved_module
     };
-    let results = check_module(&resolved_module);
+    let profile = if cmp1 {
+        brix_kernel::TypingProfile::CmpV1
+    } else {
+        brix_kernel::TypingProfile::Legacy
+    };
+    let results = check_module_in(
+        &resolved_module,
+        profile,
+        soc_regimes::type_realization::TyCtx::new(),
+    );
     let evaluated = evaluate_let_module(&resolved_module);
     let mut had_error = evidence.opted_in && !evidence.ok;
     let mut diagnostics: Vec<String> = evidence

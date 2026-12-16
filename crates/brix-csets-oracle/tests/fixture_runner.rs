@@ -1,0 +1,239 @@
+//! The `brix-csets-oracle` executable: one `brix.oracle.fixture@1` on stdin,
+//! one `brix.oracle.answer@1` on stdout.
+use brix_csets_oracle::json::{canon, parse, Limits, J};
+use brix_csets_oracle::model::{doc_bytes, doc_digest, hex};
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+fn j(text: &str) -> J {
+    parse(text.as_bytes(), &Limits::BETA1).unwrap()
+}
+
+/// (reference, object) for a document body.
+fn object(format: &str, body: &J) -> (J, J) {
+    let digest = hex(&doc_digest(format, body));
+    let bytes: String = doc_bytes(format, body)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let reference = J::obj(vec![("format", J::s(format)), ("digest", J::Str(digest))]);
+    (
+        reference.clone(),
+        J::obj(vec![("reference", reference), ("bytes_hex", J::Str(bytes))]),
+    )
+}
+
+fn fixture(operation: &str, inputs: Vec<(&str, J)>, objects: Vec<J>) -> Vec<u8> {
+    canon(&J::obj(vec![
+        ("format", J::s("brix.oracle.fixture@1")),
+        (
+            "body",
+            J::obj(vec![
+                ("operation", J::s(operation)),
+                (
+                    "inputs",
+                    J::Obj(inputs.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()),
+                ),
+                ("roots", J::Arr(vec![])),
+                ("objects", J::Arr(objects)),
+                ("limits", J::obj(vec![("firings", J::Int(100))])),
+            ]),
+        ),
+    ]))
+}
+
+fn run(stdin: &[u8]) -> (J, i32, Vec<u8>) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_brix-csets-oracle"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(stdin).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    let answer = j(text.trim_end());
+    (answer, out.status.code().unwrap(), text.into_bytes())
+}
+
+fn body(answer: &J) -> &J {
+    assert_eq!(answer.get("format"), Some(&J::s("brix.oracle.answer@1")));
+    answer.get("body").unwrap()
+}
+
+/// The answer's result bytes must hash to its Ref (bytes and Ref travel together).
+fn result_body(answer: &J) -> J {
+    let b = body(answer);
+    let Some(J::Str(hexed)) = b.get("bytes_hex") else {
+        panic!("completed answers carry bytes: {b:?}")
+    };
+    let bytes: Vec<u8> = (0..hexed.len() / 2)
+        .map(|i| u8::from_str_radix(&hexed[2 * i..2 * i + 2], 16).unwrap())
+        .collect();
+    let doc = parse(&bytes, &Limits::BETA1).unwrap();
+    let inner = doc.get("body").unwrap().clone();
+    let J::Str(format) = doc.get("format").unwrap() else {
+        panic!()
+    };
+    let r = b.get("result").unwrap();
+    assert_eq!(
+        r.get("digest"),
+        Some(&J::Str(hex(&doc_digest(format, &inner))))
+    );
+    inner
+}
+
+const KEY_A: &str = r#"{"sort":{"kind":"key","relation":"A"},"text":"a1"}"#;
+
+fn a_instance() -> (J, J) {
+    object(
+        "brix.oracle.instance@1",
+        &j(&format!(
+            r#"{{"pin":null,"rows":[{{"id":{{"relation":"A","key":{{"kind":"const","value":{KEY_A}}}}},"fields":{{}}}}]}}"#
+        )),
+    )
+}
+
+#[test]
+fn match_answers_with_a_result_whose_bytes_hash_to_its_ref() {
+    let (pr, po) = object(
+        "brix.world.pattern@1",
+        &j(r#"{"vars":{"k":{"kind":"key","relation":"A"}},
+              "rows":{"x":{"relation":"A","key":{"kind":"var","value":"k"},"fields":{}}},"tests":[]}"#),
+    );
+    let (qr, qo) = object(
+        "brix.oracle.query@1",
+        &j(r#"{"mode":"arbitrary","require":"all","seed":{}}"#),
+    );
+    let (ir, io) = a_instance();
+    let input = fixture(
+        "match",
+        vec![("pattern", pr), ("query", qr), ("instance", ir)],
+        vec![po, qo, io],
+    );
+    let (answer, code, bytes) = run(&input);
+    assert_eq!(code, 0);
+    assert_eq!(body(&answer).get("status"), Some(&J::s("completed")));
+    let m = result_body(&answer);
+    assert_eq!(m.get("kind"), Some(&J::s("exhaustive")));
+    // Deterministic: the same fixture answers byte for byte.
+    assert_eq!(run(&input).2, bytes);
+}
+
+#[test]
+fn chase_and_dpo_and_morphism_operations_complete() {
+    // chase: A(k) -> B(made): one firing, saturated.
+    let (rr, ro) = object(
+        "brix.oracle.rules@1",
+        &j(
+            r#"{"rules":[{"body":{"vars":{"k":{"kind":"key","relation":"A"}},
+              "rows":{"x":{"relation":"A","key":{"kind":"var","value":"k"},"fields":{}}},"tests":[]},
+            "head":{"vars":{},"rows":{"y":{"relation":"B","key":{"kind":"const","value":{"sort":{"kind":"key","relation":"B"},"text":"made"}},"fields":{}}},"tests":[]},
+            "exists":{}}]}"#,
+        ),
+    );
+    let (ir, io) = a_instance();
+    let (answer, code, _) = run(&fixture(
+        "chase",
+        vec![("rules", rr), ("instance", ir)],
+        vec![ro, io],
+    ));
+    assert_eq!(code, 0);
+    let r = result_body(&answer);
+    assert_eq!(r.get("finish"), Some(&J::s("saturated")));
+    assert_eq!(r.get("firings"), Some(&J::Int(1)));
+    // dpo: add one motif row.
+    let (sr, so) = object(
+        "brix.oracle.schema@1",
+        &j(
+            r#"{"relations":{"motif":{"key_field":"id","attributes":{},"arrows":{}}},"equations":[]}"#,
+        ),
+    );
+    let (gr, go) = object("brix.oracle.rows@1", &j(r#"{"rows":[]}"#));
+    let (ur, uo) = object(
+        "brix.world.rule@2",
+        &j(
+            r#"{"left":[],"interface":[],"right":[{"id":{"relation":"motif","key":"m1"},"fields":{}}]}"#,
+        ),
+    );
+    let (answer, code, _) = run(&fixture(
+        "dpo",
+        vec![("schema", sr), ("rows", gr), ("rule", ur)],
+        vec![so, go, uo],
+    ));
+    assert_eq!(code, 0, "{answer:?}");
+    let rows = result_body(&answer);
+    let Some(J::Arr(list)) = rows.get("rows") else {
+        panic!("{rows:?}")
+    };
+    assert_eq!(list.len(), 1);
+    // morphism: the identity morphism of one object is preserved.
+    let s = r#"{"objects":["X"],"arrows":[],"attributes":[],"equations":[]}"#;
+    let (s1, o1) = object("brix.oracle.map-schema@1", &j(s));
+    let (mr, mo) = object(
+        "brix.oracle.map-morphism@1",
+        &j(r#"{"objects":{"X":"X"},"arrows":[],"attributes":[]}"#),
+    );
+    let (answer, code, _) = run(&fixture(
+        "morphism",
+        vec![
+            ("source_schema", s1.clone()),
+            ("target_schema", s1),
+            ("morphism", mr),
+        ],
+        vec![o1, mo],
+    ));
+    assert_eq!(code, 0, "{answer:?}");
+    assert_eq!(result_body(&answer).get("status"), Some(&J::s("Preserved")));
+}
+
+#[test]
+fn malformed_missing_tampered_and_unimplemented_are_explicit() {
+    let (qr, qo) = object(
+        "brix.oracle.query@1",
+        &j(r#"{"mode":"arbitrary","require":"all","seed":{}}"#),
+    );
+    // Missing referenced objects are refused (exit 2), with no result.
+    let (answer, code, _) = run(&fixture(
+        "match",
+        vec![("query", qr.clone())],
+        vec![qo.clone()],
+    ));
+    assert_eq!(code, 2);
+    assert_eq!(body(&answer).get("status"), Some(&J::s("invalid")));
+    assert_eq!(body(&answer).get("result"), Some(&J::Null));
+    // An object whose bytes do not match its reference.
+    let mut bad = qo.clone();
+    if let J::Obj(m) = &mut bad {
+        for (k, v) in m.iter_mut() {
+            if k == "bytes_hex" {
+                *v = J::Str("7b7d".into());
+            }
+        }
+    }
+    let (_, code, _) = run(&fixture("match", vec![("query", qr)], vec![bad]));
+    assert_eq!(code, 2);
+    // Not even JSON.
+    assert_eq!(run(b"not json").1, 2);
+    // Contract operations this build does not implement say so.
+    for op in [
+        "swap",
+        "plot",
+        "verify_log",
+        "verify_plan",
+        "goal",
+        "gate",
+        "impact",
+        "record",
+    ] {
+        let (answer, code, _) = run(&fixture(op, vec![], vec![]));
+        assert_eq!(code, 0, "{op}");
+        assert_eq!(
+            body(&answer).get("status"),
+            Some(&J::s("unsupported")),
+            "{op}"
+        );
+        assert_eq!(body(&answer).get("result"), Some(&J::Null), "{op}");
+    }
+    // An unknown operation is malformed, not unsupported.
+    assert_eq!(run(&fixture("nonsense", vec![], vec![])).1, 2);
+}

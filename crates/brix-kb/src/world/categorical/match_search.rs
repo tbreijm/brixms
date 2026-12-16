@@ -792,7 +792,7 @@ impl PinnedStore {
 
     /// Open a managed world through its authenticated proof policy and obtain
     /// the world identities from the retained manifest and admitted catalogue.
-    pub(super) fn open_proof_world(root: &Path) -> Result<(Self, WorldIds), PreviewError> {
+    pub fn open_proof_world(root: &Path) -> Result<(Self, WorldIds), PreviewError> {
         let world = WorldSession::open_transition_for_views(root)?;
         let policy = proof_publication::load_any(&world)?;
         let catalogue = Catalogue::new(policy.schema().clone())

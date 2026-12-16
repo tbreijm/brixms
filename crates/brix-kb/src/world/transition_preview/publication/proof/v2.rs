@@ -1645,6 +1645,9 @@ pub fn verify_violation(
     let slot = ViolationSlot::default();
     match derive_with(&policy, &request, parent, &mut budget, &slot) {
         Err(PreviewError::ProofViolated { .. }) => {}
+        // An interrupted replay says nothing about the record: keep it
+        // distinguishable from a record that replays to something else.
+        Err(PreviewError::BudgetExceeded) => return Err(PreviewError::BudgetExceeded),
         _ => return Err(PreviewError::InvalidRecord),
     }
     if slot.into_inner().as_ref() != Some(&blob) {

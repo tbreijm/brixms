@@ -13,6 +13,7 @@ pub mod decision_deps;
 pub mod delta;
 pub mod dpo;
 pub mod equality;
+pub mod fixture;
 pub mod iso;
 pub mod json;
 pub mod matcher;

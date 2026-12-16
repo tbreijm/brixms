@@ -34,6 +34,8 @@ pub enum Command {
         input_paths: Vec<PathBuf>,
         json: bool,
         package_paths: Vec<PathBuf>,
+        /// `--typing-profile cmp1` selects `brix.typing.cmp@1` (Beta 1 lane T).
+        cmp1: bool,
     },
     Run {
         file: PathBuf,
@@ -271,6 +273,20 @@ pub enum TransitionOp {
         revision: u64,
         expect_digest: String,
     },
+    /// Beta 1 contract F8 commands (see `commands::world_transition_f8`).
+    F8(F8Args),
+}
+
+/// Arguments of an F8 transition command: `--world DIR --input FILE`
+/// `[--artifact FILE] [--engine scan|indexed] [--limit NAME=N]...`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct F8Args {
+    pub command: String,
+    pub world: Option<PathBuf>,
+    pub input: Option<PathBuf>,
+    pub artifact: Option<PathBuf>,
+    pub engine: Option<String>,
+    pub limits: Vec<(String, u64)>,
 }
 
 /// A `brix kb` sub-operation and its arguments.
@@ -579,6 +595,7 @@ fn parse_check_args(args: &[String], json: bool) -> Result<Command, CliUsageErro
     let mut package_paths = Vec::new();
     let mut input_paths = Vec::new();
     let mut deny_pruned_inputs = false;
+    let mut cmp1 = false;
     let mut i = 0;
 
     while i < args.len() {
@@ -589,6 +606,25 @@ fn parse_check_args(args: &[String], json: bool) -> Result<Command, CliUsageErro
             // Handled
         } else if arg == "--deny-pruned-inputs" {
             deny_pruned_inputs = true;
+        } else if arg == "--typing-profile" || arg.starts_with("--typing-profile=") {
+            let value = match arg.strip_prefix("--typing-profile=") {
+                Some(value) => value.to_string(),
+                None => {
+                    i += 1;
+                    args.get(i).cloned().unwrap_or_default()
+                }
+            };
+            match value.as_str() {
+                "cmp1" => cmp1 = true,
+                "legacy" => cmp1 = false,
+                other => {
+                    return Err(CliUsageError::usage(
+                        format!("unknown typing profile '{other}' (expected 'legacy' or 'cmp1')"),
+                        json,
+                        Some("check".to_string()),
+                    ))
+                }
+            }
         } else if arg == "--package-path" {
             i += 1;
             if i >= args.len() {
@@ -634,6 +670,7 @@ fn parse_check_args(args: &[String], json: bool) -> Result<Command, CliUsageErro
         input_paths,
         json,
         package_paths,
+        cmp1,
     })
 }
 
@@ -1730,6 +1767,14 @@ fn parse_world_transition_args(args: &[String], json: bool) -> Result<Transition
         .map(String::as_str)
         .filter(|arg| *arg != "--json")
         .collect();
+    if let Some(first) = args.first() {
+        let flagged = args.iter().any(|arg| arg.starts_with("--"));
+        let alpha_positional = matches!(*first, "init" | "status" | "apply")
+            || (matches!(*first, "preview" | "verify") && !flagged);
+        if !alpha_positional && crate::commands::world_transition_f8::F8_COMMANDS.contains(first) {
+            return parse_f8_args(first, &args[1..], json).map(TransitionOp::F8);
+        }
+    }
     if args
         .iter()
         .any(|arg| arg.is_empty() || arg.starts_with('-'))
@@ -1775,6 +1820,40 @@ fn parse_world_transition_args(args: &[String], json: bool) -> Result<Transition
         _ => return Err(invalid()),
     };
     Ok(operation)
+}
+
+fn parse_f8_args(command: &str, args: &[&str], json: bool) -> Result<F8Args, CliUsageError> {
+    let scope = format!("world transition {command}");
+    let fail = |message: String| CliUsageError::usage(message, json, Some(scope.clone()));
+    let mut out = F8Args {
+        command: command.into(),
+        ..F8Args::default()
+    };
+    let mut it = args.iter();
+    while let Some(flag) = it.next() {
+        let mut value = |name: &str| -> Result<String, CliUsageError> {
+            it.next()
+                .filter(|v| !v.is_empty())
+                .map(|v| (*v).to_string())
+                .ok_or_else(|| fail(format!("missing value for '{name}'")))
+        };
+        match *flag {
+            "--world" => out.world = Some(PathBuf::from(value("--world")?)),
+            "--input" => out.input = Some(PathBuf::from(value("--input")?)),
+            "--artifact" => out.artifact = Some(PathBuf::from(value("--artifact")?)),
+            "--engine" => out.engine = Some(value("--engine")?),
+            "--limit" => {
+                let text = value("--limit")?;
+                let (name, n) = text
+                    .split_once('=')
+                    .and_then(|(k, v)| v.parse::<u64>().ok().map(|n| (k.to_string(), n)))
+                    .ok_or_else(|| fail(format!("expected --limit NAME=N, found '{text}'")))?;
+                out.limits.push((name, n));
+            }
+            other => return Err(fail(format!("unknown option '{other}'"))),
+        }
+    }
+    Ok(out)
 }
 
 fn parse_world_sync_args(args: &[String], json: bool) -> Result<WorldOp, CliUsageError> {
@@ -3516,6 +3595,7 @@ mod tests {
                 json: false,
                 package_paths: vec![],
                 input_paths: vec![],
+                cmp1: false,
             }
         );
 
@@ -3529,6 +3609,7 @@ mod tests {
                 json: true,
                 package_paths: vec![],
                 input_paths: vec![],
+                cmp1: false,
             }
         );
 
@@ -3542,6 +3623,7 @@ mod tests {
                 json: true,
                 package_paths: vec![],
                 input_paths: vec![],
+                cmp1: false,
             }
         );
 
@@ -3562,6 +3644,7 @@ mod tests {
                 json: false,
                 package_paths: vec![PathBuf::from("/dir1"), PathBuf::from("/dir2")],
                 input_paths: vec![],
+                cmp1: false,
             }
         );
 
@@ -3582,6 +3665,7 @@ mod tests {
                 json: false,
                 package_paths: vec![],
                 input_paths: vec![PathBuf::from("shard1.json"), PathBuf::from("shard2.json")],
+                cmp1: false,
             }
         );
     }

@@ -16,6 +16,9 @@ use crate::json::emit_result_json;
 const RESULT_SCHEMA: &str = "brix.cli.world-transition-result@1";
 
 pub(super) fn execute(op: &TransitionOp) -> u8 {
+    if let TransitionOp::F8(args) = op {
+        return super::world_transition_f8::execute(args);
+    }
     let (exit, payload) = match run(op) {
         Ok(payload) => (EXIT_SUCCESS, payload),
         Err(error) => refusal(error),
@@ -26,6 +29,7 @@ pub(super) fn execute(op: &TransitionOp) -> u8 {
 
 fn run(op: &TransitionOp) -> Result<Value, PreviewError> {
     match op {
+        TransitionOp::F8(_) => unreachable!("F8 commands are dispatched before `run`"),
         TransitionOp::Init {
             dir,
             world_id,

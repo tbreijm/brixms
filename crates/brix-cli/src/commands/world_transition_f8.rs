@@ -1,0 +1,1405 @@
+//! Beta 1 contract F8: `brix world transition <command>` over the categorical
+//! production API.
+//!
+//! Every command is a thin layer: it decodes strict F0 documents, opens the
+//! world through the authenticated proof policy, calls ONE production entry
+//! point and renders its answer as `brix.cli.transition-result@2` (success) or
+//! `brix.cli.transition-error@2` (failure). No capability is deserialized: a
+//! plan, log, completion or view is re-derived by its production verifier
+//! before it is reported as verified.
+//!
+//! Exit families reuse the alpha ones: `0` success, `1` rejected / unfinished /
+//! unknown / stale / violated, `2` usage or I/O. `no_match` and `no_steps` are
+//! the only empty answers that exit `0`.
+
+use brix_kb::strict_json::MAX_KB_JSON_BYTES;
+use brix_kb::world::categorical::chase::{
+    admit_read_only_spec, verify_read_only_log, ReadOnlyFinish, ReadOnlyGoal, ReadOnlyLog,
+    ReadOnlySpec,
+};
+use brix_kb::world::categorical::delta::{delta_view, View};
+use brix_kb::world::categorical::execute::{
+    check_goal, execute_next, plot, verify_completion, verify_plan, Bind, BoundIntent, Completion,
+    Finish, Plan, Plot,
+};
+use brix_kb::world::categorical::morphism::{
+    check_morphism, CheckedMorphism, MapCheck, MapResult, MappingKind, Morphism, RetainedArtifacts,
+    VerifyContext,
+};
+use brix_kb::world::categorical::pi::{pi, Pi};
+use brix_kb::world::categorical::plot::Goal;
+use brix_kb::world::categorical::sigma::{sigma, Sigma};
+use brix_kb::world::categorical::{
+    check_pattern, check_template, find, independent, instantiate_detailed, scan_at, Catalogue,
+    PinnedStore,
+};
+use brix_kb::world::impact::classify::Extractors;
+use brix_kb::world::impact::delta::verify_delta;
+use brix_kb::world::impact::transport::{
+    impact, preview_with_impact, recheck_at, ClaimRef, ClaimSource, EdgeImpact, Inventory,
+    InventoryScope, Recheck, RecheckTarget, SiteImpact,
+};
+use brix_kb::world::transition_contract::{
+    decode_doc_admit, decode_doc_canonical, doc_digest_of_bytes, doc_ref, encode_doc, parse_strict,
+    write_canonical_value, Engine, Map, Matches, Meter, MeterLimits, OrderMode, Pattern, Pin,
+    Point, Query, Ref, Rule2, Run, RunReport, Selection, Stop, Template, WireDoc, WireLimits,
+    WorldIds,
+};
+use brix_kb::world::transition_preview::proof_gate::wire::Site as GateSite;
+use brix_kb::world::transition_preview::proof_publication::v2::{
+    self, ApplyReceipt, Edge as PubEdge, Purpose, Refusal, StepDto, UnitRequest,
+};
+use brix_kb::world::transition_preview::{PreviewError, Rule, Schema};
+use brix_kernel::Budget;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use crate::cli::{F8Args, EXIT_REJECTED_OR_UNKNOWN, EXIT_SUCCESS, EXIT_USAGE_OR_IO};
+
+pub const RESULT_FORMAT: &str = "brix.cli.transition-result@2";
+pub const ERROR_FORMAT: &str = "brix.cli.transition-error@2";
+
+/// Commands handled here (`preview` and `verify` are F8 forms only when given
+/// flags; the alpha positional forms keep their behaviour).
+pub const F8_COMMANDS: &[&str] = &[
+    "match",
+    "instantiate",
+    "independence",
+    "preview",
+    "plot",
+    "execute-next",
+    "finish",
+    "verify-completion",
+    "verify",
+    "verify-plan",
+    "verify-log",
+    "verify-view",
+    "morphism-check",
+    "delta",
+    "sigma",
+    "pi",
+    "impact",
+    "recheck-claim",
+];
+
+// ---------------------------------------------------------------------------
+// Failure and report plumbing
+// ---------------------------------------------------------------------------
+
+/// A command failure: an exit family, an error body and optional residual.
+struct Fail {
+    exit: u8,
+    error: Value,
+    residual: Option<Value>,
+    stop: Option<Stop>,
+    committed: Vec<ApplyReceipt>,
+}
+
+impl Fail {
+    fn new(exit: u8, kind: &str, message: impl Into<String>) -> Fail {
+        Fail {
+            exit,
+            error: json!({"kind": kind, "message": message.into()}),
+            residual: None,
+            stop: None,
+            committed: Vec::new(),
+        }
+    }
+    fn usage(message: impl Into<String>) -> Fail {
+        Fail::new(EXIT_USAGE_OR_IO, "usage", message)
+    }
+    fn io(message: impl Into<String>) -> Fail {
+        Fail::new(EXIT_USAGE_OR_IO, "io", message)
+    }
+    fn refused(kind: &str, message: impl Into<String>) -> Fail {
+        Fail::new(EXIT_REJECTED_OR_UNKNOWN, kind, message)
+    }
+    /// A named capability this build cannot provide: never a fake success.
+    fn unsupported(what: &str, why: &str) -> Fail {
+        Fail {
+            exit: EXIT_REJECTED_OR_UNKNOWN,
+            error: json!({"kind": "unsupported", "what": what, "reason": why}),
+            residual: None,
+            stop: None,
+            committed: Vec::new(),
+        }
+    }
+    fn residual(mut self, residual: Value) -> Fail {
+        self.residual = Some(residual);
+        self
+    }
+    fn input(error: impl std::fmt::Debug) -> Fail {
+        Fail::new(
+            EXIT_REJECTED_OR_UNKNOWN,
+            "invalid_input",
+            format!("{error:?}"),
+        )
+    }
+    fn preview(error: PreviewError) -> Fail {
+        if let PreviewError::DeliveryIndeterminate {
+            base,
+            request_key,
+            request_digest,
+        } = &error
+        {
+            return Fail {
+                exit: EXIT_REJECTED_OR_UNKNOWN,
+                error: json!({
+                    "kind": "delivery_indeterminate",
+                    "base": base,
+                    "request_key": request_key,
+                    "intent": request_digest.to_hex(),
+                }),
+                residual: None,
+                stop: None,
+                committed: Vec::new(),
+            };
+        }
+        let refusal = Refusal::from_error(&error, None, None);
+        let exit = match &error {
+            PreviewError::World(brix_kb::world::WorldError::Io(_)) => EXIT_USAGE_OR_IO,
+            _ => EXIT_REJECTED_OR_UNKNOWN,
+        };
+        Fail {
+            exit,
+            error: json!({"kind": "refused", "refusal": refusal}),
+            residual: None,
+            stop: None,
+            committed: Vec::new(),
+        }
+    }
+}
+
+impl From<PreviewError> for Fail {
+    fn from(e: PreviewError) -> Fail {
+        Fail::preview(e)
+    }
+}
+impl From<brix_kb::world::transition_contract::InputError> for Fail {
+    fn from(e: brix_kb::world::transition_contract::InputError) -> Fail {
+        Fail::input(e)
+    }
+}
+impl From<brix_kb::world::categorical::execute::ExecError> for Fail {
+    fn from(e: brix_kb::world::categorical::execute::ExecError) -> Fail {
+        use brix_kb::world::categorical::execute::ExecError;
+        match e {
+            ExecError::Preview(p) => Fail::preview(p),
+            ExecError::Refused(r) => Fail::refused("refused", r),
+            ExecError::Input(i) => Fail::input(i),
+            ExecError::Plot(p) => Fail::refused("plot", p.to_string()),
+        }
+    }
+}
+impl From<brix_kb::world::transition_contract::DepError> for Fail {
+    fn from(e: brix_kb::world::transition_contract::DepError) -> Fail {
+        Fail::refused("dependency", format!("{e:?}"))
+    }
+}
+impl From<brix_kb::world::transition_contract::Refusal> for Fail {
+    fn from(_: brix_kb::world::transition_contract::Refusal) -> Fail {
+        Fail::refused("refused", "the production checker refused the request")
+    }
+}
+
+/// The successful shape of one command.
+struct Out {
+    outcome: Value,
+    exit: u8,
+    inputs: Map<Ref>,
+    pins: Vec<Pin>,
+    plan: Option<Ref>,
+    stop: Option<Stop>,
+    committed: Vec<ApplyReceipt>,
+}
+
+impl Out {
+    fn finished<T: Serialize>(value: &T) -> Out {
+        Out::raw(json!({"kind": "finished", "value": value}), EXIT_SUCCESS)
+    }
+    fn raw(outcome: Value, exit: u8) -> Out {
+        Out {
+            outcome,
+            exit,
+            inputs: Map::new(),
+            pins: Vec::new(),
+            plan: None,
+            stop: None,
+            committed: Vec::new(),
+        }
+    }
+    fn unfinished(stop: Stop) -> Out {
+        let mut out = Out::raw(
+            json!({"kind": "unfinished", "value": stop}),
+            EXIT_REJECTED_OR_UNKNOWN,
+        );
+        out.stop = Some(stop);
+        out
+    }
+    fn input(mut self, name: &str, r: Ref) -> Out {
+        self.inputs.insert(name.into(), r);
+        self
+    }
+    fn pin(mut self, pin: Pin) -> Out {
+        self.pins.push(pin);
+        self
+    }
+}
+
+/// Run state shared by a command: the arguments and the single meter.
+struct Cx<'a> {
+    args: &'a F8Args,
+    meter: Meter,
+    budget: Budget,
+}
+
+fn limits_from(args: &F8Args) -> Result<(MeterLimits, Budget), Fail> {
+    let mut l = MeterLimits {
+        work: 50_000_000,
+        bytes: 64 * 1024 * 1024,
+        firings: 1_000_000,
+        unions: 1_000_000,
+        rows: 1_000_000,
+        nulls: 100_000,
+        depth: 256,
+        matches: 1_000_000,
+        attempts: 1_000_000,
+    };
+    let (mut steps, mut depth) = (5_000_000u64, 64u32);
+    for (name, value) in &args.limits {
+        match name.as_str() {
+            "work" => l.work = *value,
+            "bytes" => l.bytes = *value,
+            "firings" => l.firings = *value,
+            "unions" => l.unions = *value,
+            "rows" => l.rows = *value,
+            "nulls" => l.nulls = *value,
+            "depth" => l.depth = *value as u32,
+            "matches" => l.matches = *value,
+            "attempts" => l.attempts = *value,
+            "kernel_steps" => steps = *value,
+            "kernel_depth" => depth = *value as u32,
+            other => return Err(Fail::usage(format!("unknown limit `{other}`"))),
+        }
+    }
+    Ok((l, Budget::new(steps as usize, depth as usize)))
+}
+
+fn engine_of(args: &F8Args) -> Result<Engine, Fail> {
+    match args.engine.as_deref() {
+        None | Some("indexed") => Ok(Engine::Indexed),
+        Some("scan") => Ok(Engine::Scan),
+        Some(other) => Err(Fail::usage(format!(
+            "unknown engine `{other}` (expected scan or indexed)"
+        ))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Input decoding
+// ---------------------------------------------------------------------------
+
+fn read_bytes(path: &Path) -> Result<Vec<u8>, Fail> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(MAX_KB_JSON_BYTES as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|e| Fail::io(format!("{}: {e}", path.display())))?;
+    if bytes.len() > MAX_KB_JSON_BYTES {
+        return Err(Fail::refused(
+            "budget",
+            format!("{} exceeds the input size bound", path.display()),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn read_value(path: &Path) -> Result<Value, Fail> {
+    let bytes = read_bytes(path)?;
+    parse_strict(&bytes, &WireLimits::V1).map_err(Fail::from)
+}
+
+/// Decode a request object into a strict struct (unknown fields refused).
+fn request<T: DeserializeOwned>(args: &F8Args) -> Result<T, Fail> {
+    let path = args
+        .input
+        .as_ref()
+        .ok_or_else(|| Fail::usage("missing --input FILE"))?;
+    let value = read_value(path)?;
+    serde_json::from_value(value).map_err(|e| Fail::input(format!("input: {e}")))
+}
+
+/// A tagged document carried inside a request.
+fn doc<T: WireDoc>(value: &Value) -> Result<T, Fail> {
+    let bytes = serde_json::to_vec(value).map_err(Fail::input)?;
+    decode_doc_admit::<T>(&bytes, &WireLimits::V1).map_err(Fail::from)
+}
+
+fn world_root(args: &F8Args) -> Result<&Path, Fail> {
+    args.world
+        .as_deref()
+        .ok_or_else(|| Fail::usage("missing --world DIR"))
+}
+
+fn open_world(args: &F8Args) -> Result<(PathBuf, PinnedStore, WorldIds), Fail> {
+    let root = world_root(args)?.to_path_buf();
+    let (store, ids) = PinnedStore::open_proof_world(&root).map_err(Fail::preview)?;
+    Ok((root, store, ids))
+}
+
+fn artifact_doc<T: WireDoc>(args: &F8Args, expected: &Ref) -> Result<T, Fail> {
+    let path = args
+        .artifact
+        .as_ref()
+        .ok_or_else(|| Fail::usage("missing --artifact FILE"))?;
+    let bytes = read_bytes(path)?;
+    if expected.format != T::FORMAT {
+        return Err(Fail::refused(
+            "artifact_format",
+            format!("expected `{}`, found `{}`", T::FORMAT, expected.format),
+        ));
+    }
+    if doc_digest_of_bytes(&expected.format, &bytes) != expected.digest {
+        return Err(Fail::refused(
+            "artifact_digest",
+            "the artifact bytes do not match the expected reference",
+        ));
+    }
+    decode_doc_canonical::<T>(&bytes, &WireLimits::V1).map_err(Fail::from)
+}
+
+fn embedded<T: WireDoc>(body: &T) -> Result<Value, Fail> {
+    let bytes = encode_doc(body)?;
+    serde_json::from_slice(&bytes).map_err(Fail::input)
+}
+
+fn checked_run<T>(run: Run<T>) -> Result<T, Out> {
+    match run {
+        Run::Finished(v) => Ok(v),
+        Run::Unfinished(stop) => Err(Out::unfinished(stop)),
+    }
+}
+
+macro_rules! finished {
+    ($run:expr) => {
+        match checked_run($run) {
+            Ok(v) => v,
+            Err(out) => return Ok(out),
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+pub fn execute(args: &F8Args) -> u8 {
+    let (limits, budget) = match limits_from(args) {
+        Ok(v) => v,
+        Err(f) => return emit_failure(args, MeterLimits::default(), &MeterLimits::default(), f),
+    };
+    let mut cx = Cx {
+        args,
+        meter: Meter::new(limits),
+        budget,
+    };
+    let result = dispatch(&mut cx);
+    let used = *cx.meter.used();
+    match result {
+        Ok(out) => {
+            let report = RunReport {
+                inputs: out.inputs,
+                pins: out.pins,
+                plan: out.plan,
+                engine: args.engine.clone().unwrap_or_else(|| "indexed".into()),
+                limits,
+                used,
+                stop: out.stop,
+                committed: Vec::new(),
+            };
+            emit(
+                RESULT_FORMAT,
+                json!({"outcome": out.outcome, "run": run_value(&report, &out.committed)}),
+            );
+            out.exit
+        }
+        Err(f) => emit_failure(args, limits, &used, f),
+    }
+}
+
+fn emit_failure(args: &F8Args, limits: MeterLimits, used: &MeterLimits, f: Fail) -> u8 {
+    let report = RunReport {
+        inputs: Map::new(),
+        pins: Vec::new(),
+        plan: None,
+        engine: args.engine.clone().unwrap_or_else(|| "indexed".into()),
+        limits,
+        used: *used,
+        stop: f.stop,
+        committed: Vec::new(),
+    };
+    emit(
+        ERROR_FORMAT,
+        json!({"error": f.error, "run": run_value(&report, &f.committed), "residual": f.residual}),
+    );
+    f.exit
+}
+
+/// `RunReport` with its committed prefix. The F0 `RunReport.committed` field
+/// is still the empty F2 placeholder type, so the real receipts are spliced in
+/// here (CONTRACT-QUESTION in the lane report).
+fn run_value(report: &RunReport, committed: &[ApplyReceipt]) -> Value {
+    let mut value = serde_json::to_value(report).unwrap_or(Value::Null);
+    if let Some(map) = value.as_object_mut() {
+        map.insert("committed".into(), json!(committed));
+    }
+    value
+}
+
+/// Canonical bytes of `Doc{format, body}` followed by a newline.
+fn emit(format: &str, body: Value) {
+    let value = json!({"format": format, "body": body});
+    let mut out = Vec::new();
+    match write_canonical_value(&value, &mut out) {
+        Ok(()) => {
+            out.push(b'\n');
+            use std::io::Write;
+            let _ = std::io::stdout().write_all(&out);
+        }
+        Err(e) => eprintln!("cannot canonicalize the response: {e:?}"),
+    }
+}
+
+fn dispatch(cx: &mut Cx) -> Result<Out, Fail> {
+    match cx.args.command.as_str() {
+        "match" => cmd_match(cx),
+        "instantiate" => cmd_instantiate(cx),
+        "independence" => cmd_independence(cx),
+        "preview" => cmd_preview(cx),
+        "plot" => cmd_plot(cx),
+        "execute-next" => cmd_execute_next(cx),
+        "finish" => cmd_finish(cx),
+        "verify-completion" => cmd_verify_completion(cx),
+        "verify" => cmd_verify(cx),
+        "verify-plan" => cmd_verify_plan(cx),
+        "verify-log" => cmd_verify_log(cx),
+        "verify-view" => cmd_verify_view(cx),
+        "morphism-check" => cmd_morphism_check(cx),
+        "delta" => cmd_mapping(cx, MappingKind::Delta),
+        "sigma" => cmd_mapping(cx, MappingKind::Sigma),
+        "pi" => cmd_mapping(cx, MappingKind::Pi),
+        "impact" => cmd_impact(cx),
+        "recheck-claim" => cmd_recheck(cx),
+        other => Err(Fail::usage(format!("unknown transition command `{other}`"))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// match / instantiate / independence
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MatchReq {
+    pattern: Value,
+    query: Query,
+    pin: Pin,
+}
+
+fn cmd_match(cx: &mut Cx) -> Result<Out, Fail> {
+    let req: MatchReq = request(cx.args)?;
+    let (_root, store, ids) = open_world(cx.args)?;
+    let pattern: Pattern = doc(&req.pattern)?;
+    let pattern_ref = doc_ref(&pattern)?;
+    let checked = finished!(check_pattern(store.catalogue(), pattern, &mut cx.meter)?);
+    let inst = finished!(scan_at(&store, req.pin, &ids, &mut cx.meter)?);
+    let found = find(
+        inst.instance(),
+        &checked,
+        &req.query,
+        engine_of(cx.args)?,
+        &mut cx.meter,
+    )?;
+    let exit = match &found.result {
+        Run::Finished(Matches::Witness(_) | Matches::Exhaustive(_) | Matches::NoMatch) => {
+            EXIT_SUCCESS
+        }
+        _ => EXIT_REJECTED_OR_UNKNOWN,
+    };
+    let stop = match &found.result {
+        Run::Unfinished(s) => Some(s.clone()),
+        _ => None,
+    };
+    let mut out = Out::raw(json!({"kind": "finished", "value": found}), exit)
+        .input("pattern", pattern_ref)
+        .pin(req.pin);
+    out.stop = stop;
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstantiateReq {
+    template: Value,
+    query: Query,
+    selection: Selection,
+    pin: Pin,
+}
+
+fn cmd_instantiate(cx: &mut Cx) -> Result<Out, Fail> {
+    let req: InstantiateReq = request(cx.args)?;
+    let (_root, store, ids) = open_world(cx.args)?;
+    let template: Template = doc(&req.template)?;
+    let template_ref = doc_ref(&template)?;
+    let checked = finished!(check_template(store.catalogue(), template, &mut cx.meter)?);
+    let inst = finished!(scan_at(&store, req.pin, &ids, &mut cx.meter)?);
+    // The match set is produced here by the production matcher; a caller can
+    // never supply the proposal that authorizes an expansion.
+    let found = find(
+        inst.instance(),
+        checked.left(),
+        &req.query,
+        engine_of(cx.args)?,
+        &mut cx.meter,
+    )?;
+    let scope = brix_kb::world::transition_contract::Scoped {
+        at: brix_kb::world::transition_contract::At {
+            pin: req.pin,
+            logical: brix_kb::world::categorical::compose::rows_digest(inst.rows()),
+        },
+        ids,
+    };
+    let steps = instantiate_detailed(
+        &scope,
+        inst.rows(),
+        &checked,
+        &req.query,
+        &req.selection,
+        &found,
+        &mut cx.meter,
+    )
+    .map_err(|e| Fail::refused("instantiate_refused", format!("{e:?}")))?;
+    let steps = finished!(steps);
+    let body = if steps.is_empty() {
+        json!({"kind": "no_steps", "steps": []})
+    } else {
+        json!({"kind": "steps", "steps": steps})
+    };
+    Ok(Out::finished(&body)
+        .input("template", template_ref)
+        .pin(req.pin))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IndependenceReq {
+    a: Value,
+    b: Value,
+    mode: OrderMode,
+    pin: Pin,
+}
+
+fn cmd_independence(cx: &mut Cx) -> Result<Out, Fail> {
+    let req: IndependenceReq = request(cx.args)?;
+    let (_root, store, _ids) = open_world(cx.args)?;
+    let a: Rule2 = doc(&req.a)?;
+    let b: Rule2 = doc(&req.b)?;
+    let (ra, rb) = (doc_ref(&a)?, doc_ref(&b)?);
+    let verdict = finished!(independent(
+        &store,
+        req.pin,
+        &a,
+        &b,
+        req.mode,
+        &mut cx.meter
+    )?);
+    let exit = match verdict {
+        brix_kb::world::transition_contract::Indep::Confirmed => EXIT_SUCCESS,
+        _ => EXIT_REJECTED_OR_UNKNOWN,
+    };
+    let mut out = Out::raw(json!({"kind": "finished", "value": verdict}), exit)
+        .input("a", ra)
+        .input("b", rb)
+        .pin(req.pin);
+    out.exit = exit;
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Claim sources (declared by the operator; hints only)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct ClaimFile {
+    #[serde(default)]
+    inventories: Vec<ClaimInventory>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClaimInventory {
+    at: Point,
+    inventory: Inventory,
+}
+
+struct FileClaims(Vec<ClaimInventory>);
+
+impl ClaimSource for FileClaims {
+    fn inventory(&self, at: &Point) -> Inventory {
+        self.0
+            .iter()
+            .find(|c| &c.at == at)
+            .map(|c| c.inventory.clone())
+            .unwrap_or(Inventory {
+                scope: InventoryScope::RegisteredWorld,
+                claims: Vec::new(),
+                complete: false,
+                missing_scopes: BTreeSet::from(["no_declared_claim_source".to_string()]),
+            })
+    }
+    fn retained_deps(&self, c: &ClaimRef) -> Option<Ref> {
+        c.evidence.clone()
+    }
+    fn blob(&self, _r: &Ref) -> Option<Vec<u8>> {
+        None
+    }
+}
+
+fn claim_source(path: &Option<PathBuf>) -> Result<FileClaims, Fail> {
+    match path {
+        None => Ok(FileClaims(Vec::new())),
+        Some(p) => {
+            let file: ClaimFile = serde_json::from_value(read_value(p)?)
+                .map_err(|e| Fail::input(format!("claims: {e}")))?;
+            Ok(FileClaims(file.inventories))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// preview
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreviewReq {
+    base: Pin,
+    request_key: String,
+    steps: Vec<StepDto>,
+    #[serde(default)]
+    purpose: Option<Purpose>,
+    #[serde(default)]
+    claims: Option<PathBuf>,
+    #[serde(default)]
+    scope: Option<InventoryScope>,
+}
+
+fn cmd_preview(cx: &mut Cx) -> Result<Out, Fail> {
+    let req: PreviewReq = request(cx.args)?;
+    let (root, store, _ids) = open_world(cx.args)?;
+    let legacy: Option<Vec<Rule>> = req
+        .steps
+        .iter()
+        .map(|s| match s {
+            StepDto::Rule(r) => Some(r.clone()),
+            StepDto::Rule2(_) => None,
+        })
+        .collect();
+    let unit = v2::preview_steps(
+        &root,
+        req.base,
+        req.steps.clone(),
+        &req.request_key,
+        req.purpose.clone().unwrap_or(Purpose::Direct),
+        cx.budget,
+    )?;
+    let claims = claim_source(&req.claims)?;
+    let scope = req.scope.clone().unwrap_or(InventoryScope::RegisteredWorld);
+    let impact_value = match legacy {
+        None => json!({
+            "kind": "unsupported",
+            "reason": "rule2_steps_have_no_impact_replay"
+        }),
+        Some(rules) => match preview_with_impact(
+            &store,
+            &Extractors::new(),
+            req.base,
+            &rules,
+            &claims,
+            &scope,
+            &mut cx.meter,
+        ) {
+            Ok(Run::Finished(edge)) => json!({"kind": "finished", "value": edge.sites}),
+            Ok(Run::Unfinished(stop)) => json!({"kind": "unfinished", "value": stop}),
+            Err(e) => json!({"kind": "unknown", "reason": format!("{e:?}")}),
+        },
+    };
+    Ok(Out::finished(&json!({"request": unit, "impact": impact_value})).pin(req.base))
+}
+
+// ---------------------------------------------------------------------------
+// plot / execute-next / finish / verify-completion
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlotReq {
+    goal: Value,
+    target: Pin,
+    #[serde(default)]
+    bindings: Vec<Bind>,
+}
+
+fn cmd_plot(cx: &mut Cx) -> Result<Out, Fail> {
+    let req: PlotReq = request(cx.args)?;
+    let root = world_root(cx.args)?.to_path_buf();
+    let goal: Goal = doc(&req.goal)?;
+    let goal_ref = doc_ref(&goal)?;
+    let result = finished!(plot(
+        &root,
+        &goal,
+        req.target,
+        &req.bindings,
+        &mut cx.meter,
+        cx.budget
+    )?);
+    match result {
+        Plot::Ready(plan) => {
+            let plan_ref = doc_ref(&plan)?;
+            let body = json!({"kind": "ready", "plan": plan_ref, "artifact": embedded(&plan)?});
+            let mut out = Out::finished(&body).input("goal", goal_ref).pin(req.target);
+            out.plan = Some(plan_ref);
+            Ok(out)
+        }
+        Plot::Satisfied(c) => {
+            let body = json!({"kind": "satisfied", "completion": embedded(&c)?});
+            Ok(Out::finished(&body).input("goal", goal_ref).pin(req.target))
+        }
+        Plot::Blocked { residual } => Err(Fail::refused("blocked", "no plan is derivable")
+            .residual(json!({"kind": "blocked", "blockers": residual}))),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExecReq {
+    goal: Value,
+    intent: BoundIntent,
+    target: Pin,
+    plan: Value,
+    /// Execute up to this many further units after the first (replotting at
+    /// each new HEAD with the same meter). The committed prefix is kept on the
+    /// wire even when a later step stops.
+    #[serde(default)]
+    continue_units: usize,
+    #[serde(default)]
+    claims: Option<PathBuf>,
+    #[serde(default)]
+    scope: Option<InventoryScope>,
+}
+
+fn cmd_execute_next(cx: &mut Cx) -> Result<Out, Fail> {
+    let req: ExecReq = request(cx.args)?;
+    let (root, store, _ids) = open_world(cx.args)?;
+    let goal: Goal = doc(&req.goal)?;
+    let plan: Plan = doc(&req.plan)?;
+    let plan_ref = doc_ref(&plan)?;
+    let mut receipts = Vec::new();
+    let first = match execute_next(
+        &root,
+        &goal,
+        &req.intent,
+        req.target,
+        &plan,
+        &mut cx.meter,
+        cx.budget,
+    )? {
+        Run::Finished(r) => r,
+        Run::Unfinished(stop) => {
+            let mut f = Fail::refused("unfinished", "execution stopped before publishing");
+            f.stop = Some(stop);
+            return Err(f);
+        }
+    };
+    receipts.push(first);
+    let mut completion = None;
+    for _ in 0..req.continue_units {
+        match continue_one(cx, &root, &goal, &req.intent, &receipts) {
+            Ok(Step::Committed(r)) => receipts.push(r),
+            Ok(Step::Satisfied(c)) => {
+                completion = Some(c);
+                break;
+            }
+            Err(f) => return Err(f),
+        }
+    }
+    let applied: Vec<ApplyReceipt> = receipts.iter().map(ApplyReceipt::from).collect();
+    // A valid commit with incomplete impact reporting still returns the
+    // committed receipt, and says what could not be established.
+    let claims = claim_source(&req.claims)?;
+    let scope = req.scope.clone().unwrap_or(InventoryScope::RegisteredWorld);
+    let (from, to) = (receipts[0].parent, receipts[receipts.len() - 1].child);
+    let impact_value = match verify_delta(&store, from, to, &mut cx.meter) {
+        Err(e) => json!({"kind": "unknown", "reason": format!("{e:?}")}),
+        Ok(Run::Unfinished(stop)) => json!({"kind": "unfinished", "value": stop}),
+        Ok(Run::Finished(delta)) => match impact(
+            &store,
+            &Extractors::new(),
+            &delta,
+            &claims,
+            &scope,
+            &mut cx.meter,
+        ) {
+            Ok(Run::Finished(report)) => json!({
+                "kind": "finished",
+                "value": EdgeImpact {
+                    parent: from,
+                    child: Point::Published(to),
+                    sites: vec![SiteImpact { site: GateSite::Net, report }],
+                }
+            }),
+            Ok(Run::Unfinished(stop)) => json!({"kind": "unfinished", "value": stop}),
+            Err(e) => json!({"kind": "unknown", "reason": format!("{e:?}")}),
+        },
+    };
+    let mut body = json!({"receipt": applied[applied.len() - 1], "impact": impact_value});
+    if req.continue_units > 0 {
+        body["receipts"] = json!(applied);
+        if let Some(c) = &completion {
+            body["completion"] = embedded(c)?;
+        }
+    }
+    let mut out = Out::finished(&body)
+        .pin(req.target)
+        .input("goal", req.intent.goal.clone());
+    out.plan = Some(plan_ref);
+    out.committed = applied;
+    Ok(out)
+}
+
+enum Step {
+    Committed(brix_kb::world::transition_preview::proof_publication::ProofPublicationReceipt),
+    Satisfied(Completion),
+}
+
+/// Replot at the current HEAD and execute the next unit. A failure carries the
+/// already committed prefix, the refused obligation and the unevaluated scope.
+fn continue_one(
+    cx: &mut Cx,
+    root: &Path,
+    goal: &Goal,
+    intent: &BoundIntent,
+    prefix: &[brix_kb::world::transition_preview::proof_publication::ProofPublicationReceipt],
+) -> Result<Step, Fail> {
+    let with_prefix = |mut f: Fail| {
+        f.committed = prefix.iter().map(ApplyReceipt::from).collect();
+        f
+    };
+    let head = brix_kb::world::transition_preview::current_base(root)
+        .map_err(|e| with_prefix(Fail::preview(e)))?;
+    let plot_result = plot(root, goal, head, &intent.bindings, &mut cx.meter, cx.budget)
+        .map_err(|e| with_prefix(Fail::from(e)))?;
+    let plan = match plot_result {
+        Run::Unfinished(stop) => {
+            let mut f = Fail::refused("unfinished", "the next replot was interrupted")
+                .residual(json!({"kind": "unevaluated", "cursor": stop.unsearched}));
+            f.stop = Some(stop);
+            return Err(with_prefix(f));
+        }
+        Run::Finished(Plot::Satisfied(c)) => return Ok(Step::Satisfied(c)),
+        Run::Finished(Plot::Blocked { residual }) => {
+            return Err(with_prefix(
+                Fail::refused("blocked", "no plan is derivable after the committed prefix")
+                    .residual(json!({"kind": "blocked", "blockers": residual})),
+            ))
+        }
+        Run::Finished(Plot::Ready(plan)) => plan,
+    };
+    let obligation: Vec<String> = plan
+        .units
+        .first()
+        .map(|u| u.steps.iter().map(|d| d.0.to_hex()).collect())
+        .unwrap_or_default();
+    let remaining: Vec<usize> = plan.units.iter().map(|u| u.steps.len()).collect();
+    match execute_next(root, goal, intent, head, &plan, &mut cx.meter, cx.budget) {
+        Ok(Run::Finished(r)) => Ok(Step::Committed(r)),
+        Ok(Run::Unfinished(stop)) => {
+            let mut f = Fail::refused("unfinished", "the next unit was interrupted")
+                .residual(json!({"kind": "unevaluated", "obligation": obligation,
+                       "remaining_units": remaining, "cursor": stop.unsearched}));
+            f.stop = Some(stop);
+            Err(with_prefix(f))
+        }
+        Err(e) => Err(with_prefix(Fail::from(e).residual(json!({
+            "kind": "refused_unit",
+            "obligation": obligation,
+            "remaining_units": remaining,
+        })))),
+    }
+}
+
+fn cmd_finish(cx: &mut Cx) -> Result<Out, Fail> {
+    let req: PlotReq = request(cx.args)?;
+    let root = world_root(cx.args)?.to_path_buf();
+    let goal: Goal = doc(&req.goal)?;
+    let goal_ref = doc_ref(&goal)?;
+    let result = finished!(check_goal(
+        &root,
+        &goal,
+        req.target,
+        &req.bindings,
+        &mut cx.meter
+    )?);
+    match result {
+        Finish::Satisfied(check) => {
+            let completion = Completion {
+                target: req.target,
+                check,
+            };
+            let body = json!({"kind": "satisfied", "completion": embedded(&completion)?});
+            Ok(Out::finished(&body).input("goal", goal_ref).pin(req.target))
+        }
+        Finish::Remaining(items) => Err(Fail::refused(
+            "unfinished",
+            "the goal is not satisfied at the supplied pin",
+        )
+        .residual(json!({"kind": "remaining", "items": items}))),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompletionReq {
+    goal: Value,
+    intent: BoundIntent,
+    target: Pin,
+    completion: Value,
+}
+
+fn cmd_verify_completion(cx: &mut Cx) -> Result<Out, Fail> {
+    let req: CompletionReq = request(cx.args)?;
+    let root = world_root(cx.args)?.to_path_buf();
+    let goal: Goal = doc(&req.goal)?;
+    let completion: Completion = doc(&req.completion)?;
+    let check = finished!(verify_completion(
+        &root,
+        &goal,
+        &req.intent,
+        req.target,
+        &completion,
+        &mut cx.meter
+    )?);
+    Ok(Out::finished(&json!({"kind": "verified", "check": check}))
+        .input("goal", req.intent.goal.clone())
+        .pin(req.target))
+}
+
+// ---------------------------------------------------------------------------
+// verify / verify-plan / verify-log
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VerifyReq {
+    edge: PubEdge,
+}
+
+fn cmd_verify(cx: &mut Cx) -> Result<Out, Fail> {
+    let req: VerifyReq = request(cx.args)?;
+    let root = world_root(cx.args)?.to_path_buf();
+    v2::verify_edge(&root, &req.edge, cx.budget)?;
+    let artifact = Ref {
+        format: "brix.world.publication-record@2".into(),
+        digest: req.edge.record,
+    };
+    Ok(Out::finished(&json!({
+        "artifact": artifact,
+        "verified_at": req.edge.child
+    }))
+    .pin(req.edge.parent)
+    .pin(req.edge.child))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VerifyPlanReq {
+    goal: Value,
+    intent: BoundIntent,
+    target: Pin,
+    artifact: Ref,
+}
+
+fn cmd_verify_plan(cx: &mut Cx) -> Result<Out, Fail> {
+    let req: VerifyPlanReq = request(cx.args)?;
+    let root = world_root(cx.args)?.to_path_buf();
+    let goal: Goal = doc(&req.goal)?;
+    let plan: Plan = artifact_doc(cx.args, &req.artifact)?;
+    let verified = finished!(verify_plan(
+        &root,
+        &goal,
+        &req.intent,
+        req.target,
+        &plan,
+        &mut cx.meter,
+        cx.budget
+    )?);
+    let artifact = doc_ref(verified.plan())?;
+    let mut out = Out::finished(&json!({"artifact": artifact, "verified_at": req.target}))
+        .input("goal", req.intent.goal.clone())
+        .pin(req.target);
+    out.plan = Some(artifact);
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VerifyLogReq {
+    goal: Value,
+    spec: Value,
+    artifact: Ref,
+}
+
+fn cmd_verify_log(cx: &mut Cx) -> Result<Out, Fail> {
+    let req: VerifyLogReq = request(cx.args)?;
+    let (_root, store, _ids) = open_world(cx.args)?;
+    let goal: ReadOnlyGoal = doc(&req.goal)?;
+    let spec: ReadOnlySpec = doc(&req.spec)?;
+    let log: ReadOnlyLog = artifact_doc(cx.args, &req.artifact)?;
+    let spec_ref = doc_ref(&spec)?;
+    if goal.spec != spec_ref {
+        return Err(Fail::refused(
+            "goal_spec_mismatch",
+            "the goal names a different spec",
+        ));
+    }
+    let checked = finished!(admit_read_only_spec(
+        store.catalogue(),
+        spec,
+        &mut cx.meter
+    )?);
+    let result = finished!(verify_read_only_log(
+        &store,
+        &goal,
+        &checked,
+        &log,
+        &mut cx.meter
+    )?);
+    if result.log != log {
+        return Err(Fail::refused(
+            "log_differs",
+            "the supplied log differs from the replayed log",
+        ));
+    }
+    if result.finish != ReadOnlyFinish::Satisfied {
+        return Err(Fail::refused(
+            "unfinished",
+            "the replayed log is not saturated",
+        ));
+    }
+    Ok(
+        Out::finished(&json!({"artifact": req.artifact, "verified_at": goal.pin}))
+            .input("spec", spec_ref)
+            .pin(goal.pin),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Morphisms and Δ / Σ / Π
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MorphismReq {
+    source_schema: Schema,
+    target_schema: Schema,
+    morphism: Value,
+}
+
+fn catalogue(schema: Schema) -> Result<Catalogue, Fail> {
+    Catalogue::new(schema).map_err(Fail::from)
+}
+
+fn cmd_morphism_check(cx: &mut Cx) -> Result<Out, Fail> {
+    let req: MorphismReq = request(cx.args)?;
+    let (c, d) = (catalogue(req.source_schema)?, catalogue(req.target_schema)?);
+    let m: Morphism = doc(&req.morphism)?;
+    let m_ref = doc_ref(&m)?;
+    let check = finished!(check_morphism(&c, &d, &m, &mut cx.meter)?);
+    let exit = match check {
+        MapCheck::Preserved(_) => EXIT_SUCCESS,
+        MapCheck::NotPreserved { .. } => EXIT_REJECTED_OR_UNKNOWN,
+    };
+    Ok(
+        Out::raw(json!({"kind": "finished", "value": check.to_dto()}), exit)
+            .input("morphism", m_ref),
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MappingReq {
+    /// The schema of the side the world does NOT hold (Δ: source, Σ/Π: target).
+    other_schema: Schema,
+    morphism: Value,
+    pin: Pin,
+}
+
+/// Admit the morphism between the world's catalogue and `other`.
+fn checked_morphism(
+    kind: MappingKind,
+    store: &PinnedStore,
+    req_other: Schema,
+    morphism: &Value,
+    meter: &mut Meter,
+) -> Result<Result<CheckedMorphism, Out>, Fail> {
+    let other = catalogue(req_other)?;
+    let m: Morphism = doc(morphism)?;
+    let world = store.catalogue().clone();
+    let (c, d) = match kind {
+        // Δ reads an instance of the TARGET.
+        MappingKind::Delta => (other, world),
+        _ => (world, other),
+    };
+    match checked_run(check_morphism(&c, &d, &m, meter)?) {
+        Err(out) => Ok(Err(out)),
+        Ok(MapCheck::Preserved(cm)) => Ok(Ok(cm)),
+        Ok(not @ MapCheck::NotPreserved { .. }) => Ok(Err(Out::raw(
+            json!({"kind": "finished", "value": not.to_dto()}),
+            EXIT_REJECTED_OR_UNKNOWN,
+        ))),
+    }
+}
+
+fn map_result<T: WireDoc>(result: MapResult<T>) -> Result<Out, Fail> {
+    Ok(match result {
+        MapResult::Computed(v) => {
+            let artifact = doc_ref(&v)?;
+            let body = json!({
+                "kind": "computed",
+                "artifact": artifact,
+                "document": embedded(&v)?,
+            });
+            Out::finished(&body)
+        }
+        MapResult::Unsupported { reason, object } => Out::raw(
+            json!({"kind": "finished", "value": {"kind": "unsupported", "reason": reason, "object": object}}),
+            EXIT_REJECTED_OR_UNKNOWN,
+        ),
+        MapResult::Contradicted(conflict) => Out::raw(
+            json!({"kind": "finished", "value": {"kind": "contradicted", "conflict": conflict}}),
+            EXIT_REJECTED_OR_UNKNOWN,
+        ),
+    })
+}
+
+fn cmd_mapping(cx: &mut Cx, kind: MappingKind) -> Result<Out, Fail> {
+    let req: MappingReq = request(cx.args)?;
+    let (_root, store, ids) = open_world(cx.args)?;
+    let cm = match checked_morphism(kind, &store, req.other_schema, &req.morphism, &mut cx.meter)? {
+        Ok(cm) => cm,
+        Err(out) => return Ok(out),
+    };
+    let m_ref = cm.reference().clone();
+    let inst = finished!(scan_at(&store, req.pin, &ids, &mut cx.meter)?);
+    let out = match kind {
+        MappingKind::Delta => {
+            map_result::<View>(finished!(delta_view(&cm, &inst, &mut cx.meter)?))?
+        }
+        MappingKind::Sigma => map_result::<Sigma>(finished!(sigma(&cm, &inst, &mut cx.meter)?))?,
+        MappingKind::Pi => map_result::<Pi>(finished!(pi(&cm, &inst, &mut cx.meter)?))?,
+    };
+    Ok(out.input("morphism", m_ref).pin(req.pin))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ViewReq {
+    kind: String,
+    other_schema: Schema,
+    morphism: Value,
+    pin: Pin,
+    artifact: Ref,
+}
+
+fn cmd_verify_view(cx: &mut Cx) -> Result<Out, Fail> {
+    let req: ViewReq = request(cx.args)?;
+    let kind = match req.kind.as_str() {
+        "delta" => MappingKind::Delta,
+        "sigma" => MappingKind::Sigma,
+        "pi" => MappingKind::Pi,
+        other => return Err(Fail::usage(format!("unknown mapping kind `{other}`"))),
+    };
+    let (_root, store, ids) = open_world(cx.args)?;
+    let cm = match checked_morphism(kind, &store, req.other_schema, &req.morphism, &mut cx.meter)? {
+        Ok(cm) => cm,
+        Err(out) => return Ok(out),
+    };
+    let path = cx
+        .args
+        .artifact
+        .as_ref()
+        .ok_or_else(|| Fail::usage("missing --artifact FILE"))?;
+    let bytes = read_bytes(path)?;
+    let mut retained = RetainedArtifacts::new();
+    // The retained map is keyed by the reference the caller CLAIMS; the
+    // production verifier re-hashes the bytes and refuses a mismatch.
+    let claimed = retained.insert_raw(&req.artifact.format, bytes);
+    if claimed != req.artifact {
+        return Err(Fail::refused(
+            "artifact_digest",
+            "the artifact bytes do not match the expected reference",
+        ));
+    }
+    let ctx = VerifyContext {
+        ids: &ids,
+        retained: &retained,
+    };
+    let verified = brix_kb::world::categorical::morphism::verify_mapping(
+        &store,
+        &ctx,
+        kind,
+        &cm,
+        req.pin,
+        &req.artifact,
+        &mut cx.meter,
+    )?;
+    let _artifact = finished!(verified);
+    Ok(
+        Out::finished(&json!({"artifact": req.artifact, "verified_at": req.pin}))
+            .input("morphism", cm.reference().clone())
+            .pin(req.pin),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// impact / recheck-claim
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImpactReq {
+    from: Pin,
+    to: Pin,
+    #[serde(default)]
+    claims: Option<PathBuf>,
+    scope: InventoryScope,
+}
+
+fn cmd_impact(cx: &mut Cx) -> Result<Out, Fail> {
+    let req: ImpactReq = request(cx.args)?;
+    let (_root, store, _ids) = open_world(cx.args)?;
+    let claims = claim_source(&req.claims)?;
+    let delta = finished!(verify_delta(&store, req.from, req.to, &mut cx.meter)?);
+    let report = finished!(impact(
+        &store,
+        &Extractors::new(),
+        &delta,
+        &claims,
+        &req.scope,
+        &mut cx.meter
+    )?);
+    let complete = report.before_inventory.complete && report.after_inventory.complete;
+    let summary = report.summary();
+    let exit = if complete {
+        EXIT_SUCCESS
+    } else {
+        EXIT_REJECTED_OR_UNKNOWN
+    };
+    let body = json!({"report": embedded(&report)?, "summary": summary});
+    Ok(Out::raw(json!({"kind": "finished", "value": body}), exit)
+        .pin(req.from)
+        .pin(req.to))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecheckReq {
+    target: Value,
+}
+
+/// The CLI-level extension of F8 `RecheckTarget`: replay a retained refusal.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetainedViolation {
+    #[allow(dead_code)]
+    kind: String,
+    request: UnitRequest,
+    site: GateSite,
+    evidence: Ref,
+}
+
+fn cmd_recheck(cx: &mut Cx) -> Result<Out, Fail> {
+    let req: RecheckReq = request(cx.args)?;
+    let (root, store, _ids) = open_world(cx.args)?;
+    if req.target.get("kind").and_then(Value::as_str) == Some("retained_violation") {
+        let rv: RetainedViolation =
+            serde_json::from_value(req.target).map_err(|e| Fail::input(format!("target: {e}")))?;
+        return match v2::verify_violation(&root, &rv.request, &rv.site, &rv.evidence, cx.budget) {
+            Ok(v) => Ok(Out::raw(
+                json!({"kind": "finished", "value": {
+                    "kind": "violated",
+                    "grade": null,
+                    "gate": v.gate(),
+                    "site": v.site(),
+                    "subject": v.subject(),
+                    "evidence": v.evidence(),
+                }}),
+                EXIT_REJECTED_OR_UNKNOWN,
+            )),
+            Err(PreviewError::World(brix_kb::world::WorldError::Io(e)))
+                if e.kind() == std::io::ErrorKind::NotFound =>
+            {
+                Err(Fail::refused(
+                    "missing_target",
+                    "the retained violation is not present in the world",
+                )
+                .residual(json!({"kind": "recheck", "state": "missing_target"})))
+            }
+            Err(PreviewError::BudgetExceeded) => Err(Fail::refused(
+                "interrupted",
+                "the replay budget was exhausted before the dual was verified",
+            )
+            .residual(json!({"kind": "recheck", "state": "interrupted"}))),
+            Err(e) => Err(Fail::preview(e)),
+        };
+    }
+    let target: RecheckTarget =
+        serde_json::from_value(req.target).map_err(|e| Fail::input(format!("target: {e}")))?;
+    if !matches!(target, RecheckTarget::Claim { .. }) {
+        return Err(Fail::unsupported(
+            "recheck_gate_target",
+            "gate and read-finish recheck targets need the checked-publication context, which the production store does not carry yet (recheck_at answers Pending)",
+        ));
+    }
+    let result = finished!(recheck_at(
+        &store,
+        &Extractors::new(),
+        &target,
+        &mut cx.meter
+    )?);
+    Ok(match result {
+        Recheck::Established(j) => Out::finished(&json!({
+            "kind": "established",
+            "grade": j.at_grade(),
+        })),
+        Recheck::Violated(v) => Out::raw(
+            json!({"kind": "finished", "value": {
+                "kind": "violated",
+                "grade": null,
+                "binding": v.binding(),
+                "locus": v.locus(),
+                "witness": v.witness(),
+                "polarity": v.polarity(),
+            }}),
+            EXIT_REJECTED_OR_UNKNOWN,
+        ),
+        Recheck::Pending { reason } => Out::raw(
+            json!({"kind": "finished", "value": {"kind": "pending", "reason": reason}}),
+            EXIT_REJECTED_OR_UNKNOWN,
+        ),
+    })
+}

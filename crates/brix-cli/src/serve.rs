@@ -642,6 +642,7 @@ fn dispatch_program_method(
                 &package_paths,
                 &input_paths,
                 optional_bool_field(params, "deny_pruned_inputs"),
+                false,
                 invocation,
             )
         }),

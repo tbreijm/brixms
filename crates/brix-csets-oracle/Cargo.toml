@@ -6,6 +6,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[[bin]]
+name = "brix-csets-oracle"
+path = "src/bin/brix-csets-oracle.rs"
+
 [dependencies]
 brix-canon = { workspace = true }
 
