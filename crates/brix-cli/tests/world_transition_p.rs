@@ -728,7 +728,7 @@ fn proj_input(pw: &ProjWorld, map: &ProjectionMap, mutate: impl Fn(&mut Value)) 
             "program_before": pin_json(pw.q.0),
             "program_after": pin_json(pw.q.1),
             "mapping": serde_json::to_value(doc_ref(map).unwrap()).unwrap(),
-            "required_scope": {"kind": "registered_world"},
+            "required_scope": {"kind": "explicit", "keys": []},
         },
         "receipt": doc(encode_doc(&receipt).unwrap()),
         "map": doc(encode_doc(map).unwrap()),
@@ -762,6 +762,30 @@ fn verify_projection_exit_codes_partial_coverage_and_refusals() {
     );
     // Pins are carried in the run report, never conflated across worlds.
     assert_eq!(ok.body()["run"]["pins"].as_array().unwrap().len(), 4);
+
+    // Empty gap sets do not make coverage complete: a registered-world scope
+    // must resolve its inventory at both endpoints, and with no registered
+    // extractors it cannot. Exit 1, named missing scope, never "complete".
+    let reg = run_it(&proj_input(&pw, &map, |v| {
+        v["target"]["required_scope"] = json!({"kind": "registered_world"});
+    }));
+    assert_eq!(reg.code, 1, "{}", reg.stdout);
+    assert_eq!(reg.value()["coverage"], "partial");
+    assert!(reg.value()["source_gaps"].as_array().unwrap().is_empty());
+    assert!(reg.value()["destination_gaps"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        reg.value()["expected_inventory"]["before"]["complete"],
+        false
+    );
+    assert!(reg.value()["expected_inventory"]["after"]["missing_scopes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m == "no_registered_extractors"));
+    assert_eq!(reg.value()["program_evidence"], "authenticated_pin");
 
     // An EMPTY map is refused whichever side names it.
     let empty = ProjectionMap {

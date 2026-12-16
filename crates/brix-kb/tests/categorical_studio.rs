@@ -14,14 +14,15 @@ use brix_kb::world::impact::classify::{
     ClaimEvaluator, ClaimKey, ClaimKind, Evaluated, Extractors, ReadView, ValueImpact,
 };
 use brix_kb::world::impact::decision::{decision_changes, decision_impact, DecisionSubject};
-use brix_kb::world::impact::delta::{Edge, Edit, VerifiedEdge};
+use brix_kb::world::impact::delta::{diff_edits, Edge, Edit, VerifiedEdge};
 use brix_kb::world::impact::transport::{
     impact_edge, record_deps, ClaimRef, ClaimSource, Destination, Inventory, InventoryScope,
     Membership,
 };
 use brix_kb::world::projection::{
     build_projection_receipt, projected_impact, verify_projection, FootprintImpact, MemoryProgram,
-    ProjectionMap, ProjectionReceipt, ProjectionTarget, RelationMap, WorldProgram,
+    ProjectionMap, ProjectionReceipt, ProjectionTarget, RelationMap, VerifiedProjection,
+    WorldProgram,
 };
 use brix_kb::world::transition_contract::{doc_ref, Limit, Meter, MeterLimits, Pin, Run};
 use brix_kb::world::transition_contract::{Point, ReadMode, Ref, WorldIds};
@@ -3097,7 +3098,74 @@ fn managed_pair() -> (Rows, Rows) {
     (before, after)
 }
 
+/// The same program rows as a REAL journaled program world: authenticated
+/// pin evidence, unlike the caller-attested `MemoryProgram`.
+struct RealProgram {
+    _dir: Fx,
+    program: WorldProgram,
+    q0: Pin,
+    q1: Pin,
+}
+
+fn real_program(p0: &Rows, p1: &Rows) -> RealProgram {
+    let dir = Fx::new();
+    let root = dir.0.join("program");
+    let sources = BTreeMap::from([
+        (
+            "catalogue".to_string(),
+            "export rel input motifs: { id: Str } key id\nexport rel input motif_uses: { id: Str, motif: Str, song: Str } key id\n".to_string(),
+        ),
+        (
+            "identity".to_string(),
+            "export rel input songs: { id: Str } key id\n".to_string(),
+        ),
+        (
+            "claims".to_string(),
+            "export rel input claims: { id: Str, value: Str } key id\nexport rel input registry: { id: Str } key id\n".to_string(),
+        ),
+        (
+            "root".to_string(),
+            concat!(
+                "use catalogue\nuse identity\nuse claims\n",
+                "rel derived a = select { id: x.id } from x in catalogue::motifs\n",
+                "rel derived b = select { id: x.id } from x in catalogue::motif_uses\n",
+                "rel derived c = select { id: x.id } from x in identity::songs\n",
+                "rel derived d = select { id: x.id } from x in claims::claims\n",
+                "rel derived e = select { id: x.id } from x in claims::registry\n"
+            )
+            .to_string(),
+        ),
+    ]);
+    let mut world =
+        brix_kb::world::WorldSession::from_program_with_sources(&root, "root", &sources)
+            .expect("the minimal program opens");
+    world
+        .apply_batch(WorldBatch::new(
+            0,
+            "seed",
+            ops_of_edits(&diff_edits(&Rows::new(), p0)),
+        ))
+        .unwrap();
+    let q0 = studio_pin(&world);
+    world
+        .apply_batch(WorldBatch::new(
+            1,
+            "next",
+            ops_of_edits(&diff_edits(p0, p1)),
+        ))
+        .unwrap();
+    let q1 = studio_pin(&world);
+    drop(world);
+    RealProgram {
+        _dir: dir,
+        program: WorldProgram { root },
+        q0,
+        q1,
+    }
+}
+
 struct F8Fixture {
+    real: RealProgram,
     store: PinnedStore,
     program: MemoryProgram,
     edge: Edge,
@@ -3136,6 +3204,7 @@ fn f8_fixture(_verified_with: &ProjectionMap, registry_before: bool) -> F8Fixtur
     p1.extend(extra(true));
     let (q0, q1) = (dpin(1), dpin(2));
     F8Fixture {
+        real: real_program(&p0, &p1),
         store,
         program: MemoryProgram(vec![(q0, p0.clone()), (q1, p1)]),
         edge: Edge {
@@ -3151,13 +3220,36 @@ fn f8_fixture(_verified_with: &ProjectionMap, registry_before: bool) -> F8Fixtur
 }
 
 fn f8_target(fx: &F8Fixture, m: &ProjectionMap) -> ProjectionTarget {
+    f8_target_on(fx, m, fx.q0, fx.q1)
+}
+fn f8_target_on(fx: &F8Fixture, m: &ProjectionMap, q0: Pin, q1: Pin) -> ProjectionTarget {
     ProjectionTarget {
         source: fx.edge,
-        program_before: fx.q0,
-        program_after: fx.q1,
+        program_before: q0,
+        program_after: q1,
         mapping: doc_ref(m).unwrap(),
         required_scope: InventoryScope::RegisteredWorld,
     }
+}
+/// Verify over the REAL journaled program world (authenticated pins).
+fn f8_verify_real(fx: &F8Fixture, m: &ProjectionMap) -> VerifiedProjection {
+    let (q0, q1) = (fx.real.q0, fx.real.q1);
+    let r =
+        fin(
+            build_projection_receipt(&fx.store, &fx.real.program, m, fx.edge, q0, q1, &mut big())
+                .unwrap(),
+        );
+    let vp = fin(verify_projection(
+        &fx.store,
+        &fx.real.program,
+        &f8_target_on(fx, m, q0, q1),
+        &r,
+        m,
+        &mut big(),
+    )
+    .unwrap());
+    assert!(vp.authenticated_pin_evidence());
+    vp
 }
 fn f8_receipt(fx: &F8Fixture, m: &ProjectionMap) -> ProjectionReceipt {
     fin(
@@ -3238,10 +3330,7 @@ fn studio_projection_cannot_substitute_empty_map_or_wrong_before_pin() {
     partial.relations.retain(|r| r.source != "use");
     partial.excluded_relations.insert("use".into());
     let fp = f8_fixture(&partial, true);
-    let pt = f8_target(&fp, &partial);
-    let pr = f8_receipt(&fp, &partial);
-    let pv =
-        fin(verify_projection(&fp.store, &fp.program, &pt, &pr, &partial, &mut big()).unwrap());
+    let pv = f8_verify_real(&fp, &partial);
     assert!(pv.excluded_relations().contains("use"));
     let uses = BTreeSet::from(["catalogue::motif_uses".to_string()]);
     assert!(matches!(
@@ -3257,7 +3346,7 @@ fn studio_projection_cannot_substitute_empty_map_or_wrong_before_pin() {
     // dependency records are verified, yet the verdict is Unknown, not Stable.
     let ex = studio_extractors();
     let mut hints = ProgramHints::default();
-    hints.retain(&ex, &fp.p0_rows, &Point::Published(fp.q0));
+    hints.retain(&ex, &fp.p0_rows, &Point::Published(fp.real.q0));
     let rep = fin(projected_impact(&pv, &ex, &hints, &mut big()).unwrap());
     let keep = rep
         .claims
@@ -3272,14 +3361,30 @@ fn studio_projection_cannot_substitute_empty_map_or_wrong_before_pin() {
     }
     // Control: with the FULL map the same survivor is Stable.
     let mut hints = ProgramHints::default();
-    hints.retain(&ex, &fx.p0_rows, &Point::Published(fx.q0));
-    let rep = fin(projected_impact(&vp, &ex, &hints, &mut big()).unwrap());
+    hints.retain(&ex, &fx.p0_rows, &Point::Published(fx.real.q0));
+    let vpr = f8_verify_real(&fx, &m);
+    let rep = fin(projected_impact(&vpr, &ex, &hints, &mut big()).unwrap());
     let keep = rep
         .claims
         .iter()
         .find(|c| c.key.entity == dkey("song-keep", "alt-motif"))
         .unwrap();
     assert_eq!(keep.value_impact, ValueImpact::Stable, "{keep:?}");
+    // The SAME projection over caller-attested rows never reports it settled.
+    let mut mem_hints = ProgramHints::default();
+    mem_hints.retain(&ex, &fx.p0_rows, &Point::Published(fx.q0));
+    let mem_rep = fin(projected_impact(&vp, &ex, &mem_hints, &mut big()).unwrap());
+    assert!(!vp.authenticated_pin_evidence());
+    assert!(!mem_rep.claims.is_empty());
+    assert!(mem_rep.claims.iter().all(|c| matches!(
+        &c.value_impact,
+        ValueImpact::Unknown { reasons } if reasons.contains("caller_attested")
+            || !reasons.is_empty()
+    )));
+    assert!(mem_rep.claims.iter().any(|c| matches!(
+        &c.value_impact,
+        ValueImpact::Unknown { reasons } if reasons.contains("caller_attested")
+    )));
 }
 
 #[test]
@@ -3288,17 +3393,9 @@ fn deleted_claim_and_unrechecked_survivor_have_distinct_wire_membership() {
     let ex = studio_extractors();
     let report_for = |registry_before: bool| {
         let fx = f8_fixture(&m, registry_before);
-        let vp = fin(verify_projection(
-            &fx.store,
-            &fx.program,
-            &f8_target(&fx, &m),
-            &f8_receipt(&fx, &m),
-            &m,
-            &mut big(),
-        )
-        .unwrap());
+        let vp = f8_verify_real(&fx, &m);
         let mut hints = ProgramHints::default();
-        hints.retain(&ex, &fx.p0_rows, &Point::Published(fx.q0));
+        hints.retain(&ex, &fx.p0_rows, &Point::Published(fx.real.q0));
         let rep = fin(projected_impact(&vp, &ex, &hints, &mut big()).unwrap());
         (fx, rep)
     };
@@ -3364,7 +3461,7 @@ fn deleted_claim_and_unrechecked_survivor_have_distinct_wire_membership() {
     assert_eq!(gone["receipt_valid_at"]["kind"], "exact_pin");
     assert_eq!(
         gone["receipt_valid_at"]["value"]["revision_seq"],
-        fx.q0.revision_seq
+        fx.real.q0.revision_seq
     );
     assert_ne!(gone["destination"]["kind"], "rechecked");
     // The projected EMPTY aggregate gains members: uses_of(NEW) was 0.
@@ -3429,25 +3526,27 @@ fn deleted_claim_and_unrechecked_survivor_have_distinct_wire_membership() {
         a.extend(extra.clone());
         let mut b = m.apply(&mb).rows;
         b.extend(extra);
-        MemoryProgram(vec![(dpin(3), a), (dpin(4), b)])
+        (real_program(&a, &b), a)
     };
+    let (prog, calm_before) = prog;
+    let (q0c, q1c) = (prog.q0, prog.q1);
     let edge = Edge {
         parent: s0,
         child: s1,
     };
     let t = ProjectionTarget {
         source: edge,
-        program_before: dpin(3),
-        program_after: dpin(4),
+        program_before: q0c,
+        program_after: q1c,
         mapping: doc_ref(&m).unwrap(),
         required_scope: InventoryScope::RegisteredWorld,
     };
     let r = fin(
-        build_projection_receipt(&store, &prog, &m, edge, dpin(3), dpin(4), &mut big()).unwrap(),
+        build_projection_receipt(&store, &prog.program, &m, edge, q0c, q1c, &mut big()).unwrap(),
     );
-    let vp = fin(verify_projection(&store, &prog, &t, &r, &m, &mut big()).unwrap());
+    let vp = fin(verify_projection(&store, &prog.program, &t, &r, &m, &mut big()).unwrap());
     let mut hints = ProgramHints::default();
-    hints.retain(&ex, &prog.0[0].1, &Point::Published(dpin(3)));
+    hints.retain(&ex, &calm_before, &Point::Published(q0c));
     let calm = fin(projected_impact(&vp, &ex, &hints, &mut big()).unwrap());
     assert!(calm.summary().all_stable, "{:?}", calm.summary());
 }
@@ -3481,5 +3580,58 @@ fn checked_policy_and_seed_fixtures_match_the_code() {
     assert_eq!(
         fs::read(fixture_dir().join("studio_seed_rows.json")).unwrap(),
         seed_json
+    );
+}
+
+#[test]
+fn review_aggregate_unmapped_member() {
+    let m = studio_map();
+    let mut fx = f8_fixture(&m, true);
+    for (_, rows) in &mut fx.program.0 {
+        rows.insert(
+            id("catalogue::motif_uses", "program-only"),
+            fields(&[
+                ("id", "program-only"),
+                ("motif", "alt-motif"),
+                ("song", "song-keep"),
+            ]),
+        );
+    }
+    // Authenticated pins, so Unknown here is the extent check and not the
+    // caller-attested downgrade.
+    fx.real = real_program(&fx.program.0[0].1, &fx.program.0[1].1);
+    let ex = studio_extractors();
+    let mut hints = ProgramHints::default();
+    hints.retain(&ex, &fx.program.0[0].1, &Point::Published(fx.real.q0));
+    let vp = f8_verify_real(&fx, &m);
+    let rep = fin(projected_impact(&vp, &ex, &hints, &mut big()).unwrap());
+    let agg = rep
+        .claims
+        .iter()
+        .find(|c| c.key.entity == "alt-motif" && c.key.name == "uses_of")
+        .unwrap();
+    let use_count = |r: &Rows| {
+        r.iter()
+            .filter(|(k, f)| {
+                k.relation == "catalogue::motif_uses"
+                    && f.get("motif").is_some_and(|s| s == "alt-motif")
+            })
+            .count()
+    };
+    eprintln!(
+        "managed mapped counts {}->{} actual program {}->{} gaps={:?} aggregate={:?}",
+        use_count(&m.apply(&fx.managed_before).rows),
+        use_count(&m.apply(&fx.managed_after).rows),
+        use_count(&fx.program.0[0].1),
+        use_count(&fx.program.0[1].1),
+        vp.destination_gaps(),
+        agg.value_impact
+    );
+    let ValueImpact::Unknown { reasons } = &agg.value_impact else {
+        panic!("{:?}", agg.value_impact);
+    };
+    assert!(
+        reasons.contains("unaccounted_member:catalogue::motif_uses"),
+        "{reasons:?}"
     );
 }

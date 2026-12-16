@@ -2,8 +2,9 @@
 //! denials), the C-6 firing order, `Plot::Contradicted` with both origins,
 //! honest frontiers on budget, and independent replay of every new event kind.
 use brix_kb::world::categorical::execute::{
-    check_goal, drive, plot, BoundIntent, DriveOutcome, Finish, Plot,
+    check_goal, drive, finish_spec, plot, BoundIntent, DriveOutcome, Finish, Plot,
 };
+use brix_kb::world::categorical::final_goal::FinalGoal;
 use brix_kb::world::categorical::migrate_chase::{
     migrate_chase, verify_migrate_log, verify_migrate_run, ChaseInput, ClashCause, HeadVal,
     KeyPolicy, MEvent, MigrateError, MigrateLog, Mode, Origin, StTgd,
@@ -1433,4 +1434,148 @@ fn finish_requires_the_exact_source_derived_key() {
         fin(check_goal(&root, &goal, receipt.child, &[], &mut big()).unwrap()),
         Finish::Satisfied(_)
     ));
+}
+
+#[test]
+fn review_target_denial_with_revision() {
+    use brix_kb::world::categorical::execute::execute_next;
+    use brix_kb::world::categorical::plot::Revision;
+    let w = world(vec![
+        dir_simple("d1", "s1", "ok"),
+        (id("mirror", "m"), fields(&[("value", "ok")])),
+    ]);
+    let denial = Denial {
+        name: "no-bad".into(),
+        body: vec![atom("mirror", v("k"), &[("value", c("bad"))])],
+    };
+    let mut goal = goal_of(&w, vec![studio()], vec![], vec![], vec![denial]);
+    goal.spec.revise.push(Revision {
+        row: id("mirror", "m"),
+        set: fields(&[("value", "bad")]),
+    });
+    let root = w.fx.root();
+    if let Plot::Ready(p) = plot_at(&w, &goal) {
+        let receipt =
+            fin(execute_next(&root, &goal, &intent(&goal), w.p, &p, &mut big(), budget()).unwrap());
+        let edge = v2::ApplyReceipt::from(&receipt).edge;
+        let replay_ok = v2::verify_edge(&root, &edge, budget()).is_ok();
+        let finish = fin(check_goal(&root, &goal, receipt.child, &[], &mut big()).unwrap());
+        eprintln!(
+            "units {} head {}->{} replay_ok {} finish {:?}",
+            p.units.len(),
+            w.p.revision_seq,
+            receipt.child.revision_seq,
+            replay_ok,
+            finish
+        );
+        assert!(p.units.len() != 1 || matches!(finish, Finish::Satisfied(_)));
+    }
+}
+
+#[test]
+fn review_ground_key_must_match() {
+    use brix_kb::world::categorical::execute::{verify_completion, Completion};
+    let w = world(vec![
+        dir_simple("d1", "s1", "A"),
+        (id("succ", "other"), fields(&[("value", "A")])),
+    ]);
+    let goal = goal_of(&w, vec![studio()], vec![], vec![], vec![]);
+    let root = w.fx.root();
+    let ready = matches!(plot_at(&w, &goal), Plot::Ready(_));
+    let finish = fin(check_goal(&root, &goal, w.p, &[], &mut big()).unwrap());
+    if let Finish::Satisfied(check) = finish {
+        let c = Completion {
+            target: w.p,
+            check: *check,
+            adoption_docs: vec![],
+        };
+        let verified = verify_completion(&root, &goal, &intent(&goal), w.p, &c, &mut big()).is_ok();
+        eprintln!("dest succ/other=A, ST requires succ/s1=A. Ready? {ready}, finish satisfied, completion verified? {verified}");
+        assert!(!verified);
+    }
+}
+
+/// Blocker 1 (Astra 6.3), planner half: the denial is judged on the FINAL
+/// ground rows (revision applied), so the plan is blocked with a named item
+/// and the world is never advanced.
+#[test]
+fn final_denial_after_revision_blocks_the_plan_and_leaves_head() {
+    use brix_kb::world::categorical::plot::Revision;
+    let w = world(vec![
+        dir_simple("d1", "s1", "ok"),
+        (id("mirror", "m"), fields(&[("value", "ok")])),
+    ]);
+    let denial = Denial {
+        name: "no-bad".into(),
+        body: vec![atom("mirror", v("k"), &[("value", c("bad"))])],
+    };
+    let mut goal = goal_of(&w, vec![studio()], vec![], vec![], vec![denial]);
+    goal.spec.revise.push(Revision {
+        row: id("mirror", "m"),
+        set: fields(&[("value", "bad")]),
+    });
+    let root = w.fx.root();
+    let Plot::Blocked { residual } = plot_at(&w, &goal) else {
+        panic!("a plan whose final rows violate a denial must not be Ready");
+    };
+    assert!(
+        residual.iter().any(|b| matches!(b, Blocker::Unit { reason }
+            if reason.contains("denial:no-bad"))),
+        "the refusal names the violated denial: {residual:?}"
+    );
+    let rep = drive(&root, &goal, &intent(&goal), &mut big(), budget(), 4).unwrap();
+    assert!(!matches!(rep.outcome, DriveOutcome::Satisfied(_)));
+    assert!(rep.committed.is_empty());
+    assert_eq!(current_base(&root).unwrap(), w.p);
+}
+
+/// Blocker 1, publisher half: even a hand-built final unit (bypassing the
+/// planner) whose staged rows violate a goal denial is refused before a write
+/// token exists, naming the denial, with HEAD unchanged.
+#[test]
+fn publisher_refuses_a_final_unit_that_violates_a_goal_denial() {
+    let w = world(vec![
+        dir_simple("d1", "s1", "ok"),
+        (id("mirror", "m"), fields(&[("value", "ok")])),
+    ]);
+    let denial = Denial {
+        name: "no-bad".into(),
+        body: vec![atom("mirror", v("k"), &[("value", c("bad"))])],
+    };
+    let goal = goal_of(&w, vec![studio()], vec![], vec![], vec![denial.clone()]);
+    let root = w.fx.root();
+    let spec = fin(finish_spec(&root, &goal, w.p, &mut big()).unwrap());
+    let head = fs::read(root.join("HEAD")).unwrap();
+    let unit = || {
+        vec![
+            Rule {
+                left: BTreeMap::from([(id("mirror", "m"), fields(&[("value", "ok")]))]),
+                interface: Rows::new(),
+                right: Rows::new(),
+            },
+            add_rule(&[(id("mirror", "m"), fields(&[("value", "bad")]))]),
+        ]
+    };
+    let finish = |goal: FinalGoal| Purpose::Finish {
+        spec: spec.clone(),
+        goal,
+    };
+    let err = v2::preview_unit(
+        &root,
+        w.p,
+        unit(),
+        "k1",
+        finish(FinalGoal {
+            denials: vec![denial],
+            ..Default::default()
+        }),
+        budget(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&err, brix_kb::world::transition_preview::PreviewError::FinishViolated { items }
+            if items == &["denial:no-bad".to_string()]),
+        "{err:?}"
+    );
+    assert_eq!(fs::read(root.join("HEAD")).unwrap(), head);
 }

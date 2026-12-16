@@ -1088,7 +1088,10 @@ fn final_unit_goal_check_runs_before_head_advances() {
         p,
         vec![add_rule(&[(id("song", "other"), fields(&[]))])],
         "bad",
-        Purpose::Finish { spec: spec.clone() },
+        Purpose::Finish {
+            spec: spec.clone(),
+            goal: Default::default(),
+        },
         budget(),
     );
     assert!(bad.is_err(), "unsatisfied goal must refuse before commit");

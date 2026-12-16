@@ -1009,7 +1009,8 @@ impl ImpactSummary {
 /// registered evaluator. An `AppliedGate` target replays the published unit's
 /// retained record and reports the named gate's judgment at the named site.
 /// A `ProposedGate` needs the request document ([`recheck_proposed_gate_at`]);
-/// a `ReadFinish` intent cannot be resolved from a bare reference, so both
+/// a `ReadFinish` intent cannot be resolved from a bare reference (see
+/// [`recheck_read_finish_at`]), so both
 /// stay `Pending` here, never a grade.
 pub fn recheck_at(
     store: &PinnedStore,
@@ -1050,7 +1051,7 @@ pub fn recheck_at_with(
         }
         RecheckTarget::ReadFinish { .. } => {
             return Ok(Run::Finished(Recheck::Pending {
-                reason: "read_finish_intent_not_resolvable_from_a_reference".into(),
+                reason: "read_finish_intent_document_not_supplied".into(),
             }))
         }
     };
@@ -1113,14 +1114,25 @@ fn gate_key(gate: &str, subject: Option<&Id>) -> ClaimKey {
 }
 
 fn gate_outcome(judgment: v2::GateJudgment, published_child: Option<Pin>) -> Recheck {
+    gate_outcome_at(judgment, published_child, None)
+}
+
+/// `gate_outcome`; `read_at` is the published pin a read-only finish gate was
+/// judged on (its locus is that pin, not a candidate).
+fn gate_outcome_at(
+    judgment: v2::GateJudgment,
+    published_child: Option<Pin>,
+    read_at: Option<Pin>,
+) -> Recheck {
     use super::super::transition_preview::proof_gate::wire::Side;
     use super::classify::ReadSide;
-    let (side, at) = match judgment.judged_at.side {
-        Side::Parent => (
+    let (side, at) = match (judgment.judged_at.side, read_at) {
+        (_, Some(pin)) => (ReadSide::Result, Point::Published(pin)),
+        (Side::Parent, None) => (
             ReadSide::Parent,
             Point::Published(judgment.judged_at.parent),
         ),
-        Side::Result => (
+        (Side::Result, None) => (
             ReadSide::Result,
             Point::Candidate {
                 parent: judgment.judged_at.parent,
@@ -1192,6 +1204,57 @@ fn recheck_applied(
             reason: "no_such_gate_at_site".into(),
         })),
         Ok(Some(j)) => Ok(Run::Finished(gate_outcome(j, Some(edge.child)))),
+        Err(e) => gate_error(e),
+    }
+}
+
+/// `recheck_at` for a `ReadFinish` whose exact bound intent the caller holds.
+/// The document must hash to the reference the target names. The named
+/// policy `FinishIntegrity` gate is replayed on the authenticated rows at the
+/// exact published target by the one shared finish-gate verifier
+/// (`v2::recheck_finish_gates`, also behind plot/finish/verify-completion);
+/// the judgment's locus is that published target. Nothing is published.
+pub fn recheck_read_finish_at(
+    store: &PinnedStore,
+    intent: &super::super::categorical::execute::BoundIntent,
+    target: &RecheckTarget,
+    budget: Budget,
+    m: &mut Meter,
+) -> Result<Run<Recheck>, DepError> {
+    let RecheckTarget::ReadFinish {
+        target: at,
+        intent: named,
+        gate,
+    } = target
+    else {
+        return Err(DepError::Invalid {
+            reason: "not a read-finish target".into(),
+        });
+    };
+    let digest = intent.intent_ref().map_err(|e| DepError::Invalid {
+        reason: e.to_string(),
+    })?;
+    if named.intent != digest {
+        return Err(DepError::Invalid {
+            reason: "intent document does not match the named reference".into(),
+        });
+    }
+    let Some(root) = store.world_root() else {
+        return Ok(Run::Finished(Recheck::Pending {
+            reason: "gate_recheck_needs_an_authenticated_managed_world".into(),
+        }));
+    };
+    if let Err(l) = m.charge(Limit::Work, 1) {
+        return unfinished(l);
+    }
+    match v2::recheck_finish_gates(root, *at, Some(gate), budget) {
+        Ok(v2::FinishGates::Holds(js)) => Ok(Run::Finished(match js.into_iter().next() {
+            Some(j) => gate_outcome_at(j, None, Some(*at)),
+            None => Recheck::Pending {
+                reason: "no_such_finish_gate".into(),
+            },
+        })),
+        Ok(v2::FinishGates::Violated(j)) => Ok(Run::Finished(gate_outcome_at(*j, None, Some(*at)))),
         Err(e) => gate_error(e),
     }
 }

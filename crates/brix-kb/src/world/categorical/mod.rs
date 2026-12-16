@@ -16,6 +16,7 @@ pub mod compose;
 pub mod delta;
 pub mod dpo;
 pub mod execute;
+pub mod final_goal;
 pub mod independence;
 pub mod match_search;
 pub mod migrate_chase;

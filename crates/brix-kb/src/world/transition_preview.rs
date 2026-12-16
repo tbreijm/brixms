@@ -187,6 +187,10 @@ pub enum PreviewError {
     InvalidInterface(RowId),
     Blocked(Box<Violation>),
     ResultMismatch,
+    /// The staged final rows violate the goal they were published to finish.
+    FinishViolated {
+        items: Vec<String>,
+    },
     InvalidRecord,
     InvalidRequestKey,
     GateInconclusive {

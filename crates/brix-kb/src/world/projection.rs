@@ -21,7 +21,9 @@
 use super::categorical::PinnedStore;
 use super::impact::classify::{extract, ClaimKey, Extractors, ValueImpact};
 use super::impact::delta::{diff_edits, unfinished, Edge, Edit, VerifiedDelta};
-use super::impact::transport::{impact_rows, ClaimSource, ImpactReport, InventoryScope};
+use super::impact::transport::{
+    impact_rows, verify_inventory_rows, ClaimSource, ImpactReport, Inventory, InventoryScope,
+};
 use super::transition_contract::{
     digest_hex, doc_ref, pin_strict, DepError, Extent, Id, Limit, Meter, Pin, Point, Ref, Run,
     WireDoc, D,
@@ -210,9 +212,37 @@ pub fn read_program_rows(
     Ok(Run::Finished(PinnedRows { pin, rows }))
 }
 
+/// Proof that a [`ProgramReader`] reads rows through the authenticated
+/// journal of the program world. The field is private: only this module can
+/// mint one, so a caller-supplied reader cannot claim it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AuthenticatedPinToken(());
+
+/// Where a program reader's rows came from. Checked by [`verify_projection`]
+/// and carried on the [`VerifiedProjection`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Provenance {
+    /// Rows read at an exact pin on the program world's own journal.
+    AuthenticatedPin(AuthenticatedPinToken),
+    /// Rows the caller supplied (tests, replay). Never authenticated pin
+    /// evidence.
+    CallerAttested,
+}
+
+/// What a verified projection reports about its program rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProgramEvidence {
+    AuthenticatedPin,
+    CallerAttested,
+}
+
 /// Where the destination (program) side's rows come from.
 pub trait ProgramReader {
     fn rows_at(&self, pin: &Pin, m: &mut Meter) -> Result<Run<Rows>, DepError>;
+    /// The provenance of the rows this reader returns. Mandatory: a reader
+    /// states it, and the verifier records it.
+    fn provenance(&self) -> Provenance;
 }
 
 /// A program world on disk, read through [`read_program_rows`].
@@ -225,6 +255,9 @@ impl ProgramReader for WorldProgram {
             Run::Finished(p) => Run::Finished(p.into_rows()),
             Run::Unfinished(s) => Run::Unfinished(s),
         })
+    }
+    fn provenance(&self) -> Provenance {
+        Provenance::AuthenticatedPin(AuthenticatedPinToken(()))
     }
 }
 
@@ -242,6 +275,9 @@ impl ProgramReader for MemoryProgram {
             return unfinished(l);
         }
         Ok(Run::Finished(rows.clone()))
+    }
+    fn provenance(&self) -> Provenance {
+        Provenance::CallerAttested
     }
 }
 
@@ -624,6 +660,14 @@ pub struct VerifiedProjection {
     mapped_delta: Vec<Edit>,
     dest_before: Rows,
     dest_after: Rows,
+    /// Destination fields (outside the map's declared fields) that changed on
+    /// a mapped row between the program pins.
+    field_gaps: BTreeSet<String>,
+    /// Program rows in a covered relation that the map does not account for
+    /// (no mapped source row), at each endpoint.
+    extra_before: Rows,
+    extra_after: Rows,
+    evidence: ProgramEvidence,
 }
 
 /// Stability of a claim footprint across a verified projection.
@@ -660,6 +704,28 @@ impl VerifiedProjection {
     pub fn destination_gaps(&self) -> &BTreeSet<String> {
         &self.dest_gaps
     }
+    /// Undeclared destination fields that changed on mapped rows.
+    pub fn destination_field_gaps(&self) -> &BTreeSet<String> {
+        &self.field_gaps
+    }
+    /// Program rows (either endpoint) in covered relations that no mapped
+    /// source row accounts for.
+    pub fn unaccounted_members(&self) -> BTreeSet<Id> {
+        self.extra_before
+            .keys()
+            .chain(self.extra_after.keys())
+            .cloned()
+            .collect()
+    }
+    /// Provenance of the program rows this projection was verified against.
+    pub fn program_evidence(&self) -> ProgramEvidence {
+        self.evidence
+    }
+    /// True only when the program rows were read through the authenticated
+    /// pin journal.
+    pub fn authenticated_pin_evidence(&self) -> bool {
+        self.evidence == ProgramEvidence::AuthenticatedPin
+    }
     /// The verified destination-coordinate delta.
     pub fn mapped_delta(&self) -> &[Edit] {
         &self.mapped_delta
@@ -668,8 +734,67 @@ impl VerifiedProjection {
     /// Classify a claim whose read footprint is `relations` (destination
     /// relation names). A claim outside the map, or reading a relation with
     /// an unexplained change, is Unknown (V-2).
+    ///
+    /// Without knowing how the claim reads, every relation is treated as
+    /// scanned in full: a program member the map does not account for makes
+    /// it Unknown.
     pub fn footprint(&self, relations: &BTreeSet<String>) -> FootprintImpact {
+        let scans: Vec<Extent> = relations
+            .iter()
+            .map(|r| Extent::All {
+                relation: r.clone(),
+            })
+            .collect();
+        self.classify(relations, &[], &scans)
+    }
+
+    /// Classify a claim by its exact reads: the rows it looks up and the
+    /// extents (selections) it scans.
+    pub fn classify_reads(&self, rows: &[Id], scans: &[Extent]) -> FootprintImpact {
+        let mut relations: BTreeSet<String> = rows.iter().map(|r| r.relation.clone()).collect();
+        for e in scans {
+            let (Extent::All { relation } | Extent::Incoming { relation, .. }) = e;
+            relations.insert(relation.clone());
+        }
+        self.classify(&relations, rows, scans)
+    }
+
+    /// Does a program row the map does not account for fall in this extent
+    /// (at either endpoint)?
+    fn extent_has_unaccounted(&self, extent: &Extent) -> bool {
+        let rows = self.extra_before.iter().chain(self.extra_after.iter());
+        match extent {
+            Extent::All { relation } => rows.into_iter().any(|(id, _)| &id.relation == relation),
+            Extent::Incoming {
+                relation,
+                arrow,
+                key,
+            } => rows
+                .into_iter()
+                .any(|(id, f)| &id.relation == relation && f.get(arrow).is_some_and(|v| v == key)),
+        }
+    }
+
+    /// Classify a claim by what it reads: relations, the specific rows it
+    /// looks up, and the extents (selections) it scans.
+    fn classify(
+        &self,
+        relations: &BTreeSet<String>,
+        row_reads: &[Id],
+        scans: &[Extent],
+    ) -> FootprintImpact {
         let mut reasons = BTreeSet::new();
+        for id in row_reads {
+            if self.extra_before.contains_key(id) || self.extra_after.contains_key(id) {
+                reasons.insert(format!("unaccounted_member:{}", id.relation));
+            }
+        }
+        for e in scans {
+            if self.extent_has_unaccounted(e) {
+                let (Extent::All { relation } | Extent::Incoming { relation, .. }) = e;
+                reasons.insert(format!("unaccounted_member:{relation}"));
+            }
+        }
         for r in relations {
             if !self.covered.contains(r) {
                 reasons.insert(format!("outside_projection:{r}"));
@@ -786,6 +911,42 @@ pub fn verify_projection(
             dest_gaps.insert(e.id.relation);
         }
     }
+    // Fields outside the declared set that changed on a mapped row: the source
+    // edge cannot explain them.
+    let mut field_gaps = BTreeSet::new();
+    for id in &coords {
+        let Some(decl) = map.declared_fields(&id.relation) else {
+            continue;
+        };
+        let undeclared = |rows: &Rows| -> BTreeMap<String, String> {
+            rows.get(id)
+                .map(|f| {
+                    f.iter()
+                        .filter(|(k, _)| !decl.contains(k.as_str()))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let (b, a) = (undeclared(&s.dest_before), undeclared(&s.dest_after));
+        for k in b.keys().chain(a.keys()).collect::<BTreeSet<_>>() {
+            if b.get(k) != a.get(k) {
+                field_gaps.insert(format!("unmapped_destination_field:{}.{k}", id.relation));
+                dest_gaps.insert(id.relation.clone());
+            }
+        }
+    }
+    // Program members of a covered relation that no mapped source row
+    // accounts for, at EACH endpoint (stable extras included).
+    let covered = map.covered_relations();
+    let extras = |rows: &Rows| -> Rows {
+        rows.iter()
+            .filter(|(id, _)| covered.contains(&id.relation) && !coords.contains(id))
+            .map(|(id, f)| (id.clone(), f.clone()))
+            .collect()
+    };
+    let extra_before = extras(&s.dest_before);
+    let extra_after = extras(&s.dest_after);
     let mut source_gaps = mb.gaps;
     source_gaps.extend(ma.gaps);
     // A mapped relation with an unmapped field is partial on that relation.
@@ -810,6 +971,13 @@ pub fn verify_projection(
         mapped_delta: diff_edits(&mb.rows, &ma.rows),
         dest_before: s.dest_before,
         dest_after: s.dest_after,
+        field_gaps,
+        extra_before,
+        extra_after,
+        evidence: match program.provenance() {
+            Provenance::AuthenticatedPin(_) => ProgramEvidence::AuthenticatedPin,
+            Provenance::CallerAttested => ProgramEvidence::CallerAttested,
+        },
     }))
 }
 
@@ -821,6 +989,13 @@ fn footprint_of(deps: &super::impact::classify::Deps) -> BTreeSet<String> {
         });
     }
     out
+}
+
+/// Classify a claim's exact reads (rows looked up, extents scanned).
+fn classify_deps(vp: &VerifiedProjection, deps: &super::impact::classify::Deps) -> FootprintImpact {
+    let rows: Vec<Id> = deps.rows.iter().map(|r| r.row.clone()).collect();
+    let scans: Vec<Extent> = deps.scans.iter().map(|s| s.extent.clone()).collect();
+    vp.classify_reads(&rows, &scans)
 }
 
 /// Impact of the verified projection on the PROGRAM world's claims, across
@@ -853,13 +1028,23 @@ pub fn projected_impact(
         Run::Finished(r) => r,
     };
     for c in &mut report.claims {
+        // Caller-attested rows are never authenticated pin evidence: no
+        // settled impact (Stable, MayChange or Changed) may be reported.
+        if !vp.authenticated_pin_evidence()
+            && !matches!(c.value_impact, ValueImpact::Unknown { .. })
+        {
+            c.value_impact = ValueImpact::Unknown {
+                reasons: BTreeSet::from(["caller_attested".to_string()]),
+            };
+            continue;
+        }
         if c.value_impact != ValueImpact::Stable {
             continue;
         }
         let Some((_, deps)) = extract(ex, &c.key, &vp.dest_before, &from) else {
             continue;
         };
-        if let FootprintImpact::Unknown { reasons } = vp.footprint(&footprint_of(&deps)) {
+        if let FootprintImpact::Unknown { reasons } = classify_deps(vp, &deps) {
             c.value_impact = ValueImpact::Unknown { reasons };
         }
     }
@@ -874,4 +1059,31 @@ pub fn claim_footprint(
 ) -> Option<BTreeSet<String>> {
     let at = Point::Published(vp.target.program_before);
     extract(ex, key, &vp.dest_before, &at).map(|(_, d)| footprint_of(&d))
+}
+
+/// The expected inventory of the projection's required scope, resolved at
+/// BOTH program endpoints from the verified program rows. Empty gap sets do
+/// not make coverage complete: the scope must resolve complete at each
+/// endpoint.
+pub fn resolve_projection_inventory(
+    vp: &VerifiedProjection,
+    ex: &Extractors,
+    claims: &dyn ClaimSource,
+) -> (Inventory, Inventory) {
+    let scope = &vp.target.required_scope;
+    let before = verify_inventory_rows(
+        ex,
+        &Point::Published(vp.target.program_before),
+        &vp.dest_before,
+        scope,
+        claims,
+    );
+    let after = verify_inventory_rows(
+        ex,
+        &Point::Published(vp.target.program_after),
+        &vp.dest_after,
+        scope,
+        claims,
+    );
+    (before.inventory().clone(), after.inventory().clone())
 }

@@ -598,7 +598,10 @@ fn finish_unit_of_rule2_steps_recomputes_the_goal() {
         denials: vec![],
         equalities: vec![],
     };
-    let finish = || Purpose::Finish { spec: spec.clone() };
+    let finish = || Purpose::Finish {
+        spec: spec.clone(),
+        goal: Default::default(),
+    };
     let (dir, root, base) = world("finish", &permissive(BTreeMap::new(), vec![]));
     let head = fs::read(root.join("HEAD")).unwrap();
     // The Rule2 update makes the goal body true but the head is missing.

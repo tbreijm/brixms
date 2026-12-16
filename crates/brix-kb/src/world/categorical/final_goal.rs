@@ -1,0 +1,135 @@
+//! The goal constraints a FINAL staged world must satisfy, independent of the
+//! planner's diff (Astra 6.3 blocker 1).
+//!
+//! A [`FinalGoal`] retains the full goal intent that the reduced
+//! `ReadOnlySpec` cannot express: declared target TGDs, EGDs and denials,
+//! revised rows (their exact final fields) and the source-to-target
+//! obligations that a witness satisfies. One verifier,
+//! [`FinalGoal::items`], judges plain staged rows. The planner applies it to
+//! the ground target (revisions already applied), the simulator and the
+//! publisher apply it to the staged rows before a write token is minted, and
+//! replay recomputes it from the retained request. `check_goal` reuses it for
+//! its constraint, revision and ST items, so there is one definition.
+
+use super::migrate_constraints::{match_scan, resolve, Denial, Env, TargetEgd, TargetTgd};
+use crate::world::transition_contract::{Limit, Meter};
+use crate::world::transition_preview::{RowId, Rows};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+type Fields = BTreeMap<String, String>;
+
+/// A revised row must hold exactly these fields.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FinalRow {
+    pub relation: String,
+    pub key: String,
+    /// `None`: the frame row is absent, so the revision is unsatisfiable.
+    pub fields: Option<Fields>,
+}
+
+/// An ST obligation: a row of `relation` (at `key` when ground) carries `head`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FinalSt {
+    pub item: String,
+    pub relation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    pub head: Fields,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FinalGoal {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tgds: Vec<TargetTgd>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub egds: Vec<TargetEgd>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub denials: Vec<Denial>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revisions: Vec<FinalRow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub st: Vec<FinalSt>,
+}
+
+impl FinalGoal {
+    pub fn is_empty(&self) -> bool {
+        self.tgds.is_empty()
+            && self.egds.is_empty()
+            && self.denials.is_empty()
+            && self.revisions.is_empty()
+            && self.st.is_empty()
+    }
+
+    /// Every item judged on `rows`, as `(name, satisfied)`.
+    pub fn items(&self, rows: &Rows, meter: &mut Meter) -> Result<Vec<(String, bool)>, Limit> {
+        let mut out = Vec::new();
+        for rev in &self.revisions {
+            let id = RowId {
+                relation: rev.relation.clone(),
+                key: rev.key.clone(),
+            };
+            out.push((
+                format!("revised:{}/{}", rev.relation, rev.key),
+                matches!((rows.get(&id), &rev.fields), (Some(a), Some(b)) if a == b),
+            ));
+        }
+        for st in &self.st {
+            meter.charge(Limit::Work, 1 + rows.len() as u64 / 8)?;
+            let has = |f: &Fields| st.head.iter().all(|(k, v)| f.get(k) == Some(v));
+            let satisfied = match &st.key {
+                Some(key) => rows
+                    .get(&RowId {
+                        relation: st.relation.clone(),
+                        key: key.clone(),
+                    })
+                    .is_some_and(has),
+                None => rows
+                    .iter()
+                    .any(|(id, f)| id.relation == st.relation && has(f)),
+            };
+            out.push((st.item.clone(), satisfied));
+        }
+        if self.tgds.is_empty() && self.egds.is_empty() && self.denials.is_empty() {
+            return Ok(out);
+        }
+        let scan: Vec<(RowId, Fields)> = rows.iter().map(|(i, f)| (i.clone(), f.clone())).collect();
+        for e in &self.egds {
+            let envs = match_scan(&e.body, &scan, &Env::new(), meter)?;
+            out.push((
+                format!("egd:{}", e.name),
+                envs.iter()
+                    .all(|env| resolve(&e.a, env) == resolve(&e.b, env)),
+            ));
+        }
+        for t in &self.tgds {
+            let mut ok = true;
+            for env in match_scan(&t.body, &scan, &Env::new(), meter)? {
+                ok &= !match_scan(&t.head, &scan, &env, meter)?.is_empty();
+            }
+            out.push((format!("tgd:{}", t.name), ok));
+        }
+        for d in &self.denials {
+            out.push((
+                format!("denial:{}", d.name),
+                match_scan(&d.body, &scan, &Env::new(), meter)?.is_empty(),
+            ));
+        }
+        Ok(out)
+    }
+
+    /// The names of every violated item on `rows`.
+    pub fn violations(&self, rows: &Rows, meter: &mut Meter) -> Result<Vec<String>, Limit> {
+        let mut bad: Vec<String> = self
+            .items(rows, meter)?
+            .into_iter()
+            .filter(|(_, ok)| !ok)
+            .map(|(name, _)| name)
+            .collect();
+        bad.sort();
+        Ok(bad)
+    }
+}

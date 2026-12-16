@@ -534,6 +534,132 @@ fn manual_apply_cannot_omit_mandatory_gate() {
     assert!(verify(&root, &r2, budget()).is_err());
 }
 
+/// M9 (carried over): `recheck_applied_gate` must replay the retained record
+/// (`verify_committed`), not trust its bytes. A well-formed record whose gate
+/// report is semantically forged (role swapped), with the record, the child
+/// revision and HEAD all rehashed consistently, passes every digest fence;
+/// only the independent replay refuses it. Mutation: drop the
+/// `verify_committed` call in `recheck_applied_gate` and this test fails.
+#[test]
+fn recheck_applied_gate_replays_and_refuses_a_consistently_rehashed_forgery() {
+    let (dir, base) = seeded(&grant_policy());
+    let root = dir.root();
+    let g = unit(
+        &root,
+        base,
+        vec![add(&[r("grant", "g1", &[("for_motif", "m1")])])],
+        "grant",
+    )
+    .unwrap();
+    let receipt = unit(
+        &root,
+        g.child,
+        vec![del(&[r("motif", "m1", &[("label", "a")])])],
+        "retire",
+    )
+    .unwrap();
+    let site = Site::Step { index: 0 };
+    let subject = id("motif", "m1");
+    // Control: the genuine record answers with the authorization judgment.
+    let genuine = recheck_applied_gate(
+        &root,
+        receipt.parent,
+        receipt.child,
+        &site,
+        "requires-grant",
+        Some(&subject),
+        budget(),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(genuine.positive);
+    assert_eq!(genuine.role, ProofGateRole::Authorization);
+    // Forge: swap the role in the retained report and rehash everything.
+    let forged = rewrite(&root, &receipt, |rec| {
+        rec.sites[0].reports[0].target.role = ProofGateRole::Integrity;
+    });
+    // The forgery decodes and passes the digest fences (the retained record is
+    // readable at the forged pin) ...
+    let world = WorldSession::open_transition_for_views(&root).unwrap();
+    let pinned = world.pin_revision(forged.child.revision_seq).unwrap();
+    let (rec, digest) = retained_record(&world, &pinned.revision).unwrap();
+    assert_eq!(digest, forged.record_digest);
+    assert_eq!(
+        rec.sites[0].reports[0].target.role,
+        ProofGateRole::Integrity
+    );
+    // ... but the independent replay refuses it, so no judgment is returned.
+    assert!(verify(&root, &forged, budget()).is_err());
+    let refused = recheck_applied_gate(
+        &root,
+        forged.parent,
+        forged.child,
+        &site,
+        "requires-grant",
+        Some(&subject),
+        budget(),
+    );
+    assert!(
+        matches!(refused, Err(PreviewError::InvalidRecord)),
+        "a forged retained gate record must be refused, got {refused:?}"
+    );
+}
+
+/// Blocker 2 (Astra 6.3): the shared finish-gate verifier replays every policy
+/// `FinishIntegrity` gate at an exact published target, with no unit involved.
+#[test]
+fn recheck_finish_gates_replays_policy_finish_gates_at_a_published_pin() {
+    let policy = ProofPolicyV2::new(
+        schema(),
+        actions(Grant::Permit, Grant::Permit),
+        BTreeMap::from([
+            (
+                "always-false".into(),
+                gate(
+                    GateOn::FinishIntegrity,
+                    ProofGateRole::Integrity,
+                    Formula::False,
+                ),
+            ),
+            (
+                "always-true".into(),
+                gate(
+                    GateOn::FinishIntegrity,
+                    ProofGateRole::Integrity,
+                    Formula::True,
+                ),
+            ),
+        ]),
+        vec![],
+    );
+    let (dir, base) = seeded(&policy);
+    let root = dir.root();
+    let head = head_bytes(&dir);
+    match recheck_finish_gates(&root, base, None, budget()).unwrap() {
+        FinishGates::Violated(j) => {
+            assert_eq!(j.gate, "always-false");
+            assert!(!j.positive);
+            assert_eq!(j.site, Site::Finish);
+        }
+        other => panic!("a false finish gate must be violated: {other:?}"),
+    }
+    match recheck_finish_gates(&root, base, Some("always-true"), budget()).unwrap() {
+        FinishGates::Holds(js) => {
+            assert_eq!(js.len(), 1);
+            assert!(js[0].positive);
+            assert_eq!(js[0].grade.as_deref(), Some("proven"));
+        }
+        other => panic!("{other:?}"),
+    }
+    // A pin that is not the published pin is refused, never judged.
+    let wrong = Base {
+        revision_digest: Digest::from_bytes([9; 32]),
+        ..base
+    };
+    assert!(recheck_finish_gates(&root, wrong, None, budget()).is_err());
+    assert_eq!(head_bytes(&dir), head);
+}
+
 #[test]
 fn every_unit_gate_runs_on_zero_net_trace() {
     // Net empty: a grant is added then withdrawn. EveryUnit gates still run.
@@ -872,6 +998,7 @@ fn finish_record_requires_recomputed_finish_even_without_gates() {
     let head = head_bytes(&dir);
     let finish = || Purpose::Finish {
         spec: finish_spec(),
+        goal: Default::default(),
     };
     // The goal is not satisfied by this unit: refused, HEAD unchanged.
     let unmet = preview_unit(

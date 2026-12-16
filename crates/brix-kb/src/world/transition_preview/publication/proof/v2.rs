@@ -27,6 +27,7 @@ use super::{spend, ProofPublicationReceipt};
 use crate::world::categorical::chase::{
     admit_read_only_spec, check_read_only_goal, ReadOnlyFinish, ReadOnlyGoal, ReadOnlySpec,
 };
+use crate::world::categorical::final_goal::FinalGoal;
 use crate::world::categorical::match_search::{find, Instance};
 use crate::world::categorical::{
     apply_rule2, check_pattern, check_template, instantiate_detailed, Catalogue, PinnedStore,
@@ -350,6 +351,10 @@ pub enum Purpose {
     /// Satisfied on the staged result rows.
     Finish {
         spec: ReadOnlySpec,
+        /// The full goal constraints (target TGDs, EGDs, denials, revised
+        /// rows, ST obligations) the final rows must satisfy.
+        #[serde(default, skip_serializing_if = "FinalGoal::is_empty")]
+        goal: FinalGoal,
     },
 }
 
@@ -1089,11 +1094,12 @@ fn derive_with(
 
     // Finish: recompute the goal check on the staged rows; gates only follow.
     let mut finish = None;
-    if let Purpose::Finish { spec } = &request.purpose {
+    if let Purpose::Finish { spec, goal } = &request.purpose {
         finish = Some(check_finish(
             policy,
             request,
             spec,
+            goal,
             &final_rows,
             final_digest,
         )?);
@@ -1127,6 +1133,7 @@ fn check_finish(
     policy: &ProofPolicyV2,
     request: &UnitRequest,
     spec: &ReadOnlySpec,
+    goal_constraints: &FinalGoal,
     rows: &Rows,
     rows_digest: Digest,
 ) -> Result<FinishCheck, PreviewError> {
@@ -1159,6 +1166,14 @@ fn check_finish(
     };
     let store = PinnedStore::trusted_memory(cat, vec![(pin, rows.clone())], ids)
         .map_err(|_: InputError| PreviewError::InvalidRecord)?;
+    // The full goal constraints are judged on the same staged rows by the one
+    // shared final-rows verifier, so a violating final unit never reaches the
+    // write token (publication) or a verified replay.
+    match goal_constraints.violations(rows, &mut meter) {
+        Ok(bad) if bad.is_empty() => {}
+        Ok(items) => return Err(PreviewError::FinishViolated { items }),
+        Err(_) => return Err(PreviewError::BudgetExceeded),
+    }
     match check_read_only_goal(&store, &goal, &checked, &mut meter) {
         Ok(Run::Finished(ReadOnlyFinish::Satisfied)) => Ok(FinishCheck {
             spec: checked.digest(),
@@ -1387,7 +1402,9 @@ pub fn classify(error: &PreviewError) -> FailureKind {
         E::World(WorldError::StaleBaseRevision { .. }) => FailureKind::StaleBase,
         E::World(WorldError::IdempotencyConflict { .. }) => FailureKind::IdempotencyConflict,
         E::KeyOccupied(_) => FailureKind::KeyConflict,
-        E::Blocked(_) | E::MatchMismatch(_) | E::ResultMismatch => FailureKind::Structural,
+        E::Blocked(_) | E::MatchMismatch(_) | E::ResultMismatch | E::FinishViolated { .. } => {
+            FailureKind::Structural
+        }
         E::PolicyDenied { .. } => FailureKind::PolicyDenied,
         E::ProofViolated { .. } => FailureKind::ProofViolated,
         E::GateInconclusive { .. } => FailureKind::Inconclusive,
@@ -1786,6 +1803,95 @@ pub fn recheck_applied_gate(
     };
     Ok(select_report(site_record.reports.iter(), gate, subject)?
         .map(|r| judgment_of(r, site, evidence)))
+}
+
+/// What replaying the policy `FinishIntegrity` gates at a published target says.
+#[derive(Clone, Debug)]
+pub enum FinishGates {
+    /// Every selected gate judged positively (one judgment per gate).
+    Holds(Vec<GateJudgment>),
+    /// The first selected gate that judged negatively, with its retained dual.
+    Violated(Box<GateJudgment>),
+}
+
+/// The ONE verifier of policy finish gates at a published target. Plot's
+/// zero-step path, finish, verify-completion and the explicit ReadFinish
+/// recheck all call it (through `check_goal`): the target rows are re-read
+/// from the authenticated journal at the exact pin and every `FinishIntegrity`
+/// gate (or only `only`) is judged on them under a synthetic read-only
+/// binding. Nothing is published and HEAD never moves.
+pub fn recheck_finish_gates(
+    root: &Path,
+    target: Base,
+    only: Option<&str>,
+    mut budget: Budget,
+) -> Result<FinishGates, PreviewError> {
+    let world = WorldSession::open_transition_for_views(root)?;
+    let policy = load_v2(&world)?;
+    let program = policy.digest()?;
+    let snapshot = pinned_snapshot_with_program(&world, target, &policy.schema, program)?;
+    let rows = scan(&snapshot, &policy.schema)?;
+    policy
+        .schema
+        .validate_rows(&rows)
+        .map_err(PreviewError::InvalidSnapshot)?;
+    spend(&mut budget, rows.len().saturating_add(1))?;
+    let rows_digest = result_digest(&rows, &policy.schema);
+    let request = UnitRequest {
+        base: target,
+        request_key: "finish-gate-read".into(),
+        expected_result_digest: rows_digest,
+        purpose: Purpose::Direct,
+        steps: Vec::new(),
+    };
+    let request_digest = request.digest()?;
+    let slot = ViolationSlot::default();
+    let ctx = Ctx {
+        policy: &policy,
+        ids: WorldIds {
+            schema: policy.schema.digest()?,
+            policy: program,
+            program,
+            profile: doc_digest(&ReplayProfile::BETA1)
+                .map_err(|e| PreviewError::Document(e.to_string()))?,
+        },
+        request: &request,
+        request_digest,
+        parent: rows.clone(),
+        parent_digest: rows_digest,
+        unit_result: rows_digest,
+        violation: &slot,
+    };
+    let evidence = Ref {
+        format: "brix.world.transition.request@2".to_owned(),
+        digest: request_digest,
+    };
+    let mut out = Vec::new();
+    for req in requirements(&policy, &[], false, true, &mut budget)? {
+        if only.is_some_and(|g| g != req.gate) {
+            continue;
+        }
+        match ctx.judge(
+            &Site::Finish,
+            rows_digest,
+            rows_digest,
+            &rows,
+            &req,
+            &mut budget,
+        ) {
+            Ok(report) => out.push(judgment_of(&report, &Site::Finish, evidence.clone())),
+            Err(PreviewError::ProofViolated { .. }) => {
+                let v = slot.into_inner().ok_or(PreviewError::InvalidRecord)?;
+                return Ok(FinishGates::Violated(Box::new(judgment_of(
+                    &v.report,
+                    &Site::Finish,
+                    evidence,
+                ))));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(FinishGates::Holds(out))
 }
 
 /// What re-deriving a proposed (unpublished) unit says about one gate.

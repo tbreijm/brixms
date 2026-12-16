@@ -37,15 +37,17 @@ use brix_kb::world::categorical::{
 use brix_kb::world::impact::classify::Extractors;
 use brix_kb::world::impact::delta::verify_delta;
 use brix_kb::world::impact::transport::{
-    impact, preview_with_impact, recheck_at_with, recheck_proposed_gate_at, ClaimRef, ClaimSource,
-    EdgeImpact, Inventory, InventoryScope, Recheck, RecheckTarget, SiteImpact,
+    impact, preview_with_impact, recheck_at_with, recheck_proposed_gate_at, recheck_read_finish_at,
+    ClaimRef, ClaimSource, EdgeImpact, Inventory, InventoryScope, Recheck, RecheckTarget,
+    SiteImpact,
 };
 use brix_kb::world::projection::{
-    verify_projection, ProjectionMap, ProjectionReceipt, ProjectionTarget, WorldProgram,
+    resolve_projection_inventory, verify_projection, ProjectionMap, ProjectionReceipt,
+    ProjectionTarget, WorldProgram,
 };
 use brix_kb::world::transition_contract::{
     decode_doc_admit, decode_doc_canonical, doc_digest_of_bytes, doc_ref, encode_doc, parse_strict,
-    write_canonical_value, ApplyError, DepError, Engine, Map, Matches, Meter, MeterLimits,
+    write_canonical_value, ApplyError, DepError, Engine, Id, Map, Matches, Meter, MeterLimits,
     OrderMode, Pattern, Pin, Point, Query, Ref, Residual, Response, Rule2, Run, RunFailure,
     RunReport, Selection, Stop, Template, WireDoc, WireLimits, WorldIds,
 };
@@ -133,19 +135,6 @@ impl Fail {
     }
     fn refused(kind: &str, message: impl Into<String>) -> Fail {
         Fail::new(EXIT_REJECTED_OR_UNKNOWN, kind, message)
-    }
-    /// A named capability this build cannot provide: never a fake success.
-    fn unsupported(what: &str, why: &str) -> Fail {
-        Fail {
-            exit: EXIT_REJECTED_OR_UNKNOWN,
-            error: Box::new(ApplyError::Unsupported {
-                what: what.into(),
-                reason: why.into(),
-            }),
-            residual: None,
-            stop: None,
-            committed: Vec::new(),
-        }
     }
     fn residual(mut self, residual: Residual) -> Fail {
         self.residual = Some(Box::new(residual));
@@ -1465,19 +1454,32 @@ fn cmd_recheck(cx: &mut Cx) -> Result<Out, Fail> {
         serde_json::from_value(req.target).map_err(|e| Fail::input(format!("target: {e}")))?;
     let result = match &target {
         RecheckTarget::ReadFinish { .. } => {
-            return Err(Fail::unsupported(
-                "recheck_read_finish_target",
-                "a read-only finish intent cannot be resolved from a reference; replay it with finish/verify-completion (recheck_at answers Pending)",
-            ))
+            // The exact bound intent travels as --artifact; the target names
+            // it by reference and the shared finish-gate verifier re-hashes it.
+            let path = cx.args.artifact.as_ref().ok_or_else(|| {
+                Fail::refused(
+                    "intent_not_supplied",
+                    "a read_finish target needs --artifact BOUND_INTENT_FILE (the exact finish intent it names)",
+                )
+            })?;
+            let bytes = read_bytes(path)?;
+            let value = parse_strict(&bytes, &WireLimits::V1).map_err(Fail::from)?;
+            let intent: BoundIntent = serde_json::from_value(value)
+                .map_err(|e| Fail::input(format!("intent document: {e}")))?;
+            finished!(recheck_read_finish_at(
+                &store,
+                &intent,
+                &target,
+                cx.budget,
+                &mut cx.meter
+            )?)
         }
         RecheckTarget::ProposedGate { .. } => {
             // The request document travels as --artifact; the target names it
             // by reference and the production checker re-hashes it.
-            let path = cx
-                .args
-                .artifact
-                .as_ref()
-                .ok_or_else(|| Fail::usage("a proposed_gate target needs --artifact REQUEST_FILE"))?;
+            let path = cx.args.artifact.as_ref().ok_or_else(|| {
+                Fail::usage("a proposed_gate target needs --artifact REQUEST_FILE")
+            })?;
             let bytes = read_bytes(path)?;
             let value = parse_strict(&bytes, &WireLimits::V1).map_err(Fail::from)?;
             let request: UnitRequest = serde_json::from_value(value)
@@ -1540,6 +1542,9 @@ struct ProjectionReq {
     map: Value,
     /// Directory of the program (destination) world.
     program_world: PathBuf,
+    /// Optional declared claim source for the expected inventory.
+    #[serde(default)]
+    claims: Option<PathBuf>,
 }
 
 /// F8 `verify_projection`: recompute both mapped snapshots and deltas from
@@ -1564,7 +1569,21 @@ fn cmd_verify_projection(cx: &mut Cx) -> Result<Out, Fail> {
                     other => Fail::from(other),
                 })?
         );
-    let partial = !verified.source_gaps().is_empty() || !verified.destination_gaps().is_empty();
+    // Coverage is complete only when the expected inventory resolves complete
+    // at both program endpoints, over rows read through the authenticated pin
+    // journal, with no unexplained field or member. Empty gap sets alone prove
+    // nothing about the claim inventory.
+    let claims = claim_source(&req.claims)?;
+    let (inv_before, inv_after) =
+        resolve_projection_inventory(&verified, &Extractors::new(), &claims);
+    let unaccounted: Vec<Id> = verified.unaccounted_members().into_iter().collect();
+    let partial = !verified.source_gaps().is_empty()
+        || !verified.destination_gaps().is_empty()
+        || !verified.destination_field_gaps().is_empty()
+        || !unaccounted.is_empty()
+        || !inv_before.complete
+        || !inv_after.complete
+        || !verified.authenticated_pin_evidence();
     let body = json!({
         "artifact": verified.receipt(),
         "verified_at": {
@@ -1577,6 +1596,10 @@ fn cmd_verify_projection(cx: &mut Cx) -> Result<Out, Fail> {
         "excluded_relations": verified.excluded_relations(),
         "source_gaps": verified.source_gaps(),
         "destination_gaps": verified.destination_gaps(),
+        "destination_field_gaps": verified.destination_field_gaps(),
+        "unaccounted_members": unaccounted,
+        "program_evidence": verified.program_evidence(),
+        "expected_inventory": {"before": inv_before, "after": inv_after},
         "mapped_edits": verified.mapped_delta().len(),
     });
     let exit = if partial {

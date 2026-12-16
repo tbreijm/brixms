@@ -985,7 +985,8 @@ fn false_recheck_reports_verified_violation_without_grade() {
         String::from_utf8_lossy(&cut.stdout)
     );
     assert_eq!(cut.body()["residual"]["state"], "interrupted");
-    // Gate targets are an explicit named unsupported error, never a fake grade.
+    // A read_finish target without its exact intent document is refused by name
+    // (never a fake grade); the real replay is `read_finish_replays_the_named_gate`.
     let g = run(
         &w,
         "recheck-claim",
@@ -994,7 +995,7 @@ fn false_recheck_reports_verified_violation_without_grade() {
         &[],
     );
     assert_eq!(g.code, 1);
-    assert_eq!(g.body()["error"]["kind"], "unsupported");
+    assert_eq!(g.body()["error"]["reason"], "intent_not_supplied");
 }
 
 #[test]
@@ -1669,4 +1670,240 @@ fn gate_rechecks_separate_the_parent_and_simulated_result_from_the_publication()
     );
     assert_eq!(integrity["role"], "integrity");
     assert!(integrity["published_child"].is_null());
+}
+
+#[test]
+fn review_read_finish_false_gate() {
+    let mut p = permissive();
+    p.gates.insert(
+        "always-false".into(),
+        GateV2::kernel(
+            GateOn::FinishIntegrity,
+            ProofGateRole::Integrity,
+            Formula::False,
+            limits64(),
+        ),
+    );
+    let w = world(p, &[], &["draft"], false);
+    let at_seed = run(&w, "plot", &plot_input(&w, w.seeded), &[]);
+    eprintln!(
+        "plot before removing draft: exit {} error={}",
+        at_seed.code,
+        at_seed.body()["error"]
+    );
+    let removal = vec![Rule {
+        left: [(rid("motif", "draft"), flds(&[]))].into_iter().collect(),
+        interface: Rows::new(),
+        right: Rows::new(),
+    }];
+    let direct = v2::preview_unit(
+        &w.root,
+        w.seeded,
+        removal,
+        "independent-update",
+        Purpose::Direct,
+        kb_budget(),
+    )
+    .unwrap();
+    let pin = v2::apply_unit(&w.root, &direct, kb_budget()).unwrap().child;
+    let before = head(&w);
+    let zero = run(&w, "plot", &plot_input(&w, pin), &[]);
+    let fin = run(&w, "finish", &plot_input(&w, pin), &[]);
+    let vc = run(
+        &w,
+        "verify-completion",
+        &json!({"goal": goal_doc(&w), "intent":intent(&w),"target":pin_json(pin),"completion":fin.value()["completion"]}),
+        &[],
+    );
+    let recheck = run(
+        &w,
+        "recheck-claim",
+        &json!({"target":{"kind":"read_finish","target":pin_json(pin),"intent": {"intent": doc_ref(&w.goal).unwrap()}, "gate":"always-false"}}),
+        &[],
+    );
+    eprintln!(
+        "zero-step plot {}={} | finish {}={} | verify-completion {}={} | recheck-claim {}={}",
+        zero.code,
+        zero.value()["kind"],
+        fin.code,
+        fin.value()["kind"],
+        vc.code,
+        vc.value()["kind"],
+        recheck.code,
+        recheck.body()["error"]
+    );
+    assert_eq!(head(&w), before);
+    assert_ne!(fin.code, 0, "FinishIntegrity false");
+}
+
+#[test]
+fn review_claims_failure_after_commit() {
+    let w = world(permissive(), &[("a", "draft", "one")], &["draft"], false);
+    let (_, art) = plotted(&w);
+    let mut req = exec_input(&w, w.seeded, &art, 0);
+    req["claims"] = json!(w.dir.join("no-inventory.json"));
+    let exec = run(&w, "execute-next", &req, &[]);
+    let pin = current_base(&w.root).unwrap();
+    eprintln!(
+        "claims unreadable: exit {} head {}->{} committed={} error={}",
+        exec.code,
+        w.seeded.revision_seq,
+        pin.revision_seq,
+        exec.body()["run"]["committed"],
+        exec.body()["error"]
+    );
+    assert!(pin == w.seeded || exec.body()["run"]["committed"].as_array().unwrap().len() == 1);
+}
+
+#[test]
+fn review_grade_locus() {
+    let mut p = permissive();
+    p.actions.get_mut("grant").unwrap().add = Grant::RequireProof;
+    let all = Scope::All {
+        relation: "grant".into(),
+    };
+    p.gates.insert(
+        "first".into(),
+        GateV2::kernel(
+            GateOn::Row {
+                relation: "grant".into(),
+                change: Change::Add,
+            },
+            ProofGateRole::Authorization,
+            Formula::ForAll {
+                var: "g".into(),
+                scope: all.clone(),
+                body: Box::new(Formula::False),
+            },
+            limits64(),
+        ),
+    );
+    p.gates.insert(
+        "nonempty".into(),
+        GateV2::kernel(
+            GateOn::Row {
+                relation: "grant".into(),
+                change: Change::Add,
+            },
+            ProofGateRole::Integrity,
+            Formula::Exists {
+                var: "g".into(),
+                scope: all,
+                body: Box::new(Formula::True),
+            },
+            limits64(),
+        ),
+    );
+    let w = world(p, &[], &["draft"], false);
+    let req = v2::preview_unit(
+        &w.root,
+        w.seeded,
+        vec![add_rule(vec![(
+            rid("grant", "g"),
+            flds(&[("for_row", "draft")]),
+        )])],
+        "first",
+        Purpose::Direct,
+        kb_budget(),
+    )
+    .unwrap();
+    let file = w.dir.join("request.json");
+    fs::write(&file, serde_json::to_vec(&req).unwrap()).unwrap();
+    let proposed = run(
+        &w,
+        "recheck-claim",
+        &json!({"target":{"kind":"proposed_gate","request":{"format":"brix.world.transition.request@2","digest":req.digest().unwrap().to_hex()},"site":{"kind":"step","index":0},"gate":"nonempty","subject":null}}),
+        &["--artifact", file.to_str().unwrap()],
+    );
+    let pin = v2::apply_unit(&w.root, &req, kb_budget()).unwrap().child;
+    let applied = run(
+        &w,
+        "recheck-claim",
+        &json!({"target":{"kind":"applied_gate","edge":{"parent":pin_json(w.seeded),"child":pin_json(pin)},"site":{"kind":"step","index":0},"gate":"first","subject":null}}),
+        &[],
+    );
+    eprintln!("proposal integrity nonempty at parent with zero rows {}={} | applied authorization empty at child with one row {}={}",proposed.code,proposed.value(),applied.code,applied.value());
+    // Authorization is judged at the exact parent; the unpublished proposal is a
+    // candidate locus and never a published judgment (review #4, PR-1).
+    assert_eq!(
+        applied.value()["grade"]["at"],
+        json!({"kind": "published", "value": pin_json(w.seeded)})
+    );
+    assert_eq!(proposed.value()["grade"]["at"]["kind"], "candidate");
+}
+
+/// Blocker 2 (Astra 6.3): the zero-step plot, finish and the explicit
+/// ReadFinish recheck all replay policy FinishIntegrity gates at the published
+/// target through one verifier. A false gate is never a satisfied finish.
+#[test]
+fn read_finish_replays_the_named_gate_and_a_false_gate_blocks_every_path() {
+    let mut p = permissive();
+    for (name, f) in [
+        ("always-false", Formula::False),
+        ("always-true", Formula::True),
+    ] {
+        p.gates.insert(
+            name.into(),
+            GateV2::kernel(
+                GateOn::FinishIntegrity,
+                ProofGateRole::Integrity,
+                f,
+                limits64(),
+            ),
+        );
+    }
+    let w = world(p, &[], &["draft"], false);
+    let removal = vec![Rule {
+        left: [(rid("motif", "draft"), flds(&[]))].into_iter().collect(),
+        interface: Rows::new(),
+        right: Rows::new(),
+    }];
+    let direct = v2::preview_unit(
+        &w.root,
+        w.seeded,
+        removal,
+        "independent-update",
+        Purpose::Direct,
+        kb_budget(),
+    )
+    .unwrap();
+    let pin = v2::apply_unit(&w.root, &direct, kb_budget()).unwrap().child;
+    let before = head(&w);
+    // Zero-step plot and finish: nonzero, never satisfied.
+    let zero = run(&w, "plot", &plot_input(&w, pin), &[]);
+    assert_ne!(zero.code, 0);
+    assert_ne!(zero.value()["kind"], "satisfied");
+    let fin = run(&w, "finish", &plot_input(&w, pin), &[]);
+    assert_ne!(fin.code, 0);
+    assert!(
+        String::from_utf8_lossy(&fin.stdout).contains("finish-gate:always-false"),
+        "the refusal names the false gate: {}",
+        String::from_utf8_lossy(&fin.stdout)
+    );
+    // Explicit ReadFinish with the exact intent document.
+    let bound: brix_kb::world::categorical::execute::BoundIntent =
+        serde_json::from_value(intent(&w)).unwrap();
+    let file = w.dir.join("intent.json");
+    fs::write(&file, canon(&intent(&w))).unwrap();
+    let named = serde_json::to_value(bound.intent_ref().unwrap()).unwrap();
+    let target = |gate: &str, intent_ref: &Value| {
+        json!({"target":{"kind":"read_finish","target":pin_json(pin),
+                         "intent":{"intent": intent_ref}, "gate":gate}})
+    };
+    let arg = ["--artifact", file.to_str().unwrap()];
+    let bad = run(&w, "recheck-claim", &target("always-false", &named), &arg);
+    assert_eq!(bad.code, 1, "{}", String::from_utf8_lossy(&bad.stdout));
+    assert_eq!(bad.value()["kind"], "violated");
+    assert_eq!(bad.value()["locus"]["at"]["kind"], "published");
+    assert_eq!(bad.value()["locus"]["at"]["value"], pin_json(pin));
+    let good = run(&w, "recheck-claim", &target("always-true", &named), &arg);
+    assert_eq!(good.code, 0, "{}", String::from_utf8_lossy(&good.stdout));
+    assert_eq!(good.value()["kind"], "established");
+    assert_eq!(good.value()["grade"]["at"]["value"], pin_json(pin));
+    // A different intent reference is refused, never judged.
+    let other = json!({"format":"brix.world.bound-intent@1","digest":"0".repeat(64)});
+    let wrong = run(&w, "recheck-claim", &target("always-false", &other), &arg);
+    assert_ne!(wrong.code, 0);
+    assert_ne!(wrong.value()["kind"], "violated");
+    assert_eq!(head(&w), before);
 }

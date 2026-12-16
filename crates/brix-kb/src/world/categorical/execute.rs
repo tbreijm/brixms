@@ -9,6 +9,7 @@ use super::chase::{
     admit_read_only_spec, read_only_chase, verify_read_only_log, ReadOnlyFinish, ReadOnlyGoal,
     ReadOnlyLog, ReadOnlySpec, ReadOnlyTgd,
 };
+use super::final_goal::{FinalGoal, FinalRow, FinalSt};
 use super::migrate_chase::{
     check_assignment, class_tables, migrate_chase, triggers, verify_migrate_log, AdoptionDoc,
     ChaseInput, Contradiction, Demanded, MConflict, MEvent, MigrateError, MigrateLog, MigrateOut,
@@ -91,6 +92,15 @@ pub struct BoundIntent {
     pub goal: Ref,
     pub bindings: Vec<Bind>,
     pub adoptions: Vec<Ref>,
+}
+impl WireDoc for BoundIntent {
+    const FORMAT: &'static str = "brix.world.bound-intent@1";
+}
+impl BoundIntent {
+    /// The canonical reference a read-only finish recheck names (F6 `ReadFinish`).
+    pub fn intent_ref(&self) -> Result<Ref, InputError> {
+        doc_ref(self)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -856,6 +866,55 @@ fn build_finish_spec(ctx: &Ctx, goal: &Goal, inputs: &Inputs) -> Result<ReadOnly
     })
 }
 
+/// The full goal constraints a final world must satisfy, built from the goal
+/// and the inputs only (never from the planner's diff).
+fn final_goal(goal: &Goal, inputs: &Inputs) -> Result<FinalGoal, MigrateError> {
+    let cons = goal.spec.constraints();
+    let mut revisions: Vec<FinalRow> = goal
+        .spec
+        .revise
+        .iter()
+        .map(|rev| FinalRow {
+            relation: rev.row.relation.clone(),
+            key: rev.row.key.clone(),
+            fields: inputs.frame.get(&rev.row).map(|original| {
+                let mut want = original.clone();
+                want.extend(rev.set.iter().map(|(k, v)| (k.clone(), v.clone())));
+                want
+            }),
+        })
+        .collect();
+    revisions.sort_by(|a, b| (&a.relation, &a.key).cmp(&(&b.relation, &b.key)));
+    let mut st = Vec::new();
+    if !goal.spec.st.is_empty() {
+        for t in triggers(&goal.spec.st, &inputs.origin)? {
+            let tgd = &goal.spec.st[t.tgd];
+            if let Some(a) = inputs.resolved.iter().find(|a| a.birth == t.birth) {
+                st.push(FinalSt {
+                    item: format!("adopted:{}/{}", tgd.head_relation, a.value),
+                    relation: tgd.head_relation.clone(),
+                    key: Some(a.value.clone()),
+                    head: t.head.clone(),
+                });
+            } else {
+                st.push(FinalSt {
+                    item: format!("st:{}/{}/{}", tgd.name, t.source.relation, t.source.key),
+                    relation: tgd.head_relation.clone(),
+                    key: t.key.clone(),
+                    head: t.head.clone(),
+                });
+            }
+        }
+    }
+    Ok(FinalGoal {
+        tgds: cons.tgds.to_vec(),
+        egds: cons.egds.to_vec(),
+        denials: cons.denials.to_vec(),
+        revisions,
+        st,
+    })
+}
+
 /// The finish spec for `goal` as published at `now` (inputs read at `now`).
 pub fn finish_spec(
     root: &Path,
@@ -868,7 +927,10 @@ pub fn finish_spec(
         adoptions: &[],
         docs: &[],
     };
-    finish_spec_assigned(root, goal, now, none, meter)
+    Ok(match finish_spec_assigned(root, goal, now, none, meter)? {
+        Run::Finished((spec, _)) => Run::Finished(spec),
+        Run::Unfinished(stop) => Run::Unfinished(stop),
+    })
 }
 
 fn finish_spec_assigned(
@@ -877,10 +939,14 @@ fn finish_spec_assigned(
     now: Pin,
     assign: Assign,
     meter: &mut Meter,
-) -> Result<Run<ReadOnlySpec>, ExecError> {
+) -> Result<Run<(ReadOnlySpec, FinalGoal)>, ExecError> {
     let ctx = open(root, goal)?;
     let inputs = finished!(read_inputs(&ctx, goal, now, assign, true, meter)?);
-    Ok(Run::Finished(build_finish_spec(&ctx, goal, &inputs)?))
+    let fg = match final_goal(goal, &inputs) {
+        Ok(f) => f,
+        Err(e) => return mig_unfinished(e, &ctx, Phase::Finish),
+    };
+    Ok(Run::Finished((build_finish_spec(&ctx, goal, &inputs)?, fg)))
 }
 
 fn apply_logic(rows: &mut Rows, rule: &Rule) {
@@ -936,6 +1002,7 @@ struct WorldSim {
     counter: u64,
     scratch_root: PathBuf,
     finish: ReadOnlySpec,
+    final_goal: FinalGoal,
 }
 
 fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -1024,6 +1091,7 @@ impl Simulator for WorldSim {
             if last {
                 Purpose::Finish {
                     spec: self.finish.clone(),
+                    goal: self.final_goal.clone(),
                 }
             } else {
                 Purpose::Direct
@@ -1043,7 +1111,8 @@ impl Simulator for WorldSim {
                 | PreviewError::MatchMismatch(_)
                 | PreviewError::InvalidFragment(_)
                 | PreviewError::InvalidInterface(_)
-                | PreviewError::ResultMismatch),
+                | PreviewError::ResultMismatch
+                | PreviewError::FinishViolated { .. }),
             ) => return Ok(Trial::Reject(format!("{e:?}"))),
             Err(e) => return Err(SimError::Fatal(format!("{e:?}"))),
         };
@@ -1167,6 +1236,29 @@ pub fn plot_with(
         Derived::Blocked(residual) => return Ok(Run::Finished(Plot::Blocked { residual })),
         Derived::Target(t) => t,
     };
+    // The planner judges the FINAL ground rows (revisions already applied)
+    // against every goal constraint, independently of the diff and of the
+    // pre-revision chase. A violated denial/EGD/TGD/revision/ST item blocks.
+    {
+        let fg = match final_goal(goal, &inputs) {
+            Ok(f) => f,
+            Err(e) => return mig_unfinished(e, &ctx, Phase::Plot),
+        };
+        match fg.violations(&target.rows, meter) {
+            Ok(bad) if bad.is_empty() => {}
+            Ok(bad) => {
+                return Ok(Run::Finished(Plot::Blocked {
+                    residual: bad
+                        .into_iter()
+                        .map(|reason| Blocker::Unit {
+                            reason: format!("final rows violate {reason}"),
+                        })
+                        .collect(),
+                }))
+            }
+            Err(limit) => return Ok(Run::Unfinished(stop_at(limit, Phase::Plot, &ctx.goal_ref))),
+        }
+    }
     let graph = match diff_steps(schema, &inputs.now, &target, meter) {
         Ok(Ok(g)) => g,
         Ok(Err(e)) => return Err(e.into()),
@@ -1228,6 +1320,10 @@ pub fn plot_with(
         counter: 0,
         scratch_root: scratch_root.clone(),
         finish: build_finish_spec(&ctx, goal, &inputs)?,
+        final_goal: match final_goal(goal, &inputs) {
+            Ok(f) => f,
+            Err(e) => return mig_unfinished(e, &ctx, Phase::Plot),
+        },
     };
     let outcome = schedule(&graph, &mut sim, meter);
     drop(sim);
@@ -1325,6 +1421,52 @@ fn doc_digest_hex(goal: &Ref, now: Pin) -> String {
 // Finish and completion
 // ---------------------------------------------------------------------------
 
+/// Budget of the kernel replay of a policy finish gate at a published target.
+pub const FINISH_GATE_BUDGET: (usize, usize) = (5_000_000, 64);
+
+/// The shared finish-gate verifier as `CheckItem`s: one `finish-gate:<name>`
+/// item per policy `FinishIntegrity` gate, replayed at the exact `target`.
+/// An inconclusive or refused gate is unsatisfied (fail closed); an exhausted
+/// budget is an interruption, never a verdict.
+fn finish_gates(
+    root: &Path,
+    target: Pin,
+    goal_ref: &Ref,
+    meter: &mut Meter,
+) -> Result<Run<Vec<CheckItem>>, ExecError> {
+    if let Err(limit) = meter.charge(Limit::Work, 1) {
+        return Ok(Run::Unfinished(stop_at(limit, Phase::Finish, goal_ref)));
+    }
+    let budget = Budget::new(FINISH_GATE_BUDGET.0, FINISH_GATE_BUDGET.1);
+    Ok(Run::Finished(
+        match v2::recheck_finish_gates(root, target, None, budget) {
+            Ok(v2::FinishGates::Holds(js)) => js
+                .into_iter()
+                .map(|j| CheckItem {
+                    item: format!("finish-gate:{}", j.gate),
+                    satisfied: true,
+                })
+                .collect(),
+            Ok(v2::FinishGates::Violated(j)) => vec![CheckItem {
+                item: format!("finish-gate:{}", j.gate),
+                satisfied: false,
+            }],
+            Err(PreviewError::BudgetExceeded) => {
+                return Ok(Run::Unfinished(stop_at(
+                    Limit::Work,
+                    Phase::Finish,
+                    goal_ref,
+                )))
+            }
+            Err(PreviewError::GateInconclusive { gate, .. }) => vec![CheckItem {
+                item: format!("finish-gate:{gate}"),
+                satisfied: false,
+            }],
+            Err(e) => return Err(e.into()),
+        },
+    ))
+}
+
 /// The full satisfaction predicate at the exact pin `target`, computed
 /// independently of the planner's diff: frame, retired victims and sources,
 /// every exact successor, and no surviving reference to a victim.
@@ -1403,22 +1545,6 @@ pub fn check_goal_with(
         item: "frame".into(),
         satisfied: frame_ok,
     });
-    for rev in &goal.spec.revise {
-        // Independent of the planner: the revised row keeps every frame field
-        // except the named attributes, which hold exactly the revised values.
-        let satisfied = match (inputs.frame.get(&rev.row), inputs.now.get(&rev.row)) {
-            (Some(original), Some(current)) => {
-                let mut want = original.clone();
-                want.extend(rev.set.iter().map(|(k, v)| (k.clone(), v.clone())));
-                *current == want
-            }
-            _ => false,
-        };
-        items.push(CheckItem {
-            item: format!("revised:{}/{}", rev.row.relation, rev.row.key),
-            satisfied,
-        });
-    }
     for victim in &victims {
         items.push(CheckItem {
             item: format!("retired:{}/{}", victim.relation, victim.key),
@@ -1476,103 +1602,33 @@ pub fn check_goal_with(
         item: "no-reference-to-victim".into(),
         satisfied: dangling.is_empty(),
     });
-    if !goal.spec.st.is_empty() {
-        let trigs = match triggers(&goal.spec.st, &inputs.origin) {
-            Ok(t) => t,
-            Err(e) => return mig_unfinished(e, &ctx, Phase::Finish),
-        };
-        for t in &trigs {
-            if let Err(limit) = charge(1 + inputs.now.len() as u64 / 8) {
-                return Ok(Run::Unfinished(stop_at(
-                    limit,
-                    Phase::Finish,
-                    &ctx.goal_ref,
-                )));
-            }
-            let tgd = &goal.spec.st[t.tgd];
-            let has = |f: &std::collections::BTreeMap<String, String>| {
-                t.head.iter().all(|(k, v)| f.get(k) == Some(v))
-            };
-            if let Some(a) = inputs.resolved.iter().find(|a| a.birth == t.birth) {
-                let row = RowId {
-                    relation: tgd.head_relation.clone(),
-                    key: a.value.clone(),
-                };
-                items.push(CheckItem {
-                    item: format!("adopted:{}/{}", row.relation, row.key),
-                    satisfied: inputs.now.get(&row).is_some_and(has),
-                });
-            } else {
-                items.push(CheckItem {
-                    item: format!("st:{}/{}/{}", tgd.name, t.source.relation, t.source.key),
-                    satisfied: match &t.key {
-                        Some(key) => inputs
-                            .now
-                            .get(&RowId {
-                                relation: tgd.head_relation.clone(),
-                                key: key.clone(),
-                            })
-                            .is_some_and(has),
-                        None => inputs
-                            .now
-                            .iter()
-                            .any(|(id, f)| id.relation == tgd.head_relation && has(f)),
-                    },
-                });
-            }
+    // Revisions, ST obligations and declared target constraints are judged by
+    // the one shared final-rows verifier (also run by plot, simulation,
+    // publication and replay).
+    let fg = match final_goal(goal, &inputs) {
+        Ok(f) => f,
+        Err(e) => return mig_unfinished(e, &ctx, Phase::Finish),
+    };
+    match fg.items(&inputs.now, meter) {
+        Ok(found) => items.extend(
+            found
+                .into_iter()
+                .map(|(item, satisfied)| CheckItem { item, satisfied }),
+        ),
+        Err(limit) => {
+            return Ok(Run::Unfinished(stop_at(
+                limit,
+                Phase::Finish,
+                &ctx.goal_ref,
+            )))
         }
     }
-    // Declared target constraints, checked independently on the actual rows:
-    // no EGD pair with distinct values, every TGD body match extended by its
-    // head, no denial match.
-    let cons = goal.spec.constraints();
-    if !cons.is_empty() {
-        use super::migrate_constraints::{match_scan, resolve, Env};
-        let rows: Vec<(RowId, std::collections::BTreeMap<String, String>)> = inputs
-            .now
-            .iter()
-            .map(|(i, f)| (i.clone(), f.clone()))
-            .collect();
-        let stop = |limit| Run::Unfinished(stop_at(limit, Phase::Finish, &ctx.goal_ref));
-        for e in cons.egds {
-            let envs = match match_scan(&e.body, &rows, &Env::new(), meter) {
-                Ok(v) => v,
-                Err(limit) => return Ok(stop(limit)),
-            };
-            items.push(CheckItem {
-                item: format!("egd:{}", e.name),
-                satisfied: envs
-                    .iter()
-                    .all(|env| resolve(&e.a, env) == resolve(&e.b, env)),
-            });
-        }
-        for t in cons.tgds {
-            let envs = match match_scan(&t.body, &rows, &Env::new(), meter) {
-                Ok(v) => v,
-                Err(limit) => return Ok(stop(limit)),
-            };
-            let mut ok = true;
-            for env in envs {
-                match match_scan(&t.head, &rows, &env, meter) {
-                    Ok(ext) => ok &= !ext.is_empty(),
-                    Err(limit) => return Ok(stop(limit)),
-                }
-            }
-            items.push(CheckItem {
-                item: format!("tgd:{}", t.name),
-                satisfied: ok,
-            });
-        }
-        for d in cons.denials {
-            let envs = match match_scan(&d.body, &rows, &Env::new(), meter) {
-                Ok(v) => v,
-                Err(limit) => return Ok(stop(limit)),
-            };
-            items.push(CheckItem {
-                item: format!("denial:{}", d.name),
-                satisfied: envs.is_empty(),
-            });
-        }
+    // Every policy FinishIntegrity gate is replayed at the exact published
+    // target, so a zero-step plot, finish and verify-completion can never
+    // certify a world a finish gate refuses (Astra 6.3 blocker 2).
+    match finish_gates(root, target, &ctx.goal_ref, meter)? {
+        Run::Unfinished(stop) => return Ok(Run::Unfinished(stop)),
+        Run::Finished(gates) => items.extend(gates),
     }
     items.sort_by(|a, b| a.item.cmp(&b.item));
     if items.iter().any(|i| !i.satisfied) {
@@ -1814,15 +1870,14 @@ pub fn execute_next(
             adoptions: &expected.adoptions,
             docs: &docs,
         };
-        Purpose::Finish {
-            spec: finished!(finish_spec_assigned(
-                root,
-                goal,
-                plan.current,
-                assign,
-                meter
-            )?),
-        }
+        let (spec, goal) = finished!(finish_spec_assigned(
+            root,
+            goal,
+            plan.current,
+            assign,
+            meter
+        )?);
+        Purpose::Finish { spec, goal }
     } else {
         Purpose::Direct
     };

@@ -9,9 +9,10 @@ use brix_kb::world::impact::delta::Edge;
 use brix_kb::world::impact::transport::InventoryScope;
 use brix_kb::world::projection::{
     build_projection_receipt, read_managed_rows, read_program_rows, verify_projection,
-    FootprintImpact, MemoryProgram, ProgramReader, ProjectionMap, ProjectionReceipt,
-    ProjectionTarget, RelationMap, VerifiedProjection, WorldProgram,
+    FootprintImpact, MemoryProgram, ProgramEvidence, ProgramReader, ProjectionMap,
+    ProjectionReceipt, ProjectionTarget, Provenance, RelationMap, VerifiedProjection, WorldProgram,
 };
+use brix_kb::world::transition_contract::Extent;
 use brix_kb::world::transition_contract::{
     decode_doc_canonical, doc_ref, encode_doc, DepError, Meter, MeterLimits, Pin, Run, WireLimits,
 };
@@ -809,4 +810,220 @@ fn an_unmapped_field_is_a_named_gap_on_its_relation() {
         vp.footprint(&BTreeSet::from(["root::motifs".into()])),
         FootprintImpact::Unknown { .. }
     ));
+}
+
+#[test]
+fn review_changed_unmapped_field_real_pins() {
+    let mut fx = fixture("omitted-field");
+    let newroot = fx._dir.0.join("program-extra");
+    let program = PROGRAM.replace("songs: { id: Str }", "songs: { id: Str, caption: Str }");
+    let sources = BTreeMap::from([("root".into(), program)]);
+    let mut world = WorldSession::from_program_with_sources(&newroot, "root", &sources).unwrap();
+    let m = map();
+    let mut before = m
+        .apply(fin(read_managed_rows(&fx.root, fx.p_seed, &mut meter()).unwrap()).rows())
+        .rows;
+    let mut after = m
+        .apply(fin(read_managed_rows(&fx.root, fx.p_mig, &mut meter()).unwrap()).rows())
+        .rows;
+    for song in ["song-a", "song-b"] {
+        before
+            .get_mut(&id("root::songs", song))
+            .unwrap()
+            .insert("caption".into(), "before".into());
+        after
+            .get_mut(&id("root::songs", song))
+            .unwrap()
+            .insert("caption".into(), "after".into());
+    }
+    use brix_kb::world::impact::delta::diff_edits;
+    world
+        .apply_batch(WorldBatch::new(
+            0,
+            "seed",
+            ops_of(&diff_edits(&Rows::new(), &before)),
+        ))
+        .unwrap();
+    fx.q_seed = pin_of(&world);
+    world
+        .apply_batch(WorldBatch::new(
+            1,
+            "mig",
+            ops_of(&diff_edits(&before, &after)),
+        ))
+        .unwrap();
+    fx.q_mig = pin_of(&world);
+    drop(world);
+    fx.prog_root = newroot;
+    let vp = verify(&fx, &target(&fx, &m), &build(&fx, &m), &m).unwrap();
+    let cap = |pin: Pin| {
+        fin(read_program_rows(&fx.prog_root, pin, &mut meter()).unwrap()).rows()
+            [&id("root::songs", "song-a")]["caption"]
+            .clone()
+    };
+    let fp = vp.footprint(&BTreeSet::from(["root::songs".to_string()]));
+    eprintln!(
+        "real program caption {}->{} gaps={:?}/{:?} songs footprint={fp:?}",
+        cap(fx.q_seed),
+        cap(fx.q_mig),
+        vp.source_gaps(),
+        vp.destination_gaps()
+    );
+    let FootprintImpact::Unknown { reasons } = fp else {
+        panic!("an unexplained field change must be Unknown, got {fp:?}");
+    };
+    assert!(reasons.contains("unexplained_destination_change:root::songs"));
+    assert!(vp
+        .destination_field_gaps()
+        .contains("unmapped_destination_field:root::songs.caption"));
+    assert!(vp.authenticated_pin_evidence());
+}
+
+/// Program rows of the default fixture at its two pins, plus `edit` applied to
+/// both (a stable program-side addition), served as caller-attested rows.
+fn memory_with(fx: &Fx, edit: impl Fn(&mut Rows)) -> MemoryProgram {
+    let read = |p: Pin| fin(read_program_rows(&fx.prog_root, p, &mut meter()).unwrap()).into_rows();
+    let (mut b, mut a) = (read(fx.q_seed), read(fx.q_mig));
+    edit(&mut b);
+    edit(&mut a);
+    MemoryProgram(vec![(fx.q_seed, b), (fx.q_mig, a)])
+}
+
+fn verify_memory(fx: &Fx, mem: &MemoryProgram, m: &ProjectionMap) -> VerifiedProjection {
+    let t = target(fx, m);
+    let (src, _) = PinnedStore::open_proof_world(&fx.root).unwrap();
+    let r = fin(build_projection_receipt(
+        &src,
+        mem,
+        m,
+        t.source,
+        t.program_before,
+        t.program_after,
+        &mut meter(),
+    )
+    .unwrap());
+    fin(verify_projection(&src, mem, &t, &r, m, &mut meter()).unwrap())
+}
+
+#[test]
+fn positive_control_a_covering_map_stays_stable_or_changed() {
+    let fx = fixture("positive");
+    let m = map();
+    let vp = verify(&fx, &target(&fx, &m), &build(&fx, &m), &m).unwrap();
+    let one = |rel: &str| BTreeSet::from([rel.to_string()]);
+    assert!(vp.authenticated_pin_evidence());
+    assert!(vp.destination_field_gaps().is_empty() && vp.unaccounted_members().is_empty());
+    assert_eq!(vp.footprint(&one("root::songs")), FootprintImpact::Stable);
+    assert!(matches!(
+        vp.footprint(&one("root::uses")),
+        FootprintImpact::MayChange { .. }
+    ));
+}
+
+#[test]
+fn stable_extra_member_in_a_covered_relation_is_unknown_for_a_scan_only() {
+    let fx = fixture("extra-member");
+    let m = map();
+    let mem = memory_with(&fx, |rows| {
+        rows.insert(
+            id("root::songs", "program-only"),
+            f(&[("id", "program-only")]),
+        );
+    });
+    let vp = verify_memory(&fx, &mem, &m);
+    let one = |rel: &str| BTreeSet::from([rel.to_string()]);
+    let FootprintImpact::Unknown { reasons } = vp.footprint(&one("root::songs")) else {
+        panic!("a scan of a relation with an unaccounted member must be Unknown");
+    };
+    assert!(reasons.contains("unaccounted_member:root::songs"));
+    assert!(vp
+        .unaccounted_members()
+        .contains(&id("root::songs", "program-only")));
+    // Another covered relation with no extra member is unaffected.
+    assert_eq!(vp.footprint(&one("root::motifs")), FootprintImpact::Stable);
+}
+
+#[test]
+fn stable_extra_field_on_a_mapped_row_is_not_a_gap() {
+    let fx = fixture("extra-field");
+    let m = map();
+    let mem = memory_with(&fx, |rows| {
+        for (k, fields) in rows.iter_mut() {
+            if k.relation == "root::songs" {
+                fields.insert("caption".into(), "same".into());
+            }
+        }
+    });
+    let vp = verify_memory(&fx, &mem, &m);
+    assert!(vp.destination_field_gaps().is_empty());
+    assert_eq!(
+        vp.footprint(&BTreeSet::from(["root::songs".to_string()])),
+        FootprintImpact::Stable
+    );
+}
+
+#[test]
+fn program_provenance_is_checked_not_assumed() {
+    let fx = fixture("provenance");
+    let m = map();
+    let real = verify(&fx, &target(&fx, &m), &build(&fx, &m), &m).unwrap();
+    assert_eq!(real.program_evidence(), ProgramEvidence::AuthenticatedPin);
+    let mem = memory_with(&fx, |_| {});
+    assert!(matches!(mem.provenance(), Provenance::CallerAttested));
+    let attested = verify_memory(&fx, &mem, &m);
+    assert_eq!(attested.program_evidence(), ProgramEvidence::CallerAttested);
+    assert!(!attested.authenticated_pin_evidence());
+}
+
+#[test]
+fn row_lookup_of_an_unaccounted_member_is_unknown_and_a_mapped_row_is_stable() {
+    // Kills: disabling the row-lookup check in `classify` (`if false && ...`).
+    let fx = fixture("row-lookup");
+    let m = map();
+    let mem = memory_with(&fx, |rows| {
+        rows.insert(
+            id("root::songs", "program-only"),
+            f(&[("id", "program-only")]),
+        );
+    });
+    let vp = verify_memory(&fx, &mem, &m);
+    let FootprintImpact::Unknown { reasons } =
+        vp.classify_reads(&[id("root::songs", "program-only")], &[])
+    else {
+        panic!("a lookup of an unaccounted program-only row must be Unknown");
+    };
+    assert!(reasons.contains("unaccounted_member:root::songs"));
+    // Control: a mapped row of the SAME relation, no scan, stays Stable.
+    assert_eq!(
+        vp.classify_reads(&[id("root::songs", "song-a")], &[]),
+        FootprintImpact::Stable
+    );
+}
+
+#[test]
+fn incoming_selection_hits_only_the_unaccounted_members_it_selects() {
+    // Kills: disabling the Incoming arrow/key match in `extent_has_unaccounted`
+    // (always-true makes the control Unknown; always-false makes the hit Stable).
+    let fx = fixture("incoming");
+    let m = map();
+    let mem = memory_with(&fx, |rows| {
+        rows.insert(
+            id("root::songs", "program-only"),
+            f(&[("id", "program-only"), ("caption", "x")]),
+        );
+    });
+    let vp = verify_memory(&fx, &mem, &m);
+    let incoming = |key: &str| Extent::Incoming {
+        relation: "root::songs".into(),
+        arrow: "caption".into(),
+        key: key.into(),
+    };
+    assert!(matches!(
+        vp.classify_reads(&[], &[incoming("x")]),
+        FootprintImpact::Unknown { .. }
+    ));
+    assert_eq!(
+        vp.classify_reads(&[], &[incoming("y")]),
+        FootprintImpact::Stable
+    );
 }
