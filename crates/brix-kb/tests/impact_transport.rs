@@ -647,7 +647,7 @@ fn provider_inventory_cannot_assert_completeness_and_scope_defaults_are_named() 
         &lying,
         &mut meter(),
     ));
-    assert!(v.inventory().complete == false);
+    assert!(!v.inventory().complete);
     assert!(v
         .inventory()
         .missing_scopes

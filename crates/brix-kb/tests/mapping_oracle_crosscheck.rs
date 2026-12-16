@@ -15,6 +15,7 @@
 //!   4. exact physical keys: whole result instances byte-equal, Σ classes
 //!      (reserved flags, members, path-class digests), Σ generator names, Π
 //!      families (components, family keys), Δ lineage.
+//!
 //! The oracle stays `brix-canon` only; this file is the only place that
 //! knows both sides.
 
@@ -103,7 +104,9 @@ fn mp(objects: &[(&str, &str)], arrows: &[MpArrow], attrs: &[MpAttr]) -> Mp {
     }
 }
 
-fn ins(rows: &[(&str, &str, &[(&str, &str)])]) -> In {
+type RowSpec<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
+
+fn ins(rows: &[RowSpec<'_>]) -> In {
     rows.iter()
         .map(|(o, k, fs)| {
             (
@@ -837,7 +840,8 @@ fn crosscheck(name: &str, c: &Sp, d: &Sp, f: &Mp, cis: &[In], dis: &[In], st: &m
                 ninst(&prod_inst),
                 "{name}: Π physical rows differ"
             );
-            let mut pf_: Vec<(String, String, Vec<(String, String, String, String)>)> = p
+            type Family = (String, String, Vec<(String, String, String, String)>);
+            let mut pf_: Vec<Family> = p
                 .families
                 .iter()
                 .map(|f| {
@@ -858,8 +862,7 @@ fn crosscheck(name: &str, c: &Sp, d: &Sp, f: &Mp, cis: &[In], dis: &[In], st: &m
                     )
                 })
                 .collect();
-            let mut of_: Vec<(String, String, Vec<(String, String, String, String)>)> = op
-                ["families"]
+            let mut of_: Vec<Family> = op["families"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -1928,7 +1931,7 @@ fn random_corpus_agrees_with_the_oracle() {
 #[test]
 fn random_corpus_second_seed_agrees_with_the_oracle() {
     let mut st = Stats::default();
-    for (i, fx) in random_corpus(0x5EED_0F_F7_C14, 150).into_iter().enumerate() {
+    for (i, fx) in random_corpus(0x05EE_D0FF_7C14, 150).into_iter().enumerate() {
         crosscheck(
             &format!("random2#{i}"),
             &fx.c,

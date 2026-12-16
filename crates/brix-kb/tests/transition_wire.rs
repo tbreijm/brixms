@@ -101,7 +101,7 @@ fn wire_types_round_trip_and_keep_the_committed_receipts() {
         Some(Residual::NeedsBindings { open: vec![] }),
         Some(Residual::Contradicted {
             event: 1,
-            clash: brix_kb::world::categorical::migrate_chase::MEvent::Clash {
+            clash: Box::new(brix_kb::world::categorical::migrate_chase::MEvent::Clash {
                 cause: brix_kb::world::categorical::migrate_chase::ClashCause::KeyFd {
                     relation: "succ".into(),
                     key: "s".into(),
@@ -111,7 +111,7 @@ fn wire_types_round_trip_and_keep_the_committed_receipts() {
                 b: "B".into(),
                 origins: vec![],
                 under_inputs: false,
-            },
+            }),
             origins: vec![],
             under_inputs: false,
             unexamined: vec![row("d3")],

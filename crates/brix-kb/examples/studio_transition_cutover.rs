@@ -368,7 +368,7 @@ fn refuse(root: &Path, base: Pin, rules: Vec<Rule>, key: &str) -> v2::Refusal {
             .expect("the refusal replays from its retained dual");
         assert_eq!(Some(verified.gate().to_owned()), refusal.gate);
     }
-    refusal
+    *refusal
 }
 
 // ---------------------------------------------------------------------------

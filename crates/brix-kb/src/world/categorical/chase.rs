@@ -374,8 +374,8 @@ pub enum ReadOnlyIssue {
 pub enum ReadOnlyFinish {
     Satisfied,
     Contradicted {
-        scope: ReadOnlyConflictScope,
-        cause: ReadOnlyEqualityCause,
+        scope: Box<ReadOnlyConflictScope>,
+        cause: Box<ReadOnlyEqualityCause>,
         a: Const,
         b: Const,
     },
@@ -497,11 +497,14 @@ fn ground_rows(
         })
         .collect()
 }
+type ProducedHead = (Vec<SymRow>, Vec<ReadOnlyBirth>);
+type ChaseTrigger = (ReadOnlyEvent, Vec<SymRow>, Lease, Lease);
+
 fn produce_head(
     rule: &CheckedRule,
     witness: &Match,
     m: &Meter,
-) -> Result<Run<(Vec<SymRow>, Vec<ReadOnlyBirth>)>, InputError> {
+) -> Result<Run<ProducedHead>, InputError> {
     let mut bindings = witness.bindings.clone();
     let mut preimage = NullDoc {
         frontier: rule
@@ -563,7 +566,7 @@ fn next_trigger(
     spec: &CheckedReadOnlySpec,
     engine: Engine,
     m: &mut Meter,
-) -> Result<Run<Option<(ReadOnlyEvent, Vec<SymRow>, Lease, Lease)>>, InputError> {
+) -> Result<Run<Option<ChaseTrigger>>, InputError> {
     if let Err(l) = m.charge(Limit::Work, 1 + rows.len() as u64) {
         return Ok(Run::Unfinished(stop(l, vec![])));
     }
@@ -638,12 +641,15 @@ fn independent_matches(
         p: &Pattern,
         labels: &[(&String, &Atom)],
         index: usize,
-        bindings: BTreeMap<String, Value>,
-        selected: BTreeMap<String, RowKey>,
+        state: Match,
         out: &mut Vec<Match>,
         m: &mut Meter,
     ) -> Result<(), Limit> {
         m.charge(Limit::Work, 1)?;
+        let Match {
+            bindings,
+            rows: selected,
+        } = state;
         if index == labels.len() {
             for test in &p.tests {
                 m.charge(Limit::Work, 1)?;
@@ -693,7 +699,11 @@ fn independent_matches(
             let mut picked = selected.clone();
             picked.insert(label.clone(), row.id.clone());
             m.enter()?;
-            let result = walk(rows, p, labels, index + 1, vars, picked, out, m);
+            let state = Match {
+                rows: picked,
+                bindings: vars,
+            };
+            let result = walk(rows, p, labels, index + 1, state, out, m);
             m.leave();
             result?;
         }
@@ -706,8 +716,10 @@ fn independent_matches(
         p.pattern(),
         &labels,
         0,
-        seed,
-        BTreeMap::new(),
+        Match {
+            rows: BTreeMap::new(),
+            bindings: seed,
+        },
         &mut out,
         m,
     ) {
@@ -721,7 +733,7 @@ fn independent_next(
     spec: &CheckedReadOnlySpec,
     charge_firing: bool,
     m: &mut Meter,
-) -> Result<Run<Option<(ReadOnlyEvent, Vec<SymRow>, Lease, Lease)>>, InputError> {
+) -> Result<Run<Option<ChaseTrigger>>, InputError> {
     for rule in &spec.rules {
         let bodies = match independent_matches(rows, &rule.body, BTreeMap::new(), m)? {
             Run::Finished(v) => v,
@@ -948,10 +960,8 @@ fn fd_candidate(
     occ: &[Occurrence],
     m: &mut Meter,
 ) -> Result<Run<Option<EqualityCandidate>>, InputError> {
-    let mut best: Option<(
-        (String, Value, String, Value, Value, Vec<u8>),
-        EqualityCandidate,
-    )> = None;
+    type CandidateOrder = (String, Value, String, Value, Value, Vec<u8>);
+    let mut best: Option<(CandidateOrder, EqualityCandidate)> = None;
     let mut groups: BTreeMap<&RowKey, Vec<&Occurrence>> = BTreeMap::new();
     for o in occ {
         if let Err(l) = m.charge(Limit::Work, 1) {
@@ -1026,8 +1036,8 @@ fn independent_fd(
     occ: &[Occurrence],
     m: &mut Meter,
 ) -> Result<Run<Option<EqualityCandidate>>, InputError> {
-    let mut groups: BTreeMap<(String, Value, String), Vec<(&Value, &BTreeSet<ReadOnlyOrigin>)>> =
-        BTreeMap::new();
+    type GroupedValue<'a> = (&'a Value, &'a BTreeSet<ReadOnlyOrigin>);
+    let mut groups: BTreeMap<(String, Value, String), Vec<GroupedValue<'_>>> = BTreeMap::new();
     for o in occ {
         for (field, value) in &o.row.fields {
             if let Err(l) = m.charge(Limit::Work, 1) {
@@ -1400,8 +1410,8 @@ fn run(
             match &event {
                 ReadOnlyEvent::Conflict { scope, cause, a, b } => {
                     contradiction = Some(ReadOnlyFinish::Contradicted {
-                        scope: scope.clone(),
-                        cause: cause.clone(),
+                        scope: Box::new(scope.clone()),
+                        cause: Box::new(cause.clone()),
                         a: a.clone(),
                         b: b.clone(),
                     });

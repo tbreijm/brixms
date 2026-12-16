@@ -175,7 +175,6 @@ fn meter(unions: u64) -> tc::Meter {
         firings: 1_000,
         unions,
         nulls: 1_000,
-        ..Default::default()
     })
 }
 struct Prod {

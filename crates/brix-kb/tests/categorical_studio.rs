@@ -1373,7 +1373,7 @@ fn refused(root: &Path, base: Pin, rules: Vec<Rule>, key: &str) -> v2::Refusal {
         let v = verify_violation(root, &req, &site, &evidence, budget()).unwrap();
         assert_eq!(Some(v.gate().to_owned()), refusal.gate);
     }
-    refusal
+    *refusal
 }
 
 fn retire_rule(delete_uses: &[(&str, &str)], directive: bool, motif: &str, status: &str) -> Rule {

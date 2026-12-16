@@ -125,7 +125,9 @@ fn checked(c: &Catalogue, d: &Catalogue, f: &Morphism) -> CheckedMorphism {
     }
 }
 
-fn rows(spec: &[(&str, &str, &[(&str, &str)])]) -> Rows {
+type RowSpec<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
+
+fn rows(spec: &[RowSpec<'_>]) -> Rows {
     spec.iter()
         .map(|(rel, key, fields)| {
             (

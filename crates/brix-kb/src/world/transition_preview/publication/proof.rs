@@ -624,7 +624,7 @@ fn apply_locked(
             .is_err()
         {
             return Err(PreviewError::DeliveryIndeterminate {
-                base: request.base,
+                base: Box::new(request.base),
                 request_key: request.request_key.clone(),
                 request_digest,
             });
@@ -690,7 +690,7 @@ fn apply_locked(
         Ok(v) => v,
         Err(WorldError::Io(_) | WorldError::InjectedCrash(_) | WorldError::State(_)) => {
             return Err(PreviewError::DeliveryIndeterminate {
-                base: request.base,
+                base: Box::new(request.base),
                 request_key: request.request_key.clone(),
                 request_digest,
             })

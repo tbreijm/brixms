@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use brix_canon::{CanonWriter, Digest, Domain};
 use brix_csets_oracle::decision_deps as oracle;
@@ -160,7 +160,7 @@ fn independent_fixture_footprint() -> oracle::ReadFootprint {
     )
 }
 
-fn expected_record(dir: &PathBuf, request: &DecisionDepRequest) -> DecisionDeps {
+fn expected_record(dir: &Path, request: &DecisionDepRequest) -> DecisionDeps {
     let Run::Finished(record) = record_decision_deps(dir, request, &mut budget()).unwrap() else {
         panic!("fixture should fit the verifier budget")
     };

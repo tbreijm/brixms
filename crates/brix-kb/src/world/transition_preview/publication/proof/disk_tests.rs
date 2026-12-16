@@ -124,7 +124,7 @@ fn proof_publication_recovers_the_same_intent_across_head_rename() {
         assert!(matches!(
             interrupted,
             Err(PreviewError::DeliveryIndeterminate { base, request_key, request_digest })
-            if base == request.base && request_key == "retire" && request_digest == request_id
+            if *base == request.base && request_key == "retire" && request_digest == request_id
         ));
         assert_eq!(
             fs::read(root.join("HEAD")).unwrap() != original_head,

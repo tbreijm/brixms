@@ -1582,7 +1582,7 @@ pub enum Residual {
     /// `unexamined` is the honest remainder of the chase.
     Contradicted {
         event: u64,
-        clash: super::categorical::migrate_chase::MEvent,
+        clash: Box<super::categorical::migrate_chase::MEvent>,
         origins: Vec<super::categorical::migrate_chase::Origin>,
         under_inputs: bool,
         unexamined: Vec<RowId>,

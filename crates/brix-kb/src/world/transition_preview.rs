@@ -202,7 +202,7 @@ pub enum PreviewError {
         subject: RowId,
     },
     DeliveryIndeterminate {
-        base: Base,
+        base: Box<Base>,
         request_key: String,
         request_digest: Digest,
     },

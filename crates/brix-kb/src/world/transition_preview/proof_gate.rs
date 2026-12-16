@@ -265,6 +265,10 @@ pub(super) fn stage_cost_for_rows(rows: usize, schema: &Schema, rule: &Rule) -> 
     per.saturating_add(schema.relations.len()).saturating_add(1)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "expected authority, snapshot and subject are separate from claimed evidence"
+)]
 fn reconstruct(
     root: &Path,
     base: Base,
@@ -338,6 +342,10 @@ fn reconstruct(
 /// Reconstruct the pinned candidate and produce evidence for this one scope.
 /// A report is read-only and cannot authorize publication. Exhaustion returns
 /// `None`; invalid inputs and non-applicable transitions return errors.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pin, rule, role, subject and proof budget are explicit at the gate boundary"
+)]
 pub fn record_proof_gate(
     root: &Path,
     base: Base,
@@ -367,6 +375,10 @@ pub fn record_proof_gate(
 /// Reconstruct all bindings independently and check the submitted proof.
 /// The returned handle records only this check and is not publication authority.
 /// Exhaustion returns `None`; a mismatch returns an error.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the expected authority inputs are independent of the retained record"
+)]
 pub fn verify_proof_gate(
     root: &Path,
     base: Base,

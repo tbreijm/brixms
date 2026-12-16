@@ -16,7 +16,6 @@ fn meter() -> Meter {
         firings: 1000,
         unions: 1000,
         nulls: 1000,
-        ..Default::default()
     })
 }
 fn done<T>(r: Run<T>) -> T {
@@ -248,7 +247,6 @@ fn fd_merges_null_into_constant_and_respects_union_budget() {
         firings: 1000,
         unions: 0,
         nulls: 1000,
-        ..Default::default()
     });
     let Run::Unfinished(stop) = read_only_chase(&store, &goal, &spec, &mut m).unwrap() else {
         panic!("zero union budget must stop")

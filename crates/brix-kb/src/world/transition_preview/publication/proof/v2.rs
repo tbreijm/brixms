@@ -1441,9 +1441,9 @@ impl Refusal {
 
 #[derive(Debug)]
 pub enum ApplyError {
-    Refused(Refusal),
+    Refused(Box<Refusal>),
     DeliveryIndeterminate {
-        base: Base,
+        base: Box<Base>,
         intent: Digest,
         request_key: String,
     },
@@ -1548,11 +1548,11 @@ pub fn apply2(
             intent: request_digest,
             request_key,
         }),
-        Err(e) => Err(ApplyError::Refused(Refusal::from_error(
+        Err(e) => Err(ApplyError::Refused(Box::new(Refusal::from_error(
             &e,
             violation.as_ref(),
             evidence,
-        ))),
+        )))),
     }
 }
 
@@ -1876,7 +1876,7 @@ fn apply_core(
             .is_err()
         {
             return Err(PreviewError::DeliveryIndeterminate {
-                base: request.base,
+                base: Box::new(request.base),
                 request_key: request.request_key.clone(),
                 request_digest,
             });
@@ -1928,7 +1928,7 @@ fn apply_core(
         Ok(v) => v,
         Err(WorldError::Io(_) | WorldError::InjectedCrash(_) | WorldError::State(_)) => {
             return Err(PreviewError::DeliveryIndeterminate {
-                base: request.base,
+                base: Box::new(request.base),
                 request_key: request.request_key.clone(),
                 request_digest,
             })

@@ -1526,7 +1526,7 @@ fn same_key_update_end_to_end_keeps_the_referencing_row() {
     };
     let completion = brix_kb::world::categorical::execute::Completion {
         target: head,
-        check,
+        check: *check,
         adoption_docs: vec![],
     };
     fin(verify_completion(&root, &goal, &intent(&goal), head, &completion, &mut big()).unwrap());
@@ -2344,7 +2344,7 @@ fn foreign_existential_witness_cannot_erase_adopted_materialization() {
     // intent.
     let forged = Completion {
         target: q,
-        check: generic_check,
+        check: *generic_check,
         adoption_docs: vec![],
     };
     assert!(verify_completion(&root, &goal, &adopt, q, &forged, &mut big()).is_err());
@@ -2370,7 +2370,7 @@ fn foreign_existential_witness_cannot_erase_adopted_materialization() {
         &goal,
         q,
         &it_bad,
-        &[bad_base.clone()],
+        std::slice::from_ref(&bad_base),
         &mut big(),
         budget(),
     );
@@ -2632,7 +2632,7 @@ fn future_template_fresh_never_hashes_a_predicted_parent() {
     let root = fx.root();
     let g = v2::init(&root, "w", &fr_policy()).unwrap();
     let a1 = (id("a", "a1"), fields(&[]));
-    let p0 = publish(&root, g, vec![add_rule(&[a1.clone()])], "seed");
+    let p0 = publish(&root, g, vec![add_rule(std::slice::from_ref(&a1))], "seed");
     let c = Catalogue::new(fr_schema()).unwrap();
     let rows0: Rows = Rows::from([a1]);
     let e = admit(&c, enabler());

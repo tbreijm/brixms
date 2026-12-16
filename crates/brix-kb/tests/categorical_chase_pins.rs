@@ -909,8 +909,9 @@ fn path_equation_merge_rewrites_arrows_and_replay_checks_every_hop() {
     let (_, _, conflict) = chase_references(&store, pin, ids, rigid);
     assert!(matches!(
         conflict.finish,
-        ReadOnlyFinish::Contradicted { cause: ReadOnlyEqualityCause::PathEquation { .. }, a, b, .. }
-            if a.text == "n" && b.text == "other"
+        ReadOnlyFinish::Contradicted { cause, a, b, .. }
+            if matches!(*cause, ReadOnlyEqualityCause::PathEquation { .. })
+                && a.text == "n" && b.text == "other"
     ));
 
     // Removing the intermediate leaves a typed arrow obligation.

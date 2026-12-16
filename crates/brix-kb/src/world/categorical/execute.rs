@@ -144,7 +144,7 @@ pub struct Plan {
     /// F3 migration chase log with its retained adoption documents; absent
     /// for goals without source-target rules (earlier plan bytes unchanged).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub migration: Option<MigrationRecord>,
+    pub migration: Option<Box<MigrationRecord>>,
     /// The goal's spec content address, when the goal names one (absent in
     /// earlier plans, whose bytes are unchanged).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -204,7 +204,7 @@ pub struct FinishCheck {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Finish {
-    Satisfied(FinishCheck),
+    Satisfied(Box<FinishCheck>),
     Remaining(Vec<CheckItem>),
 }
 
@@ -1178,7 +1178,7 @@ pub fn plot_with(
             match finished!(check_goal_with(root, goal, now, intent, docs, meter)?) {
                 Finish::Satisfied(check) => Plot::Satisfied(Completion {
                     target: now,
-                    check,
+                    check: *check,
                     adoption_docs: sorted_docs(docs),
                 }),
                 Finish::Remaining(items) => Plot::Blocked {
@@ -1296,9 +1296,11 @@ pub fn plot_with(
             }
             deps
         },
-        migration: inputs.migration.as_ref().map(|m| MigrationRecord {
-            log: m.log.clone(),
-            adoption_docs: sorted_docs(docs),
+        migration: inputs.migration.as_ref().map(|m| {
+            Box::new(MigrationRecord {
+                log: m.log.clone(),
+                adoption_docs: sorted_docs(docs),
+            })
         }),
         spec: goal.spec_ref.clone(),
     };
@@ -1568,7 +1570,7 @@ pub fn check_goal_with(
         return Ok(Run::Finished(Finish::Remaining(items)));
     }
     let checks = doc_digest(&FinishChecks(items))?;
-    Ok(Run::Finished(Finish::Satisfied(FinishCheck {
+    Ok(Run::Finished(Finish::Satisfied(Box::new(FinishCheck {
         goal: ctx.goal_ref.clone(),
         origin: goal.origin,
         enrolled: goal.enrolled.clone(),
@@ -1577,7 +1579,7 @@ pub fn check_goal_with(
         adoptions: intent.adoptions.clone(),
         checks,
         spec: goal.spec_ref.clone(),
-    })))
+    }))))
 }
 
 /// Recheck a completion at the exact published pin against the expected intent.
@@ -1608,7 +1610,7 @@ pub fn verify_completion(
         &completion.adoption_docs,
         meter
     )?) {
-        Finish::Satisfied(check) if check == completion.check => Ok(Run::Finished(check)),
+        Finish::Satisfied(check) if *check == completion.check => Ok(Run::Finished(*check)),
         _ => Err(ExecError::Refused(
             "completion differs from the pinned finish check".into(),
         )),

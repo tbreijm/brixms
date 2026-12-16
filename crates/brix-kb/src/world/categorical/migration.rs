@@ -610,6 +610,10 @@ pub fn execute_next(
 }
 
 /// Check that a retained publication receipt belongs to the derived unit.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the verifier takes the expected goal, plan and target separately from the retained receipt"
+)]
 pub fn verify_unit(
     root: &Path,
     goal: &MigrationGoal,

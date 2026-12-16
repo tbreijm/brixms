@@ -98,9 +98,9 @@ pub const F8_COMMANDS: &[&str] = &[
 /// A command failure: an exit family, an error body and optional residual.
 struct Fail {
     exit: u8,
-    error: ApplyError,
-    residual: Option<Residual>,
-    stop: Option<Stop>,
+    error: Box<ApplyError>,
+    residual: Option<Box<Residual>>,
+    stop: Option<Box<Stop>>,
     committed: Vec<ApplyReceipt>,
 }
 
@@ -108,7 +108,7 @@ impl Fail {
     fn new(exit: u8, kind: &str, message: impl Into<String>) -> Fail {
         Fail {
             exit,
-            error: match kind {
+            error: Box::new(match kind {
                 "usage" => ApplyError::Usage {
                     message: message.into(),
                 },
@@ -119,7 +119,7 @@ impl Fail {
                     reason: kind.into(),
                     message: message.into(),
                 },
-            },
+            }),
             residual: None,
             stop: None,
             committed: Vec::new(),
@@ -138,17 +138,17 @@ impl Fail {
     fn unsupported(what: &str, why: &str) -> Fail {
         Fail {
             exit: EXIT_REJECTED_OR_UNKNOWN,
-            error: ApplyError::Unsupported {
+            error: Box::new(ApplyError::Unsupported {
                 what: what.into(),
                 reason: why.into(),
-            },
+            }),
             residual: None,
             stop: None,
             committed: Vec::new(),
         }
     }
     fn residual(mut self, residual: Residual) -> Fail {
-        self.residual = Some(residual);
+        self.residual = Some(Box::new(residual));
         self
     }
     fn input(error: impl std::fmt::Debug) -> Fail {
@@ -167,11 +167,11 @@ impl Fail {
         {
             return Fail {
                 exit: EXIT_REJECTED_OR_UNKNOWN,
-                error: ApplyError::DeliveryIndeterminate {
-                    base: *base,
+                error: Box::new(ApplyError::DeliveryIndeterminate {
+                    base: **base,
                     intent: *request_digest,
                     request_key: request_key.clone(),
-                },
+                }),
                 residual: None,
                 stop: None,
                 committed: Vec::new(),
@@ -184,7 +184,7 @@ impl Fail {
         };
         Fail {
             exit,
-            error: ApplyError::Refused { refusal },
+            error: Box::new(ApplyError::Refused { refusal }),
             residual: None,
             stop: None,
             committed: Vec::new(),
@@ -394,18 +394,11 @@ fn embedded<T: WireDoc>(body: &T) -> Result<Value, Fail> {
     serde_json::from_slice(&bytes).map_err(Fail::input)
 }
 
-fn checked_run<T>(run: Run<T>) -> Result<T, Out> {
-    match run {
-        Run::Finished(v) => Ok(v),
-        Run::Unfinished(stop) => Err(Out::unfinished(stop)),
-    }
-}
-
 macro_rules! finished {
     ($run:expr) => {
-        match checked_run($run) {
-            Ok(v) => v,
-            Err(out) => return Ok(out),
+        match $run {
+            Run::Finished(v) => v,
+            Run::Unfinished(stop) => return Ok(Out::unfinished(stop)),
         }
     };
 }
@@ -465,15 +458,15 @@ fn emit_failure(args: &F8Args, limits: MeterLimits, used: &MeterLimits, f: Fail)
         engine: args.engine.clone().unwrap_or_else(|| "indexed".into()),
         limits,
         used: *used,
-        stop: f.stop,
+        stop: f.stop.map(|stop| *stop),
         committed: f.committed,
     };
     emit(
         ERROR_FORMAT,
         &RunFailure {
-            error: f.error,
+            error: *f.error,
             run: report,
-            residual: f.residual,
+            residual: f.residual.map(|residual| *residual),
         },
     );
     f.exit
@@ -856,7 +849,7 @@ fn cmd_execute_next(cx: &mut Cx) -> Result<Out, Fail> {
                     remaining_units: remaining,
                     cursor: stop.unsearched.clone(),
                 });
-            f.stop = Some(stop);
+            f.stop = Some(Box::new(stop));
             return Err(f);
         }
         Err(e) => {
@@ -940,7 +933,7 @@ fn plot_failure(plot: Plot, why: &str) -> Fail {
             };
             Fail::refused("contradicted", why).residual(Residual::Contradicted {
                 event: contradiction.event,
-                clash: contradiction.clash,
+                clash: Box::new(contradiction.clash),
                 origins,
                 under_inputs,
                 unexamined: contradiction.unexamined,
@@ -985,7 +978,7 @@ fn continue_one(
                     cursor: stop.unsearched.clone(),
                 },
             );
-            f.stop = Some(stop);
+            f.stop = Some(Box::new(stop));
             return Err(with_prefix(f));
         }
         Run::Finished(Plot::Satisfied(c)) => return Ok(Step::Satisfied(c)),
@@ -1019,7 +1012,7 @@ fn continue_one(
                     cursor: stop.unsearched.clone(),
                 },
             );
-            f.stop = Some(stop);
+            f.stop = Some(Box::new(stop));
             Err(with_prefix(f))
         }
         Err(e) => Err(with_prefix(Fail::from(e).residual(Residual::RefusedUnit {
@@ -1045,7 +1038,7 @@ fn cmd_finish(cx: &mut Cx) -> Result<Out, Fail> {
         Finish::Satisfied(check) => {
             let completion = Completion {
                 target: req.target,
-                check,
+                check: *check,
                 adoption_docs: Vec::new(),
             };
             let body = json!({"kind": "satisfied", "completion": embedded(&completion)?});
@@ -1252,10 +1245,10 @@ fn checked_morphism(
         MappingKind::Delta => (other, world),
         _ => (world, other),
     };
-    match checked_run(check_morphism(&c, &d, &m, meter)?) {
-        Err(out) => Ok(Err(out)),
-        Ok(MapCheck::Preserved(cm)) => Ok(Ok(cm)),
-        Ok(not @ MapCheck::NotPreserved { .. }) => Ok(Err(Out::raw(
+    match check_morphism(&c, &d, &m, meter)? {
+        Run::Unfinished(stop) => Ok(Err(Out::unfinished(stop))),
+        Run::Finished(MapCheck::Preserved(cm)) => Ok(Ok(cm)),
+        Run::Finished(not @ MapCheck::NotPreserved { .. }) => Ok(Err(Out::raw(
             json!({"kind": "finished", "value": not.to_dto()}),
             EXIT_REJECTED_OR_UNKNOWN,
         ))),
