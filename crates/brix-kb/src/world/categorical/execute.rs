@@ -960,6 +960,16 @@ fn journal_seq(name: &std::ffi::OsStr) -> Option<u64> {
     digits.parse().ok()
 }
 
+/// Why the journal filter matters (review of slice 5b): the live checked writer
+/// publishes a revision with tmp-write + `rename`, which replaces a file already
+/// at the next sequence number. That is deliberate crash recovery: a file
+/// beyond HEAD is an orphan of an interrupted publish (HEAD is renamed last), so
+/// a committed revision can never sit above HEAD in the live world and the live
+/// writer cannot clobber one. In a scratch copy the filter is what makes that
+/// true: without it a later FOREIGN revision/receipt would sit above the
+/// rewound HEAD and the simulated unit would silently replace it. The filter is
+/// therefore pinned by `historical_world_drops_every_journal_file_after_the_pin`.
+///
 /// A scratch copy of the world rewound to the authenticated historical `pin`:
 /// every journal file after the pin is left out and HEAD names the pin. The pin
 /// must already be verified on the journal of the live world. The live world is
@@ -1912,5 +1922,74 @@ pub fn drive_with(
             allowance,
             outcome,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brix_canon::Digest;
+
+    #[test]
+    fn historical_world_drops_every_journal_file_after_the_pin() {
+        let base = std::env::temp_dir().join(format!("brix-hist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        for d in ["revisions", "receipts", "objects"] {
+            std::fs::create_dir_all(src.join(d)).unwrap();
+        }
+        for f in [
+            "revisions/1.json",
+            "revisions/1.transition",
+            "revisions/2.json",
+            "revisions/2.transition",
+            "revisions/3.json",
+            "revisions/.3.tmp",
+            "revisions/12.json",
+            "receipts/1.json",
+            "receipts/2.json",
+            "receipts/3.json",
+            "objects/pack-3.pack",
+        ] {
+            std::fs::write(src.join(f), f).unwrap();
+        }
+        std::fs::write(src.join("HEAD"), "12 live\n").unwrap();
+        let pin = Pin {
+            manifest_digest: Digest::from_bytes([1; 32]),
+            revision_seq: 2,
+            revision_digest: Digest::from_bytes([2; 32]),
+        };
+        historical_world(&src, pin, &dst).unwrap();
+        let mut left: Vec<String> = Vec::new();
+        for d in ["revisions", "receipts", "objects"] {
+            for e in std::fs::read_dir(dst.join(d)).unwrap() {
+                left.push(format!("{d}/{}", e.unwrap().file_name().to_string_lossy()));
+            }
+        }
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "objects/pack-3.pack",
+                "receipts/1.json",
+                "receipts/2.json",
+                "revisions/1.json",
+                "revisions/1.transition",
+                "revisions/2.json",
+                "revisions/2.transition"
+            ],
+            "nothing above the pin survives; the digit-bearing pack name is not journal"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dst.join("HEAD")).unwrap(),
+            format!("2 {}\n", pin.revision_digest.to_hex())
+        );
+        // The live world is only read.
+        assert!(src.join("revisions/3.json").exists());
+        assert_eq!(
+            std::fs::read_to_string(src.join("HEAD")).unwrap(),
+            "12 live\n"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
