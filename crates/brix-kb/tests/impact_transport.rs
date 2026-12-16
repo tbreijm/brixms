@@ -1079,3 +1079,210 @@ mod ar1 {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Slice 2: impact on REAL finite decisions through lane I0's whole-base deps.
+// ---------------------------------------------------------------------------
+mod real_decision {
+    use super::*;
+    use brix_kb::world::decision_deps::{record_decision_deps, DecisionDepRequest, DecisionDeps};
+    use brix_kb::world::impact::decision::{adapt, decision_impact};
+    use brix_kb::world::{TupleRecord, WorldBatch, WorldBatchOp, WorldKey, WorldSession};
+
+    const PROGRAM: &str = r#"
+rel input candidates: { id: Str, owner: Str, score: Int } key id
+rel input blocked: { id: Str } key id
+rel input weights: { id: Str, owner: Str, amount: Int } key id
+
+rel derived totals = select { id: w.owner, n: count() }
+    from w in weights group by w.owner
+rel derived eligible = select { id: c.owner, score: c.score, n: t.n }
+    from c in candidates, t in totals
+    where c.owner == t.id && t.n > 0 && not exists b in blocked where b.id == c.owner
+
+decide choose for p in eligible per id {
+    propose preferred priority 1 when p.score > 0 = p.score
+    propose fallback priority 2 when p.score == 0 = p.score
+}
+"#;
+
+    fn upsert(rel: &str, id: &str, owner: &str, extra: Option<(&str, i64)>) -> WorldBatchOp {
+        let mut row = TupleRecord::new();
+        row.set_str("id", id);
+        if rel != "root::blocked" {
+            row.set_str("owner", owner);
+        }
+        if let Some((n, v)) = extra {
+            row.set_str(n, &v.to_string());
+        }
+        WorldBatchOp::Upsert {
+            relation: rel.into(),
+            key: WorldKey::from_str(id),
+            tuple: row.to_tuple(),
+        }
+    }
+    fn req(world: &WorldSession, rev: u64) -> DecisionDepRequest {
+        let pinned = world.pin_revision(rev).unwrap();
+        DecisionDepRequest {
+            pin: Pin {
+                manifest_digest: world.manifest().digest(),
+                revision_seq: rev,
+                revision_digest: pinned.revision_digest(),
+            },
+            program: world.manifest().program_digest,
+            exec_profile: pinned.revision.exec_profile_digest.unwrap().to_hex(),
+            decide: s("root::choose"),
+            entity: s("entity-1"),
+        }
+    }
+    fn record(root: &std::path::Path, r: &DecisionDepRequest) -> DecisionDeps {
+        match record_decision_deps(root, r, &mut meter()).unwrap() {
+            Run::Finished(v) => v,
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn real_decision_impact_value_kept_receipt_expired_and_rederived() {
+        let dir = std::env::temp_dir().join(format!("brix-impact-real-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sources = BTreeMap::from([(s("root"), s(PROGRAM))]);
+        let mut world = WorldSession::from_program_with_sources(&dir, "root", &sources).unwrap();
+        world
+            .apply_batch(brix_kb::world::WorldBatch::new(
+                0,
+                "seed",
+                vec![
+                    upsert("root::candidates", "first", "entity-1", Some(("score", 10))),
+                    upsert("root::weights", "first", "entity-1", Some(("amount", 3))),
+                ],
+            ))
+            .unwrap();
+        // rev2: a blocked row for ANOTHER owner (no effect on entity-1's value).
+        world
+            .apply_batch(WorldBatch::new(
+                1,
+                "unrelated",
+                vec![upsert("root::blocked", "someone-else", "", None)],
+            ))
+            .unwrap();
+        // rev3: block entity-1 itself (the decision must be re-derived).
+        world
+            .apply_batch(WorldBatch::new(
+                2,
+                "block",
+                vec![upsert("root::blocked", "entity-1", "", None)],
+            ))
+            .unwrap();
+        let (r1, r2, r3) = (req(&world, 1), req(&world, 2), req(&world, 3));
+        drop(world);
+        let rec1 = record(&dir, &r1);
+
+        // The adapted footprint is the I0 whole-base record, verified.
+        assert!(
+            adapt(&match brix_kb::world::decision_deps::verify_decision_deps(
+                &dir,
+                &r1,
+                &rec1,
+                &mut meter()
+            )
+            .unwrap()
+            {
+                Run::Finished(v) => v,
+                _ => panic!(),
+            })
+            .complete
+        );
+
+        // Unrelated row: value kept, exact-pin receipt expired.
+        let c = match decision_impact(&dir, &r1, r2.pin, Some(&rec1), None, &mut meter()).unwrap() {
+            Run::Finished(c) => c,
+            _ => panic!(),
+        };
+        // Whole-base footprint: conservative MayChange, never Stable.
+        assert!(
+            matches!(c.value_impact, ValueImpact::MayChange { .. }),
+            "{:?}",
+            c.value_impact
+        );
+        assert_eq!(
+            c.receipt_valid_at,
+            EvidenceValidity::ExactPin { value: r1.pin }
+        );
+        assert_ne!(
+            c.receipt_valid_at,
+            EvidenceValidity::ExactPin { value: r2.pin }
+        );
+        assert!(
+            matches!(c.destination, Destination::Pending { ref reason } if reason == "destination_check_required")
+        );
+        assert_eq!(
+            c.before.as_ref().unwrap().target_id,
+            c.after.as_ref().unwrap().target_id,
+            "value kept"
+        );
+        // Destination evidence verified AT rev2 re-establishes it there.
+        let rec2 = record(&dir, &r2);
+        let c = match decision_impact(&dir, &r1, r2.pin, Some(&rec1), Some(&rec2), &mut meter())
+            .unwrap()
+        {
+            Run::Finished(c) => c,
+            _ => panic!(),
+        };
+        assert!(
+            matches!(c.destination, Destination::Rechecked { ref grade } if grade.at == r2.pin)
+        );
+        // Rev1 evidence presented as destination evidence is refused.
+        let c = match decision_impact(&dir, &r1, r2.pin, Some(&rec1), Some(&rec1), &mut meter())
+            .unwrap()
+        {
+            Run::Finished(c) => c,
+            _ => panic!(),
+        };
+        assert!(matches!(c.destination, Destination::Pending { .. }));
+
+        // Depended-on row: re-derived, value really changes.
+        let c = match decision_impact(&dir, &r1, r3.pin, Some(&rec1), None, &mut meter()).unwrap() {
+            Run::Finished(c) => c,
+            _ => panic!(),
+        };
+        assert!(matches!(c.value_impact, ValueImpact::Changed { at, .. } if at == r3.pin));
+        assert_ne!(
+            c.before.as_ref().unwrap().target_id,
+            c.after.as_ref().unwrap().target_id
+        );
+
+        // Missing and tampered I0 evidence: Unknown, never a pass.
+        let unknown = |rec: Option<&DecisionDeps>| match decision_impact(
+            &dir,
+            &r1,
+            r2.pin,
+            rec,
+            None,
+            &mut meter(),
+        )
+        .unwrap()
+        {
+            Run::Finished(c) => {
+                matches!(c.value_impact, ValueImpact::Unknown { .. })
+                    && matches!(c.receipt_valid_at, EvidenceValidity::Unverified { .. })
+                    && c.source_grade.is_none()
+            }
+            _ => false,
+        };
+        assert!(unknown(None));
+        let mut t = rec1.clone();
+        t.rows.pop();
+        assert!(unknown(Some(&t)));
+        let mut t = rec1.clone();
+        t.scans.pop();
+        assert!(unknown(Some(&t)));
+        let mut t = rec1.clone();
+        t.outcome = None;
+        assert!(unknown(Some(&t)));
+        // Evidence recorded for a different pin does not verify for r1.
+        assert!(unknown(Some(&record(&dir, &r2))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

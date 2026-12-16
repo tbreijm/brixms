@@ -12,5 +12,6 @@
 //! registered evaluator, and every failure to verify is a named `Unknown`.
 
 pub mod classify;
+pub mod decision;
 pub mod delta;
 pub mod transport;

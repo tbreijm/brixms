@@ -5,6 +5,7 @@ use super::super::transition_contract::*;
 use super::super::transition_preview::{stage_rows, Rows, Rule};
 use brix_canon::{CanonWriter, Domain};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// One row edit. `old`/`new` are `None` for an insertion/deletion; an edit with
 /// the same key and different fields has both.
@@ -53,6 +54,24 @@ impl VerifiedDelta {
     pub fn identities_attested(&self) -> bool {
         self.identities_attested
     }
+    /// Same as `between` for row maps keyed by opaque ids (real worlds).
+    pub(crate) fn between_maps(
+        from: Point,
+        to: Point,
+        before: &BTreeMap<Id, Map<String>>,
+        after: &BTreeMap<Id, Map<String>>,
+        identities: Option<Vec<IdChange>>,
+    ) -> VerifiedDelta {
+        VerifiedDelta {
+            delta: Delta {
+                from,
+                to,
+                edits: diff_edits(before, after),
+                identities: identities.clone().unwrap_or_default(),
+            },
+            identities_attested: identities.is_some(),
+        }
+    }
     pub(crate) fn between(
         from: Point,
         to: Point,
@@ -73,7 +92,10 @@ impl VerifiedDelta {
 }
 
 /// Every difference between two row maps, sorted by row id.
-pub fn diff_edits(before: &Rows, after: &Rows) -> Vec<Edit> {
+pub fn diff_edits(
+    before: &BTreeMap<Id, Map<String>>,
+    after: &BTreeMap<Id, Map<String>>,
+) -> Vec<Edit> {
     let mut out = Vec::new();
     for (id, fields) in before {
         match after.get(id) {
