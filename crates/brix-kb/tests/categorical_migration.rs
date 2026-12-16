@@ -1720,8 +1720,7 @@ fn admission_and_two_plan_trials_share_final_credit() {
 // equalities and the adoption rule (AR-9).
 // ===========================================================================
 use brix_kb::world::categorical::execute::{
-    check_goal_with, drive_with, execute_next as exec_next, plot_with, Bind as MBind, Completion,
-    MigrationRecord,
+    check_goal_with, execute_next as exec_next, plot_with, Bind as MBind, Completion,
 };
 use brix_kb::world::categorical::migrate_chase::{
     birth_of, AdoptionDoc, HeadVal, KeyPolicy, MEvent, Mode, StTgd,
@@ -1808,19 +1807,6 @@ fn add_credit(key: &str, track: &str, role: &str) -> Rule {
         right: r,
     }
 }
-fn del_credit(key: &str, track: &str, role: &str) -> Rule {
-    let c = Rows::from([track_row(track)]);
-    let mut l = c.clone();
-    l.insert(
-        id("credit", key),
-        fields(&[("role", role), ("track", track)]),
-    );
-    Rule {
-        left: l,
-        interface: c.clone(),
-        right: c,
-    }
-}
 fn add_label(key: &str, name: &str) -> Rule {
     add_rule(&[(id("label", key), fields(&[("name", name)]))])
 }
@@ -1845,14 +1831,6 @@ fn mgoal(w: &MWorld, st: Vec<StTgd>) -> Goal {
             rewires: vec![],
             st,
         },
-    }
-}
-fn credit_null(birth: brix_kb::world::transition_contract::D) -> Null {
-    Null {
-        sort: Sort::Key {
-            relation: "credit".into(),
-        },
-        birth,
     }
 }
 fn bind_to(rel: &str, birth: brix_kb::world::transition_contract::D, v: &str) -> MBind {
@@ -2318,7 +2296,6 @@ fn foreign_existential_witness_cannot_erase_adopted_materialization() {
         ))),
         other => panic!("expected an explicit blocker, got {other:?}"),
     }
-    let _ = (drive_with as usize, std::mem::size_of::<MigrationRecord>());
 }
 
 // ---------------------------------------------------------------------------
