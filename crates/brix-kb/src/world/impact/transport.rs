@@ -1,0 +1,1037 @@
+//! Claim inventories, per-key impact, edge reports and `recheck_at` (F6).
+//!
+//! Core rules, enforced here and attacked by `tests/impact_transport.rs`:
+//!
+//! * dependencies and claim coverage are verified at BOTH endpoints;
+//! * missing, divergent or tampered evidence is `Unknown` with a name, never
+//!   a silent pass;
+//! * an unchanged value never transfers a grade: the destination grade comes
+//!   only from evidence verified at the destination point;
+//! * a receipt is exact-pin: `receipt_valid_at` names the pin it was
+//!   verified at and never the destination;
+//! * only a verified RegisteredWorld inventory supports a registry-wide
+//!   statement; an Explicit scope covers exactly its named keys.
+use super::super::categorical::PinnedStore;
+use super::super::transition_contract::{
+    decode_doc_canonical, digest_hex, doc_digest_of_bytes, doc_ref, encode_doc, pin_strict,
+    DepError, Id, Limit, Meter, Pin, Point, Ref, Run, Set, WireDoc, WireLimits, D,
+};
+use super::super::transition_preview::proof_publication::v2::Site;
+use super::super::transition_preview::{Rows, Rule};
+use super::classify::{
+    classify, extract, jkey_public, ClaimKey, ClaimKind, Deps, Evaluated, Extractors, Locus,
+    ValueImpact, FORMAT_DEPENDENCIES,
+};
+use super::delta::{
+    identity_changes, rows_of, unfinished, Delta, Edge, VerifiedDelta, VerifiedEdge,
+};
+use brix_canon::{CanonWriter, Domain};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const FORMAT_IMPACT: &str = "brix.world.impact@1";
+pub const FORMAT_EDGE_IMPACT: &str = "brix.world.edge-impact@1";
+/// Grade string of a claim re-derived by a registered, trusted evaluator.
+pub const GRADE_REPLAYED: &str = "replayed";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimRef {
+    pub key: ClaimKey,
+    pub origin: Point,
+    #[serde(with = "digest_hex")]
+    pub target_id: D,
+    pub evidence: Option<Ref>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum InventoryScope {
+    RegisteredWorld,
+    Explicit { keys: Set<ClaimKey> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Inventory {
+    pub scope: InventoryScope,
+    pub claims: Vec<ClaimRef>,
+    pub complete: bool,
+    pub missing_scopes: BTreeSet<String>,
+}
+
+/// A checked inventory: declared scope, checked members, coverage gaps. Only
+/// this type can contribute a completeness finding.
+#[derive(Clone, Debug)]
+pub struct VerifiedInventory {
+    at: Point,
+    inventory: Inventory,
+}
+impl VerifiedInventory {
+    pub fn at(&self) -> &Point {
+        &self.at
+    }
+    pub fn inventory(&self) -> &Inventory {
+        &self.inventory
+    }
+}
+
+/// A dependency record that matched an independent extraction.
+#[derive(Clone, Debug)]
+pub struct VerifiedDeps {
+    claim: ClaimRef,
+    deps: Deps,
+    violated: bool,
+    reference: Ref,
+}
+impl VerifiedDeps {
+    pub fn claim(&self) -> &ClaimRef {
+        &self.claim
+    }
+    pub fn deps(&self) -> &Deps {
+        &self.deps
+    }
+    pub fn violated(&self) -> bool {
+        self.violated
+    }
+    pub fn reference(&self) -> &Ref {
+        &self.reference
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum EvidenceValidity {
+    ExactPin {
+        #[serde(with = "pin_strict")]
+        value: Pin,
+    },
+    ExactEdge {
+        value: Edge,
+    },
+    ContextBound {
+        #[serde(with = "digest_hex")]
+        ctx: D,
+    },
+    Unverified {
+        reason: String,
+    },
+    None,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AtGrade {
+    #[serde(with = "pin_strict")]
+    pub at: Pin,
+    #[serde(with = "digest_hex")]
+    pub target: D,
+    pub issuer: String,
+    pub grade: String,
+    pub evidence: Ref,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Destination {
+    Pending { reason: String },
+    Rechecked { grade: AtGrade },
+    Established { grade: AtGrade },
+    Violated { target: Ref, evidence: Ref },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Membership {
+    PresentBoth,
+    Appeared,
+    Disappeared,
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimImpact {
+    pub key: ClaimKey,
+    pub before: Option<ClaimRef>,
+    pub after: Option<ClaimRef>,
+    pub membership: Membership,
+    pub value_impact: ValueImpact,
+    pub receipt_valid_at: EvidenceValidity,
+    pub source_grade: Option<AtGrade>,
+    pub destination: Destination,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImpactReport {
+    pub from: Point,
+    pub to: Point,
+    pub delta: Delta,
+    pub claims: Vec<ClaimImpact>,
+    pub before_inventory: Inventory,
+    pub after_inventory: Inventory,
+    pub with_verified_deps: u64,
+}
+impl WireDoc for ImpactReport {
+    const FORMAT: &'static str = FORMAT_IMPACT;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SiteImpact {
+    pub site: Site,
+    pub report: ImpactReport,
+}
+
+/// `child` is a published pin for a published edge, a candidate point for a
+/// preview (the contract's `Edge` has no preview form).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EdgeImpact {
+    #[serde(with = "pin_strict")]
+    pub parent: Pin,
+    pub child: Point,
+    pub sites: Vec<SiteImpact>,
+}
+impl WireDoc for EdgeImpact {
+    const FORMAT: &'static str = FORMAT_EDGE_IMPACT;
+}
+
+/// Canonically hashed read-only finish intent (opaque here).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BoundIntent {
+    pub intent: Ref,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RecheckTarget {
+    Claim {
+        #[serde(with = "pin_strict")]
+        at: Pin,
+        key: ClaimKey,
+    },
+    AppliedGate {
+        edge: Edge,
+        site: Site,
+        gate: String,
+        subject: Option<Id>,
+    },
+    ProposedGate {
+        request: Ref,
+        site: Site,
+        gate: String,
+        subject: Option<Id>,
+    },
+    ReadFinish {
+        #[serde(with = "pin_strict")]
+        target: Pin,
+        intent: BoundIntent,
+        gate: String,
+    },
+}
+
+/// Opaque result of a re-derivation at one pin.
+#[derive(Clone, Debug)]
+pub struct VerifiedJudgment {
+    grade: AtGrade,
+}
+impl VerifiedJudgment {
+    pub fn at_grade(&self) -> &AtGrade {
+        &self.grade
+    }
+}
+
+/// A verified denial: checked binding, read locus, witness and polarity; no
+/// lattice grade.
+#[derive(Clone, Debug)]
+pub struct VerifiedViolation {
+    binding: ClaimKey,
+    locus: Locus,
+    witness: Ref,
+    polarity: &'static str,
+}
+impl VerifiedViolation {
+    pub fn binding(&self) -> &ClaimKey {
+        &self.binding
+    }
+    pub fn locus(&self) -> &Locus {
+        &self.locus
+    }
+    pub fn witness(&self) -> &Ref {
+        &self.witness
+    }
+    pub fn polarity(&self) -> &str {
+        self.polarity
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Recheck {
+    Established(VerifiedJudgment),
+    Violated(VerifiedViolation),
+    Pending { reason: String },
+}
+
+/// Provider hints. Nothing it returns is trusted: inventories are rebuilt
+/// from the pinned rows and evidence is re-derived before it counts.
+pub trait ClaimSource {
+    fn inventory(&self, at: &Point) -> Inventory;
+    fn retained_deps(&self, c: &ClaimRef) -> Option<Ref>;
+    /// Bytes behind a retained reference (a sidecar cache; may be missing or
+    /// attacker-edited).
+    fn blob(&self, r: &Ref) -> Option<Vec<u8>>;
+}
+
+// ---------------------------------------------------------------------------
+// Dependency verification
+// ---------------------------------------------------------------------------
+
+fn target_ref(d: &D) -> Ref {
+    Ref {
+        format: "brix.world.claim-target@1".into(),
+        digest: *d,
+    }
+}
+
+fn short(e: &DepError) -> String {
+    match e {
+        DepError::Missing { .. } => "missing_deps".into(),
+        DepError::Incompatible { dimension } => format!("incompatible:{dimension}"),
+        DepError::Invalid { reason } => format!("invalid_deps:{reason}"),
+        DepError::Store { reason } => format!("store:{reason}"),
+    }
+}
+
+pub(crate) fn verify_deps_rows(
+    ex: &Extractors,
+    claims: &dyn ClaimSource,
+    claim: &ClaimRef,
+    retained: &Ref,
+    rows: &Rows,
+) -> Result<VerifiedDeps, DepError> {
+    if retained.format != FORMAT_DEPENDENCIES {
+        return Err(DepError::Invalid {
+            reason: "evidence is not a dependency record".into(),
+        });
+    }
+    let bytes = claims.blob(retained).ok_or_else(|| DepError::Missing {
+        artifact: retained.clone(),
+    })?;
+    if doc_digest_of_bytes(FORMAT_DEPENDENCIES, &bytes) != retained.digest {
+        return Err(DepError::Invalid {
+            reason: "retained bytes do not match their reference".into(),
+        });
+    }
+    let proposed: Deps =
+        decode_doc_canonical(&bytes, &WireLimits::V1).map_err(|e| DepError::Invalid {
+            reason: format!("record does not decode: {e:?}"),
+        })?;
+    let (out, derived) =
+        extract(ex, &claim.key, rows, &claim.origin).ok_or_else(|| DepError::Incompatible {
+            dimension: "no_evaluator_for_claim_kind".into(),
+        })?;
+    let (target, violated) = match out {
+        Evaluated::Value(d) => (d, false),
+        Evaluated::Violated(d) => (d, true),
+        Evaluated::Absent => {
+            return Err(DepError::Invalid {
+                reason: "claim does not exist at its origin".into(),
+            })
+        }
+        Evaluated::Failed(why) => {
+            return Err(DepError::Invalid {
+                reason: format!("independent evaluation failed: {why}"),
+            })
+        }
+    };
+    if target != claim.target_id {
+        return Err(DepError::Invalid {
+            reason: "claimed target differs from independent evaluation".into(),
+        });
+    }
+    if proposed != derived {
+        return Err(DepError::Invalid {
+            reason: "record diverges from independent extraction".into(),
+        });
+    }
+    Ok(VerifiedDeps {
+        claim: claim.clone(),
+        deps: derived,
+        violated,
+        reference: retained.clone(),
+    })
+}
+
+fn published(p: &Point) -> Result<Pin, DepError> {
+    match p {
+        Point::Published(pin) => Ok(*pin),
+        Point::Candidate { .. } => Err(DepError::Incompatible {
+            dimension: "candidate_point_needs_a_verified_edge".into(),
+        }),
+    }
+}
+
+/// Verify the retained dependency record of `claim` at its origin pin.
+pub fn verify_deps(
+    store: &PinnedStore,
+    ex: &Extractors,
+    claims: &dyn ClaimSource,
+    claim: &ClaimRef,
+    retained: &Ref,
+    m: &mut Meter,
+) -> Result<Run<VerifiedDeps>, DepError> {
+    let pin = published(&claim.origin)?;
+    let (rows, _lease) = match rows_of(store, &pin, m)? {
+        Ok(v) => v,
+        Err(l) => return unfinished(l),
+    };
+    verify_deps_rows(ex, claims, claim, retained, &rows).map(Run::Finished)
+}
+
+/// A freshly derived dependency record with its bytes, for a provider to
+/// retain. The caller keeps the bytes; verification never trusts them.
+#[derive(Clone, Debug)]
+pub struct RetainedDeps {
+    pub claim: ClaimRef,
+    pub bytes: Vec<u8>,
+    pub reference: Ref,
+}
+
+/// Derive and encode the record for `key` at `rows`/`at` (trusted recorder).
+pub fn record_deps(
+    ex: &Extractors,
+    key: &ClaimKey,
+    rows: &Rows,
+    at: &Point,
+) -> Result<Option<RetainedDeps>, DepError> {
+    let Some((out, deps)) = extract(ex, key, rows, at) else {
+        return Err(DepError::Incompatible {
+            dimension: "no_evaluator_for_claim_kind".into(),
+        });
+    };
+    let target = match out {
+        Evaluated::Value(d) | Evaluated::Violated(d) => d,
+        Evaluated::Absent => return Ok(None),
+        Evaluated::Failed(why) => return Err(DepError::Invalid { reason: why }),
+    };
+    let bytes = encode_doc(&deps).map_err(|e| DepError::Invalid {
+        reason: e.to_string(),
+    })?;
+    let reference = doc_ref(&deps).map_err(|e| DepError::Invalid {
+        reason: e.to_string(),
+    })?;
+    Ok(Some(RetainedDeps {
+        claim: ClaimRef {
+            key: key.clone(),
+            origin: at.clone(),
+            target_id: target,
+            evidence: Some(reference.clone()),
+        },
+        bytes,
+        reference,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Inventories
+// ---------------------------------------------------------------------------
+
+fn member(
+    ex: &Extractors,
+    key: &ClaimKey,
+    rows: &Rows,
+    at: &Point,
+    hinted: &BTreeMap<ClaimKey, Ref>,
+    missing: &mut BTreeSet<String>,
+) -> Option<ClaimRef> {
+    match extract(ex, key, rows, at) {
+        None => {
+            missing.insert(format!("kind_unregistered:{:?}", key.kind).to_lowercase());
+            None
+        }
+        Some((Evaluated::Value(d) | Evaluated::Violated(d), _)) => Some(ClaimRef {
+            key: key.clone(),
+            origin: at.clone(),
+            target_id: d,
+            evidence: hinted.get(key).cloned(),
+        }),
+        Some((Evaluated::Absent, _)) => None,
+        Some((Evaluated::Failed(why), _)) => {
+            missing.insert(format!("evaluation_failed:{}:{why}", key.name));
+            None
+        }
+    }
+}
+
+pub(crate) fn verify_inventory_rows(
+    ex: &Extractors,
+    at: &Point,
+    rows: &Rows,
+    scope: &InventoryScope,
+    hints: &dyn ClaimSource,
+) -> VerifiedInventory {
+    let hint_inv = hints.inventory(at);
+    let mut hinted: BTreeMap<ClaimKey, Ref> = BTreeMap::new();
+    for c in hint_inv.claims.iter().filter(|c| c.origin == *at) {
+        if let Some(r) = c.evidence.clone().or_else(|| hints.retained_deps(c)) {
+            hinted.insert(c.key.clone(), r);
+        }
+    }
+    let mut missing = BTreeSet::new();
+    let mut claims = Vec::new();
+    match scope {
+        InventoryScope::RegisteredWorld => {
+            let mut keys: BTreeSet<ClaimKey> = BTreeSet::new();
+            let mut enumerable: BTreeSet<ClaimKind> = BTreeSet::new();
+            let mut any = false;
+            for e in ex.all() {
+                any = true;
+                match e.enumerate(rows) {
+                    Some(ks) => {
+                        enumerable.insert(e.kind());
+                        keys.extend(ks);
+                    }
+                    None => {
+                        missing
+                            .insert(format!("kind_not_enumerable:{:?}", e.kind()).to_lowercase());
+                    }
+                }
+            }
+            if !any {
+                missing.insert("no_registered_extractors".to_string());
+            }
+            // A provider directory may name claims the registry does not
+            // list; it cannot assert completeness, and an unknown member is a
+            // named coverage gap rather than a silent inclusion.
+            for k in hinted.keys() {
+                if enumerable.contains(&k.kind) && !keys.contains(k) {
+                    missing.insert(format!("unregistered_claim:{}/{}", k.name, k.entity));
+                }
+            }
+            for k in &keys {
+                if let Some(c) = member(ex, k, rows, at, &hinted, &mut missing) {
+                    claims.push(c);
+                }
+            }
+        }
+        InventoryScope::Explicit { keys } => {
+            for k in keys {
+                if let Some(c) = member(ex, k, rows, at, &hinted, &mut missing) {
+                    claims.push(c);
+                }
+            }
+        }
+    }
+    claims.sort_by(|a, b| a.key.cmp(&b.key));
+    VerifiedInventory {
+        at: at.clone(),
+        inventory: Inventory {
+            scope: scope.clone(),
+            claims,
+            complete: missing.is_empty(),
+            missing_scopes: missing,
+        },
+    }
+}
+
+/// Verify the claim inventory of one published point for `scope`.
+pub fn verify_inventory(
+    store: &PinnedStore,
+    ex: &Extractors,
+    at: &Point,
+    scope: &InventoryScope,
+    hints: &dyn ClaimSource,
+    m: &mut Meter,
+) -> Result<Run<VerifiedInventory>, DepError> {
+    let pin = published(at)?;
+    let (rows, _lease) = match rows_of(store, &pin, m)? {
+        Ok(v) => v,
+        Err(l) => return unfinished(l),
+    };
+    if let Err(l) = m.charge(Limit::Work, rows.len() as u64 + 1) {
+        return unfinished(l);
+    }
+    Ok(Run::Finished(verify_inventory_rows(
+        ex, at, &rows, scope, hints,
+    )))
+}
+
+/// What a CLI should use when the user named no scope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScopeChoice {
+    RegisteredWorld,
+    /// The registry could not be verified: named, never an implicit pass.
+    Unknown {
+        missing_scopes: BTreeSet<String>,
+    },
+}
+
+/// Default CLI scope: RegisteredWorld only when its inventory verifies as
+/// complete at `at`, otherwise named Unknown coverage.
+pub fn default_scope(
+    store: &PinnedStore,
+    ex: &Extractors,
+    at: Pin,
+    hints: &dyn ClaimSource,
+    m: &mut Meter,
+) -> Result<Run<ScopeChoice>, DepError> {
+    match verify_inventory(
+        store,
+        ex,
+        &Point::Published(at),
+        &InventoryScope::RegisteredWorld,
+        hints,
+        m,
+    )? {
+        Run::Unfinished(s) => Ok(Run::Unfinished(s)),
+        Run::Finished(v) => Ok(Run::Finished(if v.inventory.complete {
+            ScopeChoice::RegisteredWorld
+        } else {
+            ScopeChoice::Unknown {
+                missing_scopes: v.inventory.missing_scopes.clone(),
+            }
+        })),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Impact
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn impact_rows(
+    ex: &Extractors,
+    delta: &VerifiedDelta,
+    from_rows: &Rows,
+    to_rows: &Rows,
+    claims: &dyn ClaimSource,
+    scope: &InventoryScope,
+    m: &mut Meter,
+) -> Result<Run<ImpactReport>, DepError> {
+    let d = delta.delta();
+    if let Err(l) = m.charge(Limit::Work, (from_rows.len() + to_rows.len()) as u64 + 1) {
+        return unfinished(l);
+    }
+    let bi = verify_inventory_rows(ex, &d.from, from_rows, scope, claims);
+    let ai = verify_inventory_rows(ex, &d.to, to_rows, scope, claims);
+    let b_map: BTreeMap<&ClaimKey, &ClaimRef> =
+        bi.inventory.claims.iter().map(|c| (&c.key, c)).collect();
+    let a_map: BTreeMap<&ClaimKey, &ClaimRef> =
+        ai.inventory.claims.iter().map(|c| (&c.key, c)).collect();
+    let keys: BTreeSet<&ClaimKey> = b_map.keys().chain(a_map.keys()).copied().collect();
+    let mut out = Vec::new();
+    let mut verified = 0u64;
+    for key in keys {
+        if let Err(l) = m.charge(Limit::Work, 1) {
+            return unfinished(l);
+        }
+        let before = b_map.get(key).map(|c| (*c).clone());
+        let after = a_map.get(key).map(|c| (*c).clone());
+        let membership = match (&before, &after) {
+            (Some(_), Some(_)) => Membership::PresentBoth,
+            (None, Some(_)) if bi.inventory.complete => Membership::Appeared,
+            (Some(_), None) if ai.inventory.complete => Membership::Disappeared,
+            _ => Membership::Unknown,
+        };
+        // Source endpoint: verified dependency record, or a named Unknown.
+        let (mut value_impact, source_deps, mut receipt) = match &before {
+            None => (
+                ValueImpact::unknown("no_source_claim"),
+                Option::None,
+                EvidenceValidity::None,
+            ),
+            Some(b) => match &b.evidence {
+                Option::None => (
+                    ValueImpact::unknown("missing_deps"),
+                    Option::None,
+                    EvidenceValidity::None,
+                ),
+                Some(r) => match verify_deps_rows(ex, claims, b, r, from_rows) {
+                    Err(e) => (
+                        ValueImpact::unknown(short(&e)),
+                        Option::None,
+                        EvidenceValidity::Unverified { reason: short(&e) },
+                    ),
+                    Ok(v) => {
+                        verified += 1;
+                        let validity = match &d.from {
+                            Point::Published(p) => EvidenceValidity::ExactPin { value: *p },
+                            Point::Candidate { .. } => EvidenceValidity::Unverified {
+                                reason: "candidate_namespace_only".into(),
+                            },
+                        };
+                        (classify(&v.deps, delta), Some(v), validity)
+                    }
+                },
+            },
+        };
+        if membership == Membership::Disappeared && value_impact == ValueImpact::Stable {
+            value_impact = ValueImpact::unknown("disappeared_without_dependency_hit");
+        }
+        // Exact recomputation at the destination upgrades MayChange to
+        // Changed only when the trusted evaluator really disagrees.
+        if let (ValueImpact::MayChange { .. }, Some(b), Point::Published(q)) =
+            (&value_impact, &before, &d.to)
+        {
+            if let Some((Evaluated::Value(v) | Evaluated::Violated(v), _)) =
+                extract(ex, key, to_rows, &d.to)
+            {
+                if v != b.target_id {
+                    let mut w = CanonWriter::new();
+                    w.write_tag("brix.world.impact-comparison@1");
+                    w.write_str(&b.target_id.to_hex());
+                    w.write_str(&v.to_hex());
+                    value_impact = ValueImpact::Changed {
+                        at: *q,
+                        comparison: Ref {
+                            format: "brix.world.impact-comparison@1".into(),
+                            digest: w.digest(Domain::Value),
+                        },
+                    };
+                }
+            }
+        }
+        if let (Some(_), Some(v)) = (&before, &source_deps) {
+            // keep `receipt` as computed
+            let _ = v;
+        }
+        let source_grade = match (&source_deps, &d.from) {
+            (Some(v), Point::Published(p)) => Some(AtGrade {
+                at: *p,
+                target: v.claim.target_id,
+                issuer: v.deps.extractor.digest.to_hex(),
+                grade: GRADE_REPLAYED.into(),
+                evidence: v.reference.clone(),
+            }),
+            _ => Option::None,
+        };
+        if source_deps.is_none() && matches!(receipt, EvidenceValidity::ExactPin { .. }) {
+            receipt = EvidenceValidity::None;
+        }
+        // Destination: only evidence verified AT the destination counts.
+        let destination = match &after {
+            Option::None => Destination::Pending {
+                reason: if membership == Membership::Disappeared {
+                    "claim_absent_at_destination".into()
+                } else {
+                    "destination_inventory_incomplete".into()
+                },
+            },
+            Some(a) => match &a.evidence {
+                Option::None => Destination::Pending {
+                    reason: "destination_check_required".into(),
+                },
+                Some(r) => match verify_deps_rows(ex, claims, a, r, to_rows) {
+                    Err(e) => Destination::Pending {
+                        reason: format!("destination_evidence_unverified:{}", short(&e)),
+                    },
+                    Ok(v) if v.violated => Destination::Violated {
+                        target: target_ref(&a.target_id),
+                        evidence: r.clone(),
+                    },
+                    Ok(v) => match &d.to {
+                        Point::Candidate { .. } => Destination::Pending {
+                            reason: "candidate_point_issues_no_published_grade".into(),
+                        },
+                        Point::Published(q) => {
+                            let grade = AtGrade {
+                                at: *q,
+                                target: a.target_id,
+                                issuer: v.deps.extractor.digest.to_hex(),
+                                grade: GRADE_REPLAYED.into(),
+                                evidence: r.clone(),
+                            };
+                            let same = source_deps.as_ref().is_some_and(|s| {
+                                s.deps.complete && s.claim.target_id == a.target_id
+                            });
+                            if same {
+                                Destination::Rechecked { grade }
+                            } else {
+                                Destination::Established { grade }
+                            }
+                        }
+                    },
+                },
+            },
+        };
+        out.push(ClaimImpact {
+            key: key.clone(),
+            before,
+            after,
+            membership,
+            value_impact,
+            receipt_valid_at: receipt,
+            source_grade,
+            destination,
+        });
+    }
+    Ok(Run::Finished(ImpactReport {
+        from: d.from.clone(),
+        to: d.to.clone(),
+        delta: d.clone(),
+        claims: out,
+        before_inventory: bi.inventory,
+        after_inventory: ai.inventory,
+        with_verified_deps: verified,
+    }))
+}
+
+/// F6 `impact`: classify every claim of `expected_scope` across a verified
+/// delta between two published points.
+pub fn impact(
+    store: &PinnedStore,
+    ex: &Extractors,
+    delta: &VerifiedDelta,
+    claims: &dyn ClaimSource,
+    expected_scope: &InventoryScope,
+    m: &mut Meter,
+) -> Result<Run<ImpactReport>, DepError> {
+    let d = delta.delta();
+    let (from, to) = (published(&d.from)?, published(&d.to)?);
+    let (a, _la) = match rows_of(store, &from, m)? {
+        Ok(v) => v,
+        Err(l) => return unfinished(l),
+    };
+    let (b, _lb) = match rows_of(store, &to, m)? {
+        Ok(v) => v,
+        Err(l) => return unfinished(l),
+    };
+    // The delta must be the one these rows induce; a stale or foreign delta
+    // would otherwise transport a verdict between the wrong states.
+    if super::delta::diff_edits(&a, &b) != d.edits {
+        return Err(DepError::Invalid {
+            reason: "delta does not match the endpoint rows".into(),
+        });
+    }
+    impact_rows(ex, delta, &a, &b, claims, expected_scope, m)
+}
+
+/// F6 `impact_edge`: one `SiteImpact` per replayed step (candidate
+/// namespace) and one for the net edge.
+pub fn impact_edge(
+    store: &PinnedStore,
+    ex: &Extractors,
+    edge: &VerifiedEdge,
+    claims: &dyn ClaimSource,
+    expected_scope: &InventoryScope,
+    m: &mut Meter,
+) -> Result<Run<EdgeImpact>, DepError> {
+    let ids = identity_changes(store);
+    let mut sites = Vec::new();
+    for i in 0..edge.steps() {
+        let delta = VerifiedDelta::between(
+            edge.point(i).clone(),
+            edge.point(i + 1).clone(),
+            edge.rows(i),
+            edge.rows(i + 1),
+            ids.clone(),
+        );
+        match impact_rows(
+            ex,
+            &delta,
+            edge.rows(i),
+            edge.rows(i + 1),
+            claims,
+            expected_scope,
+            m,
+        )? {
+            Run::Unfinished(s) => return Ok(Run::Unfinished(s)),
+            Run::Finished(report) => sites.push(SiteImpact {
+                site: Site::Step { index: i as u32 },
+                report,
+            }),
+        }
+    }
+    let net = VerifiedDelta::between(
+        edge.point(0).clone(),
+        edge.child().clone(),
+        edge.rows(0),
+        edge.rows(edge.steps()),
+        ids,
+    );
+    match impact_rows(
+        ex,
+        &net,
+        edge.rows(0),
+        edge.rows(edge.steps()),
+        claims,
+        expected_scope,
+        m,
+    )? {
+        Run::Unfinished(s) => return Ok(Run::Unfinished(s)),
+        Run::Finished(report) => sites.push(SiteImpact {
+            site: Site::Net,
+            report,
+        }),
+    }
+    Ok(Run::Finished(EdgeImpact {
+        parent: edge.parent(),
+        child: edge.child().clone(),
+        sites,
+    }))
+}
+
+/// Preview a unit and report its impact before anything is published: the
+/// steps are replayed against the pinned parent, the child exists only in the
+/// candidate namespace, and claims are read through the same authenticated
+/// source and expected scope as a published edge.
+pub fn preview_with_impact(
+    store: &PinnedStore,
+    ex: &Extractors,
+    parent: Pin,
+    steps: &[Rule],
+    claims: &dyn ClaimSource,
+    expected_scope: &InventoryScope,
+    m: &mut Meter,
+) -> Result<Run<EdgeImpact>, DepError> {
+    match VerifiedEdge::replay(store, parent, Option::None, steps, m)? {
+        Run::Unfinished(s) => Ok(Run::Unfinished(s)),
+        Run::Finished(edge) => impact_edge(store, ex, &edge, claims, expected_scope, m),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Summaries
+// ---------------------------------------------------------------------------
+
+/// Counts and coverage of one report, quantified over its declared scope.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ImpactSummary {
+    pub scope: InventoryScope,
+    /// Only a verified complete RegisteredWorld supports registry-wide claims.
+    pub registry_wide: bool,
+    pub before_claims: usize,
+    pub after_claims: usize,
+    pub present_both: usize,
+    pub appeared: usize,
+    pub disappeared: usize,
+    pub membership_unknown: usize,
+    pub stable: usize,
+    pub may_change: usize,
+    pub changed: usize,
+    pub unknown: usize,
+    pub before_complete: bool,
+    pub after_complete: bool,
+    pub missing_scopes: BTreeSet<String>,
+    /// All values stable: complete scope at both pins, equal verified key
+    /// sets and `Stable` for each common key. False for an Explicit scope's
+    /// registry-wide reading even if its named keys are all stable.
+    pub all_stable: bool,
+}
+
+impl ImpactReport {
+    pub fn summary(&self) -> ImpactSummary {
+        let count = |f: &dyn Fn(&ClaimImpact) -> bool| self.claims.iter().filter(|c| f(c)).count();
+        let registered = self.before_inventory.scope == InventoryScope::RegisteredWorld
+            && self.after_inventory.scope == InventoryScope::RegisteredWorld;
+        let both_complete = self.before_inventory.complete && self.after_inventory.complete;
+        let present = count(&|c| c.membership == Membership::PresentBoth);
+        let stable = count(&|c| c.value_impact == ValueImpact::Stable);
+        let mut missing = self.before_inventory.missing_scopes.clone();
+        missing.extend(self.after_inventory.missing_scopes.iter().cloned());
+        ImpactSummary {
+            scope: self.before_inventory.scope.clone(),
+            registry_wide: registered && both_complete,
+            before_claims: self.before_inventory.claims.len(),
+            after_claims: self.after_inventory.claims.len(),
+            present_both: present,
+            appeared: count(&|c| c.membership == Membership::Appeared),
+            disappeared: count(&|c| c.membership == Membership::Disappeared),
+            membership_unknown: count(&|c| c.membership == Membership::Unknown),
+            stable,
+            may_change: count(&|c| matches!(c.value_impact, ValueImpact::MayChange { .. })),
+            changed: count(&|c| matches!(c.value_impact, ValueImpact::Changed { .. })),
+            unknown: count(&|c| matches!(c.value_impact, ValueImpact::Unknown { .. })),
+            before_complete: self.before_inventory.complete,
+            after_complete: self.after_inventory.complete,
+            missing_scopes: missing,
+            all_stable: registered
+                && both_complete
+                && present == self.claims.len()
+                && stable == self.claims.len(),
+        }
+    }
+}
+
+impl ImpactSummary {
+    /// Canonical identity of the coverage statement: scope, completeness and
+    /// named gaps. Two reports with different scopes never share it.
+    pub fn coverage_digest(&self) -> D {
+        let mut w = CanonWriter::new();
+        w.write_tag("brix.world.impact-coverage@1");
+        w.write_str(&jkey_public(&self.scope));
+        w.write_bool(self.registry_wide);
+        w.write_bool(self.before_complete);
+        w.write_bool(self.after_complete);
+        for s in &self.missing_scopes {
+            w.write_str(s);
+        }
+        w.digest(Domain::Value)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// recheck_at
+// ---------------------------------------------------------------------------
+
+/// F6 `recheck_at`. A `Claim` target is re-derived at its pin by the
+/// registered evaluator. Gate targets need the policy-@2 publication
+/// context, which this store does not carry: they are `Pending`, never a
+/// grade.
+pub fn recheck_at(
+    store: &PinnedStore,
+    ex: &Extractors,
+    target: &RecheckTarget,
+    m: &mut Meter,
+) -> Result<Run<Recheck>, DepError> {
+    let RecheckTarget::Claim { at, key } = target else {
+        return Ok(Run::Finished(Recheck::Pending {
+            reason: "gate_recheck_requires_checked_publication_context".into(),
+        }));
+    };
+    let (rows, _lease) = match rows_of(store, at, m)? {
+        Ok(v) => v,
+        Err(l) => return unfinished(l),
+    };
+    if let Err(l) = m.charge(Limit::Work, rows.len() as u64 + 1) {
+        return unfinished(l);
+    }
+    let point = Point::Published(*at);
+    let Some((out, deps)) = extract(ex, key, &rows, &point) else {
+        return Ok(Run::Finished(Recheck::Pending {
+            reason: "no_evaluator_for_claim_kind".into(),
+        }));
+    };
+    let evidence = doc_ref(&deps).map_err(|e| DepError::Invalid {
+        reason: e.to_string(),
+    })?;
+    Ok(Run::Finished(match out {
+        Evaluated::Absent => Recheck::Pending {
+            reason: "claim_absent_at_pin".into(),
+        },
+        Evaluated::Failed(why) => Recheck::Pending {
+            reason: format!("evaluation_failed:{why}"),
+        },
+        Evaluated::Value(d) => Recheck::Established(VerifiedJudgment {
+            grade: AtGrade {
+                at: *at,
+                target: d,
+                issuer: deps.extractor.digest.to_hex(),
+                grade: GRADE_REPLAYED.into(),
+                evidence,
+            },
+        }),
+        Evaluated::Violated(w) => Recheck::Violated(VerifiedViolation {
+            binding: key.clone(),
+            locus: deps.loci.first().cloned().unwrap_or(Locus {
+                side: super::classify::ReadSide::Source,
+                at: point,
+            }),
+            witness: target_ref(&w),
+            polarity: "dual_holds",
+        }),
+    }))
+}

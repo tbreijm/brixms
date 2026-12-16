@@ -308,9 +308,9 @@ pub(in crate::world) fn pinned_snapshot_with_program(
     Ok(snapshot)
 }
 
-struct StagedTransition {
+pub(crate) struct StagedTransition {
     before: Rows,
-    after: Rows,
+    pub(crate) after: Rows,
     operations: Vec<WorldBatchOp>,
 }
 
@@ -332,7 +332,7 @@ fn stage_snapshot(
 
 /// Apply one rule to already validated rows (a snapshot, or an intermediate
 /// result of an earlier step of the same unit).
-fn stage_rows(
+pub(crate) fn stage_rows(
     mut rows: Rows,
     schema: &Schema,
     rule: &Rule,

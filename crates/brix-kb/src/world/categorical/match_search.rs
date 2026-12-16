@@ -890,6 +890,29 @@ impl PinnedStore {
         }
     }
 
+    /// World identities this store can attest on its own (lane I: impact
+    /// identity coordinates). `None` when the store attests none.
+    pub(crate) fn attested_ids(&self) -> Option<WorldIds> {
+        match &self.source {
+            Source::Memory(_) => self.trusted_memory_ids,
+            Source::World(world) => Some(WorldIds {
+                schema: self.catalogue.digest(),
+                policy: self.policy?,
+                program: world.manifest().program_digest,
+                profile: doc_digest(&ReplayProfile::BETA1).ok()?,
+            }),
+            Source::ProofWorld(world) => {
+                let program = world.manifest().program_digest;
+                Some(WorldIds {
+                    schema: self.catalogue.digest(),
+                    policy: program,
+                    program,
+                    profile: doc_digest(&ReplayProfile::BETA1).ok()?,
+                })
+            }
+        }
+    }
+
     pub fn catalogue(&self) -> &Catalogue {
         &self.catalogue
     }

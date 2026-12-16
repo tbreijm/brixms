@@ -17,6 +17,7 @@ pub mod decision_evidence;
 pub mod error;
 pub mod gc;
 pub mod idempotency;
+pub mod impact;
 pub mod import_kb;
 pub mod manifest;
 pub mod network;
