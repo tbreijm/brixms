@@ -5,8 +5,18 @@ use crate::world::transition_contract::{Atom, Attr, Const, Sort, Term};
 use crate::world::transition_preview::proof_gate::prop::{
     PropOp, PropScalar, PropTerm, Scope, VarRef,
 };
+use crate::world::transition_preview::GateSource;
 use crate::world::transition_preview::{current_base, AttrType, Relation};
 use crate::world::CrashPoint;
+use brix_canon::Domain;
+use brix_kernel::{TermKind, GATE_PROFILE_V1, NO_AXIOMS_PROFILE_V1, PROOF_REGIME_PROFILE_V1};
+use brix_semantic::{
+    ArtifactRefV2, ContextDimensionsV2, ContextModelV2, ScenarioModeV2, TypedAssumptionV2,
+};
+use proof_gate::decision;
+use proof_gate::instantiate;
+use proof_gate::wire::{DecisionProof, GateEvidence, KernelProof, Side};
+use proof_gate::ProofGatePolarity;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
@@ -95,11 +105,12 @@ fn limits() -> ProofLimits {
     }
 }
 fn gate(on: GateOn, role: ProofGateRole, formula: Formula) -> GateV2 {
-    GateV2 {
-        on,
-        role,
-        formula,
-        limits: limits(),
+    GateV2::kernel(on, role, formula, limits())
+}
+fn kernel(r: &mut RecordV2) -> &mut KernelProof {
+    match &mut r.sites[0].reports[0].evidence {
+        GateEvidence::Kernel { proof } => proof,
+        other => panic!("{other:?}"),
     }
 }
 fn remove_motif() -> GateOn {
@@ -269,11 +280,14 @@ fn unit_publishes_with_site_reports_and_replays() {
     assert_eq!(record.sites[0].site, Site::Step { index: 0 });
     assert_eq!(record.sites[0].reports.len(), 1);
     let report = &record.sites[0].reports[0];
-    assert_eq!(report.gate, "requires-grant");
-    assert_eq!(report.subject, Some(id("motif", "m1")));
-    assert_eq!(report.evidence.judged_at.side, Side::Parent);
-    assert_eq!(report.evidence.grade.as_deref(), Some("proven"));
-    assert_eq!(report.evidence.trusted_components, ["brix-kernel", "inst"]);
+    assert_eq!(report.target.gate, "requires-grant");
+    assert_eq!(report.target.subject, Some(id("motif", "m1")));
+    assert_eq!(report.judged_at.side, Side::Parent);
+    let GateEvidence::Kernel { proof } = &report.evidence else {
+        panic!()
+    };
+    assert_eq!(proof.grade.as_deref(), Some("proven"));
+    assert_eq!(proof.trusted_components, ["brix-kernel", "inst"]);
     assert!(record.sites[1].reports.is_empty());
     assert_eq!(
         verify(&root, &receipt, budget()).unwrap().receipt(),
@@ -452,7 +466,14 @@ fn net_update_with_grant_and_update_permission_runs_the_remove_gate() {
     let record = record_of(&root, &receipt);
     // Step 0 carries the Remove authorization; the net Update needs no gate here.
     assert_eq!(record.sites[0].reports.len(), 1);
-    assert_eq!(record.sites[0].reports[0].change, Some(Change::Remove));
+    assert_eq!(
+        record.sites[0].reports[0]
+            .target
+            .action
+            .as_ref()
+            .map(|t| t.change),
+        Some(Change::Remove)
+    );
     verify(&root, &receipt, budget()).unwrap();
     // Dropping that report is caught by independent replay.
     let tampered = rewrite(&root, &receipt, |rec| rec.sites[0].reports.clear());
@@ -571,8 +592,8 @@ fn every_unit_gate_runs_on_zero_net_trace() {
     assert_eq!(net.site, Site::Net);
     assert_eq!(net.before, net.after);
     assert_eq!(net.reports.len(), 1);
-    assert_eq!(net.reports[0].gate, "unit-invariant");
-    assert_eq!(net.reports[0].subject, None);
+    assert_eq!(net.reports[0].target.gate, "unit-invariant");
+    assert_eq!(net.reports[0].target.subject, None);
     verify(&dir.root(), &receipt, budget()).unwrap();
     // Dropping the global report fails replay.
     let tampered = rewrite(&dir.root(), &receipt, |rec| {
@@ -993,57 +1014,41 @@ fn kernel_ok_wrapper_is_not_positive_evidence() {
         (
             "term",
             Box::new(move |r| {
-                let t = &mut r.sites[0].reports[0].evidence.kernel.term_hex;
+                let t = &mut kernel(r).term_hex;
                 let c = t.pop().unwrap();
                 t.push(flip(c));
             }),
         ),
         (
             "polarity",
-            Box::new(|r| {
-                r.sites[0].reports[0].evidence.kernel.polarity = ProofGatePolarity::DualHolds
-            }),
+            Box::new(|r| kernel(r).polarity = ProofGatePolarity::DualHolds),
         ),
         (
             "context",
-            Box::new(|r| {
-                r.sites[0].reports[0].evidence.kernel.context_id = Digest::from_bytes([1; 32])
-            }),
+            Box::new(|r| kernel(r).context_id = Digest::from_bytes([1; 32])),
         ),
         (
             "proposition",
-            Box::new(|r| {
-                r.sites[0].reports[0].evidence.kernel.proposition_id = Digest::from_bytes([1; 32])
-            }),
+            Box::new(|r| kernel(r).proposition_id = Digest::from_bytes([1; 32])),
         ),
         (
             "certificate",
-            Box::new(|r| {
-                r.sites[0].reports[0].evidence.kernel.certificate_id = Digest::from_bytes([1; 32])
-            }),
+            Box::new(|r| kernel(r).certificate = Digest::from_bytes([1; 32])),
         ),
-        (
-            "grade",
-            Box::new(|r| r.sites[0].reports[0].evidence.grade = None),
-        ),
+        ("grade", Box::new(|r| kernel(r).grade = None)),
         (
             "components",
             Box::new(|r| {
-                r.sites[0].reports[0]
-                    .evidence
-                    .trusted_components
-                    .pop()
-                    .map(|_| ())
-                    .unwrap_or(())
+                kernel(r).trusted_components.pop();
             }),
         ),
         (
             "role",
-            Box::new(|r| r.sites[0].reports[0].role = ProofGateRole::Integrity),
+            Box::new(|r| r.sites[0].reports[0].target.role = ProofGateRole::Integrity),
         ),
         (
             "subject",
-            Box::new(|r| r.sites[0].reports[0].subject = Some(id("motif", "m2"))),
+            Box::new(|r| r.sites[0].reports[0].target.subject = Some(id("motif", "m2"))),
         ),
         (
             "site",
@@ -1051,19 +1056,19 @@ fn kernel_ok_wrapper_is_not_positive_evidence() {
         ),
         (
             "pin",
-            Box::new(|r| r.sites[0].reports[0].evidence.judged_at.parent.revision_seq += 1),
+            Box::new(|r| r.sites[0].reports[0].judged_at.parent.revision_seq += 1),
         ),
         (
             "reads",
-            Box::new(|r| r.sites[0].reports[0].evidence.reads = Digest::from_bytes([2; 32])),
+            Box::new(|r| r.sites[0].reports[0].reads.footprint = Digest::from_bytes([2; 32])),
         ),
         (
             "program",
-            Box::new(|r| r.sites[0].reports[0].evidence.gate_program = Digest::from_bytes([2; 32])),
+            Box::new(|r| r.sites[0].reports[0].target.gate_program = Digest::from_bytes([2; 32])),
         ),
         (
-            "declaration",
-            Box::new(|r| r.sites[0].reports[0].declaration = Digest::from_bytes([2; 32])),
+            "binding",
+            Box::new(|r| kernel(r).binding = Digest::from_bytes([2; 32])),
         ),
     ];
     let original = record_of(&root, &good);
@@ -1080,6 +1085,172 @@ fn kernel_ok_wrapper_is_not_positive_evidence() {
         });
         verify(&root, &current, budget()).unwrap();
     }
+
+    // Sub-cases: the kernel says Ok about a context or verdict that is not the
+    // canonical one. None of them is positive evidence.
+    let policy = grant_policy();
+    let world = WorldSession::open_transition_for_views(&root).unwrap();
+    let snap =
+        pinned_snapshot_with_program(&world, g.child, &policy.schema, policy.digest().unwrap())
+            .unwrap();
+    let parent_rows = scan(&snap, &policy.schema).unwrap();
+    drop(world);
+    let honest_report = original.sites[0].reports[0].clone();
+    let binding = honest_report.target.clone();
+    let formula = granted();
+    let input = instantiate::FormulaInput {
+        schema: &policy.schema,
+        binding: &binding,
+        formula: &formula,
+        limits: limits(),
+        rows: &parent_rows,
+    };
+    let honest = instantiate::judge(&input, &mut budget()).unwrap();
+    match &honest_report.evidence {
+        GateEvidence::Kernel { proof } => assert_eq!(*proof, honest.proof),
+        other => panic!("{other:?}"),
+    }
+    // An independent rebuild of the correct context bytes yields the same id.
+    let rebuilt = {
+        let a = |kind: &str, bytes: Vec<u8>| ArtifactRefV2 {
+            kind: kind.into(),
+            digest: Digest::of(Domain::Value, &bytes),
+        };
+        let d = "brix.world.transition";
+        let model = ContextModelV2::new(
+            ContextDimensionsV2 {
+                parent: None,
+                program: Some(a(
+                    instantiate::PROGRAM_KIND,
+                    instantiate::program_bytes(&binding),
+                )),
+                world: Some(a(
+                    instantiate::BINDING_KIND,
+                    instantiate::binding_bytes(&binding),
+                )),
+                namespace: d.into(),
+                tenant: d.into(),
+                principal: d.into(),
+                capability_view: d.into(),
+                scenario_mode: ScenarioModeV2::Production,
+                branch: None,
+                valid_time_start: 0,
+                valid_time_end: u64::MAX,
+                transaction_time: None,
+                correction_time: None,
+                simulation_time: None,
+                observation_profile: d.into(),
+                redaction_profile: d.into(),
+                kernel_profile: GATE_PROFILE_V1.into(),
+                regime_profile: PROOF_REGIME_PROFILE_V1.into(),
+                axiom_profile: NO_AXIOMS_PROFILE_V1.into(),
+                validity_start: 0,
+                validity_end: u64::MAX,
+                step_budget: limits().steps,
+                depth_budget: u64::from(limits().depth),
+            },
+            Vec::new(),
+        )
+        .unwrap();
+        model.id().digest()
+    };
+    assert_eq!(rebuilt, honest.proof.context_id, "independent rebuild");
+    assert_eq!(rebuilt, honest.proof.context.digest);
+    verify(&root, &current, budget()).unwrap();
+
+    let mut wrong_role = binding.clone();
+    wrong_role.role = ProofGateRole::Integrity;
+    let mut wrong_program = binding.clone();
+    wrong_program.gate_program = Digest::from_bytes([3; 32]);
+    let mut wrong_subject = binding.clone();
+    wrong_subject.subject = Some(id("motif", "m2"));
+    let wrong_budget = |step: Option<u64>, depth: Option<u64>| instantiate::Tweak {
+        step_budget: step,
+        depth_budget: depth,
+        ..Default::default()
+    };
+    // Context-shaped deviations: the kernel accepts, the evidence differs.
+    let context_cases: Vec<(&str, instantiate::Tweak)> = vec![
+        (
+            "nonempty gamma",
+            instantiate::Tweak {
+                assumptions: vec![TypedAssumptionV2 {
+                    name: "a".into(),
+                    schema: "brix.test".into(),
+                    canonical_value: vec![1, 2, 3],
+                }],
+                ..Default::default()
+            },
+        ),
+        ("wrong step budget", wrong_budget(Some(7), None)),
+        ("wrong depth budget", wrong_budget(None, Some(7))),
+        (
+            "wrong role",
+            instantiate::Tweak {
+                binding: Some(wrong_role),
+                ..Default::default()
+            },
+        ),
+        (
+            "wrong program",
+            instantiate::Tweak {
+                binding: Some(wrong_program),
+                ..Default::default()
+            },
+        ),
+        (
+            "wrong subject",
+            instantiate::Tweak {
+                binding: Some(wrong_subject),
+                ..Default::default()
+            },
+        ),
+    ];
+    let mut accepted_by_kernel = 0;
+    for (name, tweak) in context_cases {
+        match instantiate::judge_with(&input, &mut budget(), &tweak) {
+            Err(_) => {}
+            Ok(j) => {
+                accepted_by_kernel += 1;
+                assert_ne!(j.proof, honest.proof, "{name}: evidence must differ");
+                assert!(
+                    instantiate::verify(&input, &j.proof, &j.locus, &j.reads, &mut budget())
+                        .is_err(),
+                    "{name}: direct replay"
+                );
+                let broken = rewrite(&root, &current, |rec| *kernel(rec) = j.proof.clone());
+                assert!(
+                    verify(&root, &broken, budget()).is_err(),
+                    "{name}: publication replay"
+                );
+                current = rewrite(&root, &broken, |rec| *rec = original.clone());
+                verify(&root, &current, budget()).unwrap();
+            }
+        }
+    }
+    assert!(
+        accepted_by_kernel > 0,
+        "at least one deviation must reach the kernel so the check is not vacuous"
+    );
+    // Injected inner verdicts: a wrong term is Rejected, a tiny kernel budget is
+    // Exhausted; neither produces evidence at all.
+    let rejected = instantiate::Tweak {
+        term: Some(TermKind::Unsupported("forged".into())),
+        ..Default::default()
+    };
+    assert!(
+        instantiate::judge_with(&input, &mut budget(), &rejected).is_err(),
+        "inner Rejected verdict is no evidence"
+    );
+    let exhausted = instantiate::Tweak {
+        kernel_steps: Some(1),
+        ..Default::default()
+    };
+    assert!(
+        instantiate::judge_with(&input, &mut budget(), &exhausted).is_err(),
+        "inner ResourceExhausted verdict is no evidence"
+    );
+    verify(&root, &current, budget()).unwrap();
 }
 
 #[test]
@@ -1548,4 +1719,580 @@ fn direct_rule_cannot_bypass_pinned_template() {
     // and a record for an altered instance cannot be forged by rewriting.
     let forged = rewrite(&root, &receipt, |rec| rec.request.steps.truncate(1));
     assert!(verify(&root, &forged, budget()).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// GP2: DecisionAllows gates, retained violation duals, failure taxonomy
+// ---------------------------------------------------------------------------
+
+const ALLOW_LABEL_A: &str = "input name: Str\n\
+propose allow() priority 1 when name == \"a\" = true\n\
+propose deny() priority 2 when true = false\n\
+commit c from (allow, deny)\n";
+const ALLOW_LABEL_B: &str = "input name: Str\n\
+propose allow() priority 1 when name == \"b\" = true\n\
+propose deny() priority 2 when true = false\n\
+commit c from (allow, deny)\n";
+
+fn decision_req(source: &str, read: GateSource) -> DecisionRequirement {
+    DecisionRequirement {
+        source: source.into(),
+        inputs: BTreeMap::from([(
+            "name".to_owned(),
+            decision::DecisionInput {
+                read,
+                ty: AttrType::Str,
+            },
+        )]),
+        profile: decision::profile_ref(),
+    }
+}
+/// Removing a motif is authorized by a finite decision on its label at the
+/// parent; an integrity decision keeps m2's label at the result.
+fn decision_policy() -> ProofPolicyV2 {
+    ProofPolicyV2::new(
+        schema(),
+        actions(Grant::RequireProof, Grant::Deny),
+        BTreeMap::from([
+            (
+                "retire-a".to_owned(),
+                GateV2::decision(
+                    remove_motif(),
+                    ProofGateRole::Authorization,
+                    decision_req(
+                        ALLOW_LABEL_A,
+                        GateSource::Subject {
+                            field: "label".into(),
+                        },
+                    ),
+                ),
+            ),
+            (
+                "m2-stays-b".to_owned(),
+                GateV2::decision(
+                    GateOn::EveryUnit,
+                    ProofGateRole::Integrity,
+                    decision_req(
+                        ALLOW_LABEL_B,
+                        GateSource::Fixed {
+                            row: id("motif", "m2"),
+                            field: "label".into(),
+                        },
+                    ),
+                ),
+            ),
+        ]),
+        vec![],
+    )
+}
+fn forced_request(root: &Path, base: Base, steps: Vec<Rule>, key: &str) -> UnitRequest {
+    let world = WorldSession::open_transition_for_views(root).unwrap();
+    let policy = load_v2(&world).unwrap();
+    let snap = pinned_snapshot_with_program(&world, base, &policy.schema, policy.digest().unwrap())
+        .unwrap();
+    let mut rows = scan(&snap, &policy.schema).unwrap();
+    for step in &steps {
+        rows = stage_rows(rows, &policy.schema, step).unwrap().after;
+    }
+    UnitRequest::new(
+        base,
+        steps,
+        key,
+        result_digest(&rows, &policy.schema),
+        Purpose::Direct,
+    )
+    .unwrap()
+}
+fn decision_of(r: &mut RecordV2, site: usize, report: usize) -> &mut DecisionProof {
+    match &mut r.sites[site].reports[report].evidence {
+        GateEvidence::Decision { proof } => proof,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn decision_gate_authorizes_at_parent_integrity_at_result_and_replays() {
+    let (dir, base) = seeded(&decision_policy());
+    let root = dir.root();
+    // m1 has label "a": the finite decision allows the removal.
+    let receipt = unit(
+        &root,
+        base,
+        vec![del(&[r("motif", "m1", &[("label", "a")])])],
+        "retire",
+    )
+    .unwrap();
+    verify(&root, &receipt, budget()).unwrap();
+    let record = record_of(&root, &receipt);
+    let auth = &record.sites[0].reports[0];
+    assert_eq!(auth.target.gate, "retire-a");
+    assert_eq!(auth.judged_at.side, Side::Parent);
+    assert!(auth.is_positive());
+    let GateEvidence::Decision { proof } = &auth.evidence else {
+        panic!("decision evidence expected")
+    };
+    assert!(proof.allowed);
+    assert!(auth.blobs.is_some(), "input shard and bundle are retained");
+    // The integrity decision ran at the net site against the result.
+    let net = record.sites.last().unwrap();
+    assert_eq!(net.site, Site::Net);
+    let integrity = net
+        .reports
+        .iter()
+        .find(|rep| rep.target.gate == "m2-stays-b")
+        .unwrap();
+    assert_eq!(integrity.judged_at.side, Side::Result);
+    assert_eq!(integrity.target.role, ProofGateRole::Integrity);
+    assert!(integrity.is_positive());
+}
+
+#[test]
+fn decision_refusal_retains_dual_and_never_labels_it_refuted() {
+    let (dir, base) = seeded(&decision_policy());
+    let root = dir.root();
+    let head = head_bytes(&dir);
+    // m2 has label "b": the decision denies, so the removal is refused.
+    let req = forced_request(
+        &root,
+        base,
+        vec![del(&[r("motif", "m2", &[("label", "b")])])],
+        "retire-m2",
+    );
+    let ApplyError::Refused(refusal) = apply2(&root, &req, budget()).unwrap_err() else {
+        panic!("refusal expected")
+    };
+    assert_eq!(refusal.kind, FailureKind::ProofViolated);
+    assert_eq!(head_bytes(&dir), head, "refusal leaves HEAD unchanged");
+    let evidence = refusal.evidence.clone().unwrap();
+    assert_eq!(evidence.format, VIOLATION_FORMAT);
+    let site = refusal.site.clone().unwrap();
+    let verified = verify_violation(&root, &req, &site, &evidence, budget()).unwrap();
+    assert_eq!(verified.gate(), "retire-a");
+    assert_eq!(verified.subject(), Some(&id("motif", "m2")));
+    let bytes =
+        fs::read(violations_dir(&root).join(format!("{}.json", evidence.digest.to_hex()))).unwrap();
+    assert!(!String::from_utf8_lossy(&bytes)
+        .to_lowercase()
+        .contains("refuted"));
+    let blob = GateViolation::from_json(&bytes).unwrap();
+    assert!(!blob.report.is_positive());
+    let GateEvidence::Decision { proof } = &blob.report.evidence else {
+        panic!()
+    };
+    assert!(!proof.allowed, "the dual is a denied audited decision");
+}
+
+#[test]
+fn decision_report_forgeries_fail_replay() {
+    let (dir, base) = seeded(&decision_policy());
+    let root = dir.root();
+    let good = unit(
+        &root,
+        base,
+        vec![del(&[r("motif", "m1", &[("label", "a")])])],
+        "retire",
+    )
+    .unwrap();
+    verify(&root, &good, budget()).unwrap();
+    let original = record_of(&root, &good);
+    type Edit = Box<dyn Fn(&mut RecordV2)>;
+    let flip = |s: &mut String| {
+        let c = s.pop().unwrap();
+        s.push(if c == '0' { '1' } else { '0' });
+    };
+    let edits: Vec<(&str, Edit)> = vec![
+        (
+            "allowed flipped",
+            Box::new(|r| decision_of(r, 0, 0).allowed = false),
+        ),
+        (
+            "bundle bytes",
+            Box::new(move |r| flip(&mut r.sites[0].reports[0].blobs.as_mut().unwrap().bundle_hex)),
+        ),
+        (
+            "inputs bytes",
+            Box::new(move |r| flip(&mut r.sites[0].reports[0].blobs.as_mut().unwrap().inputs_hex)),
+        ),
+        (
+            "blobs dropped",
+            Box::new(|r| r.sites[0].reports[0].blobs = None),
+        ),
+        (
+            "receipt",
+            Box::new(|r| decision_of(r, 0, 0).receipt = Digest::from_bytes([4; 32])),
+        ),
+        (
+            "binding",
+            Box::new(|r| decision_of(r, 0, 0).binding = Digest::from_bytes([4; 32])),
+        ),
+        (
+            "expected program",
+            Box::new(|r| decision_of(r, 0, 0).expected_program = Digest::from_bytes([4; 32])),
+        ),
+        (
+            "role at wrong side",
+            Box::new(|r| r.sites[0].reports[0].judged_at.side = Side::Result),
+        ),
+    ];
+    let mut current = good.clone();
+    for (name, edit) in edits {
+        let broken = rewrite(&root, &current, |rec| edit(rec));
+        assert!(
+            verify(&root, &broken, budget()).is_err(),
+            "{name} must fail replay"
+        );
+        current = rewrite(&root, &broken, |rec| *rec = original.clone());
+        verify(&root, &current, budget()).unwrap();
+    }
+    // Type confusion: a kernel proof cannot stand in for a decision gate.
+    let forged = rewrite(&root, &current, |rec| {
+        let report = &mut rec.sites[0].reports[0];
+        report.evidence = GateEvidence::Kernel {
+            proof: KernelProof {
+                binding: Digest::from_bytes([1; 32]),
+                context: Ref {
+                    format: instantiate::CONTEXT_FORMAT.into(),
+                    digest: Digest::from_bytes([1; 32]),
+                },
+                context_id: Digest::from_bytes([1; 32]),
+                proposition_id: Digest::from_bytes([1; 32]),
+                polarity: ProofGatePolarity::Holds,
+                grade: Some("proven".into()),
+                trusted_components: vec!["brix-kernel".into(), "inst".into()],
+                term_hex: String::new(),
+                verifier: Digest::from_bytes([1; 32]),
+                certificate: Digest::from_bytes([1; 32]),
+            },
+        };
+        report.blobs = None;
+    });
+    assert!(verify(&root, &forged, budget()).is_err(), "type confusion");
+}
+
+#[test]
+fn violation_blob_is_retained_replayed_and_never_trusted_alone() {
+    let (dir, base) = seeded(&grant_policy());
+    let root = dir.root();
+    let head = head_bytes(&dir);
+    let steps = vec![del(&[r("motif", "m1", &[("label", "a")])])];
+    let req = forced_request(&root, base, steps.clone(), "early");
+    let ApplyError::Refused(refusal) = apply2(&root, &req, budget()).unwrap_err() else {
+        panic!("refusal expected")
+    };
+    assert_eq!(refusal.kind, FailureKind::ProofViolated);
+    assert_eq!(refusal.gate.as_deref(), Some("requires-grant"));
+    assert_eq!(refusal.site, Some(Site::Step { index: 0 }));
+    assert!(refusal.rows.contains(&id("motif", "m1")));
+    assert_eq!(head_bytes(&dir), head, "refusal publishes nothing");
+    let evidence = refusal.evidence.clone().unwrap();
+    assert_eq!(evidence.format, VIOLATION_FORMAT);
+    let site = Site::Step { index: 0 };
+    let v = verify_violation(&root, &req, &site, &evidence, budget()).unwrap();
+    assert_eq!(v.gate(), "requires-grant");
+    assert_eq!(v.site(), &site);
+    assert_eq!(v.evidence(), &evidence);
+
+    // The retained blob is the dual: a Violated kernel judgment with no grade.
+    let path = violations_dir(&root).join(format!("{}.json", evidence.digest.to_hex()));
+    let bytes = fs::read(&path).unwrap();
+    assert!(!String::from_utf8_lossy(&bytes)
+        .to_lowercase()
+        .contains("refuted"));
+    let blob = GateViolation::from_json(&bytes).unwrap();
+    assert_eq!(blob.request, req.digest().unwrap());
+    let GateEvidence::Kernel { proof } = &blob.report.evidence else {
+        panic!()
+    };
+    assert_eq!(proof.polarity, ProofGatePolarity::DualHolds);
+    assert_eq!(proof.grade, None);
+    // A repeated refusal retains the identical blob.
+    let ApplyError::Refused(again) = apply2(&root, &req, budget()).unwrap_err() else {
+        panic!()
+    };
+    assert_eq!(again.evidence, Some(evidence.clone()));
+
+    // The blob alone proves nothing: every mismatch is refused.
+    let other_req = forced_request(&root, base, steps.clone(), "other-key");
+    assert!(verify_violation(&root, &other_req, &site, &evidence, budget()).is_err());
+    assert!(verify_violation(&root, &req, &Site::Net, &evidence, budget()).is_err());
+    let mut wrong_format = evidence.clone();
+    wrong_format.format = "brix.world.gate-violation@2".into();
+    assert!(verify_violation(&root, &req, &site, &wrong_format, budget()).is_err());
+    let mut wrong_digest = evidence.clone();
+    wrong_digest.digest = Digest::from_bytes([9; 32]);
+    assert!(verify_violation(&root, &req, &site, &wrong_digest, budget()).is_err());
+    // A tampered blob no longer matches its digest.
+    let mut tampered = bytes.clone();
+    let last = tampered.iter().rposition(|b| b.is_ascii_digit()).unwrap();
+    tampered[last] = if tampered[last] == b'0' { b'1' } else { b'0' };
+    fs::write(&path, &tampered).unwrap();
+    assert!(verify_violation(&root, &req, &site, &evidence, budget()).is_err());
+    // A positive report stored under its own digest is never a violation.
+    let mut positive = blob.clone();
+    let good_world = seeded(&grant_policy());
+    let g = unit(
+        &good_world.0.root(),
+        good_world.1,
+        vec![add(&[r("grant", "g1", &[("for_motif", "m1")])])],
+        "g",
+    )
+    .unwrap();
+    let ok = unit(
+        &good_world.0.root(),
+        g.child,
+        vec![del(&[r("motif", "m1", &[("label", "a")])])],
+        "del",
+    )
+    .unwrap();
+    positive.report = record_of(&good_world.0.root(), &ok).sites[0].reports[0].clone();
+    assert!(positive.report.is_positive());
+    let pbytes = encode_document(&positive).unwrap();
+    let pdigest = positive.digest().unwrap();
+    fs::write(
+        violations_dir(&root).join(format!("{}.json", pdigest.to_hex())),
+        pbytes,
+    )
+    .unwrap();
+    let pref = Ref {
+        format: VIOLATION_FORMAT.into(),
+        digest: pdigest,
+    };
+    assert!(verify_violation(&root, &req, &site, &pref, budget()).is_err());
+    // A self-consistent forged dual (right request, site and digest, but a
+    // report the gate never produced) is refused by the replay comparison.
+    let mut forged = blob.clone();
+    forged.report.target.subject = Some(id("motif", "m2"));
+    let fdigest = forged.digest().unwrap();
+    fs::write(
+        violations_dir(&root).join(format!("{}.json", fdigest.to_hex())),
+        encode_document(&forged).unwrap(),
+    )
+    .unwrap();
+    let fref = Ref {
+        format: VIOLATION_FORMAT.into(),
+        digest: fdigest,
+    };
+    assert!(verify_violation(&root, &req, &site, &fref, budget()).is_err());
+    // Restored, the genuine blob replays again, and still does after the parent
+    // has moved on: the replay is pinned to the request's own base.
+    fs::write(&path, &bytes).unwrap();
+    unit(
+        &root,
+        base,
+        vec![add(&[r("grant", "g1", &[("for_motif", "m1")])])],
+        "g",
+    )
+    .unwrap();
+    verify_violation(&root, &req, &site, &evidence, budget()).unwrap();
+}
+
+#[test]
+fn failure_kinds_classify_every_refusal() {
+    use PreviewError as E;
+    let cases: Vec<(PreviewError, FailureKind)> = vec![
+        (E::InvalidSchema, FailureKind::Invalid),
+        (E::InvalidRequestKey, FailureKind::Invalid),
+        (E::PinMismatch, FailureKind::StaleBase),
+        (E::ResultMismatch, FailureKind::Structural),
+        (
+            E::ProofViolated {
+                gate: "g".into(),
+                subject: id("motif", "m1"),
+            },
+            FailureKind::ProofViolated,
+        ),
+        (
+            E::GateInconclusive {
+                gate: "g".into(),
+                reason: "x".into(),
+            },
+            FailureKind::Inconclusive,
+        ),
+        (E::BudgetExceeded, FailureKind::ReplayLimit),
+        (E::InvalidRecord, FailureKind::InvalidRecord),
+    ];
+    for (error, kind) in cases {
+        assert_eq!(classify(&error), kind, "{error:?}");
+    }
+    // End to end through apply2: stale base, policy denial, violated proof.
+    let (dir, base) = seeded(&grant_policy());
+    let root = dir.root();
+    let seeded_head = head_bytes(&dir);
+    unit(
+        &root,
+        base,
+        vec![add(&[r("grant", "g1", &[("for_motif", "m1")])])],
+        "g",
+    )
+    .unwrap();
+    let stale = forced_request(
+        &root,
+        base,
+        vec![add(&[r("motif", "m3", &[("label", "c")])])],
+        "stale",
+    );
+    let ApplyError::Refused(stale_refusal) = apply2(&root, &stale, budget()).unwrap_err() else {
+        panic!()
+    };
+    assert_eq!(stale_refusal.kind, FailureKind::StaleBase);
+    assert_ne!(head_bytes(&dir), seeded_head);
+    let granted_m2 = unit(
+        &root,
+        current_base(&root).unwrap(),
+        vec![add(&[r("grant", "g2", &[("for_motif", "m2")])])],
+        "g2",
+    )
+    .unwrap();
+    let head = granted_m2.child;
+    // A net Update of motif is Deny in this policy.
+    let denied = preview_unit(
+        &root,
+        head,
+        vec![
+            del(&[r("motif", "m2", &[("label", "b")])]),
+            add(&[r("motif", "m2", &[("label", "z")])]),
+        ],
+        "upd",
+        Purpose::Direct,
+        budget(),
+    )
+    .unwrap_err();
+    assert_eq!(classify(&denied), FailureKind::PolicyDenied, "{denied:?}");
+    // m3 has no grant: the removal violates its Authorization gate.
+    let violating = forced_request(
+        &root,
+        head,
+        vec![
+            del(&[r("motif", "m1", &[("label", "a")])]),
+            add(&[r("motif", "m3", &[("label", "c")])]),
+            del(&[r("motif", "m3", &[("label", "c")])]),
+        ],
+        "no-grant",
+    );
+    let ApplyError::Refused(vr) = apply2(&root, &violating, budget()).unwrap_err() else {
+        panic!()
+    };
+    assert_eq!(vr.kind, FailureKind::ProofViolated);
+    assert!(vr.evidence.is_some());
+    // An exhausted run meter is a replay limit, not a violation.
+    let ApplyError::Refused(limited) = apply2(&root, &violating, Budget::new(1, 64)).unwrap_err()
+    else {
+        panic!()
+    };
+    assert_eq!(limited.kind, FailureKind::ReplayLimit);
+    assert!(limited.evidence.is_none(), "no dual for a limit");
+}
+
+#[test]
+fn apply2_edge_replays_through_verify_edge() {
+    let (dir, base) = seeded(&grant_policy());
+    let root = dir.root();
+    let req = preview_unit(
+        &root,
+        base,
+        vec![add(&[r("grant", "g1", &[("for_motif", "m1")])])],
+        "g",
+        Purpose::Direct,
+        budget(),
+    )
+    .unwrap();
+    let receipt = apply2(&root, &req, budget()).unwrap();
+    assert!(!receipt.replay);
+    assert_eq!(receipt.edge.request, req.digest().unwrap());
+    let verified = verify_edge(&root, &receipt.edge, budget()).unwrap();
+    assert_eq!(verified.edge(), &receipt.edge);
+    // Idempotent redelivery is reported as a replay of the same edge.
+    let again = apply2(&root, &req, budget()).unwrap();
+    assert!(again.replay);
+    assert_eq!(again.edge, receipt.edge);
+    // A forged edge is refused.
+    let mut forged = receipt.edge.clone();
+    forged.record = Digest::from_bytes([5; 32]);
+    assert!(verify_edge(&root, &forged, budget()).is_err());
+}
+
+/// Sibling-scope privacy audit. `CheckedTransition` and the managed writer are
+/// `pub(in crate::world)`, so a sibling module could in principle name them; the
+/// only protection is that the token's constructor is private to `publication`.
+/// This test pins the exact set of files allowed to build a token or call the
+/// writer, so a new caller anywhere else in the crate fails the build gate.
+#[test]
+fn checked_constructor_and_writer_have_no_sibling_callers() {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    walk(&src, &mut files);
+    let publication = "world/transition_preview/publication";
+    let session = [
+        "world/session.rs",
+        "world/session/managed.rs",
+        "world/session/managed_tests.rs",
+    ];
+    // (needle, allowed path prefixes or names)
+    let rules: [(&str, Vec<&str>); 5] = [
+        ("CheckedTransition::new(", vec![publication]),
+        (
+            "for_managed_tests(",
+            vec![publication, "world/session/managed_tests.rs"],
+        ),
+        (
+            "publish_checked_transition(",
+            vec![
+                publication,
+                "world/session/managed.rs",
+                "world/session/managed_tests.rs",
+            ],
+        ),
+        (
+            "create_proof_transition(",
+            vec![
+                publication,
+                "world/session.rs",
+                "world/session/managed_tests.rs",
+            ],
+        ),
+        (
+            "with_transition_writer(",
+            vec![
+                publication,
+                "world/session/managed.rs",
+                "world/session/managed_tests.rs",
+            ],
+        ),
+    ];
+    let _ = session;
+    let mut found = 0;
+    for file in &files {
+        let rel = file
+            .strip_prefix(&src)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let text = fs::read_to_string(file).unwrap();
+        for (needle, allowed) in &rules {
+            if text.contains(needle) {
+                found += 1;
+                assert!(
+                    allowed.iter().any(|a| rel.starts_with(a)),
+                    "{rel} must not use {needle}"
+                );
+            }
+        }
+    }
+    assert!(found > 0, "the audit must see the real call sites");
+    // The token constructor itself stays private to its module.
+    let publication_rs =
+        fs::read_to_string(src.join("world/transition_preview/publication.rs")).unwrap();
+    assert!(publication_rs.contains("    fn new(\n        parent_seq: u64,"));
+    assert!(!publication_rs.contains("pub fn new(\n        parent_seq"));
+    assert!(!publication_rs.contains("pub(in crate::world) fn new(\n        parent_seq"));
 }

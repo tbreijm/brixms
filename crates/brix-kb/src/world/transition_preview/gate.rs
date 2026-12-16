@@ -68,7 +68,7 @@ pub struct GateInput {
 /// Where a gate input reads its value. Anything but `fixed` binds to the
 /// subject (the removed row of a remove-gate, the added row of an add-gate), so
 /// the gate is evaluated once per subject.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum GateSource {
     /// A field of one fixed row.
@@ -181,7 +181,11 @@ pub(super) fn validate(schema: &Schema) -> Result<(), PreviewError> {
     Ok(())
 }
 
-fn field_type(schema: &Schema, relation: &str, field: &str) -> Result<GateScalar, PreviewError> {
+pub(super) fn field_type(
+    schema: &Schema,
+    relation: &str,
+    field: &str,
+) -> Result<GateScalar, PreviewError> {
     let relation = schema
         .relations
         .get(relation)
@@ -223,7 +227,7 @@ fn field_of(
 }
 
 /// Raw value of an input in one snapshot, plus the rows it read.
-fn read_raw(
+pub(super) fn read_raw(
     schema: &Schema,
     rows: &Rows,
     source: &GateSource,
@@ -378,14 +382,17 @@ pub(super) fn check(
     Ok(reports)
 }
 
-fn unavailable(gate: &str, reason: impl Into<String>) -> PreviewError {
+pub(super) fn unavailable(gate: &str, reason: impl Into<String>) -> PreviewError {
     PreviewError::GateInconclusive {
         gate: gate.into(),
         reason: reason.into(),
     }
 }
 
-fn compile(name: &str, gate: &DecisionGate) -> Result<(Module, FiniteDecisionPlan), PreviewError> {
+pub(super) fn compile(
+    name: &str,
+    gate: &DecisionGate,
+) -> Result<(Module, FiniteDecisionPlan), PreviewError> {
     let module = brix_syntax::parse_bounded(&gate.source, brix_syntax::ParseLimits::strict())
         .map_err(|error| unavailable(name, error.to_string()))?;
     let plan = lower_finite_decision_plan(&module, FINITE_DECISION_PROFILE)

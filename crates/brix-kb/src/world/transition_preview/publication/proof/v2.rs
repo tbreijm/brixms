@@ -6,11 +6,14 @@
 //! is accepted only when it equals that derivation. A policy @1 world keeps its
 //! own writer and reader untouched; this profile is selected by the policy
 //! document itself.
+pub use super::super::super::proof_gate::wire::{Change, Site};
 use super::super::super::proof_gate::{
-    self,
-    instantiate::{self, FormulaEvidence, FormulaInput, Side},
+    self, decision,
+    decision::{DecisionInputs, DecisionRequirement},
+    instantiate::{self, formula_digest, FormulaInput},
     prop::{AdmitCtx, Formula, ProofLimits},
-    ProofGatePolarity, ProofGateRole,
+    wire::{GateBinding, GateEvidence, GateReport2, Trigger},
+    ProofGateRole,
 };
 use super::super::super::{
     pinned_snapshot_with_program, result_digest, scan, stage_rows, Base, PreviewError, RowId, Rows,
@@ -44,26 +47,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 const POLICY_TAG: &str = "brix.world.proof-world-policy@2";
-const GATE_TAG: &str = "brix.world.proof-gate-policy@2";
 const REQUEST_TAG: &str = "brix.world.transition.request@2";
 pub(super) const RECORD_FORMAT: &str = "brix.world.proof-transition-record@2";
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Change {
-    Add,
-    Remove,
-    Update,
-}
-impl Change {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Add => "add",
-            Self::Remove => "remove",
-            Self::Update => "update",
-        }
-    }
-}
 
 /// What a relation's policy says about one kind of change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,17 +91,44 @@ pub enum GateOn {
     FinishIntegrity,
 }
 
+/// F4 `Requirement`: the closed set of positive requirements. Only an audited
+/// allowed decision or a kernel-accepted `Holds` can satisfy a gate.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Requirement {
+    DecisionAllows(DecisionRequirement),
+    KernelHolds { prop: Formula, limits: ProofLimits },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GateV2 {
     pub on: GateOn,
     pub role: ProofGateRole,
-    pub formula: Formula,
-    pub limits: ProofLimits,
+    pub requirement: Requirement,
 }
 impl GateV2 {
-    fn digest(&self) -> Result<Digest, PreviewError> {
-        document_digest(GATE_TAG, self)
+    /// A kernel gate with the given formula and bounds.
+    pub fn kernel(on: GateOn, role: ProofGateRole, prop: Formula, limits: ProofLimits) -> Self {
+        Self {
+            on,
+            role,
+            requirement: Requirement::KernelHolds { prop, limits },
+        }
+    }
+    pub fn decision(on: GateOn, role: ProofGateRole, req: DecisionRequirement) -> Self {
+        Self {
+            on,
+            role,
+            requirement: Requirement::DecisionAllows(req),
+        }
+    }
+    /// Digest of the executable gate content (`GateBinding.gate_program`).
+    fn program_digest(&self) -> Result<Digest, PreviewError> {
+        match &self.requirement {
+            Requirement::KernelHolds { prop, .. } => formula_digest(prop),
+            Requirement::DecisionAllows(d) => document_digest("brix.world.gate-decision@1", d),
+        }
     }
 }
 
@@ -211,15 +223,16 @@ impl ProofPolicyV2 {
                     (None, false)
                 }
             };
-            gate.formula.admit(
-                &AdmitCtx {
-                    schema: &self.schema,
-                    subject,
-                    role: gate.role,
-                    add,
-                },
-                &gate.limits,
-            )?;
+            let ctx = AdmitCtx {
+                schema: &self.schema,
+                subject,
+                role: gate.role,
+                add,
+            };
+            match &gate.requirement {
+                Requirement::KernelHolds { prop, limits } => prop.admit(&ctx, limits)?,
+                Requirement::DecisionAllows(d) => d.admit(name, &ctx)?,
+            }
         }
         for (relation, actions) in &self.actions {
             for change in [Change::Add, Change::Remove, Change::Update] {
@@ -400,35 +413,6 @@ impl UnitRequest {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Site {
-    Step { index: u32 },
-    Net,
-    Finish,
-}
-impl Site {
-    fn tag(&self) -> String {
-        match self {
-            Self::Step { index } => format!("step:{index}"),
-            Self::Net => "net".into(),
-            Self::Finish => "finish".into(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GateReportV2 {
-    pub gate: String,
-    pub role: ProofGateRole,
-    pub subject: Option<RowId>,
-    pub change: Option<Change>,
-    #[serde(with = "digest_json")]
-    pub declaration: Digest,
-    pub evidence: FormulaEvidence,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SiteRecord {
     pub site: Site,
@@ -436,7 +420,7 @@ pub struct SiteRecord {
     pub before: Digest,
     #[serde(with = "digest_json")]
     pub after: Digest,
-    pub reports: Vec<GateReportV2>,
+    pub reports: Vec<GateReport2>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -699,64 +683,136 @@ fn guard_expansion(
     Ok(out)
 }
 
+/// The retained dual evidence of a refused gate (`brix.world.gate-violation@1`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GateViolation {
+    #[serde(with = "digest_json")]
+    pub request: Digest,
+    pub site: Site,
+    pub report: GateReport2,
+}
+pub const VIOLATION_FORMAT: &str = "brix.world.gate-violation@1";
+impl GateViolation {
+    pub fn from_json(bytes: &[u8]) -> Result<Self, PreviewError> {
+        let v: Self = decode_document(bytes)?;
+        if encode_document(&v)? != bytes {
+            return Err(PreviewError::InvalidRecord);
+        }
+        Ok(v)
+    }
+    pub fn digest(&self) -> Result<Digest, PreviewError> {
+        document_digest(VIOLATION_FORMAT, self)
+    }
+}
+
+type ViolationSlot = std::cell::RefCell<Option<GateViolation>>;
+
 struct Ctx<'a> {
     policy: &'a ProofPolicyV2,
-    schema_digest: Digest,
-    policy_digest: Digest,
-    program: Digest,
+    ids: WorldIds,
     request: &'a UnitRequest,
     request_digest: Digest,
     parent: Rows,
     parent_digest: Digest,
+    unit_result: Digest,
+    violation: &'a ViolationSlot,
 }
 
 impl Ctx<'_> {
+    fn binding(
+        &self,
+        site: &Site,
+        before: Digest,
+        after: Digest,
+        req: &Req<'_>,
+    ) -> Result<GateBinding, PreviewError> {
+        Ok(GateBinding {
+            ids: self.ids,
+            parent: self.request.base,
+            request: self.request_digest,
+            site: site.clone(),
+            site_before: before,
+            site_after: after,
+            unit_result: self.unit_result,
+            action: match (&req.subject, req.change) {
+                (Some(s), Some(c)) => Some(Trigger {
+                    relation: s.relation.clone(),
+                    change: c,
+                }),
+                _ => None,
+            },
+            subject: req.subject.clone(),
+            gate: req.gate.to_owned(),
+            role: req.decl.role,
+            gate_program: req.decl.program_digest()?,
+        })
+    }
+
     fn judge(
         &self,
         site: &Site,
-        req: &Req<'_>,
-        after: &Rows,
+        before: Digest,
         after_digest: Digest,
+        after: &Rows,
+        req: &Req<'_>,
         budget: &mut Budget,
-    ) -> Result<GateReportV2, PreviewError> {
-        let (rows, side, rows_digest) = match req.decl.role {
-            // Authorization is judged at the exact unit parent and nowhere else.
-            ProofGateRole::Authorization => (&self.parent, Side::Parent, self.parent_digest),
-            ProofGateRole::Integrity => (after, Side::Result, after_digest),
+    ) -> Result<GateReport2, PreviewError> {
+        let binding = self.binding(site, before, after_digest, req)?;
+        // Authorization is judged at the exact unit parent and nowhere else.
+        let rows = match req.decl.role {
+            ProofGateRole::Authorization => &self.parent,
+            ProofGateRole::Integrity => after,
         };
-        let input = FormulaInput {
-            schema: &self.policy.schema,
-            schema_digest: self.schema_digest,
-            policy: self.policy_digest,
-            program: self.program,
-            gate: req.gate,
-            role: req.decl.role,
-            formula: &req.decl.formula,
-            limits: req.decl.limits,
-            parent: self.request.base,
-            request: self.request_digest,
-            site: &site.tag(),
-            subject: req.subject.as_ref(),
-            rows,
-            side,
-            rows_digest,
+        let schema = &self.policy.schema;
+        let report = match &req.decl.requirement {
+            Requirement::KernelHolds { prop, limits } => {
+                let input = FormulaInput {
+                    schema,
+                    binding: &binding,
+                    formula: prop,
+                    limits: *limits,
+                    rows,
+                };
+                let j = instantiate::judge(&input, budget)?;
+                GateReport2 {
+                    target: binding,
+                    judged_at: j.locus,
+                    reads: j.reads,
+                    evidence: GateEvidence::Kernel { proof: j.proof },
+                    blobs: None,
+                }
+            }
+            Requirement::DecisionAllows(d) => {
+                let input = DecisionInputs {
+                    schema,
+                    binding: &binding,
+                    requirement: d,
+                    rows,
+                };
+                let j = decision::judge(&input, budget)?;
+                GateReport2 {
+                    target: binding,
+                    judged_at: j.locus,
+                    reads: j.reads,
+                    evidence: GateEvidence::Decision { proof: j.proof },
+                    blobs: Some(j.blobs),
+                }
+            }
         };
-        let judged = instantiate::judge(&input, budget)?;
-        if !judged.holds() {
+        if !report.is_positive() {
+            // Publish nothing; keep the dual so the refusal can be replayed.
+            *self.violation.borrow_mut() = Some(GateViolation {
+                request: self.request_digest,
+                site: site.clone(),
+                report,
+            });
             return Err(PreviewError::ProofViolated {
                 gate: req.gate.to_owned(),
                 subject: req.subject.clone().unwrap_or_else(unit_site),
             });
         }
-        debug_assert_eq!(judged.evidence.kernel.polarity, ProofGatePolarity::Holds);
-        Ok(GateReportV2 {
-            gate: req.gate.to_owned(),
-            role: req.decl.role,
-            subject: req.subject.clone(),
-            change: req.change,
-            declaration: req.decl.digest()?,
-            evidence: judged.evidence,
-        })
+        Ok(report)
     }
 }
 
@@ -767,18 +823,34 @@ fn derive(
     parent: Rows,
     budget: &mut Budget,
 ) -> Result<Derived, PreviewError> {
+    derive_with(policy, request, parent, budget, &ViolationSlot::default())
+}
+
+fn derive_with(
+    policy: &ProofPolicyV2,
+    request: &UnitRequest,
+    parent: Rows,
+    budget: &mut Budget,
+    violation: &ViolationSlot,
+) -> Result<Derived, PreviewError> {
     let schema = &policy.schema;
     let cat = Catalogue::new(schema.clone()).map_err(|_| PreviewError::InvalidSchema)?;
     let policy_digest = policy.digest()?;
     let ctx = Ctx {
         policy,
-        schema_digest: schema.digest()?,
-        policy_digest,
-        program: policy_digest,
+        ids: WorldIds {
+            schema: schema.digest()?,
+            policy: policy_digest,
+            program: policy_digest,
+            profile: doc_digest(&ReplayProfile::BETA1)
+                .map_err(|e| PreviewError::Document(e.to_string()))?,
+        },
         request,
         request_digest: request.digest()?,
         parent_digest: result_digest(&parent, schema),
+        unit_result: request.expected_result_digest,
         parent,
+        violation,
     };
 
     // Stage every concrete step against the preceding intermediate.
@@ -860,7 +932,7 @@ fn derive(
         let reqs = requirements(policy, changes, false, false, budget)?;
         let mut reports = Vec::new();
         for req in &reqs {
-            reports.push(ctx.judge(&site, req, rows, after_digest, budget)?);
+            reports.push(ctx.judge(&site, before_digest, after_digest, rows, req, budget)?);
         }
         sites.push(SiteRecord {
             site,
@@ -889,7 +961,14 @@ fn derive(
     let reqs = requirements(policy, &uncovered, true, false, budget)?;
     let mut reports = Vec::new();
     for req in &reqs {
-        reports.push(ctx.judge(&Site::Net, req, &final_rows, final_digest, budget)?);
+        reports.push(ctx.judge(
+            &Site::Net,
+            ctx.parent_digest,
+            final_digest,
+            &final_rows,
+            req,
+            budget,
+        )?);
     }
     sites.push(SiteRecord {
         site: Site::Net,
@@ -911,7 +990,14 @@ fn derive(
         let reqs = requirements(policy, &[], false, true, budget)?;
         let mut reports = Vec::new();
         for req in &reqs {
-            reports.push(ctx.judge(&Site::Finish, req, &final_rows, final_digest, budget)?);
+            reports.push(ctx.judge(
+                &Site::Finish,
+                final_digest,
+                final_digest,
+                &final_rows,
+                req,
+                budget,
+            )?);
         }
         sites.push(SiteRecord {
             site: Site::Finish,
@@ -1024,6 +1110,32 @@ pub fn preview_unit(
     purpose: Purpose,
     mut budget: Budget,
 ) -> Result<UnitRequest, PreviewError> {
+    let (request, policy, parent) = plan_request(root, base, steps, request_key, purpose)?;
+    derive(&policy, &request, parent, &mut budget)?;
+    Ok(request)
+}
+
+/// Build the request for a unit without running any gate. It carries no
+/// authority: `apply2` re-derives and refuses it, retaining the dual if a gate
+/// says no. This is how a caller obtains a request that `preview_unit` would
+/// refuse, to drive and replay the refusal path.
+pub fn unchecked_request(
+    root: &Path,
+    base: Base,
+    steps: Vec<Rule>,
+    request_key: &str,
+    purpose: Purpose,
+) -> Result<UnitRequest, PreviewError> {
+    plan_request(root, base, steps, request_key, purpose).map(|(request, _, _)| request)
+}
+
+fn plan_request(
+    root: &Path,
+    base: Base,
+    steps: Vec<Rule>,
+    request_key: &str,
+    purpose: Purpose,
+) -> Result<(UnitRequest, ProofPolicyV2, Rows), PreviewError> {
     let world = WorldSession::open_transition_for_views(root)?;
     let policy = load_v2(&world)?;
     let snap = pinned_snapshot_with_program(&world, base, &policy.schema, policy.digest()?)?;
@@ -1044,16 +1156,360 @@ pub fn preview_unit(
         result_digest(&rows, &policy.schema),
         purpose,
     )?;
-    derive(&policy, &request, parent, &mut budget)?;
-    Ok(request)
+    Ok((request, policy, parent))
 }
 
+/// Check and publish one unit under the managed writer lock.
 pub fn apply_unit(
     root: &Path,
     request: &UnitRequest,
     budget: Budget,
 ) -> Result<ProofPublicationReceipt, PreviewError> {
-    WorldSession::with_transition_writer(root, |world| apply_locked(world, request, budget))
+    apply_inner(root, request, budget).0
+}
+
+type Applied = (
+    Result<ProofPublicationReceipt, PreviewError>,
+    Option<GateViolation>,
+    Option<Ref>,
+);
+
+/// Apply, and on a violated gate retain its dual under `<root>/violations`.
+fn apply_inner(root: &Path, request: &UnitRequest, budget: Budget) -> Applied {
+    let slot = ViolationSlot::default();
+    let out = WorldSession::with_transition_writer(root, |world| {
+        let result = apply_core(world, request, budget, &slot);
+        let evidence = match (&result, slot.borrow().as_ref()) {
+            (Err(PreviewError::ProofViolated { .. }), Some(v)) => persist_violation(root, v).ok(),
+            _ => None,
+        };
+        Ok::<_, PreviewError>((result, evidence))
+    });
+    let violation = slot.into_inner();
+    match out {
+        Ok((result, evidence)) => (result, violation, evidence),
+        Err(e) => (Err(e), violation, None),
+    }
+}
+
+fn violations_dir(root: &Path) -> std::path::PathBuf {
+    root.join("violations")
+}
+
+fn persist_violation(root: &Path, v: &GateViolation) -> Result<Ref, PreviewError> {
+    let bytes = encode_document(v)?;
+    let digest = v.digest()?;
+    let dir = violations_dir(root);
+    std::fs::create_dir_all(&dir).map_err(WorldError::from)?;
+    let path = dir.join(format!("{}.json", digest.to_hex()));
+    let tmp = dir.join(format!("{}.tmp", digest.to_hex()));
+    std::fs::write(&tmp, &bytes).map_err(WorldError::from)?;
+    std::fs::rename(&tmp, &path).map_err(WorldError::from)?;
+    Ok(Ref {
+        format: VIOLATION_FORMAT.into(),
+        digest,
+    })
+}
+
+/// F2 failure taxonomy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureKind {
+    Invalid,
+    StaleBase,
+    KeyConflict,
+    IdempotencyConflict,
+    Structural,
+    PolicyDenied,
+    ProofViolated,
+    Inconclusive,
+    ReplayLimit,
+    InvalidRecord,
+    StoreError,
+}
+
+pub fn classify(error: &PreviewError) -> FailureKind {
+    use PreviewError as E;
+    match error {
+        E::InvalidSchema
+        | E::InvalidRequestKey
+        | E::InvalidFragment(_)
+        | E::InvalidInterface(_)
+        | E::InvalidSnapshot(_)
+        | E::Document(_) => FailureKind::Invalid,
+        E::PinMismatch => FailureKind::StaleBase,
+        E::World(WorldError::StaleBaseRevision { .. }) => FailureKind::StaleBase,
+        E::World(WorldError::IdempotencyConflict { .. }) => FailureKind::IdempotencyConflict,
+        E::KeyOccupied(_) => FailureKind::KeyConflict,
+        E::Blocked(_) | E::MatchMismatch(_) | E::ResultMismatch => FailureKind::Structural,
+        E::PolicyDenied { .. } => FailureKind::PolicyDenied,
+        E::ProofViolated { .. } => FailureKind::ProofViolated,
+        E::GateInconclusive { .. } => FailureKind::Inconclusive,
+        E::BudgetExceeded | E::IncompleteScan(_) => FailureKind::ReplayLimit,
+        E::InvalidRecord | E::IncompleteCatalogue => FailureKind::InvalidRecord,
+        E::World(_) | E::DeliveryIndeterminate { .. } => FailureKind::StoreError,
+    }
+}
+
+/// F2 `Refusal`: a refused request, with the retained dual when a gate said no.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Refusal {
+    pub kind: FailureKind,
+    pub site: Option<Site>,
+    pub rows: BTreeSet<RowId>,
+    pub gate: Option<String>,
+    pub detail: String,
+    pub evidence: Option<Ref>,
+}
+
+impl Refusal {
+    pub fn from_error(
+        error: &PreviewError,
+        violation: Option<&GateViolation>,
+        evidence: Option<Ref>,
+    ) -> Self {
+        let mut rows = BTreeSet::new();
+        let mut gate = None;
+        match error {
+            PreviewError::ProofViolated { gate: g, subject } => {
+                gate = Some(g.clone());
+                rows.insert(subject.clone());
+            }
+            PreviewError::PolicyDenied { subject, .. } => {
+                rows.insert(subject.clone());
+            }
+            PreviewError::GateInconclusive { gate: g, .. } => gate = Some(g.clone()),
+            _ => {}
+        }
+        Self {
+            kind: classify(error),
+            site: violation.map(|v| v.site.clone()),
+            rows,
+            gate,
+            detail: error.to_string(),
+            evidence,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum ApplyError {
+    Refused(Refusal),
+    DeliveryIndeterminate {
+        base: Base,
+        intent: Digest,
+        request_key: String,
+    },
+}
+
+/// F2 `Edge`: the published parent and child with the request, record and result.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Edge {
+    pub parent: Base,
+    pub child: Base,
+    #[serde(with = "digest_json")]
+    pub request: Digest,
+    #[serde(with = "digest_json")]
+    pub record: Digest,
+    #[serde(with = "digest_json")]
+    pub result: Digest,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyReceipt {
+    pub edge: Edge,
+    pub request_key: String,
+    pub replay: bool,
+}
+
+impl ApplyReceipt {
+    /// The shape shared with policy @1 worlds (`proof::verify` input).
+    pub fn publication_receipt(&self) -> ProofPublicationReceipt {
+        ProofPublicationReceipt {
+            parent: self.edge.parent,
+            child: self.edge.child,
+            request_digest: self.edge.request,
+            record_digest: self.edge.record,
+            result_digest: self.edge.result,
+            request_key: self.request_key.clone(),
+            is_idempotent_replay: self.replay,
+        }
+    }
+}
+
+impl From<&ProofPublicationReceipt> for ApplyReceipt {
+    fn from(r: &ProofPublicationReceipt) -> Self {
+        Self {
+            edge: Edge {
+                parent: r.parent,
+                child: r.child,
+                request: r.request_digest,
+                record: r.record_digest,
+                result: r.result_digest,
+            },
+            request_key: r.request_key.clone(),
+            replay: r.is_idempotent_replay,
+        }
+    }
+}
+
+/// F2 `apply2` for the @2 profile: a typed refusal, retaining a violated gate's dual.
+///
+/// The checked token and the managed writer are not reachable from outside the
+/// crate, so a caller cannot publish except through this checked path:
+///
+/// ```compile_fail,E0603
+/// use brix_kb::world::transition_preview::CheckedTransition;
+/// ```
+///
+/// ```compile_fail,E0624
+/// fn forge(w: &mut brix_kb::world::WorldSession) {
+///     let _ = w.publish_checked_transition(todo!());
+/// }
+/// ```
+///
+/// ```compile_fail,E0624
+/// fn forge(root: &std::path::Path, m: brix_kb::world::WorldManifest) {
+///     let _ = brix_kb::world::WorldSession::create_proof_transition(root, m, &[]);
+/// }
+/// ```
+///
+/// ```compile_fail,E0624
+/// fn forge(root: &std::path::Path) {
+///     let _ = brix_kb::world::WorldSession::with_transition_writer::<(), brix_kb::world::WorldError>(
+///         root,
+///         |_| Ok(()),
+///     );
+/// }
+/// ```
+pub fn apply2(
+    root: &Path,
+    request: &UnitRequest,
+    budget: Budget,
+) -> Result<ApplyReceipt, ApplyError> {
+    let (result, violation, evidence) = apply_inner(root, request, budget);
+    match result {
+        Ok(receipt) => Ok(ApplyReceipt::from(&receipt)),
+        Err(PreviewError::DeliveryIndeterminate {
+            base,
+            request_key,
+            request_digest,
+        }) => Err(ApplyError::DeliveryIndeterminate {
+            base,
+            intent: request_digest,
+            request_key,
+        }),
+        Err(e) => Err(ApplyError::Refused(Refusal::from_error(
+            &e,
+            violation.as_ref(),
+            evidence,
+        ))),
+    }
+}
+
+/// An edge whose structure, every gate report and batch were replayed.
+#[derive(Clone, Debug)]
+pub struct VerifiedEdge {
+    edge: Edge,
+}
+impl VerifiedEdge {
+    pub fn edge(&self) -> &Edge {
+        &self.edge
+    }
+}
+
+/// F2 `verify2`: reopen both pins and replay the retained record.
+pub fn verify_edge(
+    root: &Path,
+    edge: &Edge,
+    mut budget: Budget,
+) -> Result<VerifiedEdge, PreviewError> {
+    let world = WorldSession::open_transition_for_views(root)?;
+    let policy = load_v2(&world)?;
+    let program = policy.digest()?;
+    let child = pinned_snapshot_with_program(&world, edge.child, &policy.schema, program)?;
+    let receipt = ProofPublicationReceipt {
+        parent: edge.parent,
+        child: edge.child,
+        request_digest: edge.request,
+        record_digest: edge.record,
+        result_digest: edge.result,
+        request_key: child.revision.idempotency_key.clone(),
+        is_idempotent_replay: false,
+    };
+    verify_committed(&world, &policy, &receipt, &mut budget)?;
+    Ok(VerifiedEdge { edge: edge.clone() })
+}
+
+/// A refusal replayed by a fresh process: the named gate really judged false.
+#[derive(Clone, Debug)]
+pub struct VerifiedViolation {
+    gate: String,
+    site: Site,
+    subject: Option<RowId>,
+    evidence: Ref,
+}
+impl VerifiedViolation {
+    pub fn gate(&self) -> &str {
+        &self.gate
+    }
+    pub fn site(&self) -> &Site {
+        &self.site
+    }
+    pub fn subject(&self) -> Option<&RowId> {
+        self.subject.as_ref()
+    }
+    pub fn evidence(&self) -> &Ref {
+        &self.evidence
+    }
+}
+
+/// Replay a refusal: load the retained violation blob, re-derive the unit at its
+/// pinned parent, and require the same gate to produce the same dual evidence at
+/// the expected site. The blob alone proves nothing; the replay does.
+pub fn verify_violation(
+    root: &Path,
+    request: &UnitRequest,
+    expected_site: &Site,
+    evidence: &Ref,
+    mut budget: Budget,
+) -> Result<VerifiedViolation, PreviewError> {
+    if evidence.format != VIOLATION_FORMAT {
+        return Err(PreviewError::InvalidRecord);
+    }
+    let bytes =
+        read_document(&violations_dir(root).join(format!("{}.json", evidence.digest.to_hex())))?;
+    let blob = GateViolation::from_json(&bytes)?;
+    if blob.digest()? != evidence.digest
+        || blob.request != request.digest()?
+        || blob.site != *expected_site
+        || blob.report.is_positive()
+    {
+        return Err(PreviewError::InvalidRecord);
+    }
+    let request = rebuild(request)?;
+    let world = WorldSession::open_transition_for_views(root)?;
+    let policy = load_v2(&world)?;
+    let snap =
+        pinned_snapshot_with_program(&world, request.base, &policy.schema, policy.digest()?)?;
+    let parent = scan(&snap, &policy.schema)?;
+    let slot = ViolationSlot::default();
+    match derive_with(&policy, &request, parent, &mut budget, &slot) {
+        Err(PreviewError::ProofViolated { .. }) => {}
+        _ => return Err(PreviewError::InvalidRecord),
+    }
+    if slot.into_inner().as_ref() != Some(&blob) {
+        return Err(PreviewError::InvalidRecord);
+    }
+    Ok(VerifiedViolation {
+        gate: blob.report.target.gate.clone(),
+        site: blob.site.clone(),
+        subject: blob.report.target.subject.clone(),
+        evidence: evidence.clone(),
+    })
 }
 
 fn rebuild(request: &UnitRequest) -> Result<UnitRequest, PreviewError> {
@@ -1066,10 +1522,20 @@ fn rebuild(request: &UnitRequest) -> Result<UnitRequest, PreviewError> {
     )
 }
 
+#[cfg(test)]
 fn apply_locked(
     world: &mut WorldSession,
     request: &UnitRequest,
+    budget: Budget,
+) -> Result<ProofPublicationReceipt, PreviewError> {
+    apply_core(world, request, budget, &ViolationSlot::default())
+}
+
+fn apply_core(
+    world: &mut WorldSession,
+    request: &UnitRequest,
     mut budget: Budget,
+    violation: &ViolationSlot,
 ) -> Result<ProofPublicationReceipt, PreviewError> {
     let request = rebuild(request)?;
     let request_digest = request.digest()?;
@@ -1131,7 +1597,7 @@ fn apply_locked(
         &mut budget,
         parent.len().saturating_mul(2).saturating_add(1),
     )?;
-    let derived = derive(&policy, &request, parent.clone(), &mut budget)?;
+    let derived = derive_with(&policy, &request, parent.clone(), &mut budget, violation)?;
     let result = derived.results.last().ok_or(PreviewError::InvalidRecord)?;
     let ops = net_ops(&policy.schema, &parent, result)?;
     let record = RecordV2 {

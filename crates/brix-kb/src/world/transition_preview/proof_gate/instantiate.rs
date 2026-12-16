@@ -4,12 +4,12 @@
 //! `judge` and `verify` share one derivation: a retained report is accepted only
 //! when the independently rebuilt evidence equals it byte for byte, so a proof
 //! cannot be transplanted to other rows, another parent or another program.
-use super::kernel::ProofGatePolarity;
 use super::prop::{Formula, ProofLimits, PropOp, PropScalar, PropTerm, Scope, VarRef};
-use super::{GateKernelEvidence, ProofGateRole};
+use super::wire::{GateBinding, KernelProof, Locus, Polarity, Reads, Side};
+use super::ProofGateRole;
+use crate::world::transition_contract::Ref;
 use crate::world::transition_preview::{
-    publication::{digest_json, document_digest},
-    AttrType, Base, PreviewError, RowId, Rows, Schema,
+    publication::document_digest, result_digest, AttrType, PreviewError, RowId, Rows, Schema,
 };
 use crate::world::WorldKey;
 use brix_canon::{CanonWriter, Canonical, Date, Digest, Domain};
@@ -19,83 +19,67 @@ use brix_kernel::{
 };
 use brix_semantic::{
     encode_context_model_v2, ArtifactRefV2, ContextDimensionsV2, ContextId, ContextModelV2,
-    ContextResolverV2, PropositionId, ScenarioModeV2,
+    ContextResolverV2, PropositionId, ScenarioModeV2, TypedAssumptionV2,
 };
-use serde::{Deserialize, Serialize};
 
-const PROGRAM_KIND: &str = "brix.world.gate-program-summary@1";
-const BINDING_KIND: &str = "brix.world.gate-binding@1";
+pub const PROGRAM_KIND: &str = "brix.world.gate-program-summary@1";
+pub const BINDING_KIND: &str = "brix.world.gate-binding@1";
 const FORMULA_TAG: &str = "brix.world.gate-formula@1";
-const PROFILE: &str = "brix.world.proof-gate.gate-prop@1";
+pub const CONTEXT_FORMAT: &str = "brix.context.model@2";
 pub const GRADE: &str = "proven";
 pub const TRUSTED: [&str; 2] = ["brix-kernel", "inst"];
 
-/// Which world a judgment read. Authorization reads the exact unit parent;
-/// integrity reads the site result.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Side {
-    Parent,
-    Result,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct JudgedAt {
-    pub side: Side,
-    pub parent: Base,
-    #[serde(with = "digest_json")]
-    pub rows: Digest,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FormulaEvidence {
-    pub kernel: GateKernelEvidence,
-    /// `Some("proven")` only for a positive proof; a dual carries no grade.
-    pub grade: Option<String>,
-    pub trusted_components: Vec<String>,
-    #[serde(with = "digest_json")]
-    pub gate_program: Digest,
-    #[serde(with = "digest_json")]
-    pub reads: Digest,
-    pub judged_at: JudgedAt,
-}
-
-/// Everything the judgment is a function of. Built by the caller from verified
-/// rows and the authenticated policy; never from a retained report.
+/// Everything a kernel judgment is a function of. Built by the caller from
+/// verified rows and the authenticated policy; never from a retained report.
+/// The role of the binding selects the world: Authorization reads the unit
+/// parent, Integrity reads the site result. `rows` is that world.
 pub struct FormulaInput<'a> {
     pub schema: &'a Schema,
-    pub schema_digest: Digest,
-    /// Digest of the authenticated gate declaration.
-    pub policy: Digest,
-    pub program: Digest,
-    pub gate: &'a str,
-    pub role: ProofGateRole,
+    pub binding: &'a GateBinding,
     pub formula: &'a Formula,
     pub limits: ProofLimits,
-    pub parent: Base,
-    pub request: Digest,
-    /// Canonical identity of the site (step index, net or finish).
-    pub site: &'a str,
-    pub subject: Option<&'a RowId>,
     pub rows: &'a Rows,
-    pub side: Side,
-    pub rows_digest: Digest,
 }
 
 pub struct Judged {
-    pub evidence: FormulaEvidence,
+    pub proof: KernelProof,
+    pub locus: Locus,
+    pub reads: Reads,
 }
 
 impl Judged {
     pub fn holds(&self) -> bool {
-        self.evidence.kernel.polarity == ProofGatePolarity::Holds
+        self.proof.polarity == Polarity::Holds
     }
 }
 
 pub fn formula_digest(formula: &Formula) -> Result<Digest, PreviewError> {
     document_digest(FORMULA_TAG, formula)
+}
+
+pub fn side_of(role: ProofGateRole) -> Side {
+    match role {
+        ProofGateRole::Authorization => Side::Parent,
+        ProofGateRole::Integrity => Side::Result,
+    }
+}
+
+pub fn program_bytes(b: &GateBinding) -> Vec<u8> {
+    let mut program = CanonWriter::new();
+    program.write_tag(PROGRAM_KIND);
+    program.write_bytes(b.ids.schema.as_bytes());
+    program.write_bytes(b.ids.policy.as_bytes());
+    program.write_bytes(b.ids.program.as_bytes());
+    program.write_bytes(b.gate_program.as_bytes());
+    program.finish()
+}
+
+pub fn binding_bytes(b: &GateBinding) -> Vec<u8> {
+    serde_json::to_vec(b).unwrap_or_default()
+}
+
+pub fn binding_digest(b: &GateBinding) -> Digest {
+    Digest::of(Domain::Value, &binding_bytes(b))
 }
 
 fn inconclusive(gate: &str, reason: impl Into<String>) -> PreviewError {
@@ -177,6 +161,7 @@ struct Eval<'a> {
     nodes: u64,
     extent_rows: u64,
     lookups: u64,
+    extents: u64,
     reads: CanonWriter,
     /// Run-meter allowance for evaluation work.
     allowance: u64,
@@ -198,7 +183,7 @@ impl Eval<'_> {
 
     fn var(&self, v: &VarRef) -> Result<&RowId, Fail> {
         match v {
-            VarRef::Subject => self.input.subject.ok_or_else(|| {
+            VarRef::Subject => self.input.binding.subject.as_ref().ok_or_else(|| {
                 Fail::Unresolved("subject variable in a gate without a subject".into())
             }),
             VarRef::Bound { name } => self
@@ -312,6 +297,7 @@ impl Eval<'_> {
                     .collect()
             }
         };
+        self.extents += 1;
         self.extent_rows += items.len() as u64;
         if self.extent_rows > u64::from(self.input.limits.extent_rows) {
             return Err(Fail::Limit("extent_rows"));
@@ -511,45 +497,6 @@ fn cmp_node(op: PropOp, l: Scalar, r: Scalar) -> Result<Node, Fail> {
     })
 }
 
-fn site_bytes(i: &FormulaInput<'_>, reads: &Digest) -> (Vec<u8>, Vec<u8>) {
-    let mut program = CanonWriter::new();
-    program.write_tag(PROGRAM_KIND);
-    program.write_bytes(i.schema_digest.as_bytes());
-    program.write_bytes(i.policy.as_bytes());
-    program.write_bytes(i.program.as_bytes());
-    let gate_program = formula_digest(i.formula).unwrap_or(Digest::from_bytes([0; 32]));
-    program.write_bytes(gate_program.as_bytes());
-
-    let mut b = CanonWriter::new();
-    b.write_tag(BINDING_KIND);
-    b.write_tag(PROFILE);
-    b.write_bytes(i.parent.manifest_digest.as_bytes());
-    b.write_uint(i.parent.revision_seq);
-    b.write_bytes(i.parent.revision_digest.as_bytes());
-    b.write_bytes(i.request.as_bytes());
-    b.write_str(i.site);
-    b.write_str(i.gate);
-    b.write_tag(match i.role {
-        ProofGateRole::Authorization => "authorization",
-        ProofGateRole::Integrity => "integrity",
-    });
-    match i.subject {
-        Some(s) => {
-            b.write_tag("subject");
-            b.write_str(&s.relation);
-            b.write_str(&s.key);
-        }
-        None => b.write_tag("no-subject"),
-    }
-    b.write_tag(match i.side {
-        Side::Parent => "parent",
-        Side::Result => "result",
-    });
-    b.write_bytes(i.rows_digest.as_bytes());
-    b.write_bytes(reads.as_bytes());
-    (program.finish(), b.finish())
-}
-
 struct Artifacts {
     program: (ArtifactRefV2, Vec<u8>),
     binding: (ArtifactRefV2, Vec<u8>),
@@ -577,7 +524,24 @@ impl ContextResolverV2 for Artifacts {
     }
 }
 
-fn context(a: &Artifacts, limits: &ProofLimits) -> Result<ContextModelV2, PreviewError> {
+/// Deliberate deviations from the correct context/proof, used by tests to show
+/// that kernel acceptance of a wrapped artifact is not positive evidence.
+#[derive(Default)]
+pub struct Tweak {
+    pub assumptions: Vec<TypedAssumptionV2>,
+    pub step_budget: Option<u64>,
+    pub depth_budget: Option<u64>,
+    pub term: Option<TermKind>,
+    pub kernel_steps: Option<usize>,
+    /// Binding used to build the context (not the one verified against).
+    pub binding: Option<GateBinding>,
+}
+
+fn context(
+    a: &Artifacts,
+    limits: &ProofLimits,
+    tweak: &Tweak,
+) -> Result<ContextModelV2, PreviewError> {
     let d = "brix.world.transition";
     ContextModelV2::new(
         ContextDimensionsV2 {
@@ -602,10 +566,10 @@ fn context(a: &Artifacts, limits: &ProofLimits) -> Result<ContextModelV2, Previe
             axiom_profile: NO_AXIOMS_PROFILE_V1.into(),
             validity_start: 0,
             validity_end: u64::MAX,
-            step_budget: limits.steps,
-            depth_budget: u64::from(limits.depth),
+            step_budget: tweak.step_budget.unwrap_or(limits.steps),
+            depth_budget: tweak.depth_budget.unwrap_or(u64::from(limits.depth)),
         },
-        vec![],
+        tweak.assumptions.clone(),
     )
     .map_err(|_| PreviewError::InvalidRecord)
 }
@@ -622,29 +586,42 @@ fn term_nodes(t: &TermKind) -> u64 {
 /// branch (positive or dual) in a fresh, assumption-free context.
 /// `meter` is the caller's remaining step allowance; only it can interrupt.
 pub fn judge(input: &FormulaInput<'_>, meter: &mut Budget) -> Result<Judged, PreviewError> {
+    judge_with(input, meter, &Tweak::default())
+}
+
+pub fn judge_with(
+    input: &FormulaInput<'_>,
+    meter: &mut Budget,
+    tweak: &Tweak,
+) -> Result<Judged, PreviewError> {
+    let binding = input.binding;
+    if formula_digest(input.formula)? != binding.gate_program {
+        return Err(PreviewError::InvalidRecord);
+    }
     let mut eval = Eval {
         input,
         env: Vec::new(),
         nodes: 0,
         extent_rows: 0,
         lookups: 0,
+        extents: 0,
         reads: CanonWriter::new(),
         allowance: meter.max_steps as u64,
     };
     eval.reads.write_tag("brix.world.gate-reads@1");
     let node = match eval.ground(input.formula, 0) {
         Ok(n) => n,
-        Err(Fail::Unresolved(why)) => return Err(inconclusive(input.gate, why)),
+        Err(Fail::Unresolved(why)) => return Err(inconclusive(&binding.gate, why)),
         Err(Fail::Limit(which)) => {
             return Err(inconclusive(
-                input.gate,
+                &binding.gate,
                 format!("proof limit exceeded: {which}"),
             ))
         }
         Err(Fail::Interrupted) => return Err(PreviewError::BudgetExceeded),
     };
     let used = meter.max_steps as u64 - eval.allowance;
-    let reads = eval.reads.digest(Domain::Value);
+    let footprint = eval.reads.digest(Domain::Value);
     let prop = if node.holds { &node.pos } else { &node.dual };
     let steps = (term_nodes(&node.term) * 4).saturating_add(used);
     meter.max_steps = meter
@@ -652,22 +629,26 @@ pub fn judge(input: &FormulaInput<'_>, meter: &mut Budget) -> Result<Judged, Pre
         .checked_sub(usize::try_from(steps).unwrap_or(usize::MAX))
         .ok_or(PreviewError::BudgetExceeded)?;
 
-    let (program_bytes, binding_bytes) = site_bytes(input, &reads);
+    let context_binding = tweak.binding.as_ref().unwrap_or(binding);
     let artifacts = Artifacts {
-        program: artifact(PROGRAM_KIND, program_bytes),
-        binding: artifact(BINDING_KIND, binding_bytes),
+        program: artifact(PROGRAM_KIND, program_bytes(context_binding)),
+        binding: artifact(BINDING_KIND, binding_bytes(context_binding)),
     };
-    let model = context(&artifacts, &input.limits)?;
-    let term = ExplicitTerm::new(model.id(), node.term.clone());
+    let model = context(&artifacts, &input.limits, tweak)?;
+    let kind = tweak.term.clone().unwrap_or_else(|| node.term.clone());
+    let term = ExplicitTerm::new(model.id(), kind);
     let term_bytes = term.canon_bytes();
     if term_bytes.len() > input.limits.bytes as usize {
-        return Err(inconclusive(input.gate, "proof limit exceeded: bytes"));
+        return Err(inconclusive(&binding.gate, "proof limit exceeded: bytes"));
     }
     let policy_steps = usize::try_from(input.limits.steps).unwrap_or(usize::MAX);
     let kernel_budget = Budget::new(
-        policy_steps.min(meter.max_steps),
+        tweak
+            .kernel_steps
+            .unwrap_or(policy_steps.min(meter.max_steps)),
         (input.limits.depth as usize).min(meter.max_depth.max(1)),
     );
+    // `check_gate_term` returning Ok only means it ran: the inner verdict decides.
     let verdict = check_gate_term(
         &encode_context_model_v2(&model),
         model.id(),
@@ -683,7 +664,7 @@ pub fn judge(input: &FormulaInput<'_>, meter: &mut Budget) -> Result<Judged, Pre
         Verdict::Accepted(c) => c,
         Verdict::ResourceExhausted(_) => {
             return Err(if policy_steps <= meter.max_steps {
-                inconclusive(input.gate, "proof limit exceeded: steps")
+                inconclusive(&binding.gate, "proof limit exceeded: steps")
             } else {
                 PreviewError::BudgetExceeded
             })
@@ -691,29 +672,36 @@ pub fn judge(input: &FormulaInput<'_>, meter: &mut Budget) -> Result<Judged, Pre
         _ => return Err(PreviewError::InvalidRecord),
     };
     let holds = node.holds;
+    let context_id = model.id().digest();
     Ok(Judged {
-        evidence: FormulaEvidence {
-            kernel: GateKernelEvidence {
-                polarity: if holds {
-                    ProofGatePolarity::Holds
-                } else {
-                    ProofGatePolarity::DualHolds
-                },
-                context_id: model.id().digest(),
-                proposition_id: prop.proposition_id().digest(),
-                verifier: certificate.verifier.digest(),
-                certificate_id: certificate.certificate_id.digest(),
-                term_hex: WorldKey::new(term.canon_bytes()).to_hex(),
+        proof: KernelProof {
+            binding: binding_digest(context_binding),
+            context: Ref {
+                format: CONTEXT_FORMAT.into(),
+                digest: context_id,
+            },
+            context_id,
+            proposition_id: prop.proposition_id().digest(),
+            polarity: if holds {
+                Polarity::Holds
+            } else {
+                Polarity::DualHolds
             },
             grade: holds.then(|| GRADE.to_owned()),
             trusted_components: TRUSTED.iter().map(|s| (*s).to_owned()).collect(),
-            gate_program: formula_digest(input.formula)?,
-            reads,
-            judged_at: JudgedAt {
-                side: input.side,
-                parent: input.parent,
-                rows: input.rows_digest,
-            },
+            term_hex: WorldKey::new(term.canon_bytes()).to_hex(),
+            verifier: certificate.verifier.digest(),
+            certificate: certificate.certificate_id.digest(),
+        },
+        locus: Locus {
+            side: side_of(binding.role),
+            parent: binding.parent,
+            rows: result_digest(input.rows, input.schema),
+        },
+        reads: Reads {
+            footprint,
+            extents: eval.extents,
+            lookups: eval.lookups,
         },
     })
 }
@@ -721,11 +709,13 @@ pub fn judge(input: &FormulaInput<'_>, meter: &mut Budget) -> Result<Judged, Pre
 /// Re-derive the judgment and require the retained evidence to equal it.
 pub fn verify(
     input: &FormulaInput<'_>,
-    proposed: &FormulaEvidence,
+    proof: &KernelProof,
+    locus: &Locus,
+    reads: &Reads,
     meter: &mut Budget,
 ) -> Result<(), PreviewError> {
     let expected = judge(input, meter)?;
-    if expected.evidence != *proposed {
+    if expected.proof != *proof || expected.locus != *locus || expected.reads != *reads {
         return Err(PreviewError::InvalidRecord);
     }
     Ok(())

@@ -1,9 +1,11 @@
 //! GatePropV1 grounding, role split and kernel acceptance (lane GP, G half).
 use brix_canon::Digest;
-use brix_kb::world::transition_preview::proof_gate::instantiate::{self, FormulaInput, Side};
+use brix_kb::world::transition_contract::WorldIds;
+use brix_kb::world::transition_preview::proof_gate::instantiate::{self, FormulaInput};
 use brix_kb::world::transition_preview::proof_gate::prop::{
     AdmitCtx, Formula, ProofLimits, PropOp, PropScalar, PropTerm, Scope, VarRef,
 };
+use brix_kb::world::transition_preview::proof_gate::wire::{GateBinding, Site};
 use brix_kb::world::transition_preview::proof_gate::{ProofGatePolarity, ProofGateRole};
 use brix_kb::world::transition_preview::{
     AttrType, Base, PreviewError, Relation, RowId, Rows, Schema,
@@ -151,12 +153,11 @@ struct Fixture {
     formula: Formula,
     subject: Option<RowId>,
     role: ProofGateRole,
-    side: Side,
     limits: ProofLimits,
     parent: Base,
     program: Digest,
     policy: Digest,
-    site: &'static str,
+    site: u32,
 }
 impl Fixture {
     fn new(formula: Formula, rows: Rows) -> Self {
@@ -166,35 +167,46 @@ impl Fixture {
             formula,
             subject: Some(id("motif", "m1")),
             role: ProofGateRole::Authorization,
-            side: Side::Parent,
             limits: limits(),
             parent: base(),
             program: dig(7),
             policy: dig(8),
-            site: "step:0",
+            site: 0,
         }
     }
-    fn input(&self) -> FormulaInput<'_> {
-        FormulaInput {
-            schema: &self.schema,
-            schema_digest: self.schema.digest().unwrap(),
-            policy: self.policy,
-            program: self.program,
-            gate: "g",
-            role: self.role,
-            formula: &self.formula,
-            limits: self.limits,
+    fn binding(&self) -> GateBinding {
+        GateBinding {
+            ids: WorldIds {
+                schema: self.schema.digest().unwrap(),
+                policy: self.policy,
+                program: self.program,
+                profile: dig(6),
+            },
             parent: self.parent,
             request: dig(9),
-            site: self.site,
-            subject: self.subject.as_ref(),
+            site: Site::Step { index: self.site },
+            site_before: dig(10),
+            site_after: dig(11),
+            unit_result: dig(12),
+            action: None,
+            subject: self.subject.clone(),
+            gate: "g".into(),
+            role: self.role,
+            gate_program: instantiate::formula_digest(&self.formula).unwrap(),
+        }
+    }
+    fn input<'a>(&'a self, binding: &'a GateBinding) -> FormulaInput<'a> {
+        FormulaInput {
+            schema: &self.schema,
+            binding,
+            formula: &self.formula,
+            limits: self.limits,
             rows: &self.rows,
-            side: self.side,
-            rows_digest: dig(5),
         }
     }
     fn judge(&self) -> Result<instantiate::Judged, PreviewError> {
-        instantiate::judge(&self.input(), &mut Budget::new(1_000_000, 256))
+        let b = self.binding();
+        instantiate::judge(&self.input(&b), &mut Budget::new(1_000_000, 256))
     }
 }
 
@@ -223,8 +235,8 @@ fn formulas_over_typed_scalars_and_extents_are_proved_by_the_kernel() {
         let fx = Fixture::new(formula, base_rows());
         let judged = fx.judge().unwrap();
         // The positive branch carries a grade; the dual never does.
-        assert_eq!(judged.holds(), judged.evidence.grade.is_some());
-        assert_eq!(judged.evidence.trusted_components, ["brix-kernel", "inst"]);
+        assert_eq!(judged.holds(), judged.proof.grade.is_some());
+        assert_eq!(judged.proof.trusted_components, ["brix-kernel", "inst"]);
         judged.holds()
     };
     // Every operator over Int, Str and Date, true and false.
@@ -350,7 +362,6 @@ fn proposed_approved_field_is_only_integrity() {
     );
     fx.subject = Some(id("motif", "m9"));
     fx.role = ProofGateRole::Integrity;
-    fx.side = Side::Result;
     assert!(fx.judge().unwrap().holds());
 }
 
@@ -374,17 +385,13 @@ fn splitting_migration_cannot_mint_its_own_grant() {
     let auth = Fixture::new(granted(), parent.clone());
     let judged = auth.judge().unwrap();
     assert!(!judged.holds(), "no grant exists at the parent");
-    assert_eq!(
-        judged.evidence.kernel.polarity,
-        ProofGatePolarity::DualHolds
-    );
-    assert_eq!(judged.evidence.grade, None);
+    assert_eq!(judged.proof.polarity, ProofGatePolarity::DualHolds);
+    assert_eq!(judged.proof.grade, None);
 
     // The same statement read at the result (an integrity read) does hold, which
     // is exactly why it may never serve as authority.
     let mut integrity = Fixture::new(granted(), result);
     integrity.role = ProofGateRole::Integrity;
-    integrity.side = Side::Result;
     assert!(integrity.judge().unwrap().holds());
 }
 
@@ -395,9 +402,17 @@ fn same_rows_other_parent_or_program_rejects_proof() {
         r.extend([row("grant", "g1", &[("motif", "m1")])]);
         r
     });
-    let evidence = fx.judge().unwrap().evidence;
-    let check =
-        |fx: &Fixture, e: &_| instantiate::verify(&fx.input(), e, &mut Budget::new(1_000_000, 256));
+    let evidence = fx.judge().unwrap();
+    let check = |fx: &Fixture, e: &instantiate::Judged| {
+        let b = fx.binding();
+        instantiate::verify(
+            &fx.input(&b),
+            &e.proof,
+            &e.locus,
+            &e.reads,
+            &mut Budget::new(1_000_000, 256),
+        )
+    };
     check(&fx, &evidence).unwrap();
 
     let mut other = Fixture::new(granted(), fx.rows.clone());
@@ -413,7 +428,7 @@ fn same_rows_other_parent_or_program_rejects_proof() {
     other.policy = dig(80);
     assert!(check(&other, &evidence).is_err(), "other policy");
     let mut other = Fixture::new(granted(), fx.rows.clone());
-    other.site = "step:1";
+    other.site = 1;
     assert!(check(&other, &evidence).is_err(), "other site");
     let mut other = Fixture::new(granted(), fx.rows.clone());
     other.subject = Some(id("motif", "m2"));
@@ -427,8 +442,12 @@ fn same_rows_other_parent_or_program_rejects_proof() {
     let other = Fixture::new(granted(), rows);
     assert!(check(&other, &evidence).is_err(), "other rows");
     // A mutated term or id is rejected.
-    let mut forged = evidence.clone();
-    forged.kernel.term_hex.push_str("00");
+    let mut forged = instantiate::Judged {
+        proof: evidence.proof.clone(),
+        locus: evidence.locus.clone(),
+        reads: evidence.reads.clone(),
+    };
+    forged.proof.term_hex.push_str("00");
     assert!(check(&fx, &forged).is_err());
 }
 
@@ -438,16 +457,21 @@ fn refuted_never_satisfies_positive_audited_gate() {
     let fx = Fixture::new(forall("u", uses_of_subject(), Formula::False), base_rows());
     let judged = fx.judge().unwrap();
     assert!(!judged.holds());
-    assert_eq!(judged.evidence.grade, None);
-    assert_eq!(
-        judged.evidence.kernel.polarity,
-        ProofGatePolarity::DualHolds
-    );
+    assert_eq!(judged.proof.grade, None);
+    assert_eq!(judged.proof.polarity, ProofGatePolarity::DualHolds);
     // Relabelling the dual as a positive proof cannot pass replay.
-    let mut forged = judged.evidence.clone();
-    forged.kernel.polarity = ProofGatePolarity::Holds;
+    let mut forged = judged.proof.clone();
+    forged.polarity = ProofGatePolarity::Holds;
     forged.grade = Some("proven".into());
-    assert!(instantiate::verify(&fx.input(), &forged, &mut Budget::new(1_000_000, 256)).is_err());
+    let b = fx.binding();
+    assert!(instantiate::verify(
+        &fx.input(&b),
+        &forged,
+        &judged.locus,
+        &judged.reads,
+        &mut Budget::new(1_000_000, 256)
+    )
+    .is_err());
 }
 
 #[test]
@@ -470,8 +494,9 @@ fn empty_extent_and_proof_resource_limit_are_distinct() {
     }
     // A run-meter interruption is a different outcome again.
     let fx = Fixture::new(never.clone(), base_rows());
+    let b = fx.binding();
     assert!(matches!(
-        instantiate::judge(&fx.input(), &mut Budget::new(1, 256)).map(|_| ()),
+        instantiate::judge(&fx.input(&b), &mut Budget::new(1, 256)).map(|_| ()),
         Err(PreviewError::BudgetExceeded)
     ));
     // Semantic nodes / bytes / steps bounds are inconclusive too.
