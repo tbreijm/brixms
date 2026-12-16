@@ -110,7 +110,7 @@ pub enum Outcome {
     Contradicted {
         rows: Vec<SymRow>,
         events: Vec<Event>,
-        conflict: Event,
+        conflict: Box<Event>,
     },
     Unfinished {
         rows: Vec<SymRow>,
@@ -402,7 +402,7 @@ pub fn close_at(
                 return Outcome::Contradicted {
                     rows: canonical_rows(&occurrences, &reps),
                     events,
-                    conflict,
+                    conflict: Box::new(conflict),
                 };
             }
             Ok(representative) => {

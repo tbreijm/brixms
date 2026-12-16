@@ -395,16 +395,19 @@ fn staged_same_key_rigid_conflict_matches_oracle_and_rejects_replay_mutations() 
     let occurrences = oracle_occurrences(&initial, &rules, &result.log);
     let OracleOutcome::Contradicted {
         events: oracle_events,
-        conflict:
-            OracleEvent::Conflict {
-                cause: oc,
-                a: oa,
-                b: ob,
-            },
+        conflict,
         ..
     } = equality::close(occurrences, &[], 10)
     else {
         panic!("oracle expected rigid conflict")
+    };
+    let OracleEvent::Conflict {
+        cause: oc,
+        a: oa,
+        b: ob,
+    } = *conflict
+    else {
+        panic!("expected oracle conflict event")
     };
     let equality_events: Vec<_> = result
         .log
@@ -522,16 +525,19 @@ fn null_to_constant_egd_merge_restarts_into_secondary_fd_conflict() {
         .unwrap() as u64;
     let OracleOutcome::Contradicted {
         events: expected,
-        conflict:
-            OracleEvent::Conflict {
-                cause: fc,
-                a: fa,
-                b: fb,
-            },
+        conflict,
         ..
     } = equality::close_at(occurrences, std::slice::from_ref(&egd), 10, equality_offset)
     else {
         panic!("oracle expected secondary conflict")
+    };
+    let OracleEvent::Conflict {
+        cause: fc,
+        a: fa,
+        b: fb,
+    } = *conflict
+    else {
+        panic!("expected oracle conflict event")
     };
     let actual: Vec<_> = result
         .log

@@ -50,12 +50,13 @@ fn same_key_rigid_conflict_has_ordered_values_and_least_labelled_support() {
         occurrence(3, "head-c", "R", key("R", "k"), "value", strv("z")),
     ];
     let Outcome::Contradicted {
-        events,
-        conflict: Event::Conflict { cause, a, b },
-        ..
+        events, conflict, ..
     } = equality::close(rows, &[], 10)
     else {
         panic!("expected rigid FD conflict")
+    };
+    let Event::Conflict { cause, a, b } = *conflict else {
+        panic!("expected conflict event")
     };
     assert_eq!(a.text, "a");
     assert_eq!(b.text, "z");
@@ -126,19 +127,20 @@ fn null_to_constant_egd_merge_restarts_and_finds_secondary_key_fd_conflict() {
         occurrence(1, "constant-key", "R", key("R", "k"), "value", strv("beta")),
     ];
     let Outcome::Contradicted {
-        events,
-        conflict:
-            Event::Conflict {
-                cause: Cause::KeyFd {
-                    key: conflict_key, ..
-                },
-                a,
-                b,
-            },
-        ..
+        events, conflict, ..
     } = equality::close(rows, &[egd], 10)
     else {
         panic!("expected secondary FD conflict")
+    };
+    let Event::Conflict {
+        cause: Cause::KeyFd {
+            key: conflict_key, ..
+        },
+        a,
+        b,
+    } = *conflict
+    else {
+        panic!("expected key FD conflict event")
     };
     assert_eq!(events.len(), 2, "one null merge, then one rigid conflict");
     assert!(
@@ -177,16 +179,15 @@ fn canonical_support_uses_numeric_event_order_before_labels() {
         occurrence(10, "later", "R", key("R", "k"), "value", strv("a")),
         occurrence(2, "earlier", "R", key("R", "k"), "value", strv("z")),
     ];
-    let Outcome::Contradicted {
-        conflict:
-            Event::Conflict {
-                cause: Cause::KeyFd { support, .. },
-                ..
-            },
-        ..
-    } = equality::close(rows, &[], 2)
-    else {
+    let Outcome::Contradicted { conflict, .. } = equality::close(rows, &[], 2) else {
         panic!("expected conflict")
+    };
+    let Event::Conflict {
+        cause: Cause::KeyFd { support, .. },
+        ..
+    } = *conflict
+    else {
+        panic!("expected key FD conflict event")
     };
     assert!(matches!(&support[0], Origin::Head { event: 2, label, .. } if label == "earlier"));
     assert!(matches!(&support[1], Origin::Head { event: 10, label, .. } if label == "later"));
