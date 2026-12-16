@@ -739,12 +739,11 @@ fn preview_recheck_and_budget() {
 // ---------------------------------------------------------------------------
 mod ar1 {
     use super::*;
-    use brix_kb::world::transition_preview::proof_gate::instantiate::{
-        self, FormulaInput, JudgedAt, Side,
-    };
+    use brix_kb::world::transition_preview::proof_gate::instantiate::{self, FormulaInput};
     use brix_kb::world::transition_preview::proof_gate::prop::{
         Formula, ProofLimits, PropOp, PropScalar, PropTerm, Scope, VarRef,
     };
+    use brix_kb::world::transition_preview::proof_gate::wire::{GateEvidence, Side};
     use brix_kb::world::transition_preview::proof_gate::{ProofGatePolarity, ProofGateRole};
     use brix_kb::world::transition_preview::proof_publication as proof;
     use brix_kb::world::transition_preview::proof_publication::v2::{
@@ -847,39 +846,39 @@ mod ar1 {
             BTreeMap::from([
                 (
                     s("no-lock"),
-                    GateV2 {
-                        on: GateOn::Row {
+                    GateV2::kernel(
+                        GateOn::Row {
                             relation: s("motif"),
                             change: Change::Remove,
                         },
-                        role: ProofGateRole::Authorization,
-                        formula: no_lock(),
-                        limits: limits(),
-                    },
+                        ProofGateRole::Authorization,
+                        no_lock(),
+                        limits(),
+                    ),
                 ),
                 (
                     s("lock-add-auth"),
-                    GateV2 {
-                        on: GateOn::Row {
+                    GateV2::kernel(
+                        GateOn::Row {
                             relation: s("lock"),
                             change: Change::Add,
                         },
-                        role: ProofGateRole::Authorization,
-                        formula: Formula::True,
-                        limits: limits(),
-                    },
+                        ProofGateRole::Authorization,
+                        Formula::True,
+                        limits(),
+                    ),
                 ),
                 (
                     s("lock-has-motif"),
-                    GateV2 {
-                        on: GateOn::Row {
+                    GateV2::kernel(
+                        GateOn::Row {
                             relation: s("lock"),
                             change: Change::Add,
                         },
-                        role: ProofGateRole::Integrity,
-                        formula: motif_exists(),
-                        limits: limits(),
-                    },
+                        ProofGateRole::Integrity,
+                        motif_exists(),
+                        limits(),
+                    ),
                 ),
             ]),
             vec![],
@@ -948,69 +947,79 @@ mod ar1 {
                 .unwrap()
                 .reports
                 .iter()
-                .find(|r| r.gate == gate)
+                .find(|r| r.target.gate == gate)
                 .unwrap_or_else(|| panic!("no report {gate}"))
                 .clone()
         };
         // Positive PARENT judgment.
+        let kernel =
+            |r: &brix_kb::world::transition_preview::proof_gate::wire::GateReport2| match &r
+                .evidence
+            {
+                GateEvidence::Kernel { proof } => proof.clone(),
+                other => panic!("expected kernel evidence: {other:?}"),
+            };
         let auth = report_at(Site::Step { index: 1 }, "no-lock");
-        assert_eq!(auth.evidence.kernel.polarity, ProofGatePolarity::Holds);
-        assert_eq!(auth.evidence.grade.as_deref(), Some("proven"));
-        assert_eq!(auth.evidence.judged_at.side, Side::Parent);
-        assert_eq!(auth.evidence.judged_at.parent, receipt.parent);
+        assert!(auth.is_positive());
+        let ap = kernel(&auth);
+        assert_eq!(ap.polarity, ProofGatePolarity::Holds);
+        assert_eq!(ap.grade.as_deref(), Some("proven"));
+        assert_eq!(auth.judged_at.side, Side::Parent);
+        assert_eq!(auth.judged_at.parent, receipt.parent);
+        assert_eq!(auth.target.parent, receipt.parent);
 
         // Step integrity at index 0 passed, judged at that step's result.
         let integ = report_at(Site::Step { index: 0 }, "lock-has-motif");
-        assert_eq!(integ.evidence.kernel.polarity, ProofGatePolarity::Holds);
-        assert_eq!(integ.evidence.judged_at.side, Side::Result);
+        assert!(integ.is_positive());
+        assert_eq!(kernel(&integ).polarity, ProofGatePolarity::Holds);
+        assert_eq!(integ.judged_at.side, Side::Result);
         let step0 = record
             .sites
             .iter()
             .find(|s| s.site == Site::Step { index: 0 })
             .unwrap();
-        assert_eq!(integ.evidence.judged_at.rows, step0.after);
+        assert_eq!(integ.judged_at.rows, step0.after);
 
-        // Independently obtain a VIOLATION of the same predicate at the child.
+        // Independently obtain a VIOLATION of the same predicate at the
+        // (nonempty) child: same authenticated binding and formula, child rows.
         let child_rows = rows(&[lock("l1", "m1")]);
-        let sd = sch().digest().unwrap();
+        let schema = sch();
         let gate = pol.gates.get("no-lock").unwrap();
-        let child_digest = d(55);
-        let subject = rid("motif", "m1");
-        let input = |side: Side, parent, rows_digest| FormulaInput {
-            schema: Box::leak(Box::new(sch())),
-            schema_digest: sd,
-            policy: pol.digest().unwrap(),
-            program: pol.digest().unwrap(),
-            gate: "no-lock",
-            role: ProofGateRole::Authorization,
-            formula: Box::leak(Box::new(gate.formula.clone())),
-            limits: gate.limits,
-            parent,
-            request: req.digest().unwrap(),
-            site: "step:1",
-            subject: Some(Box::leak(Box::new(subject.clone()))),
-            rows: Box::leak(Box::new(child_rows.clone())),
-            side,
-            rows_digest,
+        let brix_kb::world::transition_preview::proof_publication::v2::Requirement::KernelHolds {
+            prop,
+            limits: gate_limits,
+        } = &gate.requirement
+        else {
+            panic!("kernel gate")
         };
-        let child_in = input(Side::Result, receipt.parent, child_digest);
+        let child_in = FormulaInput {
+            schema: &schema,
+            binding: &auth.target,
+            formula: prop,
+            limits: *gate_limits,
+            rows: &child_rows,
+        };
         let violation = instantiate::judge(&child_in, &mut budget()).unwrap();
         assert!(!violation.holds());
-        assert_eq!(
-            violation.evidence.kernel.polarity,
-            ProofGatePolarity::DualHolds
-        );
-        assert_eq!(violation.evidence.grade, None);
+        assert_eq!(violation.proof.polarity, ProofGatePolarity::DualHolds);
+        assert_eq!(violation.proof.grade, None);
+        // The honest parent report re-verifies at the PARENT world (empty
+        // lock extent) but its evidence is not the child's.
+        assert_ne!(violation.proof, ap);
+        assert_ne!(violation.locus.rows, auth.judged_at.rows);
 
-        // A rehashed copy of the parent report relabelled to the child does
-        // not verify at the child.
-        let mut relabelled = auth.evidence.clone();
-        relabelled.judged_at = JudgedAt {
-            side: Side::Result,
-            parent: receipt.parent,
-            rows: child_digest,
-        };
-        assert!(instantiate::verify(&child_in, &relabelled, &mut budget()).is_err());
+        // A copy of the parent report relabelled to the child (locus rows
+        // rewritten to the child's world) does not verify at the child.
+        let mut relabelled = auth.judged_at.clone();
+        relabelled.rows = violation.locus.rows;
+        assert!(
+            instantiate::verify(&child_in, &ap, &relabelled, &auth.reads, &mut budget()).is_err()
+        );
+        // The verbatim parent evidence does not verify against the child's rows either.
+        assert!(
+            instantiate::verify(&child_in, &ap, &auth.judged_at, &auth.reads, &mut budget())
+                .is_err()
+        );
         // ... and a retained record carrying it fails whole-edge replay.
         let forged_root = dir.join("forged");
         let ok = std::process::Command::new("cp")
@@ -1023,8 +1032,8 @@ mod ar1 {
         let mut forged = record.clone();
         for site in &mut forged.sites {
             for rep in &mut site.reports {
-                if rep.gate == "no-lock" {
-                    rep.evidence = relabelled.clone();
+                if rep.target.gate == "no-lock" {
+                    rep.judged_at = relabelled.clone();
                 }
             }
         }
@@ -1064,6 +1073,35 @@ mod ar1 {
             matches!(refused, Err(PreviewError::ProofViolated { ref gate, ref subject }) if gate == "lock-has-motif" && subject.key == "l3"),
             "{refused:?}"
         );
+        // The refusal path retains a dual that replays independently
+        // (D-REFUTE: a violation, never a grade).
+        let unchecked =
+            v2::unchecked_request(&root, readded.child, bad.clone(), "bad2", Purpose::Direct)
+                .unwrap();
+        let refusal = match v2::apply2(&root, &unchecked, budget()) {
+            Err(v2::ApplyError::Refused(r)) => r,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(refusal.kind, v2::FailureKind::ProofViolated);
+        let evidence = refusal.evidence.clone().expect("retained violation dual");
+        let verified_violation = v2::verify_violation(
+            &root,
+            &unchecked,
+            &Site::Step { index: 1 },
+            &evidence,
+            budget(),
+        )
+        .unwrap();
+        assert_eq!(verified_violation.gate(), "lock-has-motif");
+        // The same dual does not verify at index 0.
+        assert!(v2::verify_violation(
+            &root,
+            &unchecked,
+            &Site::Step { index: 0 },
+            &evidence,
+            budget()
+        )
+        .is_err());
         // Index 0 alone passes.
         v2::preview_unit(
             &root,

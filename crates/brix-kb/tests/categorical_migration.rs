@@ -133,15 +133,15 @@ fn grant_gated() -> ProofPolicyV2 {
     p.actions.get_mut("motif").unwrap().remove = Grant::RequireProof;
     p.gates.insert(
         "needs-grant".into(),
-        GateV2 {
-            on: GateOn::Row {
+        GateV2::kernel(
+            GateOn::Row {
                 relation: "motif".into(),
                 change: Change::Remove,
             },
-            role: ProofGateRole::Authorization,
-            formula: granted,
-            limits: limits(),
-        },
+            ProofGateRole::Authorization,
+            granted,
+            limits(),
+        ),
     );
     p
 }
@@ -685,15 +685,15 @@ fn gate_motif_removal(formula: Formula) -> ProofPolicyV2 {
     p.actions.get_mut("motif").unwrap().remove = Grant::RequireProof;
     p.gates.insert(
         "motif-removal".into(),
-        GateV2 {
-            on: GateOn::Row {
+        GateV2::kernel(
+            GateOn::Row {
                 relation: "motif".into(),
                 change: Change::Remove,
             },
-            role: ProofGateRole::Authorization,
+            ProofGateRole::Authorization,
             formula,
-            limits: limits(),
-        },
+            limits(),
+        ),
     );
     p
 }
@@ -1183,12 +1183,7 @@ fn xor_policy() -> ProofPolicyV2 {
     );
     p.gates.insert(
         "xor".into(),
-        GateV2 {
-            on: GateOn::EveryUnit,
-            role: ProofGateRole::Integrity,
-            formula: inv,
-            limits: limits(),
-        },
+        GateV2::kernel(GateOn::EveryUnit, ProofGateRole::Integrity, inv, limits()),
     );
     p
 }
