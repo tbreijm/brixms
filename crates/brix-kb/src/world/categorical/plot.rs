@@ -892,6 +892,7 @@ pub struct Obligation {
     pub source_fields: BTreeMap<String, String>,
     pub successor: RowId,
     pub successor_fields: BTreeMap<String, String>,
+    pub intos: Vec<RowId>,
 }
 
 pub fn successor_id(manifest: &D, source: &RowId, replaced: &[(String, &Rewire)]) -> RowId {
@@ -973,6 +974,7 @@ pub fn obligations(
                 source_fields: fields.clone(),
                 successor,
                 successor_fields,
+                intos: replaced.iter().map(|(_, r)| r.into.clone()).collect(),
             });
         }
     }

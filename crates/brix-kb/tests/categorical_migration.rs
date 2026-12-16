@@ -1050,3 +1050,353 @@ fn cross_world_frame_survives_foreign_delete() {
         Plot::Blocked { .. }
     ));
 }
+
+// ---------------------------------------------------------------------------
+// Slice 2: Finish at commit (V-10)
+// ---------------------------------------------------------------------------
+use brix_kb::world::categorical::execute::finish_spec;
+
+#[test]
+fn final_unit_goal_check_runs_before_head_advances() {
+    let w = seeded(&permissive(), &[("a", "draft", "one")]);
+    let root = w.fx.root();
+    let p = w.genesis_seeded;
+    let spec = fin(finish_spec(&root, &w.goal, p, &mut big()).unwrap());
+    let head = fs::read(root.join("HEAD")).unwrap();
+    // A unit that is perfectly legal under policy but does not complete the goal.
+    let bad = v2::preview_unit(
+        &root,
+        p,
+        vec![add_rule(&[(id("song", "other"), fields(&[]))])],
+        "bad",
+        Purpose::Finish { spec: spec.clone() },
+        budget(),
+    );
+    assert!(bad.is_err(), "unsatisfied goal must refuse before commit");
+    assert_eq!(fs::read(root.join("HEAD")).unwrap(), head);
+    // The planned unit sequence passes the same recomputed check at its end.
+    let rep = drive(&root, &w.goal, &intent(&w.goal), &mut big(), budget(), 8).unwrap();
+    assert!(matches!(rep.outcome, DriveOutcome::Satisfied(_)));
+    for r in &rep.committed {
+        brix_kb::world::transition_preview::proof_publication::verify(&root, r, budget()).unwrap();
+    }
+}
+
+fn find_record(dir: &std::path::Path, name: &str) -> Option<PathBuf> {
+    for e in fs::read_dir(dir).ok()? {
+        let p = e.ok()?.path();
+        if p.is_dir() {
+            if let Some(f) = find_record(&p, name) {
+                return Some(f);
+            }
+        } else if p.file_name().is_some_and(|n| n == name) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+#[test]
+fn only_the_claimed_final_unit_carries_a_finish_record() {
+    let w = seeded(
+        &gate_motif_removal(needs_successor_at_parent()),
+        &[("a", "draft", "one"), ("b", "draft", "two")],
+    );
+    let root = w.fx.root();
+    let rep = drive(&root, &w.goal, &intent(&w.goal), &mut big(), budget(), 8).unwrap();
+    assert_eq!(rep.committed.len(), 2);
+    let rec = |seq: u64| {
+        let path = find_record(&root, &format!("{seq}.transition")).expect("record file");
+        v2::RecordV2::from_json(&fs::read(path).unwrap()).unwrap()
+    };
+    assert!(rec(rep.committed[0].child.revision_seq).finish.is_none());
+    assert!(rec(rep.committed[1].child.revision_seq).finish.is_some());
+}
+
+// ---------------------------------------------------------------------------
+// Slice 2: net-only units, forced replans, budget prefix, Rule2 update
+// ---------------------------------------------------------------------------
+
+fn bound_id(var: &str, arrow: &str) -> PropTerm {
+    PropTerm::Field {
+        var: VarRef::Bound { name: var.into() },
+        arrows: vec![arrow.into()],
+        field: "id".into(),
+    }
+}
+fn exists_use(var: &str, motif: &str, song: &str) -> Formula {
+    Formula::Exists {
+        var: var.into(),
+        scope: Scope::All {
+            relation: "use".into(),
+        },
+        body: Box::new(Formula::And {
+            a: Box::new(cmp_eq(bound_id(var, "motif"), lit(motif))),
+            b: Box::new(cmp_eq(bound_id(var, "song"), lit(song))),
+        }),
+    }
+}
+fn no_use(var: &str, motif: &str, song: &str) -> Formula {
+    Formula::ForAll {
+        var: var.into(),
+        scope: Scope::All {
+            relation: "use".into(),
+        },
+        body: Box::new(Formula::Or {
+            a: Box::new(Formula::Cmp {
+                op: PropOp::Ne,
+                lhs: bound_id(var, "motif"),
+                rhs: lit(motif),
+            }),
+            b: Box::new(Formula::Cmp {
+                op: PropOp::Ne,
+                lhs: bound_id(var, "song"),
+                rhs: lit(song),
+            }),
+        }),
+    }
+}
+fn and(a: Formula, b: Formula) -> Formula {
+    Formula::And {
+        a: Box::new(a),
+        b: Box::new(b),
+    }
+}
+fn or(a: Formula, b: Formula) -> Formula {
+    Formula::Or {
+        a: Box::new(a),
+        b: Box::new(b),
+    }
+}
+/// Net-only invariant: exactly one of use(draft,two) / use(canonical,two) exists.
+fn xor_policy() -> ProofPolicyV2 {
+    let mut p = permissive();
+    let inv = or(
+        and(
+            exists_use("a1", "draft", "two"),
+            no_use("a2", "canonical", "two"),
+        ),
+        and(
+            no_use("a3", "draft", "two"),
+            exists_use("a4", "canonical", "two"),
+        ),
+    );
+    p.gates.insert(
+        "xor".into(),
+        GateV2 {
+            on: GateOn::EveryUnit,
+            role: ProofGateRole::Integrity,
+            formula: inv,
+            limits: limits(),
+        },
+    );
+    p
+}
+
+#[test]
+fn every_unit_equality_accepts_pair_with_no_valid_singleton() {
+    let w = seeded(&xor_policy(), &[("b", "draft", "two")]);
+    let root = w.fx.root();
+    let p = w.genesis_seeded;
+    let plan = ready(&w, p);
+    // No proper subset is a valid unit: the search must pick the full unit.
+    assert_eq!(plan.units.len(), 1);
+    assert_eq!(plan.units[0].steps.len(), plan.steps.len());
+    assert!(plan.steps.len() >= 3);
+    // Every singleton step, previewed alone at the parent, is refused.
+    for st in &plan.steps {
+        let alone = v2::preview_unit(
+            &root,
+            p,
+            brix_kb::world::categorical::plot::lower(st),
+            "single",
+            Purpose::Direct,
+            budget(),
+        );
+        assert!(
+            alone.is_err(),
+            "{:?} alone must violate the net check",
+            st.body.kind
+        );
+    }
+    // The full unit publishes and replays from a fresh read.
+    let r = fin(execute_next(
+        &root,
+        &w.goal,
+        &intent(&w.goal),
+        p,
+        &plan,
+        &mut big(),
+        budget(),
+    )
+    .unwrap());
+    brix_kb::world::transition_preview::proof_publication::verify(&root, &r, budget()).unwrap();
+    // Exhaustive tiny reference over every nonempty step subset at the real parent:
+    // no singleton is valid, yet some pair is, and the full unit is.
+    let n = plan.steps.len();
+    let fresh = seeded(&xor_policy(), &[("b", "draft", "two")]);
+    let froot = fresh.fx.root();
+    let mut valid_pairs = 0;
+    for mask in 1u32..(1 << n) {
+        let rules: Vec<Rule> = (0..n)
+            .filter(|i| mask & (1 << i) != 0)
+            .flat_map(|i| brix_kb::world::categorical::plot::lower(&plan.steps[i]))
+            .collect();
+        let ok = v2::preview_unit(
+            &froot,
+            fresh.genesis_seeded,
+            rules,
+            "subset",
+            Purpose::Direct,
+            budget(),
+        )
+        .is_ok();
+        match mask.count_ones() {
+            1 => assert!(!ok),
+            2 if ok => valid_pairs += 1,
+            _ => {}
+        }
+    }
+    assert!(
+        valid_pairs >= 1,
+        "a pair with no valid singleton is accepted"
+    );
+}
+
+#[test]
+fn replans_share_the_original_meter_across_two_forced_replans() {
+    let mk = || {
+        seeded(
+            &gate_motif_removal(needs_successor_at_parent()),
+            &[("a", "draft", "one"), ("b", "draft", "two")],
+        )
+    };
+    let w = mk();
+    let mut m = big();
+    let ok = drive(&w.fx.root(), &w.goal, &intent(&w.goal), &mut m, budget(), 8).unwrap();
+    // plot, execute(unit 1), replot, execute(unit 2), final zero-step replot: three plots.
+    assert_eq!(ok.committed.len(), 2);
+    assert!(ok.allowance.len() >= 3);
+    assert!(ok.allowance.windows(2).all(|p| p[1] < p[0]));
+    let total = m.used().work;
+    assert!(matches!(ok.outcome, DriveOutcome::Satisfied(_)));
+    // The same meter, exhausted in the LAST replan: prefix of two commits stays.
+    let w = mk();
+    let cut = drive(
+        &w.fx.root(),
+        &w.goal,
+        &intent(&w.goal),
+        &mut meter(total - 1),
+        budget(),
+        8,
+    )
+    .unwrap();
+    let DriveOutcome::Unfinished(stop) = cut.outcome else {
+        panic!("{:?}", cut.outcome)
+    };
+    assert_eq!(stop.limit, Limit::Work);
+    assert!(!stop.unsearched.is_empty());
+    assert!(!cut.committed.is_empty());
+}
+
+#[test]
+fn budget_after_unit_keeps_prefix_and_frontier() {
+    let mk = || {
+        seeded(
+            &gate_motif_removal(needs_successor_at_parent()),
+            &[("a", "draft", "one"), ("b", "draft", "two")],
+        )
+    };
+    // Find the smallest budget that commits exactly one unit then stops.
+    let mut seen_one = None;
+    for work in (200..40_000u64).step_by(200) {
+        let w = mk();
+        let rep = drive(
+            &w.fx.root(),
+            &w.goal,
+            &intent(&w.goal),
+            &mut meter(work),
+            budget(),
+            8,
+        )
+        .unwrap();
+        if rep.committed.len() == 1 {
+            if let DriveOutcome::Unfinished(stop) = &rep.outcome {
+                seen_one = Some((work, stop.clone(), rep, w));
+                break;
+            }
+        }
+    }
+    let (_, stop, rep, w) = seen_one.expect("some budget stops after exactly one unit");
+    assert!(!stop.unsearched.is_empty(), "honest unexamined frontier");
+    // The committed unit is durable and verifies; HEAD is exactly its child.
+    let root = w.fx.root();
+    brix_kb::world::transition_preview::proof_publication::verify(
+        &root,
+        &rep.committed[0],
+        budget(),
+    )
+    .unwrap();
+    assert_eq!(current_base(&root).unwrap(), rep.committed[0].child);
+    // A fresh meter resumes from the prefix to completion with one more unit.
+    let more = drive(&root, &w.goal, &intent(&w.goal), &mut big(), budget(), 8).unwrap();
+    assert_eq!(more.committed.len(), 1);
+    assert!(matches!(more.outcome, DriveOutcome::Satisfied(_)));
+}
+
+#[test]
+fn same_key_update_with_surviving_incoming_reference_needs_rule2() {
+    use brix_kb::world::categorical::dpo::apply_rule2;
+    use brix_kb::world::transition_contract::{Row, Rule2};
+    // parent p (label) referenced by child c; update p.label in place.
+    let s = pc_schema();
+    let now = Rows::from([
+        (id("parent", "p"), fields(&[("label", "old")])),
+        (id("child", "c"), fields(&[("parent", "p")])),
+    ]);
+    let row = |i: RowId, f: &[(&str, &str)]| Row {
+        id: i,
+        fields: fields(f),
+    };
+    let rule2 = Rule2 {
+        left: vec![row(id("parent", "p"), &[("label", "old")])],
+        interface: vec![row(id("parent", "p"), &[])],
+        right: vec![row(id("parent", "p"), &[("label", "new")])],
+    };
+    let out = apply_rule2(&s, &now, &rule2).expect("Rule2 updates in place");
+    assert_eq!(out[&id("parent", "p")], fields(&[("label", "new")]));
+    // The legacy lowering (delete + add) cannot: the complement dangles.
+    let upd = {
+        let mut t = now.clone();
+        t.insert(id("parent", "p"), fields(&[("label", "new")]));
+        let g = diff_steps(
+            &s,
+            &now,
+            &GroundTarget {
+                rows: t,
+                producers: BTreeMap::new(),
+            },
+            &mut big(),
+        )
+        .unwrap()
+        .unwrap();
+        g.steps
+            .into_iter()
+            .find(|s| s.body.kind == StepKind::Update)
+            .unwrap()
+    };
+    let lowered = brix_kb::world::categorical::plot::lower(&upd);
+    let mut rows = now.clone();
+    let first = &lowered[0];
+    for id in first
+        .left
+        .keys()
+        .filter(|i| !first.interface.contains_key(*i))
+    {
+        rows.remove(id);
+    }
+    assert!(
+        !rows.contains_key(&id("parent", "p")) && rows.contains_key(&id("child", "c")),
+        "legacy delete+add dangles the child"
+    );
+}

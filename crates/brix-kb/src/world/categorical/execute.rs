@@ -5,6 +5,7 @@
 //! target and requires byte equality before building the unit request, which
 //! then goes through policy @2's independent checked publication.
 
+use super::chase::{ReadOnlySpec, ReadOnlyTgd};
 use super::pattern::stop_with;
 use super::plot::{
     derive_target, diff_steps, lower, obligations, rows_digest, schedule, Blocker, Derived, Goal,
@@ -12,8 +13,8 @@ use super::plot::{
 };
 use super::{scan_at, PinnedStore};
 use crate::world::transition_contract::{
-    doc_digest, doc_ref, encode_doc, Const, Cursor, InputError, Limit, Meter, Null, Phase, Pin,
-    Ref, Run, Stop, WireDoc, WorkScope, WorldIds, D,
+    doc_digest, doc_ref, encode_doc, Atom, Const, Cursor, InputError, Limit, Meter, Null, Phase,
+    Pin, Ref, Run, Stop, Term, WireDoc, WorkScope, WorldIds, D,
 };
 use crate::world::transition_preview::proof_publication::{
     v2::{self, Purpose},
@@ -337,6 +338,118 @@ fn read_inputs(
     }))
 }
 
+fn const_atom(
+    cat: &super::Catalogue,
+    id: &crate::world::transition_preview::RowId,
+    fields: &std::collections::BTreeMap<String, String>,
+) -> Result<Atom, ExecError> {
+    let sorts = cat
+        .value_fields(&id.relation)
+        .ok_or_else(|| ExecError::Refused("relation outside the catalogue".into()))?;
+    let bad = |e: String| ExecError::Input(InputError::new("$.finish", e));
+    let key =
+        Const::new(cat.key_sort(&id.relation), id.key.clone()).map_err(|e| bad(e.to_string()))?;
+    let mut out = std::collections::BTreeMap::new();
+    for (f, v) in fields {
+        let sort = sorts.get(f).ok_or_else(|| bad("undeclared field".into()))?;
+        out.insert(
+            f.clone(),
+            Term::Const(Const::new(sort.clone(), v.clone()).map_err(|e| bad(e.to_string()))?),
+        );
+    }
+    Ok(Atom {
+        relation: id.relation.clone(),
+        key: Term::Const(key),
+        fields: out,
+    })
+}
+
+fn one_row(label: &str, atom: Atom) -> crate::world::transition_contract::Pattern {
+    crate::world::transition_contract::Pattern {
+        vars: Default::default(),
+        rows: std::collections::BTreeMap::from([(label.to_owned(), atom)]),
+        tests: Default::default(),
+    }
+}
+
+/// The read-only goal the publisher and verifier recompute on the staged
+/// final rows (V-10): every exact successor follows from its retained
+/// replacement target, no victim row exists, and nothing references a victim.
+/// (Frame preservation is not expressible as a read-only constraint; it stays
+/// in plan derivation and `check_goal`.)
+fn build_finish_spec(ctx: &Ctx, goal: &Goal, inputs: &Inputs) -> Result<ReadOnlySpec, ExecError> {
+    let cat = ctx.store.catalogue();
+    let mut target = Vec::new();
+    let mut denials = Vec::new();
+    for ob in &inputs.obligations {
+        for into in &ob.intos {
+            let Some(into_fields) = inputs.now.get(into) else {
+                return Err(ExecError::Refused("replacement row is absent".into()));
+            };
+            target.push(ReadOnlyTgd {
+                body: one_row("body", const_atom(cat, into, into_fields)?),
+                head: one_row(
+                    "head",
+                    const_atom(cat, &ob.successor, &ob.successor_fields)?,
+                ),
+                exists: Default::default(),
+            });
+        }
+    }
+    for rewire in &goal.spec.rewires {
+        denials.push(one_row(
+            "victim",
+            const_atom(cat, &rewire.victim, &Default::default())?,
+        ));
+        let schema = cat.schema();
+        for (rel_name, rel) in &schema.relations {
+            for (arrow, t) in &rel.arrows {
+                if *t != rewire.victim.relation {
+                    continue;
+                }
+                let sorts = cat.value_fields(rel_name).unwrap_or_default();
+                let sort = sorts
+                    .get(arrow)
+                    .cloned()
+                    .ok_or_else(|| ExecError::Refused("arrow sort".into()))?;
+                let value = Const::new(sort, rewire.victim.key.clone())
+                    .map_err(|e| ExecError::Input(InputError::new("$.finish", e.to_string())))?;
+                let mut p = one_row(
+                    "ref",
+                    Atom {
+                        relation: rel_name.clone(),
+                        key: Term::Var("k".into()),
+                        fields: std::collections::BTreeMap::from([(
+                            arrow.clone(),
+                            Term::Const(value),
+                        )]),
+                    },
+                );
+                p.vars.insert("k".into(), cat.key_sort(rel_name));
+                denials.push(p);
+            }
+        }
+    }
+    target.sort_by_key(|t| doc_digest(&t.head).ok());
+    Ok(ReadOnlySpec {
+        target,
+        denials,
+        equalities: Vec::new(),
+    })
+}
+
+/// The finish spec for `goal` as published at `now` (inputs read at `now`).
+pub fn finish_spec(
+    root: &Path,
+    goal: &Goal,
+    now: Pin,
+    meter: &mut Meter,
+) -> Result<Run<ReadOnlySpec>, ExecError> {
+    let ctx = open(root, goal)?;
+    let inputs = finished!(read_inputs(&ctx, goal, now, meter)?);
+    Ok(Run::Finished(build_finish_spec(&ctx, goal, &inputs)?))
+}
+
 fn apply_logic(rows: &mut Rows, rule: &Rule) {
     for id in rule
         .left
@@ -389,6 +502,7 @@ struct WorldSim {
     budget: Budget,
     counter: u64,
     scratch_root: PathBuf,
+    finish: ReadOnlySpec,
 }
 
 fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -427,7 +541,13 @@ impl Simulator for WorldSim {
             parent.base,
             unit.to_vec(),
             &key,
-            Purpose::Direct,
+            if last {
+                Purpose::Finish {
+                    spec: self.finish.clone(),
+                }
+            } else {
+                Purpose::Direct
+            },
             self.budget,
         ) {
             Ok(r) => r,
@@ -520,8 +640,9 @@ pub fn plot(
         ));
     }
     let scratch_root = std::env::temp_dir().join(format!(
-        "brix-plot-sim-{}-{}",
+        "brix-plot-sim-{}-{}-{}",
         std::process::id(),
+        SIM_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         doc_digest_hex(&ctx.goal_ref, now)
     ));
     let _ = std::fs::remove_dir_all(&scratch_root);
@@ -531,6 +652,7 @@ pub fn plot(
         budget,
         counter: 0,
         scratch_root: scratch_root.clone(),
+        finish: build_finish_spec(&ctx, goal, &inputs)?,
     };
     let outcome = schedule(&graph, &mut sim, meter);
     drop(sim);
@@ -590,6 +712,8 @@ pub fn plot(
     }
     Ok(Run::Finished(Plot::Ready(plan)))
 }
+
+static SIM_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn doc_digest_hex(goal: &Ref, now: Pin) -> String {
     let mut w = CanonWriter::new();
@@ -849,11 +973,21 @@ pub fn execute_next(
     let key = unit_request_key(&verified.id());
     // For a fresh request the live HEAD is rechecked under the writer lock by
     // `apply_unit`; an exact retry answers from the retained receipt first.
-    let request = v2::preview_unit(root, plan.current, rules, &key, Purpose::Direct, budget)
-        .map_err(|e| match e {
+    // A claimed final unit requests Finish: the publisher recomputes the goal
+    // check on the staged rows before HEAD advances, and the verifier again.
+    let purpose = if plan.units.len() == 1 {
+        Purpose::Finish {
+            spec: finished!(finish_spec(root, goal, plan.current, meter)?),
+        }
+    } else {
+        Purpose::Direct
+    };
+    let request = v2::preview_unit(root, plan.current, rules, &key, purpose, budget).map_err(
+        |e| match e {
             PreviewError::BudgetExceeded => ExecError::Preview(PreviewError::BudgetExceeded),
             other => ExecError::Preview(other),
-        })?;
+        },
+    )?;
     if current_base(root)? != plan.current {
         // Stale parent: only an exact retained retry may answer.
         return match v2::apply_unit(root, &request, budget) {
