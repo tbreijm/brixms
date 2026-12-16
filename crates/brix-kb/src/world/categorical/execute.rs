@@ -5,7 +5,10 @@
 //! target and requires byte equality before building the unit request, which
 //! then goes through policy @2's independent checked publication.
 
-use super::chase::{ReadOnlySpec, ReadOnlyTgd};
+use super::chase::{
+    admit_read_only_spec, read_only_chase, verify_read_only_log, ReadOnlyFinish, ReadOnlyGoal,
+    ReadOnlyLog, ReadOnlySpec, ReadOnlyTgd,
+};
 use super::pattern::stop_with;
 use super::plot::{
     derive_target, diff_steps, lower, obligations, rows_digest, schedule, Blocker, Derived, Goal,
@@ -112,6 +115,15 @@ impl<'de> Deserialize<'de> for D2 {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ChaseRecord {
+    /// The read-only ST constraints chased at the origin pin.
+    pub spec: ReadOnlySpec,
+    /// The saturated, independently replayable log.
+    pub log: ReadOnlyLog,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Plan {
     pub goal: Ref,
     pub current: Pin,
@@ -120,6 +132,10 @@ pub struct Plan {
     pub steps: Vec<Step>,
     pub edges: Vec<StepEdge>,
     pub units: Vec<Unit>,
+    /// Saturated origin chase (F3 `Plan.chase`).
+    pub chase: ChaseRecord,
+    /// Content addresses the plan depends on: spec and chase log.
+    pub deps: Vec<Ref>,
 }
 
 impl WireDoc for Plan {
@@ -184,6 +200,74 @@ pub enum Plot {
     Ready(Plan),
     Satisfied(Completion),
     Blocked { residual: Vec<Blocker> },
+}
+
+/// Chase the origin-pin source obligations (`source -> successor` TGDs). With
+/// `supplied`, replay that log instead (independent scan engine) and require it
+/// to be saturated and equal to the production chase.
+fn origin_chase(
+    ctx: &Ctx,
+    goal: &Goal,
+    inputs: &Inputs,
+    supplied: Option<&ReadOnlyLog>,
+    meter: &mut Meter,
+) -> Result<Run<ChaseRecord>, ExecError> {
+    let cat = ctx.store.catalogue();
+    let mut target = Vec::new();
+    for ob in inputs.obligations.iter().filter(|o| o.pin == goal.origin) {
+        target.push(ReadOnlyTgd {
+            body: one_row("source", const_atom(cat, &ob.source, &ob.source_fields)?),
+            head: one_row(
+                "successor",
+                const_atom(cat, &ob.successor, &ob.successor_fields)?,
+            ),
+            exists: Default::default(),
+        });
+    }
+    let spec = ReadOnlySpec {
+        target,
+        denials: Vec::new(),
+        equalities: Vec::new(),
+    };
+    let checked = match admit_read_only_spec(cat, spec.clone(), meter)? {
+        Run::Finished(c) => c,
+        Run::Unfinished(stop) => {
+            return Ok(Run::Unfinished(with_cursor(
+                stop,
+                Phase::Admission,
+                &ctx.goal_ref,
+            )))
+        }
+    };
+    let rgoal = ReadOnlyGoal {
+        pin: goal.origin,
+        ids: ctx.ids,
+        spec: Ref {
+            format: ReadOnlySpec::FORMAT.into(),
+            digest: checked.digest(),
+        },
+    };
+    let result = match supplied {
+        None => read_only_chase(&ctx.store, &rgoal, &checked, meter)?,
+        Some(log) => verify_read_only_log(&ctx.store, &rgoal, &checked, log, meter)?,
+    };
+    let result = match result {
+        Run::Finished(r) => r,
+        Run::Unfinished(stop) => {
+            return Ok(Run::Unfinished(with_cursor(
+                stop,
+                Phase::TargetBody,
+                &ctx.goal_ref,
+            )))
+        }
+    };
+    if result.finish != ReadOnlyFinish::Satisfied {
+        return Err(ExecError::Refused("origin chase is not saturated".into()));
+    }
+    Ok(Run::Finished(ChaseRecord {
+        spec,
+        log: result.log,
+    }))
 }
 
 /// A plan re-derived from the expected intent. Only `verify_plan` makes one.
@@ -676,6 +760,7 @@ pub fn plot(
             return Ok(Run::Unfinished(stop_at(limit, Phase::Plot, &ctx.goal_ref)))
         }
     };
+    let chase = finished!(origin_chase(&ctx, goal, &inputs, None, meter)?);
     let mut rows = inputs.now.clone();
     let mut units = Vec::new();
     for unit in &order {
@@ -706,6 +791,14 @@ pub fn plot(
         steps: graph.steps,
         edges: graph.edges,
         units,
+        chase: chase.clone(),
+        deps: vec![
+            Ref {
+                format: ReadOnlySpec::FORMAT.into(),
+                digest: doc_digest(&chase.spec)?,
+            },
+            doc_ref(&chase.log)?,
+        ],
     };
     if let Err(limit) = meter.charge(Limit::Bytes, plan.canonical_bytes()?.len() as u64) {
         return Ok(Run::Unfinished(stop_at(limit, Phase::Plot, &ctx.goal_ref)));
@@ -904,6 +997,16 @@ pub fn verify_plan(
         return Err(ExecError::Refused(
             "plan is bound to a different parent pin".into(),
         ));
+    }
+    {
+        // The supplied chase log is replayed independently first.
+        let ctx = open(root, goal)?;
+        let inputs = finished!(read_inputs(&ctx, goal, expected_target, meter)?);
+        match origin_chase(&ctx, goal, &inputs, Some(&plan.chase.log), meter) {
+            Ok(Run::Finished(rec)) if rec.log == plan.chase.log => {}
+            Ok(Run::Unfinished(stop)) => return Ok(Run::Unfinished(stop)),
+            _ => return Err(ExecError::Refused("chase log rejected by replay".into())),
+        }
     }
     let derived = match finished!(plot(
         root,

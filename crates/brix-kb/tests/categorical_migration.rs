@@ -1400,3 +1400,319 @@ fn same_key_update_with_surviving_incoming_reference_needs_rule2() {
         "legacy delete+add dangles the child"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Slice 3: chase record in the plan (F3 Plan.chase / deps), wrong priority
+// ---------------------------------------------------------------------------
+use brix_kb::world::categorical::chase::ReadOnlyEvent;
+
+#[test]
+fn active_saturated_but_wrong_priority_log_is_rejected() {
+    let w = seeded(
+        &permissive(),
+        &[("a", "draft", "one"), ("b", "draft", "two")],
+    );
+    let root = w.fx.root();
+    let p = w.genesis_seeded;
+    let good = ready(&w, p);
+    assert!(good
+        .deps
+        .iter()
+        .any(|d| *d == doc_ref(&good.chase.log).unwrap()));
+    let fires: Vec<usize> = good
+        .chase
+        .log
+        .events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| matches!(e, ReadOnlyEvent::Fire { .. }))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(fires.len(), 2);
+    // Swap the two firings: every witness and payload stays individually valid
+    // and the log is still saturated, but the unique next event is wrong.
+    let mut bad = good.clone();
+    bad.chase.log.events.swap(fires[0], fires[1]);
+    // Rehash the dependent plan so it is internally consistent.
+    bad.deps = vec![good.deps[0].clone(), doc_ref(&bad.chase.log).unwrap()];
+    assert_ne!(bad.id().unwrap(), good.id().unwrap());
+    let head = fs::read(root.join("HEAD")).unwrap();
+    let e = verify_plan(
+        &root,
+        &w.goal,
+        &intent(&w.goal),
+        p,
+        &bad,
+        &mut big(),
+        budget(),
+    )
+    .unwrap_err();
+    assert!(e.to_string().contains("chase log rejected"), "{e}");
+    assert!(execute_next(
+        &root,
+        &w.goal,
+        &intent(&w.goal),
+        p,
+        &bad,
+        &mut big(),
+        budget()
+    )
+    .is_err());
+    assert_eq!(fs::read(root.join("HEAD")).unwrap(), head);
+    // A truncated log is rejected the same way.
+    let mut cut = good.clone();
+    cut.chase.log.events.pop();
+    cut.deps = vec![good.deps[0].clone(), doc_ref(&cut.chase.log).unwrap()];
+    assert!(verify_plan(
+        &root,
+        &w.goal,
+        &intent(&w.goal),
+        p,
+        &cut,
+        &mut big(),
+        budget()
+    )
+    .is_err());
+    // The genuine plan still verifies and executes.
+    fin(execute_next(
+        &root,
+        &w.goal,
+        &intent(&w.goal),
+        p,
+        &good,
+        &mut big(),
+        budget(),
+    )
+    .unwrap());
+}
+
+// ---------------------------------------------------------------------------
+// Slice 3: (with O) comparisons against the independent oracle DPO engine
+// ---------------------------------------------------------------------------
+use brix_kb::world::categorical::plot::{lower, Step, StepGraph};
+
+fn oracle_rule(rule: &Rule) -> brix_csets_oracle::model::Rule2 {
+    let conv = |rows: &Rows| -> Vec<brix_csets_oracle::model::Row> {
+        rows.iter()
+            .map(|(i, f)| brix_csets_oracle::model::Row {
+                relation: i.relation.clone(),
+                key: i.key.clone(),
+                fields: f.clone(),
+            })
+            .collect()
+    };
+    brix_csets_oracle::model::Rule2 {
+        left: conv(&rule.left),
+        interface: conv(&rule.interface),
+        right: conv(&rule.right),
+    }
+}
+/// Apply every lowered step of every unit, in order, with the oracle engine.
+fn oracle_replay(schema: &Schema, start: &Rows, steps: &[&Step]) -> Result<Rows, String> {
+    let osc = brix_csets_oracle::dpo::OSchema::from_json(&serde_json::to_vec(schema).unwrap())
+        .map_err(|e| format!("{e:?}"))?;
+    let mut rows: brix_csets_oracle::dpo::GRows = start
+        .iter()
+        .map(|(i, f)| ((i.relation.clone(), i.key.clone()), f.clone()))
+        .collect();
+    for step in steps {
+        for rule in lower(step) {
+            rows = brix_csets_oracle::dpo::apply(&osc, &rows, &oracle_rule(&rule))
+                .map_err(|e| format!("{e:?}"))?;
+        }
+    }
+    Ok(rows
+        .into_iter()
+        .map(|((r, k), f)| {
+            (
+                RowId {
+                    relation: r,
+                    key: k,
+                },
+                f,
+            )
+        })
+        .collect())
+}
+fn in_schedule_order<'a>(g: &'a StepGraph, units: &[Vec<usize>]) -> Vec<&'a Step> {
+    units.iter().flatten().map(|i| &g.steps[*i]).collect()
+}
+
+#[test]
+fn oracle_agrees_on_height_closure_and_two_firing_plans() {
+    // Diamond with shortcut from empty: oracle accepts the production schedule.
+    let mut s = schema();
+    s.relations.insert("a".into(), rel(&[]));
+    s.relations.insert("b".into(), rel(&[("a", "a")]));
+    s.relations.insert("c".into(), rel(&[("a", "a")]));
+    s.relations
+        .insert("d".into(), rel(&[("b", "b"), ("c", "c"), ("a", "a")]));
+    let target = Rows::from([
+        (id("a", "1"), fields(&[])),
+        (id("b", "1"), fields(&[("a", "1")])),
+        (id("c", "1"), fields(&[("a", "1")])),
+        (id("d", "1"), fields(&[("a", "1"), ("b", "1"), ("c", "1")])),
+    ]);
+    let producers: BTreeMap<RowId, BTreeSet<u64>> = target
+        .keys()
+        .enumerate()
+        .map(|(i, k)| (k.clone(), BTreeSet::from([i as u64])))
+        .collect();
+    let g = diff_steps(
+        &s,
+        &Rows::new(),
+        &GroundTarget {
+            rows: target.clone(),
+            producers,
+        },
+        &mut big(),
+    )
+    .unwrap()
+    .unwrap();
+    let Schedule::Found(units) = schedule(&g, &mut AcceptAll, &mut big()) else {
+        panic!()
+    };
+    let got = oracle_replay(&s, &Rows::new(), &in_schedule_order(&g, &units)).unwrap();
+    assert_eq!(got, target);
+    // Every arrow's target step comes strictly earlier than its source's.
+    let order: Vec<_> = in_schedule_order(&g, &units)
+        .iter()
+        .map(|st| st.id)
+        .collect();
+    for e in g.edges.iter().filter(|e| e.kind == EdgeKind::Arrow) {
+        let f = order.iter().position(|x| *x == e.from).unwrap();
+        let t = order.iter().position(|x| *x == e.to).unwrap();
+        assert!(f < t);
+    }
+
+    // Update before dependent reference add, oracle-replayed.
+    let s2 = pc_schema();
+    let now = Rows::from([(id("parent", "p"), fields(&[("label", "old")]))]);
+    let mut t2 = now.clone();
+    t2.insert(id("parent", "p"), fields(&[("label", "new")]));
+    t2.insert(id("child", "c"), fields(&[("parent", "p")]));
+    let g2 = diff_steps(
+        &s2,
+        &now,
+        &GroundTarget {
+            rows: t2.clone(),
+            producers: BTreeMap::new(),
+        },
+        &mut big(),
+    )
+    .unwrap()
+    .unwrap();
+    let Schedule::Found(u2) = schedule(&g2, &mut AcceptAll, &mut big()) else {
+        panic!()
+    };
+    assert_eq!(
+        oracle_replay(&s2, &now, &in_schedule_order(&g2, &u2)).unwrap(),
+        t2
+    );
+
+    // Two firings, one quotient row: the single Add step replays to the one row.
+    let t3 = Rows::from([(id("parent", "q"), fields(&[("label", "x")]))]);
+    let p3 = BTreeMap::from([(id("parent", "q"), BTreeSet::from([0u64, 1]))]);
+    let g3 = diff_steps(
+        &s2,
+        &Rows::new(),
+        &GroundTarget {
+            rows: t3.clone(),
+            producers: p3,
+        },
+        &mut big(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        oracle_replay(&s2, &Rows::new(), &g3.steps.iter().collect::<Vec<_>>()).unwrap(),
+        t3
+    );
+}
+
+#[test]
+fn oracle_agrees_on_rewire_and_every_unit_plans() {
+    for policy_uses in [
+        (
+            permissive(),
+            vec![("a", "draft", "one"), ("b", "draft", "one")],
+        ),
+        (xor_policy(), vec![("b", "draft", "two")]),
+    ] {
+        let w = seeded(&policy_uses.0, &policy_uses.1);
+        let plan = ready(&w, w.genesis_seeded);
+        let start: Rows = base_rows(&policy_uses.1).into_iter().collect();
+        let steps: Vec<&Step> = plan
+            .units
+            .iter()
+            .flat_map(|u| u.steps.iter())
+            .map(|sid| plan.steps.iter().find(|s| s.id == sid.0).unwrap())
+            .collect();
+        let out = oracle_replay(&schema(), &start, &steps).unwrap();
+        assert!(!out.contains_key(&id("motif", "draft")));
+        for (k, m, _) in &policy_uses.1 {
+            assert!(!out.contains_key(&id("use", k)), "{m} source {k} released");
+        }
+        // Exactly one successor per old use, none referencing the victim.
+        let succ: Vec<_> = out
+            .iter()
+            .filter(|(i, _)| i.key.starts_with("rewire/"))
+            .collect();
+        assert_eq!(succ.len(), policy_uses.1.len());
+        assert!(out
+            .values()
+            .all(|f| f.get("motif").map(String::as_str) != Some("draft")));
+        // Unchanged frame rows survive byte for byte.
+        assert_eq!(out[&id("use", "unrelated")], use_row("canonical", "one"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Slice 3 (PARTIAL AR-15): shared credit across plan trials
+// ---------------------------------------------------------------------------
+
+#[test]
+fn admission_and_two_plan_trials_share_final_credit() {
+    let w = seeded(
+        &permissive(),
+        &[("a", "draft", "one"), ("b", "draft", "two")],
+    );
+    let root = w.fx.root();
+    let p = w.genesis_seeded;
+    // Cost of one full plot, measured on a generous meter.
+    let mut probe = big();
+    let _ = fin(plot(&root, &w.goal, p, &[], &mut probe, budget()).unwrap());
+    let cost = probe.used().work;
+    assert!(cost > 2);
+    // Inclusive limit finishes; one less is Unfinished with a frontier.
+    let mut exact = meter(cost);
+    assert!(matches!(
+        plot(&root, &w.goal, p, &[], &mut exact, budget()).unwrap(),
+        Run::Finished(_)
+    ));
+    match plot(&root, &w.goal, p, &[], &mut meter(cost - 1), budget()).unwrap() {
+        Run::Unfinished(s) => {
+            assert_eq!(s.limit, Limit::Work);
+            assert!(!s.unsearched.is_empty());
+        }
+        Run::Finished(_) => panic!("cost-1 must not finish"),
+    }
+    // Two trials (sibling alternatives) share ONE final credit: the second is
+    // refused although each alone would fit; the first result is kept.
+    let mut shared = meter(cost + cost / 2);
+    let first = plot(&root, &w.goal, p, &[], &mut shared, budget()).unwrap();
+    assert!(matches!(first, Run::Finished(Plot::Ready(_))));
+    let after_first = shared.used().work;
+    assert_eq!(after_first, cost);
+    let second = plot(&root, &w.goal, p, &[], &mut shared, budget()).unwrap();
+    assert!(matches!(second, Run::Unfinished(_)));
+    assert!(
+        shared.used().work >= after_first,
+        "credit is never refunded"
+    );
+    // A zero allowance fails admission itself, before any scan.
+    assert!(matches!(
+        plot(&root, &w.goal, p, &[], &mut meter(0), budget()).unwrap(),
+        Run::Unfinished(_)
+    ));
+}
