@@ -15,12 +15,14 @@ pub mod chase;
 pub mod compose;
 pub mod delta;
 pub mod dpo;
+pub mod execute;
 pub mod independence;
 pub mod match_search;
 pub mod migration;
 pub mod morphism;
 pub mod pattern;
 pub mod pi;
+pub mod plot;
 pub mod sigma;
 pub mod template;
 

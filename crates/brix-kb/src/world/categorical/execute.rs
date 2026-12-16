@@ -1,0 +1,935 @@
+//! Plot, verify, execute and replan for the reference-rewire goal (F3).
+//!
+//! A plan is bound to the exact parent pin, goal and canonical bound intent.
+//! `execute_next` never trusts a supplied plan: it replots at the expected
+//! target and requires byte equality before building the unit request, which
+//! then goes through policy @2's independent checked publication.
+
+use super::pattern::stop_with;
+use super::plot::{
+    derive_target, diff_steps, lower, obligations, rows_digest, schedule, Blocker, Derived, Goal,
+    GroundTarget, PlotError, Schedule, SimError, Simulator, Step, StepEdge, Trial,
+};
+use super::{scan_at, PinnedStore};
+use crate::world::transition_contract::{
+    doc_digest, doc_ref, encode_doc, Const, Cursor, InputError, Limit, Meter, Null, Phase, Pin,
+    Ref, Run, Stop, WireDoc, WorkScope, WorldIds, D,
+};
+use crate::world::transition_preview::proof_publication::{
+    v2::{self, Purpose},
+    ProofPublicationReceipt,
+};
+use crate::world::transition_preview::{current_base, Base, PreviewError, Rows, Rule};
+use brix_canon::{CanonWriter, Domain};
+use brix_kernel::Budget;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+// ---------------------------------------------------------------------------
+// Errors and wire documents
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+pub enum ExecError {
+    Input(InputError),
+    Plot(PlotError),
+    Preview(PreviewError),
+    /// The supplied plan, intent or completion does not match the expected one.
+    Refused(String),
+}
+
+impl std::fmt::Display for ExecError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Input(e) => e.fmt(f),
+            Self::Plot(e) => e.fmt(f),
+            Self::Preview(e) => e.fmt(f),
+            Self::Refused(r) => write!(f, "refused: {r}"),
+        }
+    }
+}
+impl std::error::Error for ExecError {}
+impl From<InputError> for ExecError {
+    fn from(e: InputError) -> Self {
+        Self::Input(e)
+    }
+}
+impl From<PlotError> for ExecError {
+    fn from(e: PlotError) -> Self {
+        Self::Plot(e)
+    }
+}
+impl From<PreviewError> for ExecError {
+    fn from(e: PreviewError) -> Self {
+        Self::Preview(e)
+    }
+}
+
+/// An operator binding of one typed null class.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Bind {
+    pub null: Null,
+    pub value: Const,
+}
+
+/// What the operator or job expects: one canonical assignment per class.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BoundIntent {
+    pub goal: Ref,
+    pub bindings: Vec<Bind>,
+    pub adoptions: Vec<Ref>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Unit {
+    pub steps: Vec<D2>,
+    pub before: D2,
+    pub after: D2,
+}
+
+/// A digest that serializes as lowercase hex.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct D2(pub D);
+impl Serialize for D2 {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.0.to_hex())
+    }
+}
+impl<'de> Deserialize<'de> for D2 {
+    fn deserialize<De: serde::Deserializer<'de>>(de: De) -> Result<Self, De::Error> {
+        let text = String::deserialize(de)?;
+        crate::world::transition_contract::parse_digest_hex(&text)
+            .map(D2)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Plan {
+    pub goal: Ref,
+    pub current: Pin,
+    pub bindings: Vec<Bind>,
+    pub adoptions: Vec<Ref>,
+    pub steps: Vec<Step>,
+    pub edges: Vec<StepEdge>,
+    pub units: Vec<Unit>,
+}
+
+impl WireDoc for Plan {
+    const FORMAT: &'static str = "brix.world.migration-plan@1";
+}
+
+impl Plan {
+    pub fn id(&self) -> Result<D, InputError> {
+        doc_digest(self)
+    }
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>, InputError> {
+        encode_doc(self)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckItem {
+    pub item: String,
+    pub satisfied: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(transparent)]
+struct FinishChecks(Vec<CheckItem>);
+impl WireDoc for FinishChecks {
+    const FORMAT: &'static str = "brix.world.finish-checks@1";
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FinishCheck {
+    pub goal: Ref,
+    pub origin: Pin,
+    pub enrolled: Vec<Pin>,
+    #[serde(with = "crate::world::transition_contract::digest_hex")]
+    pub target_content: D,
+    pub bindings: Vec<Bind>,
+    pub adoptions: Vec<Ref>,
+    #[serde(with = "crate::world::transition_contract::digest_hex")]
+    pub checks: D,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Finish {
+    Satisfied(FinishCheck),
+    Remaining(Vec<CheckItem>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Completion {
+    pub target: Pin,
+    pub check: FinishCheck,
+}
+impl WireDoc for Completion {
+    const FORMAT: &'static str = "brix.world.completion@1";
+}
+
+#[derive(Clone, Debug)]
+pub enum Plot {
+    Ready(Plan),
+    Satisfied(Completion),
+    Blocked { residual: Vec<Blocker> },
+}
+
+/// A plan re-derived from the expected intent. Only `verify_plan` makes one.
+#[derive(Clone, Debug)]
+pub struct VerifiedPlan {
+    plan: Plan,
+    id: D,
+}
+
+impl VerifiedPlan {
+    pub fn plan(&self) -> &Plan {
+        &self.plan
+    }
+    pub fn id(&self) -> D {
+        self.id
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+
+fn stop_at(limit: Limit, phase: Phase, goal: &Ref) -> Stop {
+    stop_with(
+        limit,
+        Vec::new(),
+        vec![Cursor {
+            phase,
+            scope: WorkScope::Whole {
+                input: goal.clone(),
+            },
+        }],
+    )
+}
+
+fn with_cursor(mut stop: Stop, phase: Phase, goal: &Ref) -> Stop {
+    if stop.unsearched.is_empty() {
+        stop.unsearched.push(Cursor {
+            phase,
+            scope: WorkScope::Whole {
+                input: goal.clone(),
+            },
+        });
+    }
+    stop
+}
+
+struct Ctx {
+    store: PinnedStore,
+    ids: WorldIds,
+    goal_ref: Ref,
+}
+
+fn open(root: &Path, goal: &Goal) -> Result<Ctx, ExecError> {
+    goal.validate()?;
+    let (store, ids) = PinnedStore::open_proof_world(root)?;
+    Ok(Ctx {
+        store,
+        ids,
+        goal_ref: goal.goal_ref()?,
+    })
+}
+
+fn scan(ctx: &Ctx, pin: Pin, meter: &mut Meter) -> Result<Run<Rows>, ExecError> {
+    match scan_at(&ctx.store, pin, &ctx.ids, meter) {
+        Ok(Run::Finished(instance)) => Ok(Run::Finished(instance.rows().clone())),
+        Ok(Run::Unfinished(stop)) => Ok(Run::Unfinished(with_cursor(
+            stop,
+            Phase::Scan,
+            &ctx.goal_ref,
+        ))),
+        Err(_) => Err(InputError::new(
+            "$.pin",
+            "pinned rows failed authentication or catalogue validation",
+        )
+        .into()),
+    }
+}
+
+macro_rules! finished {
+    ($run:expr) => {
+        match $run {
+            Run::Finished(value) => value,
+            Run::Unfinished(stop) => return Ok(Run::Unfinished(stop)),
+        }
+    };
+}
+
+struct Inputs {
+    obligations: Vec<super::plot::Obligation>,
+    frame: Rows,
+    now: Rows,
+}
+
+/// Read every retained snapshot: each source pin, the destination frame and
+/// the current pin, each exactly once.
+fn read_inputs(
+    ctx: &Ctx,
+    goal: &Goal,
+    now: Pin,
+    meter: &mut Meter,
+) -> Result<Run<Inputs>, ExecError> {
+    // The journal must contain origin and dest_origin as ancestors of `now`.
+    for pin in [goal.origin, goal.dest_origin] {
+        let history = ctx.store.verify_proof_history(pin, now, meter)?;
+        if let Run::Unfinished(stop) = history {
+            return Ok(Run::Unfinished(with_cursor(
+                stop,
+                Phase::Scan,
+                &ctx.goal_ref,
+            )));
+        }
+    }
+    let mut cache: Vec<(Pin, Rows)> = Vec::new();
+    let mut need: Vec<Pin> = goal.source_pins();
+    need.push(goal.dest_origin);
+    need.push(now);
+    for pin in need {
+        if cache.iter().any(|(p, _)| *p == pin) {
+            continue;
+        }
+        let rows = finished!(scan(ctx, pin, meter)?);
+        cache.push((pin, rows));
+    }
+    let rows_of = |pin: Pin| {
+        cache
+            .iter()
+            .find(|(p, _)| *p == pin)
+            .map(|(_, r)| r.clone())
+            .unwrap_or_default()
+    };
+    let sources: Vec<(Pin, Rows)> = goal
+        .source_pins()
+        .into_iter()
+        .map(|p| (p, rows_of(p)))
+        .collect();
+    let obs = match obligations(ctx.store.catalogue().schema(), goal, &sources, meter) {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => return Err(e.into()),
+        Err(limit) => {
+            return Ok(Run::Unfinished(stop_at(
+                limit,
+                Phase::SourceBody,
+                &ctx.goal_ref,
+            )))
+        }
+    };
+    Ok(Run::Finished(Inputs {
+        obligations: obs,
+        frame: rows_of(goal.dest_origin),
+        now: rows_of(now),
+    }))
+}
+
+fn apply_logic(rows: &mut Rows, rule: &Rule) {
+    for id in rule
+        .left
+        .keys()
+        .filter(|i| !rule.interface.contains_key(*i))
+    {
+        rows.remove(id);
+    }
+    for (id, f) in rule
+        .right
+        .iter()
+        .filter(|(i, _)| !rule.interface.contains_key(*i))
+    {
+        rows.insert(id.clone(), f.clone());
+    }
+}
+
+fn reject_bindings(binds: &[Bind]) -> Result<(), ExecError> {
+    if binds.is_empty() {
+        Ok(())
+    } else {
+        Err(ExecError::Refused(
+            "binding names a null class this goal does not have".into(),
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Simulation of unit trials: preview at the simulated parent, publish only in
+// a scratch copy of the world, never in the real one.
+// ---------------------------------------------------------------------------
+
+struct Scratch(PathBuf);
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[derive(Clone)]
+struct SimNode {
+    root: PathBuf,
+    base: Base,
+    _keep: Option<Rc<Scratch>>,
+}
+
+struct WorldSim {
+    root: PathBuf,
+    base: Base,
+    budget: Budget,
+    counter: u64,
+    scratch_root: PathBuf,
+}
+
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+impl Simulator for WorldSim {
+    type Node = SimNode;
+    fn root(&mut self) -> SimNode {
+        SimNode {
+            root: self.root.clone(),
+            base: self.base,
+            _keep: None,
+        }
+    }
+    fn trial(
+        &mut self,
+        parent: &SimNode,
+        unit: &[Rule],
+        last: bool,
+    ) -> Result<Trial<SimNode>, SimError> {
+        self.counter += 1;
+        let key = format!("sim/{}", self.counter);
+        let request = match v2::preview_unit(
+            &parent.root,
+            parent.base,
+            unit.to_vec(),
+            &key,
+            Purpose::Direct,
+            self.budget,
+        ) {
+            Ok(r) => r,
+            Err(PreviewError::BudgetExceeded) => return Err(SimError::Limit(Limit::Work)),
+            Err(PreviewError::GateInconclusive { .. }) => {
+                return Err(SimError::Limit(Limit::Profile))
+            }
+            Err(
+                e @ (PreviewError::PolicyDenied { .. }
+                | PreviewError::ProofViolated { .. }
+                | PreviewError::Blocked(_)
+                | PreviewError::KeyOccupied(_)
+                | PreviewError::MatchMismatch(_)
+                | PreviewError::InvalidFragment(_)
+                | PreviewError::InvalidInterface(_)
+                | PreviewError::ResultMismatch),
+            ) => return Ok(Trial::Reject(format!("{e:?}"))),
+            Err(e) => return Err(SimError::Fatal(format!("{e:?}"))),
+        };
+        if last {
+            return Ok(Trial::Accept(None));
+        }
+        let dir = self.scratch_root.join(format!("n{}", self.counter));
+        let scratch = Rc::new(Scratch(dir.clone()));
+        let world = dir.join("world");
+        copy_tree(&parent.root, &world).map_err(|e| SimError::Fatal(e.to_string()))?;
+        let receipt = v2::apply_unit(&world, &request, self.budget)
+            .map_err(|e| SimError::Fatal(format!("scratch apply: {e:?}")))?;
+        Ok(Trial::Accept(Some(SimNode {
+            root: world,
+            base: receipt.child,
+            _keep: Some(scratch),
+        })))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// plot
+// ---------------------------------------------------------------------------
+
+/// Plot the next units from the exact pin `now`.
+pub fn plot(
+    root: &Path,
+    goal: &Goal,
+    now: Pin,
+    binds: &[Bind],
+    meter: &mut Meter,
+    budget: Budget,
+) -> Result<Run<Plot>, ExecError> {
+    reject_bindings(binds)?;
+    let ctx = open(root, goal)?;
+    if let Err(limit) = meter.charge(Limit::Work, 1) {
+        return Ok(Run::Unfinished(stop_at(limit, Phase::Plot, &ctx.goal_ref)));
+    }
+    let inputs = finished!(read_inputs(&ctx, goal, now, meter)?);
+    let schema = ctx.store.catalogue().schema();
+    let derived = match derive_target(
+        schema,
+        goal,
+        &inputs.obligations,
+        &inputs.frame,
+        &inputs.now,
+        meter,
+    ) {
+        Ok(d) => d,
+        Err(limit) => return Ok(Run::Unfinished(stop_at(limit, Phase::Plot, &ctx.goal_ref))),
+    };
+    let target: GroundTarget = match derived {
+        Derived::Blocked(residual) => return Ok(Run::Finished(Plot::Blocked { residual })),
+        Derived::Target(t) => t,
+    };
+    let graph = match diff_steps(schema, &inputs.now, &target, meter) {
+        Ok(Ok(g)) => g,
+        Ok(Err(e)) => return Err(e.into()),
+        Err(limit) => return Ok(Run::Unfinished(stop_at(limit, Phase::Plot, &ctx.goal_ref))),
+    };
+    if graph.steps.is_empty() {
+        // A zero-step body still needs the full satisfaction check at `now`.
+        return Ok(Run::Finished(
+            match finished!(check_goal(root, goal, now, binds, meter)?) {
+                Finish::Satisfied(check) => Plot::Satisfied(Completion { target: now, check }),
+                Finish::Remaining(items) => Plot::Blocked {
+                    residual: items
+                        .into_iter()
+                        .filter(|i| !i.satisfied)
+                        .map(|i| Blocker::Unit { reason: i.item })
+                        .collect(),
+                },
+            },
+        ));
+    }
+    let scratch_root = std::env::temp_dir().join(format!(
+        "brix-plot-sim-{}-{}",
+        std::process::id(),
+        doc_digest_hex(&ctx.goal_ref, now)
+    ));
+    let _ = std::fs::remove_dir_all(&scratch_root);
+    let mut sim = WorldSim {
+        root: root.to_path_buf(),
+        base: now,
+        budget,
+        counter: 0,
+        scratch_root: scratch_root.clone(),
+    };
+    let outcome = schedule(&graph, &mut sim, meter);
+    drop(sim);
+    let _ = std::fs::remove_dir_all(&scratch_root);
+    let order = match outcome {
+        Schedule::Found(order) => order,
+        Schedule::Exhausted { witnesses } => {
+            return Ok(Run::Finished(Plot::Blocked {
+                residual: witnesses
+                    .into_iter()
+                    .map(|reason| Blocker::Unit { reason })
+                    .collect(),
+            }))
+        }
+        Schedule::Unsupported(reason) => {
+            return Ok(Run::Finished(Plot::Blocked {
+                residual: vec![Blocker::Unit { reason }],
+            }))
+        }
+        Schedule::Interrupted { limit, .. } => {
+            return Ok(Run::Unfinished(stop_at(limit, Phase::Plot, &ctx.goal_ref)))
+        }
+    };
+    let mut rows = inputs.now.clone();
+    let mut units = Vec::new();
+    for unit in &order {
+        let before = rows_digest(&rows);
+        let mut ids = Vec::new();
+        for i in unit {
+            ids.push(D2(graph.steps[*i].id));
+            for rule in lower(&graph.steps[*i]) {
+                apply_logic(&mut rows, &rule);
+            }
+        }
+        units.push(Unit {
+            steps: ids,
+            before: D2(before),
+            after: D2(rows_digest(&rows)),
+        });
+    }
+    if rows != target.rows {
+        return Err(ExecError::Refused(
+            "winning schedule does not reach the ground target".into(),
+        ));
+    }
+    let plan = Plan {
+        goal: ctx.goal_ref.clone(),
+        current: now,
+        bindings: Vec::new(),
+        adoptions: Vec::new(),
+        steps: graph.steps,
+        edges: graph.edges,
+        units,
+    };
+    if let Err(limit) = meter.charge(Limit::Bytes, plan.canonical_bytes()?.len() as u64) {
+        return Ok(Run::Unfinished(stop_at(limit, Phase::Plot, &ctx.goal_ref)));
+    }
+    Ok(Run::Finished(Plot::Ready(plan)))
+}
+
+fn doc_digest_hex(goal: &Ref, now: Pin) -> String {
+    let mut w = CanonWriter::new();
+    w.write_tag("brix.world.plan.sim-scratch@1");
+    w.write_bytes(goal.digest.as_bytes());
+    w.write_uint(now.revision_seq);
+    w.write_bytes(now.revision_digest.as_bytes());
+    w.digest(Domain::Value).to_hex()[..16].to_owned()
+}
+
+// ---------------------------------------------------------------------------
+// Finish and completion
+// ---------------------------------------------------------------------------
+
+/// The full satisfaction predicate at the exact pin `target`, computed
+/// independently of the planner's diff: frame, retired victims and sources,
+/// every exact successor, and no surviving reference to a victim.
+pub fn check_goal(
+    root: &Path,
+    goal: &Goal,
+    target: Pin,
+    binds: &[Bind],
+    meter: &mut Meter,
+) -> Result<Run<Finish>, ExecError> {
+    reject_bindings(binds)?;
+    let ctx = open(root, goal)?;
+    if let Err(limit) = meter.charge(Limit::Work, 1) {
+        return Ok(Run::Unfinished(stop_at(
+            limit,
+            Phase::Finish,
+            &ctx.goal_ref,
+        )));
+    }
+    let inputs = finished!(read_inputs(&ctx, goal, target, meter)?);
+    let schema = ctx.store.catalogue().schema();
+    let victims: BTreeSet<_> = goal.spec.rewires.iter().map(|r| r.victim.clone()).collect();
+    let sources: BTreeSet<_> = inputs
+        .obligations
+        .iter()
+        .map(|o| o.source.clone())
+        .collect();
+    let mut items: Vec<CheckItem> = Vec::new();
+    let mut charge = |n: u64| meter.charge(Limit::Work, n);
+    let mut frame_ok = true;
+    for (id, fields) in &inputs.frame {
+        if let Err(limit) = charge(1) {
+            return Ok(Run::Unfinished(stop_at(
+                limit,
+                Phase::Finish,
+                &ctx.goal_ref,
+            )));
+        }
+        if !sources.contains(id) && !victims.contains(id) && inputs.now.get(id) != Some(fields) {
+            frame_ok = false;
+        }
+    }
+    items.push(CheckItem {
+        item: "frame".into(),
+        satisfied: frame_ok,
+    });
+    for victim in &victims {
+        items.push(CheckItem {
+            item: format!("retired:{}/{}", victim.relation, victim.key),
+            satisfied: !inputs.now.contains_key(victim),
+        });
+    }
+    for ob in &inputs.obligations {
+        if let Err(limit) = charge(1 + ob.successor_fields.len() as u64) {
+            return Ok(Run::Unfinished(stop_at(
+                limit,
+                Phase::Finish,
+                &ctx.goal_ref,
+            )));
+        }
+        items.push(CheckItem {
+            item: format!("successor:{}/{}", ob.successor.relation, ob.successor.key),
+            satisfied: inputs.now.get(&ob.successor) == Some(&ob.successor_fields),
+        });
+        items.push(CheckItem {
+            item: format!("source-released:{}/{}", ob.source.relation, ob.source.key),
+            satisfied: !inputs.now.contains_key(&ob.source),
+        });
+    }
+    let mut dangling: Vec<String> = Vec::new();
+    for (id, fields) in &inputs.now {
+        if let Err(limit) = charge(1) {
+            return Ok(Run::Unfinished(stop_at(
+                limit,
+                Phase::Finish,
+                &ctx.goal_ref,
+            )));
+        }
+        let Some(rel) = schema.relations.get(&id.relation) else {
+            continue;
+        };
+        for (arrow, target_rel) in &rel.arrows {
+            if let Some(key) = fields.get(arrow) {
+                let t = crate::world::transition_preview::RowId {
+                    relation: target_rel.clone(),
+                    key: key.clone(),
+                };
+                if victims.contains(&t) {
+                    dangling.push(format!("{}/{}.{}", id.relation, id.key, arrow));
+                }
+            }
+        }
+    }
+    items.push(CheckItem {
+        item: "no-reference-to-victim".into(),
+        satisfied: dangling.is_empty(),
+    });
+    items.sort_by(|a, b| a.item.cmp(&b.item));
+    if items.iter().any(|i| !i.satisfied) {
+        return Ok(Run::Finished(Finish::Remaining(items)));
+    }
+    let checks = doc_digest(&FinishChecks(items))?;
+    Ok(Run::Finished(Finish::Satisfied(FinishCheck {
+        goal: ctx.goal_ref.clone(),
+        origin: goal.origin,
+        enrolled: goal.enrolled.clone(),
+        target_content: rows_digest(&inputs.now),
+        bindings: Vec::new(),
+        adoptions: Vec::new(),
+        checks,
+    })))
+}
+
+/// Recheck a completion at the exact published pin against the expected intent.
+pub fn verify_completion(
+    root: &Path,
+    goal: &Goal,
+    expected: &BoundIntent,
+    expected_target: Pin,
+    completion: &Completion,
+    meter: &mut Meter,
+) -> Result<Run<FinishCheck>, ExecError> {
+    if doc_ref(goal)? != expected.goal
+        || completion.check.goal != expected.goal
+        || completion.check.bindings != expected.bindings
+        || completion.check.adoptions != expected.adoptions
+        || completion.target != expected_target
+    {
+        return Err(ExecError::Refused(
+            "completion differs from the expected intent".into(),
+        ));
+    }
+    match finished!(check_goal(
+        root,
+        goal,
+        expected_target,
+        &expected.bindings,
+        meter
+    )?) {
+        Finish::Satisfied(check) if check == completion.check => Ok(Run::Finished(check)),
+        _ => Err(ExecError::Refused(
+            "completion differs from the pinned finish check".into(),
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// verify_plan / execute_next
+// ---------------------------------------------------------------------------
+
+/// Re-derive the plan for the expected intent at the expected target and
+/// require byte equality with the supplied one.
+pub fn verify_plan(
+    root: &Path,
+    goal: &Goal,
+    expected: &BoundIntent,
+    expected_target: Pin,
+    plan: &Plan,
+    meter: &mut Meter,
+    budget: Budget,
+) -> Result<Run<VerifiedPlan>, ExecError> {
+    if goal.goal_ref()? != expected.goal {
+        return Err(ExecError::Refused("goal is not the expected goal".into()));
+    }
+    if plan.goal != expected.goal
+        || plan.bindings != expected.bindings
+        || plan.adoptions != expected.adoptions
+    {
+        return Err(ExecError::Refused(
+            "plan was derived for another intent".into(),
+        ));
+    }
+    if plan.current != expected_target {
+        return Err(ExecError::Refused(
+            "plan is bound to a different parent pin".into(),
+        ));
+    }
+    let derived = match finished!(plot(
+        root,
+        goal,
+        expected_target,
+        &expected.bindings,
+        meter,
+        budget
+    )?) {
+        Plot::Ready(p) => p,
+        _ => {
+            return Err(ExecError::Refused(
+                "no plan is derivable at the expected target".into(),
+            ))
+        }
+    };
+    let supplied = plan.canonical_bytes()?;
+    if let Err(limit) = meter.charge(Limit::Bytes, supplied.len() as u64) {
+        return Ok(Run::Unfinished(stop_at(limit, Phase::Plot, &expected.goal)));
+    }
+    if derived.canonical_bytes()? != supplied {
+        return Err(ExecError::Refused(
+            "plan differs from the independently derived plan".into(),
+        ));
+    }
+    let id = derived.id()?;
+    Ok(Run::Finished(VerifiedPlan { plan: derived, id }))
+}
+
+pub fn unit_request_key(plan_id: &D) -> String {
+    format!("plan/{}/unit/0", plan_id.to_hex())
+}
+
+/// Verify, then publish the first unit through policy @2. A refusal at any
+/// point leaves HEAD unchanged.
+pub fn execute_next(
+    root: &Path,
+    goal: &Goal,
+    expected: &BoundIntent,
+    expected_target: Pin,
+    plan: &Plan,
+    meter: &mut Meter,
+    budget: Budget,
+) -> Result<Run<ProofPublicationReceipt>, ExecError> {
+    let verified = finished!(verify_plan(
+        root,
+        goal,
+        expected,
+        expected_target,
+        plan,
+        meter,
+        budget
+    )?);
+    let plan = verified.plan();
+    let Some(first) = plan.units.first() else {
+        return Err(ExecError::Refused(
+            "zero-unit plan: use check_goal at the published pin".into(),
+        ));
+    };
+    let by_id = |id: &D2| plan.steps.iter().find(|s| s.id == id.0);
+    let mut rules = Vec::new();
+    for id in &first.steps {
+        let step =
+            by_id(id).ok_or_else(|| ExecError::Refused("unit names an unknown step".into()))?;
+        rules.extend(lower(step));
+    }
+    let key = unit_request_key(&verified.id());
+    // For a fresh request the live HEAD is rechecked under the writer lock by
+    // `apply_unit`; an exact retry answers from the retained receipt first.
+    let request = v2::preview_unit(root, plan.current, rules, &key, Purpose::Direct, budget)
+        .map_err(|e| match e {
+            PreviewError::BudgetExceeded => ExecError::Preview(PreviewError::BudgetExceeded),
+            other => ExecError::Preview(other),
+        })?;
+    if current_base(root)? != plan.current {
+        // Stale parent: only an exact retained retry may answer.
+        return match v2::apply_unit(root, &request, budget) {
+            Ok(r) if r.is_idempotent_replay => Ok(Run::Finished(r)),
+            Ok(_) => Err(ExecError::Refused("published at a stale parent".into())),
+            Err(e) => Err(e.into()),
+        };
+    }
+    match v2::apply_unit(root, &request, budget) {
+        Ok(receipt) => Ok(Run::Finished(receipt)),
+        Err(PreviewError::BudgetExceeded) => Ok(Run::Unfinished(stop_at(
+            Limit::Work,
+            Phase::Gate,
+            &expected.goal,
+        ))),
+        Err(e) => Err(e.into()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Driver: replans share one meter
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+pub enum DriveOutcome {
+    Satisfied(Completion),
+    Blocked(Vec<Blocker>),
+    Unfinished(Stop),
+}
+
+#[derive(Debug)]
+pub struct DriveReport {
+    /// Receipts of units committed before the outcome (the durable prefix).
+    pub committed: Vec<ProofPublicationReceipt>,
+    /// Work allowance remaining on the shared meter before each (re)plot.
+    pub allowance: Vec<u64>,
+    pub outcome: DriveOutcome,
+}
+
+/// Plot at HEAD, execute the first unit, replot at the new child; one meter
+/// throughout. An interruption reports the committed prefix and the stop's
+/// unexamined frontier.
+pub fn drive(
+    root: &Path,
+    goal: &Goal,
+    expected: &BoundIntent,
+    meter: &mut Meter,
+    budget: Budget,
+    max_units: usize,
+) -> Result<DriveReport, ExecError> {
+    let mut committed = Vec::new();
+    let mut allowance = Vec::new();
+    loop {
+        let head = current_base(root)?;
+        allowance.push(meter.limits().work.saturating_sub(meter.used().work));
+        let outcome = match plot(root, goal, head, &expected.bindings, meter, budget)? {
+            Run::Unfinished(stop) => DriveOutcome::Unfinished(stop),
+            Run::Finished(Plot::Satisfied(c)) => DriveOutcome::Satisfied(c),
+            Run::Finished(Plot::Blocked { residual }) => DriveOutcome::Blocked(residual),
+            Run::Finished(Plot::Ready(plan)) => {
+                if committed.len() >= max_units {
+                    return Err(ExecError::Refused("unit limit reached".into()));
+                }
+                match execute_next(root, goal, expected, head, &plan, meter, budget)? {
+                    Run::Finished(receipt) => {
+                        committed.push(receipt);
+                        continue;
+                    }
+                    Run::Unfinished(stop) => DriveOutcome::Unfinished(stop),
+                }
+            }
+        };
+        return Ok(DriveReport {
+            committed,
+            allowance,
+            outcome,
+        });
+    }
+}

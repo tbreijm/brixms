@@ -1,0 +1,1114 @@
+//! Plot: from a verified ground target to canonical steps, structural edges and
+//! the winning ordered units (F3 "Plot and finish", AR-4/AR-5, V-4/V-17).
+//!
+//! The pure half (heights, diff, closure, step identity, edges, schedule search)
+//! takes the ground target as data. The goal half derives that target for the
+//! reference-rewire spec (`Goal`/`MigrationSpec`). The only world access is the
+//! [`Simulator`] a caller supplies for unit trials.
+
+use super::super::transition_contract::{
+    doc_digest, InputError, Limit, Meter, Pin, Ref, WireDoc, D,
+};
+use super::super::transition_preview::{RowId, Rows, Rule, Schema};
+use brix_canon::{CanonWriter, Domain};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const STEP_FORMAT: &str = "brix.world.plan-step@1";
+
+/// Largest step count the exhaustive schedule search accepts. A semantic
+/// profile constant: a bigger diff yields a named residual, never a guess.
+pub const MAX_SEARCH_STEPS: usize = 10;
+
+// ---------------------------------------------------------------------------
+// Wire: steps and edges
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepKind {
+    Add,
+    Update,
+    Delete,
+}
+
+impl StepKind {
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::Add => 0,
+            Self::Update => 1,
+            Self::Delete => 2,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum StepOwner {
+    Event(u64),
+    Row(RowId),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StepBody {
+    pub kind: StepKind,
+    pub origins: BTreeSet<u64>,
+    pub owner: StepOwner,
+    pub rule: Rule,
+}
+
+impl WireDoc for StepBody {
+    const FORMAT: &'static str = STEP_FORMAT;
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Step {
+    #[serde(with = "super::super::transition_contract::digest_hex")]
+    pub id: D,
+    pub body: StepBody,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeKind {
+    Arrow,
+    DeleteOrder,
+    KeyReuse,
+    GateBarrier,
+    Because,
+}
+
+impl EdgeKind {
+    /// A `requires` edge is one of the first four kinds; `Because` never schedules.
+    pub fn requires(self) -> bool {
+        !matches!(self, Self::Because)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StepEdge {
+    #[serde(with = "super::super::transition_contract::digest_hex")]
+    pub from: D,
+    #[serde(with = "super::super::transition_contract::digest_hex")]
+    pub to: D,
+    pub kind: EdgeKind,
+}
+
+// ---------------------------------------------------------------------------
+// Pure diff
+// ---------------------------------------------------------------------------
+
+/// The verified ground target `T*` plus, per row, the canonical log events
+/// that produce or support it (empty for a plain retained row).
+#[derive(Clone, Debug, Default)]
+pub struct GroundTarget {
+    pub rows: Rows,
+    pub producers: BTreeMap<RowId, BTreeSet<u64>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct StepGraph {
+    pub steps: Vec<Step>,
+    pub edges: Vec<StepEdge>,
+}
+
+#[derive(Debug)]
+pub enum PlotError {
+    Input(InputError),
+    CyclicCatalogue,
+    Invalid(String),
+}
+
+impl From<InputError> for PlotError {
+    fn from(e: InputError) -> Self {
+        Self::Input(e)
+    }
+}
+
+impl std::fmt::Display for PlotError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Input(e) => e.fmt(f),
+            Self::CyclicCatalogue => f.write_str("catalogue arrows are cyclic"),
+            Self::Invalid(r) => f.write_str(r),
+        }
+    }
+}
+
+impl std::error::Error for PlotError {}
+
+/// h(R) = 0 with no outgoing arrows, else 1 + max h(target). Cyclic
+/// catalogues are rejected before ranking.
+pub fn heights(schema: &Schema) -> Result<BTreeMap<String, u32>, PlotError> {
+    fn go(
+        schema: &Schema,
+        relation: &str,
+        done: &mut BTreeMap<String, u32>,
+        open: &mut BTreeSet<String>,
+    ) -> Result<u32, PlotError> {
+        if let Some(h) = done.get(relation) {
+            return Ok(*h);
+        }
+        if !open.insert(relation.to_owned()) {
+            return Err(PlotError::CyclicCatalogue);
+        }
+        let rel = schema
+            .relations
+            .get(relation)
+            .ok_or_else(|| PlotError::Invalid(format!("unknown relation {relation}")))?;
+        let mut h = 0;
+        for target in rel.arrows.values() {
+            h = h.max(1 + go(schema, target, done, open)?);
+        }
+        open.remove(relation);
+        done.insert(relation.to_owned(), h);
+        Ok(h)
+    }
+    let mut done = BTreeMap::new();
+    for name in schema.relations.keys() {
+        go(schema, name, &mut done, &mut BTreeSet::new())?;
+    }
+    Ok(done)
+}
+
+fn arrow_targets(schema: &Schema, id: &RowId, fields: &BTreeMap<String, String>) -> Vec<RowId> {
+    schema
+        .relations
+        .get(&id.relation)
+        .map(|rel| {
+            rel.arrows
+                .iter()
+                .filter_map(|(arrow, target)| {
+                    fields.get(arrow).map(|key| RowId {
+                        relation: target.clone(),
+                        key: key.clone(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn arrow_signature(
+    schema: &Schema,
+    id: &RowId,
+    fields: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    schema
+        .relations
+        .get(&id.relation)
+        .map(|rel| {
+            rel.arrows
+                .keys()
+                .filter_map(|a| fields.get(a).map(|v| (a.clone(), v.clone())))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Transitive arrow targets of `seeds` that are not in `exclude`, at `rows`.
+fn closure(
+    schema: &Schema,
+    rows: &Rows,
+    seeds: &[RowId],
+    exclude: &BTreeSet<RowId>,
+    meter: &mut Meter,
+) -> Result<Result<Rows, RowId>, Limit> {
+    let mut queue: BTreeSet<RowId> = BTreeSet::new();
+    for seed in seeds {
+        if let Some(fields) = rows.get(seed) {
+            queue.extend(arrow_targets(schema, seed, fields));
+        }
+    }
+    let mut seen = BTreeSet::new();
+    let mut out = Rows::new();
+    while let Some(id) = queue.pop_first() {
+        meter.charge(Limit::Work, 1)?;
+        if exclude.contains(&id) || !seen.insert(id.clone()) {
+            continue;
+        }
+        let Some(fields) = rows.get(&id) else {
+            return Ok(Err(id));
+        };
+        queue.extend(arrow_targets(schema, &id, fields));
+        out.insert(id, fields.clone());
+    }
+    Ok(Ok(out))
+}
+
+/// Diff `now` against the verified ground target into canonical steps and
+/// edges. `Err(Limit)` is an exhausted meter (no partial graph is returned).
+pub fn diff_steps(
+    schema: &Schema,
+    now: &Rows,
+    target: &GroundTarget,
+    meter: &mut Meter,
+) -> Result<Result<StepGraph, PlotError>, Limit> {
+    let h = match heights(schema) {
+        Ok(h) => h,
+        Err(e) => return Ok(Err(e)),
+    };
+    let t = &target.rows;
+    // Index the two ground maps by RowId; iterate the key union once.
+    let mut adds: Vec<RowId> = Vec::new();
+    let mut deletes: Vec<RowId> = Vec::new();
+    let mut updates: Vec<RowId> = Vec::new();
+    let mut reuse: BTreeSet<RowId> = BTreeSet::new();
+    let keys: BTreeSet<&RowId> = now.keys().chain(t.keys()).collect();
+    for id in keys {
+        meter.charge(Limit::Work, 1)?;
+        match (now.get(id), t.get(id)) {
+            (None, Some(_)) => adds.push(id.clone()),
+            (Some(_), None) => deletes.push(id.clone()),
+            (Some(old), Some(new)) if old != new => {
+                if arrow_signature(schema, id, old) == arrow_signature(schema, id, new) {
+                    updates.push(id.clone());
+                } else {
+                    deletes.push(id.clone());
+                    adds.push(id.clone());
+                    reuse.insert(id.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    let owner_of = |id: &RowId| -> StepOwner {
+        match target.producers.get(id).and_then(|s| s.iter().next()) {
+            Some(e) => StepOwner::Event(*e),
+            None => StepOwner::Row(id.clone()),
+        }
+    };
+    let support = |ids: &[RowId]| -> BTreeSet<u64> {
+        ids.iter()
+            .filter_map(|i| target.producers.get(i))
+            .flat_map(|s| s.iter().copied())
+            .collect()
+    };
+
+    #[derive(Clone)]
+    struct Pending {
+        kind: StepKind,
+        owner: StepOwner,
+        origins: BTreeSet<u64>,
+        rule: Rule,
+        // (context row, needs the version the step reads is the new one)
+        context: BTreeSet<RowId>,
+        new_version_context: bool,
+        members: Vec<RowId>,
+    }
+    let mut pending: Vec<Pending> = Vec::new();
+
+    // Adds: group by (owner, height); closure is final (T versions).
+    let mut groups: BTreeMap<(StepOwner, u32), Vec<RowId>> = BTreeMap::new();
+    for id in &adds {
+        groups
+            .entry((owner_of(id), h[&id.relation]))
+            .or_default()
+            .push(id.clone());
+    }
+    for ((owner, _), members) in groups {
+        let exclude: BTreeSet<RowId> = members.iter().cloned().collect();
+        let ctx = match closure(schema, t, &members, &exclude, meter)? {
+            Ok(c) => c,
+            Err(missing) => {
+                return Ok(Err(PlotError::Invalid(format!(
+                    "target row {}/{} is dangling in the ground target",
+                    missing.relation, missing.key
+                ))))
+            }
+        };
+        let mut right = ctx.clone();
+        for m in &members {
+            right.insert(m.clone(), t[m].clone());
+        }
+        pending.push(Pending {
+            kind: StepKind::Add,
+            owner,
+            origins: support(&members),
+            rule: Rule {
+                left: ctx.clone(),
+                interface: ctx.clone(),
+                right,
+            },
+            context: ctx.keys().cloned().collect(),
+            new_version_context: true,
+            members,
+        });
+    }
+    // Updates: singleton, final closure for both sides.
+    for id in &updates {
+        let exclude = BTreeSet::from([id.clone()]);
+        let ctx = match closure(schema, t, std::slice::from_ref(id), &exclude, meter)? {
+            Ok(c) => c,
+            Err(m) => {
+                return Ok(Err(PlotError::Invalid(format!(
+                    "target row {}/{} is dangling",
+                    m.relation, m.key
+                ))))
+            }
+        };
+        let mut left = ctx.clone();
+        left.insert(id.clone(), now[id].clone());
+        let mut right = ctx.clone();
+        right.insert(id.clone(), t[id].clone());
+        pending.push(Pending {
+            kind: StepKind::Update,
+            owner: owner_of(id),
+            origins: support(std::slice::from_ref(id)),
+            rule: Rule {
+                left,
+                interface: ctx.clone(),
+                right,
+            },
+            context: ctx.keys().cloned().collect(),
+            new_version_context: true,
+            members: vec![id.clone()],
+        });
+    }
+    // Deletes: singleton, G closure.
+    for id in &deletes {
+        let exclude = BTreeSet::from([id.clone()]);
+        let ctx = match closure(schema, now, std::slice::from_ref(id), &exclude, meter)? {
+            Ok(c) => c,
+            Err(m) => {
+                return Ok(Err(PlotError::Invalid(format!(
+                    "current row {}/{} is dangling",
+                    m.relation, m.key
+                ))))
+            }
+        };
+        let mut left = ctx.clone();
+        left.insert(id.clone(), now[id].clone());
+        pending.push(Pending {
+            kind: StepKind::Delete,
+            owner: StepOwner::Row(id.clone()),
+            origins: BTreeSet::new(),
+            rule: Rule {
+                left,
+                interface: ctx.clone(),
+                right: ctx.clone(),
+            },
+            context: ctx.keys().cloned().collect(),
+            new_version_context: false,
+            members: vec![id.clone()],
+        });
+    }
+
+    // Identity: hash exactly Doc<StepBody>. Sort by (kind rank, id).
+    let mut steps: Vec<(Step, Pending)> = Vec::new();
+    for p in pending {
+        let body = StepBody {
+            kind: p.kind,
+            origins: p.origins.clone(),
+            owner: p.owner.clone(),
+            rule: p.rule.clone(),
+        };
+        let id = match doc_digest(&body) {
+            Ok(id) => id,
+            Err(e) => return Ok(Err(e.into())),
+        };
+        steps.push((Step { id, body }, p));
+    }
+    steps.sort_by(|a, b| (a.0.body.kind.rank(), a.0.id).cmp(&(b.0.body.kind.rank(), b.0.id)));
+    for pair in steps.windows(2) {
+        if pair[0].0.id == pair[1].0.id {
+            return Ok(Err(PlotError::Invalid("duplicate step id".into())));
+        }
+    }
+
+    // Edges.
+    let mut produced_by: BTreeMap<RowId, D> = BTreeMap::new(); // Add/Update producer of the T version
+    let mut destroyed_by: BTreeMap<RowId, D> = BTreeMap::new(); // Delete/Update destroyer of the G version
+    for (step, p) in &steps {
+        for m in &p.members {
+            match p.kind {
+                StepKind::Add => {
+                    produced_by.insert(m.clone(), step.id);
+                }
+                StepKind::Update => {
+                    produced_by.insert(m.clone(), step.id);
+                    destroyed_by.insert(m.clone(), step.id);
+                }
+                StepKind::Delete => {
+                    destroyed_by.insert(m.clone(), step.id);
+                }
+            }
+        }
+    }
+    let mut edges: BTreeSet<StepEdge> = BTreeSet::new();
+    for (step, p) in &steps {
+        for c in &p.context {
+            meter.charge(Limit::Work, 1)?;
+            if p.new_version_context {
+                if let Some(prod) = produced_by.get(c) {
+                    if *prod != step.id {
+                        edges.insert(StepEdge {
+                            from: *prod,
+                            to: step.id,
+                            kind: EdgeKind::Arrow,
+                        });
+                    }
+                }
+            } else if let Some(dest) = destroyed_by.get(c) {
+                if *dest != step.id {
+                    edges.insert(StepEdge {
+                        from: step.id,
+                        to: *dest,
+                        kind: EdgeKind::DeleteOrder,
+                    });
+                }
+            }
+        }
+        // Updates and Adds also read the *old* version of nothing but their
+        // own rows; but an Update whose context row is destroyed later keeps
+        // the new-version rule above. A Delete's G-version context that is
+        // *updated* is covered by `destroyed_by`.
+    }
+    for id in &reuse {
+        let (Some(d), Some(a)) = (destroyed_by.get(id), produced_by.get(id)) else {
+            continue;
+        };
+        edges.insert(StepEdge {
+            from: *d,
+            to: *a,
+            kind: EdgeKind::KeyReuse,
+        });
+    }
+    // Because: explanatory only, from the owner of a used producer event.
+    let owner_step: BTreeMap<u64, D> = steps
+        .iter()
+        .filter_map(|(s, _)| match s.body.owner {
+            StepOwner::Event(e) => Some((e, s.id)),
+            StepOwner::Row(_) => None,
+        })
+        .collect();
+    for (step, _) in &steps {
+        for origin in &step.body.origins {
+            if let Some(owner) = owner_step.get(origin) {
+                if *owner != step.id {
+                    edges.insert(StepEdge {
+                        from: *owner,
+                        to: step.id,
+                        kind: EdgeKind::Because,
+                    });
+                }
+            }
+        }
+    }
+    Ok(Ok(StepGraph {
+        steps: steps.into_iter().map(|(s, _)| s).collect(),
+        edges: edges.into_iter().collect(),
+    }))
+}
+
+/// Lower one step to concrete checked-publication rules. A same-key `Update`
+/// has no single legacy-rule form: it is the adjacent delete/add pair of the
+/// same key (the context rows carry the arrow closure).
+pub fn lower(step: &Step) -> Vec<Rule> {
+    let rule = &step.body.rule;
+    if step.body.kind != StepKind::Update {
+        return vec![rule.clone()];
+    }
+    let ctx = &rule.interface;
+    let old: Rows = rule
+        .left
+        .iter()
+        .filter(|(id, _)| !ctx.contains_key(*id))
+        .map(|(i, f)| (i.clone(), f.clone()))
+        .collect();
+    let new: Rows = rule
+        .right
+        .iter()
+        .filter(|(id, _)| !ctx.contains_key(*id))
+        .map(|(i, f)| (i.clone(), f.clone()))
+        .collect();
+    let mut left_old = ctx.clone();
+    left_old.extend(old);
+    let mut right_new = ctx.clone();
+    right_new.extend(new);
+    vec![
+        Rule {
+            left: left_old,
+            interface: ctx.clone(),
+            right: ctx.clone(),
+        },
+        Rule {
+            left: ctx.clone(),
+            interface: ctx.clone(),
+            right: right_new,
+        },
+    ]
+}
+
+/// Canonical digest of a logical row set.
+pub fn rows_digest(rows: &Rows) -> D {
+    let mut w = CanonWriter::new();
+    w.write_tag("brix.world.plan.rows@1");
+    w.write_uint(rows.len() as u64);
+    for (id, fields) in rows {
+        w.write_str(&id.relation);
+        w.write_str(&id.key);
+        w.write_uint(fields.len() as u64);
+        for (k, v) in fields {
+            w.write_str(k);
+            w.write_str(v);
+        }
+    }
+    w.digest(Domain::Value)
+}
+
+// ---------------------------------------------------------------------------
+// Schedule search
+// ---------------------------------------------------------------------------
+
+pub enum Trial<N> {
+    /// The unit passed every check; the node is the simulated child (`None`
+    /// for the final unit, which has no successor to explore).
+    Accept(Option<N>),
+    Reject(String),
+}
+
+pub enum SimError {
+    Limit(Limit),
+    Fatal(String),
+}
+
+pub trait Simulator {
+    type Node: Clone;
+    fn root(&mut self) -> Self::Node;
+    /// Simulate one unit at `parent`. Never publishes at the real world.
+    fn trial(
+        &mut self,
+        parent: &Self::Node,
+        unit: &[Rule],
+        last: bool,
+    ) -> Result<Trial<Self::Node>, SimError>;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Schedule {
+    /// Winning units as indices into the canonical step list.
+    Found(Vec<Vec<usize>>),
+    /// Every ordered partition was tried to completion and refused.
+    Exhausted { witnesses: Vec<String> },
+    /// A structural problem (cycle or oversized diff): no search possible.
+    Unsupported(String),
+    /// Interrupted: the finite frontier at the stop.
+    Interrupted { limit: Limit, k: usize, nodes: u64 },
+}
+
+/// Search ordered partitions of the fixed finite diff: fewest units first,
+/// then lexicographically by the (kind rank, step id) sequence of each unit,
+/// a shorter equal prefix first. No empty unit; every trial is charged.
+pub fn schedule<S: Simulator>(graph: &StepGraph, sim: &mut S, meter: &mut Meter) -> Schedule {
+    let n = graph.steps.len();
+    if n == 0 {
+        return Schedule::Found(Vec::new());
+    }
+    if n > MAX_SEARCH_STEPS {
+        return Schedule::Unsupported(format!(
+            "diff has {n} steps; the exhaustive search profile allows {MAX_SEARCH_STEPS}"
+        ));
+    }
+    let index: BTreeMap<D, usize> = graph
+        .steps
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.id, i))
+        .collect();
+    let mut prereq = vec![0u32; n];
+    for e in graph.edges.iter().filter(|e| e.kind.requires()) {
+        let (Some(&a), Some(&b)) = (index.get(&e.from), index.get(&e.to)) else {
+            return Schedule::Unsupported("edge names an unknown step".into());
+        };
+        prereq[b] |= 1 << a;
+    }
+    // Reject a structural cycle (Kahn).
+    {
+        let mut done = 0u32;
+        loop {
+            let next = (0..n).find(|i| done & (1 << i) == 0 && prereq[*i] & !done == 0);
+            match next {
+                Some(i) => done |= 1 << i,
+                None => break,
+            }
+        }
+        if done != (1u32 << n) - 1 {
+            return Schedule::Unsupported("structural prerequisites are cyclic".into());
+        }
+    }
+    let full = (1u32 << n) - 1;
+    struct Search<'a, S: Simulator> {
+        sim: &'a mut S,
+        graph: &'a StepGraph,
+        prereq: Vec<u32>,
+        full: u32,
+        meter: &'a mut Meter,
+        failed: BTreeSet<(u32, usize)>,
+        witnesses: Vec<String>,
+        nodes: u64,
+    }
+    impl<S: Simulator> Search<'_, S> {
+        fn solve(
+            &mut self,
+            node: &S::Node,
+            done: u32,
+            units_left: usize,
+            acc: &mut Vec<Vec<usize>>,
+        ) -> Result<bool, SimError> {
+            if units_left == 0 {
+                return Ok(false);
+            }
+            if self.failed.contains(&(done, units_left)) {
+                return Ok(false);
+            }
+            let mut chosen = Vec::new();
+            let ok = self.extend(node, done, units_left, &mut chosen, 0, acc)?;
+            if !ok {
+                self.failed.insert((done, units_left));
+            }
+            Ok(ok)
+        }
+
+        fn extend(
+            &mut self,
+            node: &S::Node,
+            done: u32,
+            units_left: usize,
+            chosen: &mut Vec<usize>,
+            mask: u32,
+            acc: &mut Vec<Vec<usize>>,
+        ) -> Result<bool, SimError> {
+            if !chosen.is_empty() {
+                let after = done | mask;
+                let covers = after == self.full;
+                // No empty-unit retry: the last unit must cover the rest, an
+                // earlier one must leave something.
+                if (units_left == 1) == covers {
+                    if let Some(found) =
+                        self.try_unit(node, done, units_left, chosen, after, acc)?
+                    {
+                        return Ok(found);
+                    }
+                }
+            }
+            for i in 0..self.graph.steps.len() {
+                let bit = 1u32 << i;
+                if (done | mask) & bit != 0 || self.prereq[i] & !(done | mask) != 0 {
+                    continue;
+                }
+                chosen.push(i);
+                let found = self.extend(node, done, units_left, chosen, mask | bit, acc)?;
+                chosen.pop();
+                if found {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+
+        fn try_unit(
+            &mut self,
+            node: &S::Node,
+            _done: u32,
+            units_left: usize,
+            chosen: &[usize],
+            after: u32,
+            acc: &mut Vec<Vec<usize>>,
+        ) -> Result<Option<bool>, SimError> {
+            self.meter
+                .charge(Limit::Work, 1 + chosen.len() as u64)
+                .map_err(SimError::Limit)?;
+            self.nodes += 1;
+            let rules: Vec<Rule> = chosen
+                .iter()
+                .flat_map(|i| lower(&self.graph.steps[*i]))
+                .collect();
+            let last = units_left == 1;
+            match self.sim.trial(node, &rules, last)? {
+                Trial::Reject(reason) => {
+                    if self.witnesses.len() < 16 && !self.witnesses.contains(&reason) {
+                        self.witnesses.push(reason);
+                    }
+                    Ok(None)
+                }
+                Trial::Accept(child) => {
+                    acc.push(chosen.to_vec());
+                    if last {
+                        return Ok(Some(true));
+                    }
+                    let child = child.ok_or_else(|| SimError::Fatal("missing child".into()))?;
+                    if self.solve(&child, after, units_left - 1, acc)? {
+                        return Ok(Some(true));
+                    }
+                    acc.pop();
+                    Ok(None)
+                }
+            }
+        }
+    }
+    let root = sim.root();
+    let mut search = Search {
+        sim,
+        graph,
+        prereq,
+        full,
+        meter,
+        failed: BTreeSet::new(),
+        witnesses: Vec::new(),
+        nodes: 0,
+    };
+    for k in 1..=n {
+        let mut acc = Vec::new();
+        match search.solve(&root, 0, k, &mut acc) {
+            Ok(true) => return Schedule::Found(acc),
+            Ok(false) => {}
+            Err(SimError::Limit(limit)) => {
+                return Schedule::Interrupted {
+                    limit,
+                    k,
+                    nodes: search.nodes,
+                }
+            }
+            Err(SimError::Fatal(reason)) => return Schedule::Unsupported(reason),
+        }
+    }
+    Schedule::Exhausted {
+        witnesses: search.witnesses,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Goal and ground target (reference rewire)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rewire {
+    pub victim: RowId,
+    pub into: RowId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MigrationSpec {
+    pub rewires: Vec<Rewire>,
+}
+
+/// The goal: original pins, enrolled later source pins and the spec.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Goal {
+    pub origin: Pin,
+    pub dest_origin: Pin,
+    pub enrolled: Vec<Pin>,
+    pub spec: MigrationSpec,
+}
+
+impl WireDoc for Goal {
+    const FORMAT: &'static str = "brix.world.migration-goal@1";
+}
+
+impl Goal {
+    pub fn goal_ref(&self) -> Result<Ref, InputError> {
+        super::super::transition_contract::doc_ref(self)
+    }
+
+    /// Source pins in canonical order: origin first, then enrollments.
+    pub fn source_pins(&self) -> Vec<Pin> {
+        std::iter::once(self.origin)
+            .chain(self.enrolled.iter().copied())
+            .collect()
+    }
+
+    pub fn validate(&self) -> Result<(), InputError> {
+        let bad = |why: &str| Err(InputError::new("$.goal", why));
+        if self.dest_origin.manifest_digest != self.origin.manifest_digest {
+            return bad("dest_origin is outside the origin's world");
+        }
+        let mut last = self.origin.revision_seq;
+        for pin in &self.enrolled {
+            if pin.manifest_digest != self.origin.manifest_digest || pin.revision_seq <= last {
+                return bad("enrolled pins must be strictly later, ascending and unique");
+            }
+            last = pin.revision_seq;
+        }
+        if self.spec.rewires.is_empty() {
+            return bad("spec has no rewires");
+        }
+        let victims: BTreeSet<&RowId> = self.spec.rewires.iter().map(|r| &r.victim).collect();
+        if victims.len() != self.spec.rewires.len() {
+            return bad("two rewires name one victim");
+        }
+        for r in &self.spec.rewires {
+            if r.victim == r.into
+                || r.victim.relation != r.into.relation
+                || victims.contains(&r.into)
+            {
+                return bad("replacement must be a distinct, non-victim row of the same relation");
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Blocker {
+    /// A row outside the goal's snapshots uses a victim (a later-arriving use
+    /// is named until it is enrolled and the goal replotted).
+    ForeignReference {
+        source: RowId,
+        arrow: String,
+        target: RowId,
+    },
+    /// A frame row changed or disappeared at the destination after dest_origin.
+    ForeignEdit {
+        row: RowId,
+    },
+    SourceChanged {
+        row: RowId,
+    },
+    SuccessorOccupied {
+        source: RowId,
+        successor: RowId,
+    },
+    TargetMissing {
+        row: RowId,
+    },
+    Unit {
+        reason: String,
+    },
+}
+
+/// One `source → successor` obligation retained from a source pin.
+#[derive(Clone, Debug)]
+pub struct Obligation {
+    pub pin: Pin,
+    pub source: RowId,
+    pub source_fields: BTreeMap<String, String>,
+    pub successor: RowId,
+    pub successor_fields: BTreeMap<String, String>,
+}
+
+pub fn successor_id(manifest: &D, source: &RowId, replaced: &[(String, &Rewire)]) -> RowId {
+    let mut key = CanonWriter::new();
+    key.write_tag("brix.world.migration.rewire-key@1");
+    key.write_bytes(manifest.as_bytes());
+    key.write_str(&source.relation);
+    key.write_str(&source.key);
+    for (arrow, rewire) in replaced {
+        key.write_str(arrow);
+        key.write_str(&rewire.victim.relation);
+        key.write_str(&rewire.victim.key);
+        key.write_str(&rewire.into.relation);
+        key.write_str(&rewire.into.key);
+    }
+    RowId {
+        relation: source.relation.clone(),
+        key: format!("rewire/{}", key.digest(Domain::Value).to_hex()),
+    }
+}
+
+/// Enumerate obligations from the retained rows of every source pin, in
+/// canonical (pin order, row id) order. Rows identical across pins coalesce;
+/// a row that differs across pins is a conflicting directive.
+pub fn obligations(
+    schema: &Schema,
+    goal: &Goal,
+    pin_rows: &[(Pin, Rows)],
+    meter: &mut Meter,
+) -> Result<Result<Vec<Obligation>, InputError>, Limit> {
+    let victims: BTreeMap<&RowId, &Rewire> =
+        goal.spec.rewires.iter().map(|r| (&r.victim, r)).collect();
+    let mut out: Vec<Obligation> = Vec::new();
+    for (pin, rows) in pin_rows {
+        for (id, fields) in rows {
+            meter.charge(Limit::Work, 1)?;
+            let Some(rel) = schema.relations.get(&id.relation) else {
+                continue;
+            };
+            let mut replaced = Vec::new();
+            for (arrow, target_rel) in &rel.arrows {
+                let Some(key) = fields.get(arrow) else {
+                    continue;
+                };
+                let target = RowId {
+                    relation: target_rel.clone(),
+                    key: key.clone(),
+                };
+                if let Some(rewire) = victims.get(&target) {
+                    replaced.push((arrow.clone(), *rewire));
+                }
+            }
+            if replaced.is_empty() {
+                continue;
+            }
+            if victims.contains_key(id) {
+                return Ok(Err(InputError::new(
+                    "$.goal",
+                    "a victim row is itself a source of the rewire",
+                )));
+            }
+            let successor = successor_id(&goal.origin.manifest_digest, id, &replaced);
+            let mut successor_fields = fields.clone();
+            for (arrow, rewire) in &replaced {
+                successor_fields.insert(arrow.clone(), rewire.into.key.clone());
+            }
+            if let Some(existing) = out.iter().find(|o| o.source == *id) {
+                if existing.source_fields != *fields {
+                    return Ok(Err(InputError::new(
+                        "$.goal",
+                        "a source row differs across enrolled pins",
+                    )));
+                }
+                continue;
+            }
+            out.push(Obligation {
+                pin: *pin,
+                source: id.clone(),
+                source_fields: fields.clone(),
+                successor,
+                successor_fields,
+            });
+        }
+    }
+    out.sort_by(|a, b| (a.pin.revision_seq, &a.source).cmp(&(b.pin.revision_seq, &b.source)));
+    Ok(Ok(out))
+}
+
+/// The ground target for `now`, or the blockers that prevent one.
+pub enum Derived {
+    Target(GroundTarget),
+    Blocked(Vec<Blocker>),
+}
+
+pub fn derive_target(
+    schema: &Schema,
+    goal: &Goal,
+    obligations: &[Obligation],
+    frame: &Rows,
+    now: &Rows,
+    meter: &mut Meter,
+) -> Result<Derived, Limit> {
+    let victims: BTreeSet<&RowId> = goal.spec.rewires.iter().map(|r| &r.victim).collect();
+    let sources: BTreeSet<&RowId> = obligations.iter().map(|o| &o.source).collect();
+    let mut blockers: BTreeSet<Blocker> = BTreeSet::new();
+    let mut target = now.clone();
+    let mut producers: BTreeMap<RowId, BTreeSet<u64>> = BTreeMap::new();
+
+    // Frame: every destination-origin row outside the sources and victims is
+    // preserved unchanged.
+    for (id, fields) in frame {
+        meter.charge(Limit::Work, 1)?;
+        if sources.contains(id) || victims.contains(id) {
+            continue;
+        }
+        if now.get(id) != Some(fields) {
+            blockers.insert(Blocker::ForeignEdit { row: id.clone() });
+        }
+    }
+    let mut released: BTreeSet<RowId> = BTreeSet::new();
+    for (event, ob) in obligations.iter().enumerate() {
+        meter.charge(Limit::Work, 1 + ob.successor_fields.len() as u64)?;
+        match (now.get(&ob.source), now.get(&ob.successor)) {
+            (Some(actual), _) if *actual != ob.source_fields => {
+                blockers.insert(Blocker::SourceChanged {
+                    row: ob.source.clone(),
+                });
+            }
+            (Some(_), Some(actual)) if *actual == ob.successor_fields => {
+                // A committed prefix already published the exact successor.
+                released.insert(ob.source.clone());
+                target.remove(&ob.source);
+            }
+            (Some(_), Some(_)) => {
+                blockers.insert(Blocker::SuccessorOccupied {
+                    source: ob.source.clone(),
+                    successor: ob.successor.clone(),
+                });
+            }
+            (Some(_), None) => {
+                // Release the retained source row; demand the exact successor.
+                released.insert(ob.source.clone());
+                target.remove(&ob.source);
+                target.insert(ob.successor.clone(), ob.successor_fields.clone());
+                producers
+                    .entry(ob.successor.clone())
+                    .or_default()
+                    .insert(event as u64);
+            }
+            (None, Some(actual)) if *actual != ob.successor_fields => {
+                blockers.insert(Blocker::SuccessorOccupied {
+                    source: ob.source.clone(),
+                    successor: ob.successor.clone(),
+                });
+            }
+            (None, Some(_)) => {}
+            (None, None) => {
+                // A retired source cannot erase the ST obligation: the
+                // successor is still demanded from the retained directive.
+                target.insert(ob.successor.clone(), ob.successor_fields.clone());
+                producers
+                    .entry(ob.successor.clone())
+                    .or_default()
+                    .insert(event as u64);
+            }
+        }
+    }
+    for victim in &victims {
+        meter.charge(Limit::Work, 1)?;
+        if let Some(fields) = now.get(*victim) {
+            if frame.get(*victim) != Some(fields) {
+                blockers.insert(Blocker::ForeignEdit {
+                    row: (*victim).clone(),
+                });
+            }
+            target.remove(*victim);
+        }
+    }
+    for rewire in &goal.spec.rewires {
+        if !now.contains_key(&rewire.into) {
+            blockers.insert(Blocker::TargetMissing {
+                row: rewire.into.clone(),
+            });
+        }
+    }
+    // Surviving references to a victim or to a released source.
+    for (id, fields) in now {
+        meter.charge(Limit::Work, 1)?;
+        if released.contains(id) {
+            continue;
+        }
+        let Some(rel) = schema.relations.get(&id.relation) else {
+            continue;
+        };
+        for (arrow, target_rel) in &rel.arrows {
+            let Some(key) = fields.get(arrow) else {
+                continue;
+            };
+            let t = RowId {
+                relation: target_rel.clone(),
+                key: key.clone(),
+            };
+            if (victims.contains(&t) && !victims.contains(id)) || released.contains(&t) {
+                blockers.insert(Blocker::ForeignReference {
+                    source: id.clone(),
+                    arrow: arrow.clone(),
+                    target: t,
+                });
+            }
+        }
+    }
+    if blockers.is_empty() {
+        Ok(Derived::Target(GroundTarget {
+            rows: target,
+            producers,
+        }))
+    } else {
+        Ok(Derived::Blocked(blockers.into_iter().collect()))
+    }
+}
