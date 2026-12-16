@@ -41,9 +41,9 @@ use brix_kb::world::impact::transport::{
 };
 use brix_kb::world::transition_contract::{
     decode_doc_admit, decode_doc_canonical, doc_digest_of_bytes, doc_ref, encode_doc, parse_strict,
-    write_canonical_value, Engine, Map, Matches, Meter, MeterLimits, OrderMode, Pattern, Pin,
-    Point, Query, Ref, Rule2, Run, RunReport, Selection, Stop, Template, WireDoc, WireLimits,
-    WorldIds,
+    write_canonical_value, ApplyError, Engine, Map, Matches, Meter, MeterLimits, OrderMode,
+    Pattern, Pin, Point, Query, Ref, Residual, Response, Rule2, Run, RunFailure, RunReport,
+    Selection, Stop, Template, WireDoc, WireLimits, WorldIds,
 };
 use brix_kb::world::transition_preview::proof_gate::wire::Site as GateSite;
 use brix_kb::world::transition_preview::proof_publication::v2::{
@@ -93,8 +93,8 @@ pub const F8_COMMANDS: &[&str] = &[
 /// A command failure: an exit family, an error body and optional residual.
 struct Fail {
     exit: u8,
-    error: Value,
-    residual: Option<Value>,
+    error: ApplyError,
+    residual: Option<Residual>,
     stop: Option<Stop>,
     committed: Vec<ApplyReceipt>,
 }
@@ -103,7 +103,18 @@ impl Fail {
     fn new(exit: u8, kind: &str, message: impl Into<String>) -> Fail {
         Fail {
             exit,
-            error: json!({"kind": kind, "message": message.into()}),
+            error: match kind {
+                "usage" => ApplyError::Usage {
+                    message: message.into(),
+                },
+                "io" => ApplyError::Io {
+                    message: message.into(),
+                },
+                _ => ApplyError::Rejected {
+                    reason: kind.into(),
+                    message: message.into(),
+                },
+            },
             residual: None,
             stop: None,
             committed: Vec::new(),
@@ -122,13 +133,16 @@ impl Fail {
     fn unsupported(what: &str, why: &str) -> Fail {
         Fail {
             exit: EXIT_REJECTED_OR_UNKNOWN,
-            error: json!({"kind": "unsupported", "what": what, "reason": why}),
+            error: ApplyError::Unsupported {
+                what: what.into(),
+                reason: why.into(),
+            },
             residual: None,
             stop: None,
             committed: Vec::new(),
         }
     }
-    fn residual(mut self, residual: Value) -> Fail {
+    fn residual(mut self, residual: Residual) -> Fail {
         self.residual = Some(residual);
         self
     }
@@ -148,12 +162,11 @@ impl Fail {
         {
             return Fail {
                 exit: EXIT_REJECTED_OR_UNKNOWN,
-                error: json!({
-                    "kind": "delivery_indeterminate",
-                    "base": base,
-                    "request_key": request_key,
-                    "intent": request_digest.to_hex(),
-                }),
+                error: ApplyError::DeliveryIndeterminate {
+                    base: *base,
+                    intent: *request_digest,
+                    request_key: request_key.clone(),
+                },
                 residual: None,
                 stop: None,
                 committed: Vec::new(),
@@ -166,7 +179,7 @@ impl Fail {
         };
         Fail {
             exit,
-            error: json!({"kind": "refused", "refusal": refusal}),
+            error: ApplyError::Refused { refusal },
             residual: None,
             stop: None,
             committed: Vec::new(),
@@ -418,12 +431,21 @@ pub fn execute(args: &F8Args) -> u8 {
                 limits,
                 used,
                 stop: out.stop,
-                committed: Vec::new(),
+                committed: out.committed,
             };
-            emit(
-                RESULT_FORMAT,
-                json!({"outcome": out.outcome, "run": run_value(&report, &out.committed)}),
-            );
+            match serde_json::from_value::<Run<Value>>(out.outcome) {
+                Ok(outcome) => emit(
+                    RESULT_FORMAT,
+                    &Response {
+                        outcome,
+                        run: report,
+                    },
+                ),
+                Err(e) => {
+                    eprintln!("internal: outcome is not a Run: {e}");
+                    return EXIT_USAGE_OR_IO;
+                }
+            }
             out.exit
         }
         Err(f) => emit_failure(args, limits, &used, f),
@@ -439,28 +461,21 @@ fn emit_failure(args: &F8Args, limits: MeterLimits, used: &MeterLimits, f: Fail)
         limits,
         used: *used,
         stop: f.stop,
-        committed: Vec::new(),
+        committed: f.committed,
     };
     emit(
         ERROR_FORMAT,
-        json!({"error": f.error, "run": run_value(&report, &f.committed), "residual": f.residual}),
+        &RunFailure {
+            error: f.error,
+            run: report,
+            residual: f.residual,
+        },
     );
     f.exit
 }
 
-/// `RunReport` with its committed prefix. The F0 `RunReport.committed` field
-/// is still the empty F2 placeholder type, so the real receipts are spliced in
-/// here (CONTRACT-QUESTION in the lane report).
-fn run_value(report: &RunReport, committed: &[ApplyReceipt]) -> Value {
-    let mut value = serde_json::to_value(report).unwrap_or(Value::Null);
-    if let Some(map) = value.as_object_mut() {
-        map.insert("committed".into(), json!(committed));
-    }
-    value
-}
-
 /// Canonical bytes of `Doc{format, body}` followed by a newline.
-fn emit(format: &str, body: Value) {
+fn emit<T: Serialize>(format: &str, body: &T) {
     let value = json!({"format": format, "body": body});
     let mut out = Vec::new();
     match write_canonical_value(&value, &mut out) {
@@ -780,7 +795,7 @@ fn cmd_plot(cx: &mut Cx) -> Result<Out, Fail> {
             Ok(Out::finished(&body).input("goal", goal_ref).pin(req.target))
         }
         Plot::Blocked { residual } => Err(Fail::refused("blocked", "no plan is derivable")
-            .residual(json!({"kind": "blocked", "blockers": residual}))),
+            .residual(Residual::Blocked { blockers: residual })),
     }
 }
 
@@ -809,6 +824,14 @@ fn cmd_execute_next(cx: &mut Cx) -> Result<Out, Fail> {
     let plan: Plan = doc(&req.plan)?;
     let plan_ref = doc_ref(&plan)?;
     let mut receipts = Vec::new();
+    // The obligation (the first unit's step ids) and the remaining scope
+    // (steps per unit) travel with any refusal of this invocation's unit.
+    let obligation: Vec<String> = plan
+        .units
+        .first()
+        .map(|u| u.steps.iter().map(|d| d.0.to_hex()).collect())
+        .unwrap_or_default();
+    let remaining: Vec<u64> = plan.units.iter().map(|u| u.steps.len() as u64).collect();
     let first = match execute_next(
         &root,
         &goal,
@@ -817,12 +840,23 @@ fn cmd_execute_next(cx: &mut Cx) -> Result<Out, Fail> {
         &plan,
         &mut cx.meter,
         cx.budget,
-    )? {
-        Run::Finished(r) => r,
-        Run::Unfinished(stop) => {
-            let mut f = Fail::refused("unfinished", "execution stopped before publishing");
+    ) {
+        Ok(Run::Finished(r)) => r,
+        Ok(Run::Unfinished(stop)) => {
+            let mut f = Fail::refused("unfinished", "execution stopped before publishing")
+                .residual(Residual::Unevaluated {
+                    obligation,
+                    remaining_units: remaining,
+                    cursor: stop.unsearched.clone(),
+                });
             f.stop = Some(stop);
             return Err(f);
+        }
+        Err(e) => {
+            return Err(Fail::from(e).residual(Residual::RefusedUnit {
+                obligation,
+                remaining_units: remaining,
+            }))
         }
     };
     receipts.push(first);
@@ -905,8 +939,13 @@ fn continue_one(
         .map_err(|e| with_prefix(Fail::from(e)))?;
     let plan = match plot_result {
         Run::Unfinished(stop) => {
-            let mut f = Fail::refused("unfinished", "the next replot was interrupted")
-                .residual(json!({"kind": "unevaluated", "cursor": stop.unsearched}));
+            let mut f = Fail::refused("unfinished", "the next replot was interrupted").residual(
+                Residual::Unevaluated {
+                    obligation: Vec::new(),
+                    remaining_units: Vec::new(),
+                    cursor: stop.unsearched.clone(),
+                },
+            );
             f.stop = Some(stop);
             return Err(with_prefix(f));
         }
@@ -914,7 +953,7 @@ fn continue_one(
         Run::Finished(Plot::Blocked { residual }) => {
             return Err(with_prefix(
                 Fail::refused("blocked", "no plan is derivable after the committed prefix")
-                    .residual(json!({"kind": "blocked", "blockers": residual})),
+                    .residual(Residual::Blocked { blockers: residual }),
             ))
         }
         Run::Finished(Plot::Ready(plan)) => plan,
@@ -924,21 +963,24 @@ fn continue_one(
         .first()
         .map(|u| u.steps.iter().map(|d| d.0.to_hex()).collect())
         .unwrap_or_default();
-    let remaining: Vec<usize> = plan.units.iter().map(|u| u.steps.len()).collect();
+    let remaining: Vec<u64> = plan.units.iter().map(|u| u.steps.len() as u64).collect();
     match execute_next(root, goal, intent, head, &plan, &mut cx.meter, cx.budget) {
         Ok(Run::Finished(r)) => Ok(Step::Committed(r)),
         Ok(Run::Unfinished(stop)) => {
-            let mut f = Fail::refused("unfinished", "the next unit was interrupted")
-                .residual(json!({"kind": "unevaluated", "obligation": obligation,
-                       "remaining_units": remaining, "cursor": stop.unsearched}));
+            let mut f = Fail::refused("unfinished", "the next unit was interrupted").residual(
+                Residual::Unevaluated {
+                    obligation: obligation.clone(),
+                    remaining_units: remaining.clone(),
+                    cursor: stop.unsearched.clone(),
+                },
+            );
             f.stop = Some(stop);
             Err(with_prefix(f))
         }
-        Err(e) => Err(with_prefix(Fail::from(e).residual(json!({
-            "kind": "refused_unit",
-            "obligation": obligation,
-            "remaining_units": remaining,
-        })))),
+        Err(e) => Err(with_prefix(Fail::from(e).residual(Residual::RefusedUnit {
+            obligation,
+            remaining_units: remaining,
+        }))),
     }
 }
 
@@ -967,7 +1009,7 @@ fn cmd_finish(cx: &mut Cx) -> Result<Out, Fail> {
             "unfinished",
             "the goal is not satisfied at the supplied pin",
         )
-        .residual(json!({"kind": "remaining", "items": items}))),
+        .residual(Residual::Remaining { items })),
     }
 }
 
@@ -1357,13 +1399,17 @@ fn cmd_recheck(cx: &mut Cx) -> Result<Out, Fail> {
                     "missing_target",
                     "the retained violation is not present in the world",
                 )
-                .residual(json!({"kind": "recheck", "state": "missing_target"})))
+                .residual(Residual::Recheck {
+                    state: "missing_target".into(),
+                }))
             }
             Err(PreviewError::BudgetExceeded) => Err(Fail::refused(
                 "interrupted",
                 "the replay budget was exhausted before the dual was verified",
             )
-            .residual(json!({"kind": "recheck", "state": "interrupted"}))),
+            .residual(Residual::Recheck {
+                state: "interrupted".into(),
+            })),
             Err(e) => Err(Fail::preview(e)),
         };
     }

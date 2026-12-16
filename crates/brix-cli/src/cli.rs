@@ -1757,7 +1757,7 @@ fn parse_world_transition_args(args: &[String], json: bool) -> Result<Transition
     let command = "world transition";
     let invalid = || {
         CliUsageError::usage(
-            "usage: brix world transition <init|status|preview|apply|verify> ...\nRun 'brix --help' for the transition command arguments.",
+            "usage: brix world transition <init|status|preview|apply|verify> ... (alpha, positional)\n   or: brix world transition <match|instantiate|independence|preview|plot|execute-next|finish|verify-completion|verify|verify-plan|verify-log|verify-view|morphism-check|delta|sigma|pi|impact|recheck-claim> --world DIR --input FILE [--artifact FILE] [--engine scan|indexed] [--limit NAME=N]\nRun 'brix --help' for every command's request shape.",
             json,
             Some(command.into()),
         )
@@ -3485,6 +3485,31 @@ Commands:
   world transition verify <dir> <schema.json> <revision> <expected-commit-digest>
       Checked transitions for managed worlds. Init and status emit base JSON.
       A ready preview emits proposal JSON suitable for apply.
+
+  world transition <command> --world <dir> --input <request.json> [--artifact <file>]
+      [--engine scan|indexed] [--limit NAME=N]...   (Beta 1 contract F8)
+      Output: brix.cli.transition-result@2 / transition-error@2. Exit 0 success,
+      1 rejected/unfinished/unknown/stale/violated, 2 usage or I/O. --limit names:
+      work bytes firings unions rows nulls depth matches attempts kernel_steps kernel_depth.
+      <request.json> is an object (unknown fields refused); F0 documents are {{format, body}}.
+        match              {{pattern: Doc, query, pin}}
+        instantiate        {{template: Doc, query, selection, pin}}
+        independence       {{a: Doc<rule@2>, b: Doc<rule@2>, mode: parallel|sequential, pin}}
+        preview            {{base, request_key, steps, [purpose], [claims], [scope]}}
+        plot               {{goal: Doc, target, [bindings]}}
+        execute-next       {{goal: Doc, intent, target, plan: Doc, [continue_units], [claims], [scope]}}
+        finish             {{goal: Doc, target, [bindings]}}
+        verify-completion  {{goal: Doc, intent, target, completion: Doc}}
+        verify             {{edge}}
+        verify-plan        {{goal: Doc, intent, target, artifact: Ref}}   + --artifact plan file
+        verify-log         {{goal: Doc, spec: Doc, artifact: Ref}}        + --artifact log file
+        verify-view        {{kind: delta|sigma|pi, other_schema, morphism: Doc, pin, artifact: Ref}}
+                                                                        + --artifact view file
+        morphism-check     {{source_schema, target_schema, morphism: Doc}}
+        delta|sigma|pi     {{other_schema, morphism: Doc, pin}}  (world holds the target for delta,
+                                                                the source for sigma and pi)
+        impact             {{from, to, scope, [claims]}}
+        recheck-claim      {{target: claim target | retained_violation}}
 
   serve --stdio [--trusted-host]
       Run a long-running JSON-lines protocol (schema 'brix.serve@1') over

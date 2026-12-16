@@ -9,7 +9,7 @@
       "mutation": "a pattern naming an unknown relation",
       "scenario": "unknown_relation_pattern",
       "expect": {
-        "pointer": "/body/error/kind",
+        "pointer": "/body/error/reason",
         "equals": "invalid_input"
       }
     },
@@ -20,7 +20,7 @@
       "mutation": "an explicit selector that names no member of the match set",
       "scenario": "explicit_selector_names_no_member",
       "expect": {
-        "pointer": "/body/error/kind",
+        "pointer": "/body/error/reason",
         "equals": "instantiate_refused"
       }
     },
@@ -42,7 +42,7 @@
       "mutation": "a step of an unknown form",
       "scenario": "unknown_step_form",
       "expect": {
-        "pointer": "/body/error/kind",
+        "pointer": "/body/error/reason",
         "equals": "invalid_input"
       }
     },
@@ -53,7 +53,7 @@
       "mutation": "a target pin with a flipped revision digest",
       "scenario": "wrong_pin_digest",
       "expect": {
-        "pointer": "/body/error/kind",
+        "pointer": "/body/error/reason",
         "equals": "invalid_input"
       }
     },
@@ -64,7 +64,7 @@
       "mutation": "a plan with every unit removed",
       "scenario": "tampered_plan_units",
       "expect": {
-        "pointer": "/body/error/kind",
+        "pointer": "/body/error/reason",
         "equals": "refused"
       }
     },
@@ -75,7 +75,7 @@
       "mutation": "the goal checked before any unit was published",
       "scenario": "unsatisfied_goal",
       "expect": {
-        "pointer": "/body/error/kind",
+        "pointer": "/body/error/reason",
         "equals": "unfinished"
       }
     },
@@ -86,7 +86,7 @@
       "mutation": "a completion whose check names another goal",
       "scenario": "forged_completion",
       "expect": {
-        "pointer": "/body/error/kind",
+        "pointer": "/body/error/reason",
         "equals": "refused"
       }
     },
@@ -108,7 +108,7 @@
       "mutation": "artifact bytes that are not the document at the expected Ref",
       "scenario": "artifact_not_at_ref",
       "expect": {
-        "pointer": "/body/error/kind",
+        "pointer": "/body/error/reason",
         "equals": "artifact_digest"
       }
     },
@@ -119,7 +119,7 @@
       "mutation": "log bytes that are not the document at the expected Ref",
       "scenario": "log_not_at_ref",
       "expect": {
-        "pointer": "/body/error/kind",
+        "pointer": "/body/error/reason",
         "equals": "artifact_digest"
       }
     },
@@ -130,7 +130,7 @@
       "mutation": "view bytes that are not the document at the expected Ref",
       "scenario": "view_artifact_not_at_ref",
       "expect": {
-        "pointer": "/body/error/kind",
+        "pointer": "/body/error/reason",
         "equals": "artifact_digest"
       }
     },
@@ -141,7 +141,7 @@
       "mutation": "a morphism bound to the wrong source catalogue",
       "scenario": "morphism_wrong_catalogue",
       "expect": {
-        "pointer": "/body/error/kind",
+        "pointer": "/body/error/reason",
         "equals": "invalid_input"
       }
     },
@@ -152,7 +152,7 @@
       "mutation": "a morphism bound to the wrong source catalogue",
       "scenario": "mapping_wrong_catalogue",
       "expect": {
-        "pointer": "/body/error/kind",
+        "pointer": "/body/error/reason",
         "equals": "invalid_input"
       }
     },
@@ -163,7 +163,7 @@
       "mutation": "a morphism bound to the wrong source catalogue",
       "scenario": "mapping_wrong_catalogue",
       "expect": {
-        "pointer": "/body/error/kind",
+        "pointer": "/body/error/reason",
         "equals": "invalid_input"
       }
     },
@@ -174,7 +174,7 @@
       "mutation": "a morphism bound to the wrong source catalogue",
       "scenario": "mapping_wrong_catalogue",
       "expect": {
-        "pointer": "/body/error/kind",
+        "pointer": "/body/error/reason",
         "equals": "invalid_input"
       }
     },

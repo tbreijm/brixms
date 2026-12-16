@@ -1385,11 +1385,12 @@ macro_rules! placeholder {
     )*};
 }
 
+/// F2 `ApplyReceipt`: one confirmed publication (edge, request key, replay flag).
+pub use super::transition_preview::proof_publication::v2::ApplyReceipt;
+
 placeholder!(
     /// F3 placeholder.
     Conflict,
-    /// F2 placeholder.
-    ApplyReceipt,
     /// F2 placeholder.
     Refusal,
 );
@@ -1502,6 +1503,85 @@ pub struct RunReport {
 pub enum Run<T> {
     Finished(T),
     Unfinished(Stop),
+}
+
+/// F8 `Response<T>`: the body of a normal `brix.cli.transition-result@2`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Response<T> {
+    pub outcome: Run<T>,
+    pub run: RunReport,
+}
+
+/// F8 `ApplyError`: why a command did not produce its answer. `Refused`
+/// carries the F2 refusal of a gate or policy; `Rejected` names any other
+/// refusal (`reason` is a stable snake_case name such as `invalid_input`,
+/// `artifact_digest`, `missing_target`, `interrupted`, `unfinished`, `blocked`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ApplyError {
+    Refused {
+        refusal: super::transition_preview::proof_publication::v2::Refusal,
+    },
+    /// The post-HEAD outcome is unknown: the original key and intent are kept.
+    DeliveryIndeterminate {
+        #[serde(with = "pin_strict")]
+        base: Pin,
+        #[serde(with = "digest_hex")]
+        intent: D,
+        request_key: String,
+    },
+    Rejected {
+        reason: String,
+        message: String,
+    },
+    Unsupported {
+        what: String,
+        reason: String,
+    },
+    Usage {
+        message: String,
+    },
+    Io {
+        message: String,
+    },
+}
+
+/// F8 `Residual`: what is still outstanding after a failure.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Residual {
+    Blocked {
+        blockers: Vec<super::categorical::plot::Blocker>,
+    },
+    Remaining {
+        items: Vec<super::categorical::execute::CheckItem>,
+    },
+    /// Work that was not evaluated: the named obligation (step ids of the next
+    /// unit), the sizes of the remaining units and the unexamined cursors.
+    Unevaluated {
+        obligation: Vec<String>,
+        remaining_units: Vec<u64>,
+        cursor: Vec<Cursor>,
+    },
+    /// A unit that was refused, with the same obligation and remaining scope.
+    RefusedUnit {
+        obligation: Vec<String>,
+        remaining_units: Vec<u64>,
+    },
+    Recheck {
+        state: String,
+    },
+}
+
+/// F8 `RunFailure`: the body of `brix.cli.transition-error@2`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunFailure {
+    pub error: ApplyError,
+    pub run: RunReport,
+    #[serde(deserialize_with = "required_option")]
+    pub residual: Option<Residual>,
 }
 
 /// A reservation of live rows or nulls. Dropping it releases the allowance

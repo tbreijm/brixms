@@ -156,10 +156,38 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+fn managed_world_delta(root: &Path, from: Pin, to: Pin) -> Result<VerifiedDelta, DepError> {
+    use super::super::categorical::PinnedStore;
+    use super::super::transition_contract::MeterLimits;
+    let (store, _ids) = PinnedStore::open_proof_world(root).map_err(|e| DepError::Store {
+        reason: e.to_string(),
+    })?;
+    // The command has no caller meter: bound the scan-diff generously.
+    let mut m = Meter::new(MeterLimits {
+        work: 1 << 30,
+        bytes: 1 << 32,
+        rows: 1 << 24,
+        depth: 256,
+        ..MeterLimits::default()
+    });
+    match super::delta::verify_delta(&store, from, to, &mut m)? {
+        Run::Finished(d) => Ok(d),
+        Run::Unfinished(_) => Err(DepError::Invalid {
+            reason: "managed-world delta exceeds the internal allowance".into(),
+        }),
+    }
+}
+
 /// Exact delta between two pinned revisions of a real world. Program and
 /// execution-profile coordinates are attested by each revision.
 pub fn world_delta(root: &Path, from: Pin, to: Pin) -> Result<VerifiedDelta, DepError> {
-    let world = WorldSession::open_for_views(root).map_err(werr)?;
+    let world = match WorldSession::open_for_views(root) {
+        Ok(world) => world,
+        // A managed (policy @2) world is read through its authenticated proof
+        // store: the same exact scan-diff, never a writer.
+        Err(WorldError::TransitionWriteRequired) => return managed_world_delta(root, from, to),
+        Err(e) => return Err(werr(e)),
+    };
     if world.manifest().digest() != from.manifest_digest
         || from.manifest_digest != to.manifest_digest
     {

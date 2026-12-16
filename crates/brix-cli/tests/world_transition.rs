@@ -775,7 +775,7 @@ fn tamper_matrix_is_refused_without_publication() {
         &["--artifact", bad.to_str().unwrap()],
     );
     assert_eq!(r.code, 1);
-    assert_eq!(r.body()["error"]["kind"], "artifact_digest");
+    assert_eq!(r.body()["error"]["reason"], "artifact_digest");
     assert_eq!(head(&w), head_before);
     assert_eq!(tree(&w.root), before);
     // The untampered plan still executes: the matrix refused each case for its
@@ -859,7 +859,7 @@ fn refused_second_unit_preserves_prefix_on_wire() {
     let v = run(&w, "verify", &json!({"edge": receipts[0]["edge"]}), &[]);
     assert_eq!(v.code, 0, "{}", String::from_utf8_lossy(&v.stdout));
     // Remaining scope: an explicit stop frontier, not an empty success.
-    assert_eq!(r.body()["error"]["kind"], "unfinished");
+    assert_eq!(r.body()["error"]["reason"], "unfinished");
     assert!(r.body()["run"]["stop"]["unsearched"]
         .as_array()
         .is_some_and(|u| !u.is_empty()));
@@ -964,7 +964,7 @@ fn false_recheck_reports_verified_violation_without_grade() {
     absent["digest"] = json!("0".repeat(64));
     let m = run(&w, "recheck-claim", &target(&site, &absent), &[]);
     assert_eq!(m.code, 1);
-    assert_eq!(m.body()["error"]["kind"], "missing_target");
+    assert_eq!(m.body()["error"]["reason"], "missing_target");
     assert_eq!(m.body()["residual"]["state"], "missing_target");
     // Interrupted: a tiny replay budget is never reported as a violation.
     let cut = run(
@@ -975,7 +975,7 @@ fn false_recheck_reports_verified_violation_without_grade() {
     );
     assert_eq!(cut.code, 1);
     assert_eq!(
-        cut.body()["error"]["kind"],
+        cut.body()["error"]["reason"],
         "interrupted",
         "{}",
         String::from_utf8_lossy(&cut.stdout)
@@ -1389,4 +1389,142 @@ fn acceptance_uses_production_entrypoint_after_its_owner() {
         ran.push(name.to_string());
     }
     assert_eq!(ran.len(), 18);
+}
+
+/// Gate-role tamper (matrix row `gate_role`): a retained violation whose
+/// Authorization report was rewritten as Integrity and rehashed consistently
+/// (valid canonical bytes, matching digest, file stored under the new name)
+/// must still be refused, because the dual is REPLAYED, not trusted. Kills the
+/// mutation "verify_violation accepts any well-formed retained blob" (drop the
+/// `slot.into_inner() == Some(blob)` replay equality in v2::verify_violation).
+#[test]
+fn tamper_matrix_gate_role_swap_with_consistent_rehash_is_refused() {
+    use brix_kb::world::transition_preview::proof_publication::v2::{
+        GateViolation, VIOLATION_FORMAT,
+    };
+    let w = world(grant_policy(), &[], &["m1"], false);
+    let removal = vec![Rule {
+        left: [(rid("motif", "m1"), flds(&[]))].into_iter().collect(),
+        interface: Rows::new(),
+        right: Rows::new(),
+    }];
+    let request =
+        v2::unchecked_request(&w.root, w.seeded, removal, "early", Purpose::Direct).unwrap();
+    let ApplyError::Refused(refusal) = v2::apply2(&w.root, &request, kb_budget()).unwrap_err()
+    else {
+        panic!("a violated gate must refuse")
+    };
+    let evidence = refusal.evidence.clone().unwrap();
+    let site = serde_json::to_value(refusal.site.clone().unwrap()).unwrap();
+    let dir = w.root.join("violations");
+    let original = fs::read(dir.join(format!("{}.json", evidence.digest.to_hex()))).unwrap();
+    let blob: GateViolation = serde_json::from_slice(&original).unwrap();
+    // Control: the re-encoding is byte-identical, so the forgery below differs
+    // ONLY in the role.
+    assert_eq!(serde_json::to_vec(&blob).unwrap(), original);
+    let mut forged: Value = serde_json::from_slice(&original).unwrap();
+    assert_eq!(forged["report"]["target"]["role"], "authorization");
+    forged["report"]["target"]["role"] = json!("integrity");
+    let forged_blob: GateViolation = serde_json::from_value(forged).unwrap();
+    let digest = forged_blob.digest().unwrap();
+    assert_ne!(digest, evidence.digest);
+    fs::write(
+        dir.join(format!("{}.json", digest.to_hex())),
+        serde_json::to_vec(&forged_blob).unwrap(),
+    )
+    .unwrap();
+    let forged_ref = json!({"format": VIOLATION_FORMAT, "digest": digest.to_hex()});
+    let target = |ev: &Value| {
+        json!({"target": {"kind": "retained_violation",
+            "request": serde_json::to_value(&request).unwrap(), "site": site, "evidence": ev}})
+    };
+    let before = tree(&w.root);
+    let head_before = head(&w);
+    let bad = run(&w, "recheck-claim", &target(&forged_ref), &[]);
+    assert_eq!(bad.code, 1, "{}", String::from_utf8_lossy(&bad.stdout));
+    assert_eq!(bad.body()["error"]["kind"], "refused");
+    assert_eq!(bad.body()["error"]["refusal"]["kind"], "invalid_record");
+    assert_ne!(bad.value()["kind"], "violated");
+    assert_eq!(head(&w), head_before);
+    assert_eq!(tree(&w.root), before);
+    // The genuine record still verifies as Violated with no grade.
+    let ok = run(
+        &w,
+        "recheck-claim",
+        &target(&serde_json::to_value(&evidence).unwrap()),
+        &[],
+    );
+    assert_eq!(ok.value()["kind"], "violated");
+    assert_eq!(ok.value()["grade"], Value::Null);
+}
+
+/// Real refusal across separate invocations. A gate refusal is NOT reachable
+/// here: the planner simulates every unit against the gates, so a plan that
+/// verifies cannot be gate-refused at its own parent. The real-world refusal
+/// of a stale plan is a foreign write that lands between two invocations.
+#[test]
+fn refused_second_unit_after_foreign_write_preserves_prefix_on_wire() {
+    let w = world(
+        two_unit_policy(),
+        &[("a", "draft", "one"), ("b", "draft", "two")],
+        &["draft"],
+        false,
+    );
+    let (_, artifact) = plotted(&w);
+    // Invocation 1: unit 1 commits (continue_units 0).
+    let first = run(
+        &w,
+        "execute-next",
+        &exec_input(&w, w.seeded, &artifact, 0),
+        &[],
+    );
+    assert_eq!(first.code, 0, "{}", String::from_utf8_lossy(&first.stdout));
+    let r1 = first.body()["run"]["committed"][0].clone();
+    assert_eq!(r1["edge"]["parent"], pin_json(w.seeded));
+    // A foreign write lands through the checked writer and moves the parent.
+    let foreign = v2::preview_unit(
+        &w.root,
+        current_base(&w.root).unwrap(),
+        vec![add_rule(vec![(rid("song", "foreign"), flds(&[]))])],
+        "foreign",
+        Purpose::Direct,
+        kb_budget(),
+    )
+    .unwrap();
+    let f = v2::apply_unit(&w.root, &foreign, kb_budget()).unwrap();
+    let head = current_base(&w.root).unwrap();
+    assert_eq!(head, f.child);
+    assert_ne!(head, w.seeded);
+    // Invocation 2: the ORIGINAL plan, unit 2 now stale.
+    let before = tree(&w.root);
+    let second = run(
+        &w,
+        "execute-next",
+        &exec_input(&w, w.seeded, &artifact, 0),
+        &[],
+    );
+    assert_eq!(
+        second.code,
+        1,
+        "{}",
+        String::from_utf8_lossy(&second.stdout)
+    );
+    assert_eq!(second.json["format"], "brix.cli.transition-error@2");
+    assert_eq!(second.body()["run"]["committed"], json!([]));
+    // The named obligation and the remaining scope are on the wire.
+    assert_eq!(second.body()["residual"]["kind"], "refused_unit");
+    assert!(!second.body()["residual"]["obligation"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(!second.body()["residual"]["remaining_units"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    // HEAD is exactly the foreign write's child; nothing was published.
+    assert_eq!(pin_json(current_base(&w.root).unwrap()), pin_json(f.child));
+    assert_eq!(tree(&w.root), before);
+    // The prefix receipt from invocation 1 still verifies.
+    let v = run(&w, "verify", &json!({"edge": r1["edge"]}), &[]);
+    assert_eq!(v.code, 0, "{}", String::from_utf8_lossy(&v.stdout));
 }
