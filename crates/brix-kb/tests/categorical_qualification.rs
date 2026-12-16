@@ -215,6 +215,7 @@ fn qualification_child() {
         origin: pin,
         dest_origin: pin,
         enrolled: vec![],
+        spec_ref: None,
         spec: MigrationSpec {
             rewires,
             ..Default::default()

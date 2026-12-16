@@ -840,6 +840,19 @@ pub struct Rewire {
     pub into: RowId,
 }
 
+/// A directive retirement (F3 `retire`): every row of `relation` whose `arrow`
+/// points at `victim` is a directive about the victim. It is NOT a source of
+/// the rewire (no successor is derived from it); the goal requires its removal,
+/// ordered before or together with the victim by the arrow edge. The directive
+/// stays in the goal's retained origin for every check.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Retirement {
+    pub relation: String,
+    pub arrow: String,
+    pub victim: RowId,
+}
+
 /// A same-key revision: the destination-origin row `row` keeps its key and
 /// every arrow and takes the attribute values in `set` (F3 `SuccessorKey::Same`).
 /// The planner emits it as one in-place `Update` step (`Rule2`), never as
@@ -873,6 +886,13 @@ pub struct MigrationSpec {
         serialize_with = "sorted"
     )]
     pub revise: Vec<Revision>,
+    /// Directive retirements (F3 `retire`). Absent in every earlier goal.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "sorted"
+    )]
+    pub retire: Vec<Retirement>,
     /// Source-to-target TGDs with existential heads (F3 migration chase).
     /// Absent in every earlier goal, so earlier goal identities are unchanged.
     #[serde(
@@ -903,7 +923,40 @@ pub struct MigrationSpec {
     pub denials: Vec<super::migrate_constraints::Denial>,
 }
 
+impl WireDoc for MigrationSpec {
+    const FORMAT: &'static str = "brix.world.migration-spec@1";
+}
+
 impl MigrationSpec {
+    /// The spec's content address.
+    pub fn spec_ref(&self) -> Result<Ref, InputError> {
+        super::super::transition_contract::doc_ref(self)
+    }
+
+    /// Whether the row is a retired directive.
+    pub fn retires(&self, schema: &Schema, id: &RowId, fields: &BTreeMap<String, String>) -> bool {
+        self.retire.iter().any(|r| {
+            id.relation == r.relation
+                && fields.get(&r.arrow) == Some(&r.victim.key)
+                && schema
+                    .relations
+                    .get(&r.relation)
+                    .and_then(|rel| rel.arrows.get(&r.arrow))
+                    == Some(&r.victim.relation)
+        })
+    }
+
+    /// The retired directive rows present in `rows`.
+    pub fn retired_rows(&self, schema: &Schema, rows: &Rows) -> BTreeSet<RowId> {
+        if self.retire.is_empty() {
+            return BTreeSet::new();
+        }
+        rows.iter()
+            .filter(|(id, f)| self.retires(schema, id, f))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     pub fn constraints(&self) -> super::migrate_constraints::Constraints<'_> {
         super::migrate_constraints::Constraints {
             tgds: &self.target_tgds,
@@ -920,6 +973,13 @@ pub struct Goal {
     pub origin: Pin,
     pub dest_origin: Pin,
     pub enrolled: Vec<Pin>,
+    /// The content address of `spec` as a document
+    /// (`brix.world.migration-spec@1`). When present, every record derived
+    /// from the goal names the spec by this digest and `validate` refuses a
+    /// spec that does not hash to it (a substituted spec). Absent in every
+    /// earlier goal, so earlier goal, plan and completion bytes are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_ref: Option<Ref>,
     pub spec: MigrationSpec,
 }
 
@@ -943,6 +1003,11 @@ impl Goal {
         let bad = |why: &str| Err(InputError::new("$.goal", why));
         if self.dest_origin.manifest_digest != self.origin.manifest_digest {
             return bad("dest_origin is outside the origin's world");
+        }
+        if let Some(named) = &self.spec_ref {
+            if *named != self.spec.spec_ref()? {
+                return bad("spec does not match its content address");
+            }
         }
         let mut last = self.origin.revision_seq;
         for pin in &self.enrolled {
@@ -978,6 +1043,18 @@ impl Goal {
         let victims: BTreeSet<&RowId> = self.spec.rewires.iter().map(|r| &r.victim).collect();
         if victims.len() != self.spec.rewires.len() {
             return bad("two rewires name one victim");
+        }
+        let retired: BTreeSet<&Retirement> = self.spec.retire.iter().collect();
+        if retired.len() != self.spec.retire.len()
+            || self
+                .spec
+                .retire
+                .iter()
+                .any(|r| !victims.contains(&r.victim) || r.relation == r.victim.relation)
+        {
+            return bad(
+                "a retirement must be unique and name a rewired victim from another relation",
+            );
         }
         for r in &self.spec.rewires {
             if r.victim == r.into
@@ -1077,6 +1154,18 @@ pub fn obligations(
 ) -> Result<Result<Vec<Obligation>, InputError>, Limit> {
     let victims: BTreeMap<&RowId, &Rewire> =
         goal.spec.rewires.iter().map(|r| (&r.victim, r)).collect();
+    for r in &goal.spec.retire {
+        let declared = schema
+            .relations
+            .get(&r.relation)
+            .and_then(|rel| rel.arrows.get(&r.arrow));
+        if declared != Some(&r.victim.relation) {
+            return Ok(Err(InputError::new(
+                "$.goal",
+                "a retirement names an undeclared relation or arrow",
+            )));
+        }
+    }
     let mut out: Vec<Obligation> = Vec::new();
     for (pin, rows) in pin_rows {
         for (id, fields) in rows {
@@ -1084,6 +1173,10 @@ pub fn obligations(
             let Some(rel) = schema.relations.get(&id.relation) else {
                 continue;
             };
+            if goal.spec.retires(schema, id, fields) {
+                // A directive about the victim: removed, never rewired.
+                continue;
+            }
             let mut replaced = Vec::new();
             for (arrow, target_rel) in &rel.arrows {
                 let Some(key) = fields.get(arrow) else {
@@ -1165,6 +1258,7 @@ pub fn derive_target_with(
     let victims: BTreeSet<&RowId> = goal.spec.rewires.iter().map(|r| &r.victim).collect();
     let sources: BTreeSet<&RowId> = obligations.iter().map(|o| &o.source).collect();
     let revised: BTreeSet<&RowId> = goal.spec.revise.iter().map(|r| &r.row).collect();
+    let retiring = goal.spec.retired_rows(schema, frame);
     let mut blockers: BTreeSet<Blocker> = BTreeSet::new();
     let mut target = now.clone();
     let mut producers: BTreeMap<RowId, BTreeSet<u64>> = BTreeMap::new();
@@ -1173,7 +1267,11 @@ pub fn derive_target_with(
     // preserved unchanged.
     for (id, fields) in frame {
         meter.charge(Limit::Work, 1)?;
-        if sources.contains(id) || victims.contains(id) || revised.contains(id) {
+        if sources.contains(id)
+            || victims.contains(id)
+            || revised.contains(id)
+            || retiring.contains(id)
+        {
             continue;
         }
         if now.get(id) != Some(fields) {
@@ -1248,6 +1346,15 @@ pub fn derive_target_with(
             }
         }
     }
+    for row in &retiring {
+        meter.charge(Limit::Work, 1)?;
+        if let Some(fields) = now.get(row) {
+            if frame.get(row) != Some(fields) {
+                blockers.insert(Blocker::ForeignEdit { row: row.clone() });
+            }
+            target.remove(row);
+        }
+    }
     for victim in &victims {
         meter.charge(Limit::Work, 1)?;
         if let Some(fields) = now.get(*victim) {
@@ -1310,7 +1417,7 @@ pub fn derive_target_with(
     // Surviving references to a victim or to a released source.
     for (id, fields) in now {
         meter.charge(Limit::Work, 1)?;
-        if released.contains(id) {
+        if released.contains(id) || retiring.contains(id) {
             continue;
         }
         let Some(rel) = schema.relations.get(&id.relation) else {
@@ -1324,7 +1431,10 @@ pub fn derive_target_with(
                 relation: target_rel.clone(),
                 key: key.clone(),
             };
-            if (victims.contains(&t) && !victims.contains(id)) || released.contains(&t) {
+            if (victims.contains(&t) && !victims.contains(id))
+                || released.contains(&t)
+                || retiring.contains(&t)
+            {
                 blockers.insert(Blocker::ForeignReference {
                     source: id.clone(),
                     arrow: arrow.clone(),

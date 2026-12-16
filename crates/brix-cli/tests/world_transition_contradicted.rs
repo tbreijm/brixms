@@ -152,6 +152,7 @@ fn plot_contradicted_exits_one_with_both_origins_and_leaves_the_tree_unchanged()
         origin: seeded,
         dest_origin: seeded,
         enrolled: vec![],
+        spec_ref: None,
         spec: MigrationSpec {
             st: vec![studio()],
             ..Default::default()

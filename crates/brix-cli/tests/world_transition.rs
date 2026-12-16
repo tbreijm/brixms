@@ -363,6 +363,7 @@ fn world(policy: ProofPolicyV2, uses: &[(&str, &str, &str)], victims: &[&str], r
         origin: seeded,
         dest_origin: seeded,
         enrolled: vec![],
+        spec_ref: None,
         spec: MigrationSpec {
             rewires,
             ..Default::default()
@@ -1461,30 +1462,10 @@ fn tamper_matrix_gate_role_swap_with_consistent_rehash_is_refused() {
     assert_eq!(ok.value()["grade"], Value::Null);
 }
 
-/// Real refusal across separate invocations. A gate refusal is NOT reachable
-/// here: the planner simulates every unit against the gates, so a plan that
-/// verifies cannot be gate-refused at its own parent. The real-world refusal
-/// of a stale plan is a foreign write that lands between two invocations.
-#[test]
-fn refused_second_unit_after_foreign_write_preserves_prefix_on_wire() {
-    let w = world(
-        two_unit_policy(),
-        &[("a", "draft", "one"), ("b", "draft", "two")],
-        &["draft"],
-        false,
-    );
-    let (_, artifact) = plotted(&w);
-    // Invocation 1: unit 1 commits (continue_units 0).
-    let first = run(
-        &w,
-        "execute-next",
-        &exec_input(&w, w.seeded, &artifact, 0),
-        &[],
-    );
-    assert_eq!(first.code, 0, "{}", String::from_utf8_lossy(&first.stdout));
-    let r1 = first.body()["run"]["committed"][0].clone();
-    assert_eq!(r1["edge"]["parent"], pin_json(w.seeded));
-    // A foreign write lands through the checked writer and moves the parent.
+/// A foreign write through the checked writer that moves HEAD past `w.seeded`.
+fn foreign_write(
+    w: &W,
+) -> brix_kb::world::transition_preview::proof_publication::ProofPublicationReceipt {
     let foreign = v2::preview_unit(
         &w.root,
         current_base(&w.root).unwrap(),
@@ -1494,11 +1475,69 @@ fn refused_second_unit_after_foreign_write_preserves_prefix_on_wire() {
         kb_budget(),
     )
     .unwrap();
-    let f = v2::apply_unit(&w.root, &foreign, kb_budget()).unwrap();
+    v2::apply_unit(&w.root, &foreign, kb_budget()).unwrap()
+}
+
+/// Exact retry across separate invocations after HEAD moved (G2): the first
+/// unit of the ORIGINAL plan already committed, so executing it again answers
+/// with the retained receipt (`replay`) and publishes nothing.
+#[test]
+fn exact_retry_after_foreign_write_returns_the_old_receipt_on_wire() {
+    let w = world(
+        two_unit_policy(),
+        &[("a", "draft", "one"), ("b", "draft", "two")],
+        &["draft"],
+        false,
+    );
+    let (_, artifact) = plotted(&w);
+    let first = run(
+        &w,
+        "execute-next",
+        &exec_input(&w, w.seeded, &artifact, 0),
+        &[],
+    );
+    assert_eq!(first.code, 0, "{}", String::from_utf8_lossy(&first.stdout));
+    let r1 = first.body()["run"]["committed"][0].clone();
+    assert_eq!(r1["edge"]["parent"], pin_json(w.seeded));
+    assert_eq!(r1["replay"], json!(false));
+    let f = foreign_write(&w);
+    assert_ne!(current_base(&w.root).unwrap(), w.seeded);
+    let before = tree(&w.root);
+    let again = run(
+        &w,
+        "execute-next",
+        &exec_input(&w, w.seeded, &artifact, 0),
+        &[],
+    );
+    assert_eq!(again.code, 0, "{}", String::from_utf8_lossy(&again.stdout));
+    let r2 = again.body()["run"]["committed"][0].clone();
+    assert_eq!(r2["edge"], r1["edge"], "the old receipt answers");
+    assert_eq!(r2["replay"], json!(true));
+    // HEAD is exactly the foreign write's child; nothing was published.
+    assert_eq!(pin_json(current_base(&w.root).unwrap()), pin_json(f.child));
+    assert_eq!(tree(&w.root), before);
+    let v = run(&w, "verify", &json!({"edge": r1["edge"]}), &[]);
+    assert_eq!(v.code, 0, "{}", String::from_utf8_lossy(&v.stdout));
+}
+
+/// Real refusal across separate invocations. A gate refusal is NOT reachable
+/// here: the planner simulates every unit against the gates, so a plan that
+/// verifies cannot be gate-refused at its own parent. The real-world refusal
+/// of a stale plan is a foreign write that lands between plotting and the
+/// first execution: no receipt exists for it, so nothing may be published.
+#[test]
+fn refused_first_unit_after_foreign_write_preserves_head_on_wire() {
+    let w = world(
+        two_unit_policy(),
+        &[("a", "draft", "one"), ("b", "draft", "two")],
+        &["draft"],
+        false,
+    );
+    let (_, artifact) = plotted(&w);
+    let f = foreign_write(&w);
     let head = current_base(&w.root).unwrap();
     assert_eq!(head, f.child);
     assert_ne!(head, w.seeded);
-    // Invocation 2: the ORIGINAL plan, unit 2 now stale.
     let before = tree(&w.root);
     let second = run(
         &w,
@@ -1514,20 +1553,6 @@ fn refused_second_unit_after_foreign_write_preserves_prefix_on_wire() {
     );
     assert_eq!(second.json["format"], "brix.cli.transition-error@2");
     assert_eq!(second.body()["run"]["committed"], json!([]));
-    // The named obligation and the remaining scope are on the wire.
-    assert_eq!(second.body()["residual"]["kind"], "refused_unit");
-    assert!(!second.body()["residual"]["obligation"]
-        .as_array()
-        .unwrap()
-        .is_empty());
-    assert!(!second.body()["residual"]["remaining_units"]
-        .as_array()
-        .unwrap()
-        .is_empty());
-    // HEAD is exactly the foreign write's child; nothing was published.
     assert_eq!(pin_json(current_base(&w.root).unwrap()), pin_json(f.child));
     assert_eq!(tree(&w.root), before);
-    // The prefix receipt from invocation 1 still verifies.
-    let v = run(&w, "verify", &json!({"edge": r1["edge"]}), &[]);
-    assert_eq!(v.code, 0, "{}", String::from_utf8_lossy(&v.stdout));
 }

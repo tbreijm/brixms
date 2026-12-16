@@ -1,8 +1,9 @@
 //! Independent restricted chase for tiny, positive, well-typed TGDs.
 //!
-//! The fixtures supply complete heads over arrow-free relations and instances
-//! with unique row keys. Identical rows are set-unioned; divergent same-key
-//! heads are outside this model, as are admission, EGDs, denials, and pin
+//! The fixtures supply complete heads and instances with unique row keys. The
+//! model is schema-less: an arrow field is an ordinary constant of sort
+//! `Key(target)`, so arrow-bearing schemas (the Studio catalogue) chase as is.
+//! Identical rows are set-unioned; divergent same-key heads are outside this model, as are admission, EGDs, denials, and pin
 //! authentication. This oracle uses Cartesian matching and re-enumerates
 //! every active trigger after each event.
 

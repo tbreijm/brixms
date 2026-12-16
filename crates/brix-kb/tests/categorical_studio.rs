@@ -7,7 +7,7 @@ use brix_kb::world::categorical::execute::{
 };
 use brix_kb::world::categorical::plot::rows_digest;
 use brix_kb::world::categorical::plot::{
-    lower, successor_id, Blocker, Goal, MigrationSpec, Rewire, Step,
+    lower, successor_id, Blocker, Goal, MigrationSpec, Retirement, Rewire, Step,
 };
 use brix_kb::world::categorical::{Catalogue, PinnedStore};
 use brix_kb::world::impact::classify::{
@@ -344,18 +344,27 @@ impl Studio {
 }
 
 fn goal_at(p: Pin) -> Goal {
+    let spec = MigrationSpec {
+        st: vec![],
+        rewires: vec![Rewire {
+            victim: id("motif", OLD),
+            into: id("motif", NEW),
+        }],
+        retire: vec![Retirement {
+            relation: "cons".into(),
+            arrow: "from".into(),
+            victim: id("motif", OLD),
+        }],
+        ..Default::default()
+    };
     Goal {
         origin: p,
         dest_origin: p,
         enrolled: vec![],
-        spec: MigrationSpec {
-            st: vec![],
-            rewires: vec![Rewire {
-                victim: id("motif", OLD),
-                into: id("motif", NEW),
-            }],
-            ..Default::default()
-        },
+        // The Studio goal names its spec by content address; every record
+        // derived from it carries that digest.
+        spec_ref: Some(spec.spec_ref().unwrap()),
+        spec,
     }
 }
 
@@ -835,8 +844,8 @@ fn studio_chase_plan_execute_verify() {
     assert_eq!(rows_digest(&oracle_target), plan.units[1].after.0);
     let after_unit0 = oracle_apply(&sch, &start, &unit_rules(&plan, 0));
     assert_eq!(rows_digest(&after_unit0), plan.units[0].after.0);
-    // Origin chase: one firing per source row referencing the victim (two uses
-    // plus the directive row, see LANE-REPORT gap G1).
+    // Origin chase: one firing per source row referencing the victim (the two
+    // uses; the retired directive is not a source).
     let fires = plan
         .chase
         .log
@@ -849,7 +858,7 @@ fn studio_chase_plan_execute_verify() {
             )
         })
         .count();
-    assert_eq!(fires, 3);
+    assert_eq!(fires, 2);
 
     // -- 2. Execute unit 0 from its real pin.
     let verified = fin(verify_plan(
@@ -954,7 +963,7 @@ fn studio_chase_plan_execute_verify() {
     }
     // Step level: exactly the two steps that touch song-a's uses (the
     // successor add and the old-use delete) may change its membership; the
-    // other three steps (directive successor, song-b's two) are Stable for it.
+    // other two steps (song-b's) are Stable for it.
     let a_impacts: Vec<bool> = imp.sites[..steps0.len()]
         .iter()
         .map(|site| {
@@ -973,40 +982,48 @@ fn studio_chase_plan_execute_verify() {
         .collect();
     assert_eq!(a_impacts.iter().filter(|c| **c).count(), 2, "{a_impacts:?}");
     assert_eq!(a_impacts.iter().filter(|c| !**c).count(), steps0.len() - 2);
-    // KNOWN GAP G1 (characterization): the planner has no retire-directive
-    // spec, so it treats the directive as one more source row of the victim
-    // and plans a self-directive successor (from == into == canonical).
-    assert!(oracle_target.iter().any(|(k, f)| k.relation == "cons"
-        && k.key.starts_with("rewire/")
-        && f["from"] == NEW
-        && f["into"] == NEW));
+    // G1 closed: the directive is retired by the spec, not rewired. The final
+    // target has both canonical successors, no directive row at all and no
+    // from == into row.
+    assert!(oracle_target.keys().all(|k| k.relation != "cons"));
+    assert!(oracle_target
+        .values()
+        .all(|f| f.get("from").is_none() || f.get("from") != f.get("into")));
+    assert!(!after_unit0
+        .keys()
+        .any(|k| k.relation == "cons" && k.key.starts_with("rewire/")));
+    assert!(
+        after_unit0.contains_key(&id("cons", "cons-1")),
+        "the directive survives unit 0 (the guard needs it)"
+    );
 
     // Retry of the first intent/key: the old receipt, no second HEAD update.
     let head_before = head_bytes(&root);
-    // GAP G2: `execute_next` re-verifies the plan by replotting at the historical
-    // pin, and the plot simulator copies the live (advanced) world, so the exact
-    // retry is refused at that layer. The retained-retry contract is therefore
-    // exercised at the checked-publication layer `execute_next` itself uses.
-    assert!(execute_next(
+    // G2 closed: HEAD has moved past the plan's pin, yet the historical plan
+    // still verifies (the simulator rewinds an authenticated scratch copy, it
+    // never copies the advanced live world) and the exact retry through
+    // `execute_next` returns the old receipt without moving HEAD.
+    let reverified = fin(verify_plan(
         &root,
         &s.goal,
         &intent(&s.goal),
         seed,
         &plan,
         &mut big(),
-        budget()
-    )
-    .is_err());
-    let request = v2::preview_unit(
-        &root,
-        seed,
-        unit_rules(&plan, 0),
-        &brix_kb::world::categorical::execute::unit_request_key(&plan.id().unwrap()),
-        Purpose::Direct,
         budget(),
     )
-    .unwrap();
-    let retry = v2::apply_unit(&root, &request, budget()).unwrap();
+    .unwrap());
+    assert_eq!(reverified.id(), plan.id().unwrap());
+    let retry = fin(execute_next(
+        &root,
+        &s.goal,
+        &intent(&s.goal),
+        seed,
+        &plan,
+        &mut big(),
+        budget(),
+    )
+    .unwrap());
     assert!(retry.is_idempotent_replay);
     assert_eq!(retry.child, r0.child);
     assert_eq!(retry.record_digest, r0.record_digest);
@@ -1046,6 +1063,23 @@ fn studio_chase_plan_execute_verify() {
     )
     .unwrap());
     assert_eq!(r1.parent, r0.child);
+    // Both historical plans still retry to their own receipts (HEAD is at r1).
+    let head_final = head_bytes(&root);
+    for (pin, p, want) in [(seed, &plan, &r0), (r0.child, &plan1, &r1)] {
+        let again = fin(execute_next(
+            &root,
+            &s.goal,
+            &intent(&s.goal),
+            pin,
+            p,
+            &mut big(),
+            budget(),
+        )
+        .unwrap());
+        assert!(again.is_idempotent_replay);
+        assert_eq!(again.child, want.child);
+    }
+    assert_eq!(head_bytes(&root), head_final);
     assert_eq!(r1.result_digest, result_digest(&oracle_target, &sch));
     let rec1 = record_of(&root, r1.child.revision_seq);
     let fcheck = rec1.finish.as_ref().expect("finish check recorded");
@@ -1611,12 +1645,15 @@ fn meter_limited_before_extension_search_is_unfinished_with_unexamined_scope() {
 // two directives, two distinct rigid destination motifs).
 // ---------------------------------------------------------------------------
 
-use brix_kb::world::categorical::execute::{plot_with, Bind};
-use brix_kb::world::categorical::migrate_chase::{birth_of, HeadVal, KeyPolicy, StTgd};
+use brix_kb::world::categorical::execute::{plot_with, rows_at, Bind};
+use brix_kb::world::categorical::migrate_chase::{
+    birth_of, verify_migrate_run, ChaseInput, ClashCause, HeadVal, KeyPolicy, MEvent, Origin, StTgd,
+};
 use brix_kb::world::transition_contract::{Const, Null, Sort};
 
-#[test]
-fn same_successor_key_with_two_rigid_motifs_is_a_named_contradiction() {
+/// Two directives (cons-1 -> canonical, cons-2 -> alt-motif) and one s-t rule
+/// that demands a `use` row whose motif is read rigidly from each directive.
+fn egd_world() -> (Fx, Pin, Rows) {
     let fx = Fx::new();
     let root = fx.root();
     let g = v2::init(&root, "studio-egd", &studio_policy()).unwrap();
@@ -1629,14 +1666,17 @@ fn same_successor_key_with_two_rigid_motifs_is_a_named_contradiction() {
         fields(&[("from", OLD), ("into", "alt-motif")]),
     ));
     let p = publish(&root, g, vec![add_rule(&rows)], "seed");
-    // One successor use per directive, keyed by the operator, with the
-    // destination motif read rigidly from the directive's `into` arrow.
-    let tgd = StTgd {
+    let start: Rows = rows.into_iter().collect();
+    (fx, p, start)
+}
+
+fn directive_successor(key: KeyPolicy) -> StTgd {
+    StTgd {
         name: "directive-successor".into(),
         source_relation: "cons".into(),
         head_relation: "use".into(),
         slot: "k".into(),
-        key: KeyPolicy::Operator,
+        key,
         fields: BTreeMap::from([
             (
                 "motif".into(),
@@ -1651,17 +1691,63 @@ fn same_successor_key_with_two_rigid_motifs_is_a_named_contradiction() {
                 },
             ),
         ]),
-    };
-    let goal = Goal {
+    }
+}
+
+fn st_goal(p: Pin, tgd: &StTgd) -> Goal {
+    Goal {
         origin: p,
         dest_origin: p,
         enrolled: vec![],
+        spec_ref: None,
         spec: MigrationSpec {
-            rewires: vec![],
             st: vec![tgd.clone()],
             ..Default::default()
         },
+    }
+}
+
+/// The terminal clash of a `Plot::Contradicted`, checked against the
+/// independent replay of its own log under the same inputs.
+fn replayed_clash(
+    root: &Path,
+    goal: &Goal,
+    p: Pin,
+    bindings: &[Bind],
+    log: &brix_kb::world::categorical::migrate_chase::MigrateLog,
+) -> MEvent {
+    let origin = fin(rows_at(root, p, &mut big()).unwrap());
+    let input = ChaseInput {
+        st: &goal.spec.st,
+        origin: &origin,
+        dest: &origin,
+        bindings,
+        adoptions: &[],
+        goal: doc_ref(goal).unwrap(),
+        current: p,
+        adoption_refs: &[],
+        constraints: goal.spec.constraints(),
     };
+    let replay = verify_migrate_run(&input, log, &mut big()).expect("the log replays");
+    replay.clash.expect("the replay ends at the same clash")
+}
+
+#[test]
+fn same_successor_key_with_two_rigid_motifs_is_a_named_contradiction() {
+    let (fx, p, _) = egd_world();
+    let root = fx.root();
+    let head = head_bytes(&root);
+    let clash_cause = |key: &str| ClashCause::KeyFd {
+        relation: "use".into(),
+        key: key.into(),
+        field: "motif".into(),
+    };
+
+    // (a) Operator keys: the operator binds both directives' classes to ONE
+    // key. Through the slice-5a constraint path this is a Contradicted plot
+    // (not merely Blocked) naming both directive origins and the input scope.
+    let tgd = directive_successor(KeyPolicy::Operator);
+    let goal = st_goal(p, &tgd);
     let rule = tgd.id().unwrap();
     let bind = |directive: &str, key: &str| Bind {
         null: Null {
@@ -1678,24 +1764,152 @@ fn same_successor_key_with_two_rigid_motifs_is_a_named_contradiction() {
         )
         .unwrap(),
     };
-    let head = head_bytes(&root);
-    // Same key for both directives, incompatible motifs: contradiction.
     let both = BoundIntent {
         goal: doc_ref(&goal).unwrap(),
         bindings: vec![bind("cons-1", "use-shared"), bind("cons-2", "use-shared")],
         adoptions: vec![],
     };
     let out = fin(plot_with(&root, &goal, p, &both, &[], &mut big(), budget()).unwrap());
-    match out {
-        Plot::Blocked { residual } => {
-            assert!(residual.iter().any(|b| matches!(b,
-                Blocker::NullConflict { row, .. } if *row == id("use", "use-shared"))));
-        }
-        Plot::Ready(_) => panic!("incompatible rigid values under one key must not plan"),
-        other => panic!("{other:?}"),
+    let Plot::Contradicted { log, contradiction } = out else {
+        panic!("incompatible rigid values under one key must be Contradicted, got {out:?}")
+    };
+    let MEvent::Clash {
+        cause,
+        a,
+        b,
+        origins,
+        under_inputs,
+    } = &contradiction.clash
+    else {
+        panic!("terminal event is a clash")
+    };
+    assert_eq!(*cause, clash_cause("use-shared"));
+    assert_eq!(
+        (a.as_str(), b.as_str()),
+        ("alt-motif", NEW),
+        "ordered values"
+    );
+    let src = |d: &str| Origin::Source {
+        rule,
+        source: id("cons", d),
+    };
+    let bnd = |d: &str| Origin::Binding {
+        birth: birth_of(rule, "k", &id("cons", d)).unwrap(),
+    };
+    let mut want = vec![src("cons-1"), src("cons-2"), bnd("cons-1"), bnd("cons-2")];
+    want.sort();
+    assert_eq!(*origins, want, "both directive origins and both bindings");
+    assert!(*under_inputs, "scoped to the operator bindings");
+    assert_eq!(log.events.last(), Some(&contradiction.clash));
+    assert_eq!(
+        replayed_clash(&root, &goal, p, &both.bindings, &log),
+        contradiction.clash
+    );
+    // Tampering: the verifier refuses a log whose clash lost an origin, was
+    // downgraded to the old blocked-conflict event, or changed its scope flag.
+    let origin_rows = fin(rows_at(&root, p, &mut big()).unwrap());
+    let input = ChaseInput {
+        st: &goal.spec.st,
+        origin: &origin_rows,
+        dest: &origin_rows,
+        bindings: &both.bindings,
+        adoptions: &[],
+        goal: doc_ref(&goal).unwrap(),
+        current: p,
+        adoption_refs: &[],
+        constraints: goal.spec.constraints(),
+    };
+    let last = log.events.len() - 1;
+    let mut forged: Vec<MEvent> = Vec::new();
+    if let MEvent::Clash {
+        cause,
+        a,
+        b,
+        origins,
+        under_inputs,
+    } = &log.events[last]
+    {
+        let mut fewer = origins.clone();
+        fewer.retain(|o| *o != src("cons-1"));
+        forged.push(MEvent::Clash {
+            cause: cause.clone(),
+            a: a.clone(),
+            b: b.clone(),
+            origins: fewer,
+            under_inputs: *under_inputs,
+        });
+        forged.push(MEvent::Clash {
+            cause: cause.clone(),
+            a: a.clone(),
+            b: b.clone(),
+            origins: origins.clone(),
+            under_inputs: !*under_inputs,
+        });
     }
+    for f in forged {
+        let mut bad = log.clone();
+        bad.events[last] = f;
+        assert!(verify_migrate_run(&input, &bad, &mut big()).is_err());
+    }
+    let mut dropped = log.clone();
+    dropped.events.truncate(last);
+    assert!(
+        verify_migrate_run(&input, &dropped, &mut big()).is_err(),
+        "a log that omits the terminal clash is not saturated"
+    );
+    assert_eq!(head_bytes(&root), head, "a contradiction publishes nothing");
+    let rep = drive(&root, &goal, &both, &mut big(), budget(), 4).unwrap();
+    assert!(rep.committed.is_empty());
+    assert!(matches!(rep.outcome, DriveOutcome::Contradicted { .. }));
     assert_eq!(head_bytes(&root), head);
-    // Distinct keys: no contradiction (control).
+
+    // (b) Ground keys: both directives name the same key through
+    // `KeyPolicy::Source { from }` (both read `from = draft-motif`): the
+    // contradiction needs no operator input, so it is NOT input-scoped.
+    let ground = directive_successor(KeyPolicy::Source {
+        field: Some("from".into()),
+    });
+    let ggoal = st_goal(p, &ground);
+    let gi = BoundIntent {
+        goal: doc_ref(&ggoal).unwrap(),
+        bindings: vec![],
+        adoptions: vec![],
+    };
+    let out = fin(plot_with(&root, &ggoal, p, &gi, &[], &mut big(), budget()).unwrap());
+    let Plot::Contradicted { log, contradiction } = out else {
+        panic!("{out:?}")
+    };
+    let MEvent::Clash {
+        cause,
+        origins,
+        under_inputs,
+        ..
+    } = &contradiction.clash
+    else {
+        panic!("terminal event is a clash")
+    };
+    assert_eq!(*cause, clash_cause(OLD));
+    let grule = ground.id().unwrap();
+    let mut want = vec![
+        Origin::Source {
+            rule: grule,
+            source: id("cons", "cons-1"),
+        },
+        Origin::Source {
+            rule: grule,
+            source: id("cons", "cons-2"),
+        },
+    ];
+    want.sort();
+    assert_eq!(*origins, want);
+    assert!(!under_inputs);
+    assert_eq!(
+        replayed_clash(&root, &ggoal, p, &[], &log),
+        contradiction.clash
+    );
+    assert_eq!(head_bytes(&root), head);
+
+    // Control: distinct operator keys are no contradiction.
     let apart = BoundIntent {
         goal: doc_ref(&goal).unwrap(),
         bindings: vec![bind("cons-1", "use-x"), bind("cons-2", "use-y")],
@@ -1703,6 +1917,388 @@ fn same_successor_key_with_two_rigid_motifs_is_a_named_contradiction() {
     };
     let out = fin(plot_with(&root, &goal, p, &apart, &[], &mut big(), budget()).unwrap());
     assert!(matches!(out, Plot::Ready(_)), "{out:?}");
+}
+
+#[test]
+fn bound_key_occupied_by_a_foreign_row_stays_blocked_not_contradicted() {
+    // A retained destination row (not demanded by this run) under the bound key
+    // is a frame conflict: the goal itself is not refuted, so it stays Blocked
+    // with the named NullConflict.
+    let (fx, p0, _) = egd_world();
+    let root = fx.root();
+    let foreign = publish(
+        &root,
+        p0,
+        vec![{
+            let ctx: Rows = Rows::from([
+                (id("motif", "alt-motif"), fields(&[("status", "canonical")])),
+                (id("song", "song-a"), fields(&[])),
+            ]);
+            let mut right = ctx.clone();
+            right.insert(id("use", "use-foreign"), use_row("alt-motif", "song-a"));
+            Rule {
+                left: ctx.clone(),
+                interface: ctx,
+                right,
+            }
+        }],
+        "foreign",
+    );
+    // Reuse the same directives but demand `canonical-motif` under the foreign key.
+    let tgd = directive_successor(KeyPolicy::Operator);
+    let goal = st_goal(foreign, &tgd);
+    let rule = tgd.id().unwrap();
+    let key = || {
+        Const::new(
+            Sort::Key {
+                relation: "use".into(),
+            },
+            "use-foreign".to_owned(),
+        )
+        .unwrap()
+    };
+    let bound = |d: &str| Bind {
+        null: Null {
+            sort: Sort::Key {
+                relation: "use".into(),
+            },
+            birth: birth_of(rule, "k", &id("cons", d)).unwrap(),
+        },
+        value: key(),
+    };
+    let intent = BoundIntent {
+        goal: doc_ref(&goal).unwrap(),
+        bindings: vec![bound("cons-1"), bound("cons-2")],
+        adoptions: vec![],
+    };
+    let head = head_bytes(&root);
+    let out = fin(plot_with(&root, &goal, foreign, &intent, &[], &mut big(), budget()).unwrap());
+    match out {
+        Plot::Blocked { residual } => assert!(residual.iter().any(|b| matches!(b,
+            Blocker::NullConflict { row, .. } if *row == id("use", "use-foreign")))),
+        other => panic!("a foreign occupant blocks, it does not refute: {other:?}"),
+    }
+    assert_eq!(head_bytes(&root), head);
+}
+
+// ---------------------------------------------------------------------------
+// The goal's spec is a content-addressed document named by every record
+// ---------------------------------------------------------------------------
+
+#[test]
+fn records_name_the_spec_by_digest_and_a_substituted_spec_is_refused() {
+    let s = studio(&USES2);
+    let root = s.root();
+    let seed = s.goal.origin;
+    let spec_ref = s.goal.spec.spec_ref().unwrap();
+    assert_eq!(s.goal.spec_ref, Some(spec_ref.clone()));
+    assert_eq!(spec_ref.format, "brix.world.migration-spec@1");
+
+    // The plan names the spec.
+    let plan = ready(&root, &s.goal, seed);
+    assert_eq!(plan.spec, Some(spec_ref.clone()));
+    let head = head_bytes(&root);
+
+    // A plan carrying another spec digest, or none, is refused by verification
+    // and by execution; HEAD does not move.
+    let other_spec = {
+        let mut sp = s.goal.spec.clone();
+        sp.rewires[0].into = id("motif", "elsewhere");
+        sp.spec_ref().unwrap()
+    };
+    for forged in [Some(other_spec.clone()), None] {
+        let mut bad = plan.clone();
+        bad.spec = forged;
+        for run in [
+            verify_plan(
+                &root,
+                &s.goal,
+                &intent(&s.goal),
+                seed,
+                &bad,
+                &mut big(),
+                budget(),
+            )
+            .map(|_| ()),
+            execute_next(
+                &root,
+                &s.goal,
+                &intent(&s.goal),
+                seed,
+                &bad,
+                &mut big(),
+                budget(),
+            )
+            .map(|_| ()),
+        ] {
+            let e = run.unwrap_err().to_string();
+            assert!(e.contains("different spec"), "{e}");
+        }
+    }
+    assert_eq!(head_bytes(&root), head);
+
+    // A goal whose spec was swapped under the same digest fails validation at
+    // every entry point (plot, verify, check).
+    let mut swapped = s.goal.clone();
+    swapped.spec.rewires[0].into = id("motif", "elsewhere");
+    assert!(plot(&root, &swapped, seed, &[], &mut big(), budget()).is_err());
+    assert!(check_goal(&root, &swapped, seed, &[], &mut big()).is_err());
+    // A goal consistently re-addressed to another spec is another goal: the
+    // expected intent (the operator's goal Ref) refuses it.
+    let mut readdressed = swapped.clone();
+    readdressed.spec_ref = Some(other_spec);
+    assert!(readdressed.validate().is_ok());
+    assert!(verify_plan(
+        &root,
+        &readdressed,
+        &intent(&s.goal),
+        seed,
+        &plan,
+        &mut big(),
+        budget()
+    )
+    .is_err());
+    assert_eq!(head_bytes(&root), head);
+
+    // The completion names the spec too and a stripped or substituted digest
+    // is refused.
+    let rep = drive(&root, &s.goal, &intent(&s.goal), &mut big(), budget(), 4).unwrap();
+    let DriveOutcome::Satisfied(completion) = rep.outcome else {
+        panic!("{:?}", rep.outcome)
+    };
+    assert_eq!(completion.check.spec, Some(spec_ref));
+    let end = current_base(&root).unwrap();
+    fin(verify_completion(
+        &root,
+        &s.goal,
+        &intent(&s.goal),
+        end,
+        &completion,
+        &mut big(),
+    )
+    .unwrap());
+    for forged in [None, Some(plan.deps[0].clone())] {
+        let mut bad = completion.clone();
+        bad.check.spec = forged;
+        assert!(
+            verify_completion(&root, &s.goal, &intent(&s.goal), end, &bad, &mut big()).is_err()
+        );
+    }
+}
+
+#[test]
+fn retire_spec_is_validated_and_absent_from_older_goal_bytes() {
+    let s = studio(&USES2);
+    let root = s.root();
+    // Older goals keep their bytes: an empty `retire` and an absent spec_ref
+    // serialize to nothing.
+    let mut older = s.goal.clone();
+    older.spec.retire.clear();
+    older.spec_ref = None;
+    let json =
+        String::from_utf8(brix_kb::world::transition_contract::canonical_json(&older).unwrap())
+            .unwrap();
+    assert!(
+        !json.contains("retire") && !json.contains("spec_ref"),
+        "{json}"
+    );
+    assert!(json.contains("rewires"));
+    // A retirement must name a rewired victim from another relation, once.
+    let mut bad = s.goal.clone();
+    bad.spec.retire[0].victim = id("motif", "not-a-victim");
+    bad.spec_ref = Some(bad.spec.spec_ref().unwrap());
+    assert!(plot(&root, &bad, s.goal.origin, &[], &mut big(), budget()).is_err());
+    let mut twice = s.goal.clone();
+    twice.spec.retire.push(twice.spec.retire[0].clone());
+    twice.spec_ref = Some(twice.spec.spec_ref().unwrap());
+    assert!(twice.validate().is_err());
+    // An undeclared arrow is refused when the schema is known.
+    let mut arrow = s.goal.clone();
+    arrow.spec.retire[0].arrow = "nowhere".into();
+    arrow.spec_ref = Some(arrow.spec.spec_ref().unwrap());
+    assert!(plot(&root, &arrow, s.goal.origin, &[], &mut big(), budget()).is_err());
+    // Without the retirement the directive is the old spurious source again
+    // (the characterization the retirement closes): three firings, a self-directive.
+    let mut plain = s.goal.clone();
+    plain.spec.retire.clear();
+    plain.spec_ref = Some(plain.spec.spec_ref().unwrap());
+    let plan = ready(&root, &plain, s.goal.origin);
+    assert!(plan
+        .units
+        .iter()
+        .flat_map(|u| &u.steps)
+        .any(|sid| step_of(&plan, sid)
+            .body
+            .rule
+            .right
+            .iter()
+            .any(|(k, f)| k.relation == "cons" && f["from"] == f["into"])));
+}
+
+// ---------------------------------------------------------------------------
+// G6: the oracle chase over the arrow-bearing Studio schema
+// ---------------------------------------------------------------------------
+
+fn oracle_sort(schema: &Schema, relation: &str, field: &str) -> brix_csets_oracle::model::Sort {
+    use brix_csets_oracle::model::{Attr, Sort as OSort};
+    match schema.relations[relation].arrows.get(field) {
+        Some(target) => OSort::Key(target.clone()),
+        None => OSort::Attr(Attr::Str),
+    }
+}
+
+/// The ground rows as an oracle instance. Arrow fields are `Key` constants of
+/// their target relation, exactly as the production catalogue sorts them.
+fn oracle_instance(schema: &Schema, rows: &Rows) -> brix_csets_oracle::matcher::Inst {
+    use brix_csets_oracle::model::{
+        Const as OConst, RowKey, Sort as OSort, SymRow, Value as OValue,
+    };
+    brix_csets_oracle::matcher::Inst {
+        rows: rows
+            .iter()
+            .map(|(rid, f)| SymRow {
+                id: RowKey {
+                    relation: rid.relation.clone(),
+                    key: OValue::Const(OConst {
+                        sort: OSort::Key(rid.relation.clone()),
+                        text: rid.key.clone(),
+                    }),
+                },
+                fields: f
+                    .iter()
+                    .map(|(name, text)| {
+                        (
+                            name.clone(),
+                            OValue::Const(OConst {
+                                sort: oracle_sort(schema, &rid.relation, name),
+                                text: text.clone(),
+                            }),
+                        )
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+
+fn from_production<T: serde::Serialize, U>(
+    value: &T,
+    decode: fn(&brix_csets_oracle::json::J, &str) -> Result<U, brix_csets_oracle::json::OErr>,
+) -> U {
+    use brix_csets_oracle::json::{parse, Limits};
+    let bytes = brix_kb::world::transition_contract::canonical_json(value).unwrap();
+    decode(&parse(&bytes, &Limits::BETA1).unwrap(), "$").unwrap()
+}
+
+#[test]
+fn studio_chase_log_and_target_match_the_oracle_on_the_arrow_bearing_schema() {
+    use brix_csets_oracle::chase as oc;
+    use brix_csets_oracle::model as om;
+    use brix_kb::world::categorical::chase::ReadOnlyEvent;
+
+    let s = studio(&USES2);
+    let sch = schema();
+    let start = seed_map(&USES2);
+    let plan = ready(&s.root(), &s.goal, s.goal.origin);
+
+    // The oracle's rules are the production chase spec's TGDs, decoded by the
+    // oracle's own decoder (no shared matching or firing code).
+    let rules: Vec<oc::Rule> = plan
+        .chase
+        .spec
+        .target
+        .iter()
+        .map(|tgd| {
+            oc::Rule::new(
+                from_production(&tgd.body, om::dec_pattern),
+                from_production(&tgd.head, om::dec_pattern),
+                Default::default(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rules.len(),
+        2,
+        "one source obligation per old use; the retired directive is not one"
+    );
+    let initial = oracle_instance(&sch, &start);
+    let oc::Run::Saturated(trace) = oc::chase(&initial, &rules, 16) else {
+        panic!("oracle chase exhausted")
+    };
+
+    // The full chase LOG: event for event (order, rule, trigger, produced rows).
+    let prod: Vec<(om::Match, Vec<om::SymRow>, [u8; 32])> = plan
+        .chase
+        .log
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            ReadOnlyEvent::Fire {
+                rule,
+                witness,
+                produced,
+                births,
+            } => {
+                assert!(births.is_empty());
+                Some((
+                    from_production(witness, om::dec_match),
+                    produced
+                        .iter()
+                        .map(|r| from_production(r, om::dec_symrow))
+                        .collect(),
+                    *rule.as_bytes(),
+                ))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(prod.len(), trace.events.len());
+    for ((trigger, rows, rule), want) in prod.iter().zip(&trace.events) {
+        assert_eq!(*rule, want.rule);
+        assert_eq!(trigger, &want.trigger);
+        assert_eq!(rows, &want.rows);
+        assert!(want.births.is_empty());
+    }
+    // The oracle replays the production log (and so verifies its order).
+    let claimed: Vec<oc::Fire> = trace.events.clone();
+    oc::verify_log(&initial, &rules, &claimed).unwrap();
+
+    // The chase TARGET, then the migration target derived from it independently
+    // of the planner: the chase target (a superset of the origin), minus the
+    // victim, the released sources (every row with an arrow to the victim,
+    // retired directives included) equals the DPO target of the plan's units.
+    let text = |v: &om::Value| match v {
+        om::Value::Const(c) => c.text.clone(),
+        _ => panic!("ground"),
+    };
+    let chased: Rows = trace
+        .target
+        .rows
+        .iter()
+        .map(|r| {
+            (
+                id(&r.id.relation, &text(&r.id.key)),
+                r.fields.iter().map(|(k, v)| (k.clone(), text(v))).collect(),
+            )
+        })
+        .collect();
+    let mut migrated = chased.clone();
+    migrated.retain(|rid, f| {
+        let refers_to_victim = sch.relations[&rid.relation]
+            .arrows
+            .iter()
+            .any(|(arrow, target)| {
+                target == "motif" && f.get(arrow).map(String::as_str) == Some(OLD)
+            });
+        !(refers_to_victim || *rid == id("motif", OLD))
+    });
+    let all_rules: Vec<Rule> = (0..plan.units.len())
+        .flat_map(|u| unit_rules(&plan, u))
+        .collect();
+    let dpo_target = oracle_apply(&sch, &start, &all_rules);
+    assert_eq!(migrated, dpo_target);
+    assert_eq!(rows_digest(&migrated), plan.units.last().unwrap().after.0);
+    assert!(migrated.keys().all(|k| k.relation != "cons"));
 }
 
 // ---------------------------------------------------------------------------

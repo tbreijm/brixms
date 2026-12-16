@@ -244,8 +244,10 @@ fn seeded(policy: &ProofPolicyV2, uses: &[(&str, &str, &str)]) -> World {
         origin: p,
         dest_origin: p,
         enrolled: vec![],
+        spec_ref: None,
         spec: MigrationSpec {
             revise: vec![],
+            retire: vec![],
             target_tgds: vec![],
             egds: vec![],
             denials: vec![],
@@ -387,8 +389,10 @@ fn substituted_valid_plan_cannot_choose_other_operator_key() {
         ..w.goal.clone()
     };
     let b = Goal {
+        spec_ref: None,
         spec: MigrationSpec {
             revise: vec![],
+            retire: vec![],
             target_tgds: vec![],
             egds: vec![],
             denials: vec![],
@@ -1465,7 +1469,9 @@ fn pc_world(update: Grant) -> (Fx, Goal, Pin) {
         origin: p,
         dest_origin: p,
         enrolled: vec![],
+        spec_ref: None,
         spec: MigrationSpec {
+            retire: vec![],
             target_tgds: vec![],
             egds: vec![],
             denials: vec![],
@@ -1975,8 +1981,10 @@ fn mgoal(w: &MWorld, st: Vec<StTgd>) -> Goal {
         origin: w.p0,
         dest_origin: w.p0,
         enrolled: vec![],
+        spec_ref: None,
         spec: MigrationSpec {
             revise: vec![],
+            retire: vec![],
             target_tgds: vec![],
             egds: vec![],
             denials: vec![],

@@ -145,6 +145,10 @@ pub struct Plan {
     /// for goals without source-target rules (earlier plan bytes unchanged).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub migration: Option<MigrationRecord>,
+    /// The goal's spec content address, when the goal names one (absent in
+    /// earlier plans, whose bytes are unchanged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<Ref>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -193,6 +197,9 @@ pub struct FinishCheck {
     pub adoptions: Vec<Ref>,
     #[serde(with = "crate::world::transition_contract::digest_hex")]
     pub checks: D,
+    /// The goal's spec content address, when the goal names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<Ref>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -790,6 +797,12 @@ fn build_finish_spec(ctx: &Ctx, goal: &Goal, inputs: &Inputs) -> Result<ReadOnly
             }
         }
     }
+    for row in goal.spec.retired_rows(cat.schema(), &inputs.frame) {
+        denials.push(one_row(
+            "directive",
+            const_atom(cat, &row, &Default::default())?,
+        ));
+    }
     for rev in &goal.spec.revise {
         // The old value of every revised attribute must be gone from the row.
         let Some(original) = inputs.frame.get(&rev.row) else {
@@ -937,6 +950,43 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// The leading revision number of a journal file name (`3.json`, `3.transition`,
+/// `.3.tmp`), if it has one.
+fn journal_seq(name: &std::ffi::OsStr) -> Option<u64> {
+    let name = name.to_str()?.trim_start_matches('.');
+    let digits: String = name.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
+}
+
+/// A scratch copy of the world rewound to the authenticated historical `pin`:
+/// every journal file after the pin is left out and HEAD names the pin. The pin
+/// must already be verified on the journal of the live world. The live world is
+/// only read.
+fn historical_world(root: &Path, pin: Pin, into: &Path) -> std::io::Result<()> {
+    fn copy(from: &Path, to: &Path, pin: Pin, journal: bool) -> std::io::Result<()> {
+        std::fs::create_dir_all(to)?;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let target = to.join(&name);
+            if entry.file_type()?.is_dir() {
+                let is_journal = journal || name == "revisions" || name == "receipts";
+                copy(&entry.path(), &target, pin, is_journal)?;
+            } else if journal && journal_seq(&name).is_some_and(|s| s > pin.revision_seq) {
+                continue;
+            } else {
+                std::fs::copy(entry.path(), target)?;
+            }
+        }
+        Ok(())
+    }
+    copy(root, into, pin, false)?;
+    std::fs::write(
+        into.join("HEAD"),
+        format!("{} {}\n", pin.revision_seq, pin.revision_digest.to_hex()),
+    )
 }
 
 impl Simulator for WorldSim {
@@ -1138,8 +1188,31 @@ pub fn plot_with(
         doc_digest_hex(&ctx.goal_ref, now)
     ));
     let _ = std::fs::remove_dir_all(&scratch_root);
+    // The simulator applies units in scratch copies, which need HEAD == base. At
+    // a historical pin the live (advanced) world is never the parent: the exact
+    // pin is checked on the authenticated journal, then rewound into scratch.
+    let sim_root = if current_base(root)? == now {
+        root.to_path_buf()
+    } else {
+        if let Run::Unfinished(stop) = ctx.store.verify_proof_history(now, now, meter)? {
+            let _ = std::fs::remove_dir_all(&scratch_root);
+            return Ok(Run::Unfinished(with_cursor(
+                stop,
+                Phase::Plot,
+                &ctx.goal_ref,
+            )));
+        }
+        let hist = scratch_root.join("historical");
+        if let Err(e) = historical_world(root, now, &hist) {
+            let _ = std::fs::remove_dir_all(&scratch_root);
+            return Err(ExecError::Refused(format!(
+                "historical pin unreadable: {e}"
+            )));
+        }
+        hist
+    };
     let mut sim = WorldSim {
-        root: root.to_path_buf(),
+        root: sim_root,
         base: now,
         budget,
         counter: 0,
@@ -1217,6 +1290,7 @@ pub fn plot_with(
             log: m.log.clone(),
             adoption_docs: sorted_docs(docs),
         }),
+        spec: goal.spec_ref.clone(),
     };
     if let Err(limit) = meter.charge(Limit::Bytes, plan.canonical_bytes()?.len() as u64) {
         return Ok(Run::Unfinished(stop_at(limit, Phase::Plot, &ctx.goal_ref)));
@@ -1292,6 +1366,7 @@ pub fn check_goal_with(
         .map(|o| o.source.clone())
         .collect();
     let revised: BTreeSet<_> = goal.spec.revise.iter().map(|r| r.row.clone()).collect();
+    let retiring = goal.spec.retired_rows(schema, &inputs.frame);
     let mut items: Vec<CheckItem> = Vec::new();
     let mut charge = |n: u64| meter.charge(Limit::Work, n);
     let mut frame_ok = true;
@@ -1306,6 +1381,7 @@ pub fn check_goal_with(
         if !sources.contains(id)
             && !victims.contains(id)
             && !revised.contains(id)
+            && !retiring.contains(id)
             && inputs.now.get(id) != Some(fields)
         {
             frame_ok = false;
@@ -1335,6 +1411,12 @@ pub fn check_goal_with(
         items.push(CheckItem {
             item: format!("retired:{}/{}", victim.relation, victim.key),
             satisfied: !inputs.now.contains_key(victim),
+        });
+    }
+    for row in &retiring {
+        items.push(CheckItem {
+            item: format!("retired-directive:{}/{}", row.relation, row.key),
+            satisfied: !inputs.now.contains_key(row),
         });
     }
     for ob in &inputs.obligations {
@@ -1484,6 +1566,7 @@ pub fn check_goal_with(
         bindings: intent.bindings.clone(),
         adoptions: intent.adoptions.clone(),
         checks,
+        spec: goal.spec_ref.clone(),
     })))
 }
 
@@ -1500,6 +1583,7 @@ pub fn verify_completion(
         || completion.check.goal != expected.goal
         || completion.check.bindings != expected.bindings
         || completion.check.adoptions != expected.adoptions
+        || completion.check.spec != goal.spec_ref
         || completion.target != expected_target
     {
         return Err(ExecError::Refused(
@@ -1550,6 +1634,11 @@ pub fn verify_plan(
     if plan.current != expected_target {
         return Err(ExecError::Refused(
             "plan is bound to a different parent pin".into(),
+        ));
+    }
+    if plan.spec != goal.spec_ref {
+        return Err(ExecError::Refused(
+            "plan names a different spec than the goal".into(),
         ));
     }
     let docs: Vec<AdoptionDoc> = plan

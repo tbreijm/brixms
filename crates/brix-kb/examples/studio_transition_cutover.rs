@@ -14,11 +14,11 @@ use brix_canon::{CanonWriter, Digest, Domain};
 use brix_csets_oracle::dpo::{apply as oracle_apply, GRows, OSchema};
 use brix_csets_oracle::model::{Row as ORow, Rule2 as ORule};
 use brix_kb::world::categorical::execute::{
-    check_goal, execute_next, plot, unit_request_key, verify_completion, verify_plan, BoundIntent,
-    Completion, Finish, Plan, Plot,
+    check_goal, execute_next, plot, verify_completion, verify_plan, BoundIntent, Completion,
+    Finish, Plan, Plot,
 };
 use brix_kb::world::categorical::plot::{
-    lower, rows_digest, successor_id, Goal, MigrationSpec, Rewire,
+    lower, rows_digest, successor_id, Goal, MigrationSpec, Retirement, Rewire,
 };
 use brix_kb::world::transition_contract::{doc_ref, Meter, MeterLimits, Pin, Run};
 use brix_kb::world::transition_preview::proof_gate::decision::{
@@ -609,11 +609,18 @@ fn run(studio: &Path, scratch: &Path) {
         origin,
         dest_origin: origin,
         enrolled: vec![],
+        spec_ref: None,
         spec: MigrationSpec {
             st: vec![],
             rewires: vec![Rewire {
                 victim: row(MOTIFS, OLD),
                 into: row(MOTIFS, NEW),
+            }],
+            // The consolidation directive is retired with the motif, not rewired.
+            retire: vec![Retirement {
+                relation: DIRECTIVES.into(),
+                arrow: "from".into(),
+                victim: row(MOTIFS, OLD),
             }],
             ..Default::default()
         },
@@ -727,8 +734,12 @@ fn run(studio: &Path, scratch: &Path) {
             fields(&[("motif", NEW), ("song", song)])
         );
     }
+    assert!(oracle_target.keys().all(|k| k.relation != DIRECTIVES));
+    assert!(oracle_target
+        .values()
+        .all(|f| f.get("from").is_none() || f.get("from") != f.get("into")));
     println!(
-        "The independent oracle replay of both units reaches the same target (rows digest equal)."
+        "The independent oracle replay of both units reaches the same target (rows digest equal): both canonical successors, no directive row, no from == into row."
     );
 
     // -- 4. Negative runs from the seed pin; every refusal leaves HEAD unchanged.
@@ -836,20 +847,29 @@ fn run(studio: &Path, scratch: &Path) {
         r0.child.revision_digest.to_hex()
     );
 
-    // Retry of the first intent/key answers with the old receipt (GAP G2: at the
-    // checked-publication layer, because the plan-level replot at the old pin is
-    // refused once HEAD advanced).
+    // Retry of the first intent/key through `execute_next` after HEAD advanced:
+    // the historical plan still verifies and the old receipt answers.
     let head = head_bytes(&managed_root);
-    let request = v2::preview_unit(
+    fin(verify_plan(
         &managed_root,
+        &goal,
+        &intent,
         origin,
-        unit_rules(&plan, 0),
-        &unit_request_key(&plan.id().unwrap()),
-        Purpose::Direct,
+        &plan,
+        &mut meter(),
         budget(),
     )
-    .unwrap();
-    let retry = v2::apply_unit(&managed_root, &request, budget()).unwrap();
+    .unwrap());
+    let retry = fin(execute_next(
+        &managed_root,
+        &goal,
+        &intent,
+        origin,
+        &plan,
+        &mut meter(),
+        budget(),
+    )
+    .unwrap());
     assert!(retry.is_idempotent_replay && retry.child == r0.child);
     assert_eq!(head_bytes(&managed_root), head);
     println!("Retrying unit 0's intent and key returned the old receipt; HEAD did not move.");
@@ -1050,7 +1070,7 @@ fn run(studio: &Path, scratch: &Path) {
         "The Suggested receipt verifies only at its original Studio revision {}; fresh Member evidence verifies at revision {}.",
         studio_before.revision_seq, studio_after.revision_seq
     );
-    println!("Gaps are listed in LANE-REPORT.md: F8 ProjectionReceipt, retire-directive spec, plan-level retry after HEAD advances, EGD contradiction through the migration chase.");
+    println!("Open gap: F8 ProjectionReceipt (another lane).");
 }
 
 fn main() {

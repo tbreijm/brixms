@@ -184,7 +184,9 @@ fn goal_of(
         origin: w.p,
         dest_origin: w.p,
         enrolled: vec![],
+        spec_ref: None,
         spec: MigrationSpec {
+            retire: vec![],
             revise: vec![],
             target_tgds: tgds,
             egds,

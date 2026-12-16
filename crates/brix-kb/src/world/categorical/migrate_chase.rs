@@ -1064,6 +1064,26 @@ impl<'a, 'b> Engine<'a, 'b> {
             };
             match self.lookup(&row) {
                 Some(f) if !contains(&f, &head) => {
+                    if let Some((field, a, b)) =
+                        first_difference(&f, &head).filter(|_| self.produced.contains_key(&row))
+                    {
+                        // Another trigger of this run demanded the key: a
+                        // genuine key-FD contradiction, not a blocked frame.
+                        let mut origins = self.origins_of(&row);
+                        origins.insert(src_origin);
+                        origins.insert(Origin::Binding { birth });
+                        self.emit_clash(
+                            ClashCause::KeyFd {
+                                relation: row.relation.clone(),
+                                key: row.key.clone(),
+                                field,
+                            },
+                            a,
+                            b,
+                            origins,
+                        );
+                        return Ok(());
+                    }
                     self.conflicts.insert(MConflict {
                         row: row.clone(),
                         reason: "adopted key is occupied by an incompatible row".into(),
@@ -1129,6 +1149,24 @@ impl<'a, 'b> Engine<'a, 'b> {
                     });
                 }
                 Some(f) => {
+                    if let Some((field, a, b)) =
+                        first_difference(&f, &head).filter(|_| self.produced.contains_key(&row))
+                    {
+                        let mut origins = self.origins_of(&row);
+                        origins.insert(src_origin);
+                        origins.insert(Origin::Binding { birth });
+                        self.emit_clash(
+                            ClashCause::KeyFd {
+                                relation: row.relation.clone(),
+                                key: row.key.clone(),
+                                field,
+                            },
+                            a,
+                            b,
+                            origins,
+                        );
+                        return Ok(());
+                    }
                     self.conflicts.insert(MConflict {
                         row: row.clone(),
                         reason: "bound key is occupied by an incompatible row".into(),
@@ -1930,14 +1968,34 @@ impl<'a, 'b> Replay<'a, 'b> {
                     key: a.value.clone(),
                 };
                 match self.find_row(&row) {
-                    Some(f) if !contains(&f, &head) => MEvent::Conflict {
-                        rule,
-                        source,
-                        birth,
-                        row,
-                        existing: f,
-                        required: head,
-                    },
+                    Some(f) if !contains(&f, &head) => {
+                        let staged = self.staged.iter().any(|d| d.id == row);
+                        match first_difference(&f, &head).filter(|_| staged) {
+                            Some((field, a, b)) => {
+                                let mut origins = self.origins_of(&row);
+                                origins.insert(src_origin);
+                                origins.insert(bind_origin);
+                                self.clash_event(
+                                    ClashCause::KeyFd {
+                                        relation: row.relation.clone(),
+                                        key: row.key.clone(),
+                                        field,
+                                    },
+                                    a,
+                                    b,
+                                    origins,
+                                )
+                            }
+                            None => MEvent::Conflict {
+                                rule,
+                                source,
+                                birth,
+                                row,
+                                existing: f,
+                                required: head,
+                            },
+                        }
+                    }
                     Some(_) => {
                         if self.staged.iter().any(|d| d.id == row) {
                             self.add(&row, &head, k, vec![src_origin, bind_origin]);
@@ -1978,14 +2036,34 @@ impl<'a, 'b> Replay<'a, 'b> {
                             row,
                         }
                     }
-                    Some(f) => MEvent::Conflict {
-                        rule,
-                        source,
-                        birth,
-                        row,
-                        existing: f,
-                        required: head,
-                    },
+                    Some(f) => {
+                        let staged = self.staged.iter().any(|d| d.id == row);
+                        match first_difference(&f, &head).filter(|_| staged) {
+                            Some((field, a, b)) => {
+                                let mut origins = self.origins_of(&row);
+                                origins.insert(src_origin);
+                                origins.insert(bind_origin);
+                                self.clash_event(
+                                    ClashCause::KeyFd {
+                                        relation: row.relation.clone(),
+                                        key: row.key.clone(),
+                                        field,
+                                    },
+                                    a,
+                                    b,
+                                    origins,
+                                )
+                            }
+                            None => MEvent::Conflict {
+                                rule,
+                                source,
+                                birth,
+                                row,
+                                existing: f,
+                                required: head,
+                            },
+                        }
+                    }
                     None => {
                         if self.find_witness(&rel, &head).is_some() {
                             return Err(MigrateError::Input(
