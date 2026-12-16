@@ -1,0 +1,50 @@
+[
+  {
+    "fields": {
+      "status": "draft"
+    },
+    "key": "draft-motif",
+    "relation": "motif"
+  },
+  {
+    "fields": {
+      "status": "canonical"
+    },
+    "key": "canonical-motif",
+    "relation": "motif"
+  },
+  {
+    "fields": {
+      "from": "draft-motif",
+      "into": "canonical-motif"
+    },
+    "key": "cons-1",
+    "relation": "cons"
+  },
+  {
+    "fields": {},
+    "key": "song-a",
+    "relation": "song"
+  },
+  {
+    "fields": {
+      "motif": "draft-motif",
+      "song": "song-a"
+    },
+    "key": "use-a-old",
+    "relation": "use"
+  },
+  {
+    "fields": {},
+    "key": "song-b",
+    "relation": "song"
+  },
+  {
+    "fields": {
+      "motif": "draft-motif",
+      "song": "song-b"
+    },
+    "key": "use-b-old",
+    "relation": "use"
+  }
+]

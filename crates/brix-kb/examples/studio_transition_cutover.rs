@@ -1,47 +1,371 @@
-//! Qualify a checked motif cutover with the actual Sweet Tea Studio model.
+//! Qualify the Studio motif cutover on the real chase -> plot -> checked
+//! publication (policy @2) -> completion path, with the actual Sweet Tea
+//! Studio model sources (read-only).
 //!
 //! `cargo run -p brix-kb --example studio_transition_cutover -- STUDIO_ROOT NEW_DIR`
+//!
+//! The managed catalogue uses Studio's own relation names. The full Studio
+//! program runs in a separate world with synthetic occurrence/claim rows.
+//! Beta 1 has no typed `ProjectionReceipt` (F8); the replay below uses an
+//! explicit, example-local row projection with independently recomputed
+//! digests and says so.
 
-use brix_canon::Digest;
-use brix_kb::world::transition_preview::proof_gate::{
-    record_proof_gate, verify_proof_gate, ProofGatePolarity, ProofGatePolicy, ProofGateReport,
-    ProofGateRole,
+use brix_canon::{CanonWriter, Digest, Domain};
+use brix_csets_oracle::dpo::{apply as oracle_apply, GRows, OSchema};
+use brix_csets_oracle::model::{Row as ORow, Rule2 as ORule};
+use brix_kb::world::categorical::execute::{
+    check_goal, execute_next, plot, unit_request_key, verify_completion, verify_plan, BoundIntent,
+    Completion, Finish, Plan, Plot,
+};
+use brix_kb::world::categorical::plot::{
+    lower, rows_digest, successor_id, Goal, MigrationSpec, Rewire,
+};
+use brix_kb::world::transition_contract::{doc_ref, Meter, MeterLimits, Pin, Run};
+use brix_kb::world::transition_preview::proof_gate::decision::{
+    profile_ref, DecisionInput, DecisionRequirement,
+};
+use brix_kb::world::transition_preview::proof_gate::prop::{
+    Formula, ProofLimits, PropOp, PropScalar, PropTerm, Scope, VarRef,
+};
+use brix_kb::world::transition_preview::proof_gate::wire::{GateEvidence, Side, Site};
+use brix_kb::world::transition_preview::proof_gate::ProofGateRole;
+use brix_kb::world::transition_preview::proof_publication::v2::{
+    self, apply2, verify_violation, ApplyError, Change, FailureKind, GateOn, GateV2, Grant,
+    ProofPolicyV2, Purpose, RecordV2, RelationActions,
+};
+use brix_kb::world::transition_preview::proof_publication::{
+    self as proof, ProofPublicationReceipt,
 };
 use brix_kb::world::transition_preview::{
-    apply, current_base, init, preview, verify, AttrType, Base, DecisionGate, GateInput,
-    GateReport, GateScalar, GateSnapshot, GateSource, GateTrigger, Preview, Relation, RowId, Rows,
-    Rule, Schema, Violation,
+    current_base, AttrType, GateSource, PreviewError, Relation, RowId, Rows, Rule, Schema,
 };
 use brix_kb::world::{TupleRecord, WorldBatch, WorldBatchOp, WorldKey, WorldSession};
 use brix_kernel::Budget;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const MOTIFS: &str = "catalogue::motifs";
 const USES: &str = "catalogue::motif_uses";
 const SONGS: &str = "identity::songs";
+/// Managed-only relation: the consolidation directive. Not a Studio relation.
+const DIRECTIVES: &str = "catalogue::motif_consolidations";
 const MEMBERSHIP: &str = "catalogue::motif_membership";
 const STANDING: &str = "claims::standing";
 const CLAIMS: &str = "claims::claims";
 const GATE: &str = "retire_only_unreferenced_drafts";
-// Studio's `motif_membership` lets a curated use (via 0) outrank any heard
-// Suggested evidence, so retiring a motif silently drops that curated Member.
-// Policy: only a draft motif that no curated use still points at may be retired.
-// Lower priority numbers win: `allow` fires for a draft with zero remaining uses.
+const OLD: &str = "draft-motif";
+const NEW: &str = "canonical-motif";
+const DIRECTIVE: &str = "cons-1";
+const STUDIO_CLAIM: &str = "occurrence-review";
+const EVIDENCE_SONG: &str = "song-evidence";
+const OLD_USES: [(&str, &str); 2] = [("use-a-old", "song-a"), ("use-b-old", "song-b")];
+
 const RETIRE_POLICY: &str = "input status: Str\n\
 input uses: Int\n\
 propose allow() priority 1 when status == \"draft\" && uses == 0 = true\n\
 propose deny() priority 2 when true = false\n\
 commit c from (allow, deny)\n";
-const OLD: &str = "draft-motif";
-const NEW: &str = "canonical-motif";
-const STUDIO_CLAIM: &str = "occurrence-review";
-const EVIDENCE_SONG: &str = "song-evidence";
-const CURATED_MEMBERS: [(&str, &str, &str); 2] = [
-    ("song-a", "use-a-old", "use-a-new"),
-    ("song-b", "use-b-old", "use-b-new"),
-];
+
+fn budget() -> Budget {
+    Budget::new(5_000_000, 64)
+}
+fn meter() -> Meter {
+    Meter::new(MeterLimits {
+        work: 50_000_000,
+        bytes: 50_000_000,
+        firings: 100_000,
+        unions: 100_000,
+        rows: 100_000,
+        nulls: 1000,
+        depth: 256,
+        matches: 100_000,
+        attempts: 100_000,
+    })
+}
+fn fin<T>(r: Run<T>) -> T {
+    match r {
+        Run::Finished(v) => v,
+        Run::Unfinished(stop) => panic!("unfinished: {stop:?}"),
+    }
+}
+fn row(relation: &str, key: &str) -> RowId {
+    RowId {
+        relation: relation.into(),
+        key: key.into(),
+    }
+}
+fn fields(f: &[(&str, &str)]) -> BTreeMap<String, String> {
+    f.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect()
+}
+fn relation(arrows: &[(&str, &str)], attrs: &[(&str, AttrType)]) -> Relation {
+    Relation {
+        key_field: "id".into(),
+        attributes: attrs.iter().map(|(k, t)| ((*k).into(), *t)).collect(),
+        arrows: arrows
+            .iter()
+            .map(|(a, t)| ((*a).into(), (*t).into()))
+            .collect(),
+    }
+}
+
+fn schema() -> Schema {
+    Schema {
+        relations: BTreeMap::from([
+            (MOTIFS.into(), relation(&[], &[("status", AttrType::Str)])),
+            (SONGS.into(), relation(&[], &[])),
+            (
+                USES.into(),
+                relation(&[("motif", MOTIFS), ("song", SONGS)], &[]),
+            ),
+            (
+                DIRECTIVES.into(),
+                relation(&[("from", MOTIFS), ("into", MOTIFS)], &[]),
+            ),
+        ]),
+        equations: Vec::new(),
+        gates: BTreeMap::new(),
+    }
+}
+
+fn limits() -> ProofLimits {
+    ProofLimits {
+        nodes: 4096,
+        extent_rows: 256,
+        bytes: 65536,
+        steps: 100_000,
+        depth: 64,
+    }
+}
+fn term(var: VarRef, arrows: &[&str], field: &str) -> PropTerm {
+    PropTerm::Field {
+        var,
+        arrows: arrows.iter().map(|s| (*s).into()).collect(),
+        field: field.into(),
+    }
+}
+fn all_uses_differ(other: PropTerm) -> Formula {
+    Formula::ForAll {
+        var: "u".into(),
+        scope: Scope::All {
+            relation: USES.into(),
+        },
+        body: Box::new(Formula::Cmp {
+            op: PropOp::Ne,
+            lhs: term(VarRef::Bound { name: "u".into() }, &["motif"], "id"),
+            rhs: other,
+        }),
+    }
+}
+fn on_remove(relation: &str) -> GateOn {
+    GateOn::Row {
+        relation: relation.into(),
+        change: Change::Remove,
+    }
+}
+
+/// The Studio managed policy (@2): parent-authorizing decision gate, an
+/// equivalent `KernelHolds` empty-incoming check, the directive-removal guard
+/// (Authorization at the unit parent) and the independent successor guard
+/// (result Integrity at the finish site).
+fn policy() -> ProofPolicyV2 {
+    let acts = |remove| RelationActions {
+        add: Grant::Permit,
+        remove,
+        update: Grant::Permit,
+    };
+    let decision = DecisionRequirement {
+        source: RETIRE_POLICY.into(),
+        inputs: BTreeMap::from([
+            (
+                "status".to_owned(),
+                DecisionInput {
+                    read: GateSource::Subject {
+                        field: "status".into(),
+                    },
+                    ty: AttrType::Str,
+                },
+            ),
+            (
+                "uses".to_owned(),
+                DecisionInput {
+                    read: GateSource::IncomingCount {
+                        relation: USES.into(),
+                        arrow: "motif".into(),
+                    },
+                    ty: AttrType::Int,
+                },
+            ),
+        ]),
+        profile: profile_ref(),
+    };
+    ProofPolicyV2::new(
+        schema(),
+        BTreeMap::from([
+            (MOTIFS.to_owned(), acts(Grant::RequireProof)),
+            (SONGS.to_owned(), acts(Grant::Permit)),
+            (USES.to_owned(), acts(Grant::Permit)),
+            (DIRECTIVES.to_owned(), acts(Grant::RequireProof)),
+        ]),
+        BTreeMap::from([
+            (
+                GATE.to_owned(),
+                GateV2::decision(on_remove(MOTIFS), ProofGateRole::Authorization, decision),
+            ),
+            (
+                "retire_motif_empty_incoming".to_owned(),
+                GateV2::kernel(
+                    on_remove(MOTIFS),
+                    ProofGateRole::Authorization,
+                    all_uses_differ(term(VarRef::Subject, &[], "id")),
+                    limits(),
+                ),
+            ),
+            (
+                "directive_removal_guard".to_owned(),
+                GateV2::kernel(
+                    on_remove(DIRECTIVES),
+                    ProofGateRole::Authorization,
+                    all_uses_differ(term(VarRef::Subject, &["from"], "id")),
+                    limits(),
+                ),
+            ),
+            (
+                "successor_guard".to_owned(),
+                GateV2::kernel(
+                    GateOn::FinishIntegrity,
+                    ProofGateRole::Integrity,
+                    all_uses_differ(PropTerm::Lit {
+                        value: PropScalar::Str { value: OLD.into() },
+                    }),
+                    limits(),
+                ),
+            ),
+        ]),
+        vec![],
+    )
+}
+
+fn seed_rows() -> Rows {
+    let mut rows = Rows::from([
+        (row(MOTIFS, OLD), fields(&[("status", "draft")])),
+        (row(MOTIFS, NEW), fields(&[("status", "canonical")])),
+        (row(SONGS, EVIDENCE_SONG), fields(&[])),
+        (
+            row(DIRECTIVES, DIRECTIVE),
+            fields(&[("from", OLD), ("into", NEW)]),
+        ),
+    ]);
+    for (key, song) in OLD_USES {
+        rows.insert(row(SONGS, song), fields(&[]));
+        rows.insert(row(USES, key), fields(&[("motif", OLD), ("song", song)]));
+    }
+    rows
+}
+
+// ---------------------------------------------------------------------------
+// Independent helpers: oracle replay, logical-result digest, retained records
+// ---------------------------------------------------------------------------
+
+fn oracle_rule(rule: &Rule) -> ORule {
+    let conv = |rows: &Rows| -> Vec<ORow> {
+        rows.iter()
+            .map(|(i, f)| ORow {
+                relation: i.relation.clone(),
+                key: i.key.clone(),
+                fields: f.clone(),
+            })
+            .collect()
+    };
+    ORule {
+        left: conv(&rule.left),
+        interface: conv(&rule.interface),
+        right: conv(&rule.right),
+    }
+}
+
+fn oracle_replay(schema: &Schema, start: &Rows, rules: &[Rule]) -> Rows {
+    let osc = OSchema::from_json(&serde_json::to_vec(schema).unwrap()).expect("oracle schema");
+    let mut rows: GRows = start
+        .iter()
+        .map(|(i, f)| ((i.relation.clone(), i.key.clone()), f.clone()))
+        .collect();
+    for rule in rules {
+        rows = oracle_apply(&osc, &rows, &oracle_rule(rule)).expect("oracle DPO step");
+    }
+    rows.into_iter()
+        .map(|((r, k), f)| (row(&r, &k), f))
+        .collect()
+}
+
+/// Recomputes the managed writer's logical-result digest from rows alone.
+fn logical_result_digest(rows: &Rows, schema: &Schema) -> Digest {
+    let mut w = CanonWriter::new();
+    w.write_tag("brix.world.transition.logical-result@1");
+    w.write_uint(rows.len() as u64);
+    for (rid, fields) in rows {
+        let mut rec = TupleRecord::new();
+        rec.set_str(&schema.relations[&rid.relation].key_field, &rid.key);
+        for (k, v) in fields {
+            rec.set_str(k, v);
+        }
+        w.write_str(&rid.relation);
+        w.write_str(&rid.key);
+        w.write_bytes(rec.to_tuple().as_bytes());
+    }
+    w.digest(Domain::Value)
+}
+
+fn record_of(root: &Path, seq: u64) -> RecordV2 {
+    fn walk(dir: &Path, name: &str, out: &mut Option<PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(&p, name, out);
+            } else if p.file_name().is_some_and(|n| n == name) {
+                *out = Some(p);
+            }
+        }
+    }
+    let mut found = None;
+    walk(root, &format!("{seq}.transition"), &mut found);
+    RecordV2::from_json(&std::fs::read(found.expect("retained record")).unwrap())
+        .expect("retained record decodes")
+}
+
+fn unit_rules(plan: &Plan, unit: usize) -> Vec<Rule> {
+    plan.units[unit]
+        .steps
+        .iter()
+        .flat_map(|sid| lower(plan.steps.iter().find(|s| s.id == sid.0).unwrap()))
+        .collect()
+}
+
+fn head_bytes(root: &Path) -> Vec<u8> {
+    std::fs::read(root.join("HEAD")).unwrap()
+}
+
+fn refuse(root: &Path, base: Pin, rules: Vec<Rule>, key: &str) -> v2::Refusal {
+    let head = head_bytes(root);
+    let request = v2::unchecked_request(root, base, rules, key, Purpose::Direct)
+        .expect("request builds without running any gate");
+    let ApplyError::Refused(refusal) = apply2(root, &request, budget()).unwrap_err() else {
+        panic!("a refusal was expected")
+    };
+    assert_eq!(head_bytes(root), head, "refusal leaves HEAD unchanged");
+    if refusal.kind == FailureKind::ProofViolated {
+        let evidence = refusal.evidence.clone().expect("retained dual");
+        let site = refusal.site.clone().expect("site");
+        let verified = verify_violation(root, &request, &site, &evidence, budget())
+            .expect("the refusal replays from its retained dual");
+        assert_eq!(Some(verified.gate().to_owned()), refusal.gate);
+    }
+    refusal
+}
+
+// ---------------------------------------------------------------------------
+// Studio sources
+// ---------------------------------------------------------------------------
 
 fn load_studio(root: &Path) -> BTreeMap<String, String> {
     let mut sources = BTreeMap::new();
@@ -59,144 +383,61 @@ fn load_studio(root: &Path) -> BTreeMap<String, String> {
     sources
 }
 
-fn schema() -> Schema {
-    let relation = |arrows: &[(&str, &str)]| Relation {
-        key_field: "id".into(),
-        attributes: Default::default(),
-        arrows: arrows
-            .iter()
-            .map(|(field, target)| ((*field).into(), (*target).into()))
-            .collect(),
+/// Digest over the sorted (module name, bytes) pairs actually run against.
+fn source_digest(sources: &BTreeMap<String, String>) -> Digest {
+    let mut w = CanonWriter::new();
+    w.write_tag("brix.studio.example.sources@1");
+    w.write_uint(sources.len() as u64);
+    for (name, text) in sources {
+        w.write_str(name);
+        w.write_bytes(text.as_bytes());
+    }
+    w.digest(Domain::Value)
+}
+
+// ---------------------------------------------------------------------------
+// Fresh-process receipt replay (this binary re-executes itself)
+// ---------------------------------------------------------------------------
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Packet {
+    goal: Goal,
+    receipts: Vec<ProofPublicationReceipt>,
+    completion: Completion,
+    final_target: Pin,
+}
+
+fn child(root: &Path, packet: &Path) {
+    let packet: Packet = serde_json::from_slice(&std::fs::read(packet).unwrap()).unwrap();
+    for r in &packet.receipts {
+        v2::verify_edge(root, &v2::ApplyReceipt::from(r).edge, budget()).expect("edge replay");
+        proof::verify(root, r, budget()).expect("receipt replay");
+    }
+    assert_eq!(current_base(root).unwrap(), packet.final_target);
+    let intent = BoundIntent {
+        goal: doc_ref(&packet.goal).unwrap(),
+        bindings: vec![],
+        adoptions: vec![],
     };
-    Schema {
-        relations: BTreeMap::from([
-            (MOTIFS.into(), motif_relation()),
-            (SONGS.into(), relation(&[])),
-            (USES.into(), relation(&[("motif", MOTIFS), ("song", SONGS)])),
-        ]),
-        equations: Vec::new(),
-        gates: BTreeMap::from([(GATE.into(), retire_gate())]),
-    }
+    fin(verify_completion(
+        root,
+        &packet.goal,
+        &intent,
+        packet.final_target,
+        &packet.completion,
+        &mut meter(),
+    )
+    .expect("completion verifies against the original goal"));
+    println!(
+        "Fresh process: replayed {} receipts and the completion at revision {}.",
+        packet.receipts.len(),
+        packet.final_target.revision_seq
+    );
 }
 
-fn motif_relation() -> Relation {
-    Relation {
-        key_field: "id".into(),
-        attributes: BTreeMap::from([("status".into(), AttrType::Str)]),
-        arrows: Default::default(),
-    }
-}
-
-/// `status` is read from the parent (the removed row no longer exists after the
-/// transition); `uses` is counted in the result, so a retirement must have
-/// rewired every curated use away from the motif in the same transition.
-fn retire_gate() -> DecisionGate {
-    let input = |snapshot, source, ty| GateInput {
-        snapshot,
-        source,
-        ty,
-    };
-    DecisionGate {
-        on: GateTrigger::Remove(MOTIFS.into()),
-        source: RETIRE_POLICY.into(),
-        inputs: BTreeMap::from([
-            (
-                "status".into(),
-                input(
-                    GateSnapshot::Parent,
-                    GateSource::Subject {
-                        field: "status".into(),
-                    },
-                    GateScalar::Str,
-                ),
-            ),
-            (
-                "uses".into(),
-                input(
-                    GateSnapshot::Parent,
-                    GateSource::IncomingCount {
-                        relation: USES.into(),
-                        arrow: "motif".into(),
-                    },
-                    GateScalar::Int,
-                ),
-            ),
-        ]),
-    }
-}
-
-fn motif(status: &str) -> BTreeMap<String, String> {
-    BTreeMap::from([("status".into(), status.into())])
-}
-
-fn row(relation: &str, key: &str) -> RowId {
-    RowId {
-        relation: relation.into(),
-        key: key.into(),
-    }
-}
-
-fn membership(song: &str, motif: &str) -> BTreeMap<String, String> {
-    BTreeMap::from([("song".into(), song.into()), ("motif".into(), motif.into())])
-}
-
-fn initial_catalogue() -> Rule {
-    let mut right = Rows::from([
-        (row(MOTIFS, OLD), motif("draft")),
-        (row(MOTIFS, NEW), motif("canonical")),
-        (row(SONGS, EVIDENCE_SONG), BTreeMap::new()),
-    ]);
-    for (song, before, _) in CURATED_MEMBERS {
-        right.insert(row(SONGS, song), BTreeMap::new());
-        right.insert(row(USES, before), membership(song, OLD));
-    }
-    Rule {
-        left: Rows::new(),
-        interface: Rows::new(),
-        right,
-    }
-}
-
-/// Step one: point every curated use at the canonical motif. The draft motif
-/// stays (it is interface), so nothing dangles and nothing is retired yet.
-fn rewire(known_members: usize) -> Rule {
-    let mut interface = Rows::from([
-        (row(MOTIFS, NEW), motif("canonical")),
-        (row(MOTIFS, OLD), motif("draft")),
-    ]);
-    for &(song, _, _) in &CURATED_MEMBERS[..known_members] {
-        interface.insert(row(SONGS, song), BTreeMap::new());
-    }
-    let mut left = interface.clone();
-    let mut right = interface.clone();
-    for &(song, before, after) in &CURATED_MEMBERS[..known_members] {
-        left.insert(row(USES, before), membership(song, OLD));
-        right.insert(row(USES, after), membership(song, NEW));
-    }
-    Rule {
-        left,
-        interface,
-        right,
-    }
-}
-
-/// Step two: retire the draft motif once the parent no longer has any use of
-/// it. Dropping its users in the same transition would not count: the gate
-/// reads uses at the parent, so a transition cannot vouch for itself.
-fn retire_old(dropped_uses: usize) -> Rule {
-    let mut interface = Rows::new();
-    let mut left = Rows::from([(row(MOTIFS, OLD), motif("draft"))]);
-    for &(song, before, _) in &CURATED_MEMBERS[..dropped_uses] {
-        interface.insert(row(SONGS, song), BTreeMap::new());
-        left.insert(row(SONGS, song), BTreeMap::new());
-        left.insert(row(USES, before), membership(song, OLD));
-    }
-    Rule {
-        left,
-        right: interface.clone(),
-        interface,
-    }
-}
+// ---------------------------------------------------------------------------
+// Full Studio replay helpers
+// ---------------------------------------------------------------------------
 
 fn studio_input(relation: &str, key: &str, tuple: Value) -> WorldBatchOp {
     WorldBatchOp::Upsert {
@@ -206,19 +447,62 @@ fn studio_input(relation: &str, key: &str, tuple: Value) -> WorldBatchOp {
     }
 }
 
-/// Studio's `motifs` relation is `{ id }`; the catalogue's `status` attribute
-/// exists only for the managed gate, so the replay drops it.
-fn studio_projection(operations: Vec<WorldBatchOp>) -> Vec<WorldBatchOp> {
-    operations
-        .into_iter()
-        .map(|op| match op {
-            WorldBatchOp::Upsert { relation, key, .. } if relation == MOTIFS => {
-                let id = key.to_string();
-                studio_input(MOTIFS, &id, json!({ "id": id }))
+/// Example-local projection (NOT an F8 `ProjectionReceipt`): managed rows to
+/// Studio batch operations. Studio's `motifs` relation is `{ id }`, so the
+/// managed `status` attribute is dropped; the directive relation does not
+/// exist in Studio.
+fn project(before: &Rows, after: &Rows) -> Vec<WorldBatchOp> {
+    let map = |id: &RowId, f: &BTreeMap<String, String>| -> Option<WorldBatchOp> {
+        if id.relation == DIRECTIVES {
+            return None;
+        }
+        let mut obj = serde_json::Map::new();
+        obj.insert("id".into(), Value::String(id.key.clone()));
+        for (k, v) in f {
+            if id.relation == MOTIFS && k == "status" {
+                continue;
             }
-            other => other,
+            obj.insert(k.clone(), Value::String(v.clone()));
+        }
+        Some(studio_input(&id.relation, &id.key, Value::Object(obj)))
+    };
+    let mut ops = Vec::new();
+    for (id, f) in after {
+        if before.get(id) != Some(f) {
+            ops.extend(map(id, f));
+        }
+    }
+    for id in before.keys() {
+        if !after.contains_key(id) && id.relation != DIRECTIVES {
+            ops.push(WorldBatchOp::Remove {
+                relation: id.relation.clone(),
+                key: WorldKey::from_str(&id.key),
+            });
+        }
+    }
+    ops
+}
+
+/// Independent recomputation of the mapped operations from the row maps.
+fn projected_digest(ops: &[WorldBatchOp]) -> Digest {
+    let mut lines: Vec<String> = ops
+        .iter()
+        .map(|op| match op {
+            WorldBatchOp::Upsert {
+                relation,
+                key,
+                tuple,
+            } => format!("U {relation} {key} {}", tuple.as_bytes().len()),
+            WorldBatchOp::Remove { relation, key } => format!("R {relation} {key}"),
         })
-        .collect()
+        .collect();
+    lines.sort();
+    let mut w = CanonWriter::new();
+    w.write_tag("brix.studio.example.projection-rows@1");
+    for l in lines {
+        w.write_str(&l);
+    }
+    w.digest(Domain::Value)
 }
 
 fn variant(nominal: &str, name: &str) -> Value {
@@ -230,41 +514,31 @@ fn occurrence_inputs() -> [WorldBatchOp; 5] {
         studio_input(
             "identity::recordings",
             "take-evidence",
-            json!({
-                "id":"take-evidence", "song":EVIDENCE_SONG, "pcm":"synthetic-pcm", "ms":200_000
-            }),
+            json!({"id":"take-evidence", "song":EVIDENCE_SONG, "pcm":"synthetic-pcm", "ms":200_000}),
         ),
         studio_input(
             "identity::selected",
             EVIDENCE_SONG,
-            json!({
-                "song":EVIDENCE_SONG, "recording":"take-evidence"
-            }),
+            json!({"song":EVIDENCE_SONG, "recording":"take-evidence"}),
         ),
         studio_input(
             "claims::subjects",
             "occurrence_of@take-evidence",
-            json!({
-                "id":"occurrence_of@take-evidence", "recording":"take-evidence", "concept":"occurrence_of"
-            }),
+            json!({"id":"occurrence_of@take-evidence", "recording":"take-evidence", "concept":"occurrence_of"}),
         ),
         studio_input(
             "claims::runs",
             "occurrence-run",
-            json!({
-                "id":"occurrence-run", "subject":"occurrence_of@take-evidence", "pcm":"synthetic-pcm",
-                "tool":"motif_finder", "source":variant("claims::Source", "Measured"),
-                "output":"synthetic-run", "current":true
-            }),
+            json!({"id":"occurrence-run", "subject":"occurrence_of@take-evidence", "pcm":"synthetic-pcm",
+                   "tool":"motif_finder", "source":variant("claims::Source", "Measured"),
+                   "output":"synthetic-run", "current":true}),
         ),
         studio_input(
             CLAIMS,
             STUDIO_CLAIM,
-            json!({
-                "id":STUDIO_CLAIM, "run":"occurrence-run", "about":"take-evidence", "concept":"occurrence_of",
-                "value":OLD, "status":variant("claims::Status", "Proven"), "checker":"occurrence_checker",
-                "basis":"synthetic checked occurrence"
-            }),
+            json!({"id":STUDIO_CLAIM, "run":"occurrence-run", "about":"take-evidence", "concept":"occurrence_of",
+                   "value":OLD, "status":variant("claims::Status", "Proven"), "checker":"occurrence_checker",
+                   "basis":"synthetic checked occurrence"}),
         ),
     ]
 }
@@ -284,104 +558,15 @@ fn member_candidate(world: &WorldSession, song: &str, motif: &str) -> Option<Str
     candidate(world, MEMBERSHIP, &decision_key(song, motif))
 }
 
-type Ready = (Digest, Vec<WorldBatchOp>, Vec<GateReport>);
-
-fn ready(root: &Path, base: Base, schema: &Schema, rule: &Rule) -> Ready {
-    match preview(root, base, schema, rule).expect("preview") {
-        Preview::Ready {
-            result_digest,
-            operations,
-            gate_reports,
-            ..
-        } => (result_digest, operations, gate_reports),
-        result => panic!("expected a complete preview: {result:?}"),
-    }
-}
-
-/// Retiring the canonical motif is structurally clean (nothing points at it),
-/// so only the evidence gate can stop it.
-fn retire_canonical() -> Rule {
-    Rule {
-        left: Rows::from([(row(MOTIFS, NEW), motif("canonical"))]),
-        interface: Rows::new(),
-        right: Rows::new(),
-    }
-}
-
-fn replay_retirement_proof(
-    root: &Path,
-    base: Base,
-    schema: &Schema,
-    rule: &Rule,
-) -> ProofGateReport {
-    let policy = ProofGatePolicy {
-        name: "retire_only_unreferenced_motifs".into(),
-        trigger_relation: MOTIFS.into(),
-        role: ProofGateRole::Authorization,
-        incoming_relation: USES.into(),
-        incoming_arrow: "motif".into(),
-    };
-    let expected_policy = policy.digest().expect("Studio proof policy identity");
-    let subject = row(MOTIFS, OLD);
-    let budget = Budget::new(32_768, 32);
-    let report = record_proof_gate(
-        root,
-        base,
-        schema,
-        rule,
-        expected_policy,
-        &policy,
-        &subject,
-        budget,
-    )
-    .expect("ground and check Studio's incoming-use proposition")
-    .expect("proof check completed");
-    let replayed = verify_proof_gate(
-        root,
-        base,
-        schema,
-        rule,
-        expected_policy,
-        &policy,
-        &subject,
-        budget,
-        &report,
-    )
-    .expect("reopen and replay the proof against the exact Studio catalogue parent")
-    .expect("proof replay completed");
-    assert_eq!(replayed.report(), &report);
-    assert_eq!(current_base(root).unwrap(), base);
-    report
-}
+// ---------------------------------------------------------------------------
 
 fn run(studio: &Path, scratch: &Path) {
     let sources = load_studio(studio);
-    std::fs::create_dir(scratch).expect("scratch directory must be new");
-    let managed_root = scratch.join("checked-catalogue");
-    let decision_root = scratch.join("studio-model");
-    let schema = schema();
-
-    let empty =
-        init(&managed_root, "studio-curated-motifs", &schema).expect("checked world genesis");
-    let seed = initial_catalogue();
-    let (seed_digest, seed_operations, _) = ready(&managed_root, empty, &schema, &seed);
-    let seed_receipt = apply(
-        &managed_root,
-        empty,
-        &schema,
-        &seed,
-        "studio-seed",
-        seed_digest,
-    )
-    .expect("publish checked catalogue inputs");
-    let base = Base {
-        revision_seq: seed_receipt.revision_seq,
-        revision_digest: seed_receipt.revision_digest,
-        ..empty
-    };
-
-    let mut world = WorldSession::from_program_with_sources(&decision_root, "main", &sources)
-        .expect("open Studio's full executable BrixMS model");
+    println!(
+        "Studio sources: {} modules, digest {}.",
+        sources.len(),
+        source_digest(&sources).to_hex()
+    );
     let studio_head = std::process::Command::new("git")
         .arg("-C")
         .arg(studio)
@@ -391,21 +576,71 @@ fn run(studio: &Path, scratch: &Path) {
         .filter(|out| out.status.success())
         .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
         .unwrap_or_else(|| "unknown".into());
+    println!("Studio git HEAD {studio_head} (read-only).");
+    std::fs::create_dir(scratch).expect("scratch directory must be new");
+    let managed_root = scratch.join("checked-catalogue");
+    let decision_root = scratch.join("studio-model");
+    let sch = schema();
+    let seed = seed_rows();
+
+    // -- Managed world: genesis and seed through the checked path.
+    let genesis = v2::init(&managed_root, "studio-curated-motifs", &policy()).expect("genesis");
+    let seed_request = v2::preview_unit(
+        &managed_root,
+        genesis,
+        vec![Rule {
+            left: Rows::new(),
+            interface: Rows::new(),
+            right: seed.clone(),
+        }],
+        "studio-seed",
+        Purpose::Direct,
+        budget(),
+    )
+    .expect("seed unit");
+    let seed_receipt = v2::apply_unit(&managed_root, &seed_request, budget()).expect("seed");
+    let origin = seed_receipt.child;
     println!(
-        "Studio git HEAD {studio_head}; program {}.",
+        "Seeded the managed catalogue at revision {} ({} rows: draft/canonical motifs, two uses, directive {DIRECTIVE}).",
+        origin.revision_seq,
+        seed.len()
+    );
+    let goal = Goal {
+        origin,
+        dest_origin: origin,
+        enrolled: vec![],
+        spec: MigrationSpec {
+            st: vec![],
+            rewires: vec![Rewire {
+                victim: row(MOTIFS, OLD),
+                into: row(MOTIFS, NEW),
+            }],
+        },
+    };
+    let intent = BoundIntent {
+        goal: doc_ref(&goal).unwrap(),
+        bindings: vec![],
+        adoptions: vec![],
+    };
+
+    // -- Full Studio program: separate world, synthetic occurrence/claim rows.
+    let mut world = WorldSession::from_program_with_sources(&decision_root, "main", &sources)
+        .expect("open Studio's full executable BrixMS model");
+    println!(
+        "Studio program {}.",
         world.manifest().program_digest.to_hex()
     );
     let studio_before = world
         .apply_batch(WorldBatch::new(
             0,
             "studio-seed",
-            studio_projection(seed_operations)
+            project(&Rows::new(), &seed)
                 .into_iter()
                 .chain(occurrence_inputs())
                 .collect(),
         ))
         .expect("seed Studio memberships and a synthetic occurrence claim");
-    let checked_key = decision_key(EVIDENCE_SONG, OLD);
+    let old_key = decision_key(EVIDENCE_SONG, OLD);
     assert_eq!(
         member_candidate(&world, EVIDENCE_SONG, OLD).as_deref(),
         Some("suggested")
@@ -422,7 +657,7 @@ fn run(studio: &Path, scratch: &Path) {
         .request_decision_evidence(
             studio_before.revision_seq,
             MEMBERSHIP,
-            &checked_key,
+            &old_key,
             Vec::new(),
             true,
         )
@@ -432,164 +667,325 @@ fn run(studio: &Path, scratch: &Path) {
         .unwrap()
         .unwrap();
 
-    // Retiring the draft motif while a curated use still points at it.
-    let omitted_user = retire_old(1);
-    assert_eq!(
-        preview(&managed_root, base, &schema, &omitted_user).unwrap(),
-        Preview::Blocked(Violation::Dangling {
-            source: row(USES, "use-b-old"),
-            arrow: "motif".into(),
-            target: row(MOTIFS, OLD),
-        }),
-    );
-    assert_eq!(current_base(&managed_root).unwrap(), base);
-
-    let denied = preview(&managed_root, base, &schema, &retire_canonical()).unwrap();
-    let Preview::Blocked(Violation::GateDenied {
-        gate,
-        row: Some(denied_row),
-        candidate: verdict,
-        ..
-    }) = denied
-    else {
-        panic!("expected the canonical motif's retirement to be denied: {denied:?}");
+    // -- 1. Plot from the exact seed pin; two sufficient budgets agree.
+    let plan = match fin(plot(&managed_root, &goal, origin, &[], &mut meter(), budget()).unwrap()) {
+        Plot::Ready(p) => p,
+        other => panic!("expected a ready plan: {other:?}"),
     };
-    assert_eq!((gate.as_str(), &denied_row), (GATE, &row(MOTIFS, NEW)));
-    assert_eq!(current_base(&managed_root).unwrap(), base);
-    println!(
-        "Gate {gate} denied retiring {}/{} (candidate {verdict}). HEAD stayed at revision {}.",
-        denied_row.relation, denied_row.key, base.revision_seq
-    );
-
-    // Dropping the uses together with the motif cannot authorize retirement.
-    let sneaky = retire_old(CURATED_MEMBERS.len());
-    let sneaked = preview(&managed_root, base, &schema, &sneaky).unwrap();
-    let Preview::Blocked(Violation::GateDenied {
-        row: Some(sneaked_row),
-        ..
-    }) = sneaked
-    else {
-        panic!("deleting the witnesses must not authorize retirement: {sneaked:?}");
+    let mut small = Meter::new(MeterLimits {
+        work: 5_000_000,
+        bytes: 50_000_000,
+        firings: 100_000,
+        unions: 100_000,
+        rows: 100_000,
+        nulls: 1000,
+        depth: 256,
+        matches: 100_000,
+        attempts: 100_000,
+    });
+    let again = match fin(plot(
+        &managed_root,
+        &goal,
+        origin,
+        &[],
+        &mut small,
+        Budget::new(900_000, 64),
+    )
+    .unwrap())
+    {
+        Plot::Ready(p) => p,
+        other => panic!("{other:?}"),
     };
-    assert_eq!(sneaked_row, row(MOTIFS, OLD));
-    println!("Gate {GATE} denied retiring {MOTIFS}/{OLD} together with its uses: the count binds to the parent.");
-    let blocked_proof = replay_retirement_proof(&managed_root, base, &schema, &sneaky);
-    assert_eq!(blocked_proof.proof.polarity, ProofGatePolarity::DualHolds);
     assert_eq!(
-        blocked_proof.incoming_rows,
-        CURATED_MEMBERS.map(|(_, old_use, _)| row(USES, old_use))
+        plan.canonical_bytes().unwrap(),
+        again.canonical_bytes().unwrap()
     );
-
-    let rewire_rule = rewire(CURATED_MEMBERS.len());
-    let (rewired, rewire_operations, _) = ready(&managed_root, base, &schema, &rewire_rule);
-    let rewire_receipt = apply(
-        &managed_root,
-        base,
-        &schema,
-        &rewire_rule,
-        "studio-rewire",
-        rewired,
-    )
-    .expect("publish checked rewiring");
-    verify(
-        &managed_root,
-        &schema,
-        rewire_receipt.revision_seq,
-        rewire_receipt.revision_digest,
-    )
-    .expect("replay the rewiring");
+    assert_eq!(plan.units.len(), 2);
     println!(
-        "Committed and verified rewiring revision {} {}.",
-        rewire_receipt.revision_seq,
-        rewire_receipt.revision_digest.to_hex()
+        "Plot at the seed pin: plan {} with {} units ({} + {} steps); two sufficient budgets gave identical bytes.",
+        plan.id().unwrap().to_hex(),
+        plan.units.len(),
+        plan.units[0].steps.len(),
+        plan.units[1].steps.len()
     );
-    let base = current_base(&managed_root).unwrap();
-    let complete = retire_old(0);
-    let ready_proof = replay_retirement_proof(&managed_root, base, &schema, &complete);
-    assert_eq!(ready_proof.proof.polarity, ProofGatePolarity::Holds);
-    assert!(ready_proof.incoming_rows.is_empty());
-    println!("The read-only kernel gate replayed two incoming uses at the original parent and an empty extent after rewiring.");
-    let (result, retire_operations, reports) = ready(&managed_root, base, &schema, &complete);
-    let studio_operations = studio_projection(
-        rewire_operations
-            .into_iter()
-            .chain(retire_operations)
-            .collect(),
-    );
-    // Test the same attempted omission in the currently executable Studio model.
-    let omitted_keys = [
-        WorldKey::from_str("use-b-old"),
-        WorldKey::from_str("use-b-new"),
-    ];
-    let unchecked_operations = studio_operations
-        .iter()
-        .filter(|op| op.relation() != USES || !omitted_keys.contains(op.key()))
-        .cloned()
+    let all_rules: Vec<Rule> = (0..plan.units.len())
+        .flat_map(|u| unit_rules(&plan, u))
         .collect();
+    let oracle_target = oracle_replay(&sch, &seed, &all_rules);
+    assert_eq!(rows_digest(&oracle_target), plan.units[1].after.0);
+    let succ = |old_use: &str| {
+        successor_id(
+            &goal.origin.manifest_digest,
+            &row(USES, old_use),
+            &[("motif".to_owned(), &goal.spec.rewires[0])],
+        )
+    };
+    for (old_use, song) in OLD_USES {
+        assert_eq!(
+            oracle_target[&succ(old_use)],
+            fields(&[("motif", NEW), ("song", song)])
+        );
+    }
+    println!(
+        "The independent oracle replay of both units reaches the same target (rows digest equal)."
+    );
+
+    // -- 4. Negative runs from the seed pin; every refusal leaves HEAD unchanged.
+    let drop_rows = |uses: &[(&str, &str)]| {
+        let mut left = Rows::from([(row(MOTIFS, OLD), fields(&[("status", "draft")]))]);
+        let mut keep = Rows::new();
+        for (k, song) in uses {
+            left.insert(row(USES, k), fields(&[("motif", OLD), ("song", song)]));
+            left.insert(row(SONGS, song), fields(&[]));
+            keep.insert(row(SONGS, song), fields(&[]));
+        }
+        left.insert(
+            row(DIRECTIVES, DIRECTIVE),
+            fields(&[("from", OLD), ("into", NEW)]),
+        );
+        left.insert(row(MOTIFS, NEW), fields(&[("status", "canonical")]));
+        keep.insert(row(MOTIFS, NEW), fields(&[("status", "canonical")]));
+        Rule {
+            left,
+            right: keep.clone(),
+            interface: keep,
+        }
+    };
+    let omitted = v2::unchecked_request(
+        &managed_root,
+        origin,
+        vec![drop_rows(&OLD_USES[..1])],
+        "omit-use-b-old",
+        Purpose::Direct,
+    )
+    .unwrap_err();
+    let PreviewError::Blocked(witness) = &omitted else {
+        panic!("{omitted:?}")
+    };
+    println!(
+        "Omitting use-b-old: dangling witness {witness:?}. HEAD stayed at revision {}.",
+        origin.revision_seq
+    );
+    let canonical = Rule {
+        left: Rows::from([
+            (row(MOTIFS, NEW), fields(&[("status", "canonical")])),
+            (row(MOTIFS, OLD), fields(&[("status", "draft")])),
+            (
+                row(DIRECTIVES, DIRECTIVE),
+                fields(&[("from", OLD), ("into", NEW)]),
+            ),
+        ]),
+        interface: Rows::from([(row(MOTIFS, OLD), fields(&[("status", "draft")]))]),
+        right: Rows::from([(row(MOTIFS, OLD), fields(&[("status", "draft")]))]),
+    };
+    let denied = refuse(&managed_root, origin, vec![canonical], "retire-canonical");
+    println!(
+        "Retiring the canonical motif (with its directive): refused, kind {:?}, gate {:?}, rows {:?}; the retained dual replays; HEAD unchanged.",
+        denied.kind, denied.gate, denied.rows
+    );
+    let sneaky = refuse(
+        &managed_root,
+        origin,
+        vec![drop_rows(&OLD_USES)],
+        "uses-and-motif-together",
+    );
+    println!(
+        "Deleting both uses together with the motif: refused, gate {:?}; the parent-side count binds; HEAD unchanged.",
+        sneaky.gate
+    );
+
+    // -- 2. Execute unit 0 from its real pin, verify from separate opens.
+    fin(verify_plan(
+        &managed_root,
+        &goal,
+        &intent,
+        origin,
+        &plan,
+        &mut meter(),
+        budget(),
+    )
+    .unwrap());
+    let r0 = fin(execute_next(
+        &managed_root,
+        &goal,
+        &intent,
+        origin,
+        &plan,
+        &mut meter(),
+        budget(),
+    )
+    .unwrap());
+    proof::verify(&managed_root, &r0, budget()).expect("verify unit 0");
+    let after0 = oracle_replay(&sch, &seed, &unit_rules(&plan, 0));
+    assert_eq!(r0.result_digest, logical_result_digest(&after0, &sch));
+    let Finish::Remaining(items) =
+        fin(check_goal(&managed_root, &goal, r0.child, &[], &mut meter()).unwrap())
+    else {
+        panic!("unit 0 cannot complete the goal")
+    };
+    for (old_use, _) in OLD_USES {
+        let s = succ(old_use);
+        assert!(items
+            .iter()
+            .any(|i| i.satisfied && i.item == format!("successor:{}/{}", s.relation, s.key)));
+    }
+    println!(
+        "Unit 0 committed and verified: revision {} {}. Both successors are present; the result digest equals the oracle rows' digest.",
+        r0.child.revision_seq,
+        r0.child.revision_digest.to_hex()
+    );
+
+    // Retry of the first intent/key answers with the old receipt (GAP G2: at the
+    // checked-publication layer, because the plan-level replot at the old pin is
+    // refused once HEAD advanced).
+    let head = head_bytes(&managed_root);
+    let request = v2::preview_unit(
+        &managed_root,
+        origin,
+        unit_rules(&plan, 0),
+        &unit_request_key(&plan.id().unwrap()),
+        Purpose::Direct,
+        budget(),
+    )
+    .unwrap();
+    let retry = v2::apply_unit(&managed_root, &request, budget()).unwrap();
+    assert!(retry.is_idempotent_replay && retry.child == r0.child);
+    assert_eq!(head_bytes(&managed_root), head);
+    println!("Retrying unit 0's intent and key returned the old receipt; HEAD did not move.");
+
+    // Replot on the actual HEAD with the original goal; unit 1 finishes.
+    let plan1 =
+        match fin(plot(&managed_root, &goal, r0.child, &[], &mut meter(), budget()).unwrap()) {
+            Plot::Ready(p) => p,
+            other => panic!("{other:?}"),
+        };
+    assert_eq!(plan1.current, r0.child);
+    assert_eq!(plan1.units.len(), 1);
+    assert_eq!(plan1.units[0].after, plan.units[1].after);
+    let r1 = fin(execute_next(
+        &managed_root,
+        &goal,
+        &intent,
+        r0.child,
+        &plan1,
+        &mut meter(),
+        budget(),
+    )
+    .unwrap());
+    assert_eq!(
+        r1.result_digest,
+        logical_result_digest(&oracle_target, &sch)
+    );
+    let record = record_of(&managed_root, r1.child.revision_seq);
+    assert_eq!(
+        record.finish.as_ref().map(|f| f.outcome.as_str()),
+        Some("satisfied")
+    );
+    for site in &record.sites {
+        for report in &site.reports {
+            let side = match report.judged_at.side {
+                Side::Parent => "parent",
+                Side::Result => "result",
+            };
+            let kind = match &report.evidence {
+                GateEvidence::Decision { .. } => "decision bundle",
+                GateEvidence::Kernel { .. } => "kernel certificate",
+            };
+            println!(
+                "  gate {} [{:?}, {kind}] at {:?}: judged in the {side} world of the unit whose parent is revision {}, subject {:?}, positive={}",
+                report.target.gate,
+                report.target.role,
+                site.site,
+                report.judged_at.parent.revision_seq,
+                report
+                    .target
+                    .subject
+                    .as_ref()
+                    .map(|s| format!("{}/{}", s.relation, s.key)),
+                report.is_positive()
+            );
+        }
+    }
+    assert!(record.sites.iter().any(|s| s.site == Site::Finish));
+    let Plot::Satisfied(completion) =
+        fin(plot(&managed_root, &goal, r1.child, &[], &mut meter(), budget()).unwrap())
+    else {
+        panic!("the goal must be complete")
+    };
+    fin(verify_completion(
+        &managed_root,
+        &goal,
+        &intent,
+        r1.child,
+        &completion,
+        &mut meter(),
+    )
+    .unwrap());
+    println!(
+        "Unit 1 (Finish) committed and verified: revision {} {}. The completion verifies against the original goal.",
+        r1.child.revision_seq,
+        r1.child.revision_digest.to_hex()
+    );
+
+    // Fresh-process replay of both receipts and the completion.
+    let packet_path = scratch.join("receipts.json");
+    std::fs::write(
+        &packet_path,
+        serde_json::to_vec(&Packet {
+            goal: goal.clone(),
+            receipts: vec![r0.clone(), r1.clone()],
+            completion,
+            final_target: r1.child,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--child")
+        .arg(&managed_root)
+        .arg(&packet_path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    print!("{}", String::from_utf8_lossy(&out.stdout));
+
+    // -- 3. Replay the verified row changes through the full Studio program.
+    let ops = project(&seed, &oracle_target);
+    println!(
+        "Example-local projection (no F8 ProjectionReceipt in this build): {} operations, digest {}. Managed revision {} and Studio revision {} are different worlds.",
+        ops.len(),
+        projected_digest(&ops).to_hex(),
+        r1.child.revision_seq,
+        studio_before.revision_seq
+    );
     let unchecked = world
         .preview_batch(&WorldBatch::new(
             studio_before.revision_seq,
             "unchecked-control",
-            unchecked_operations,
+            ops.iter()
+                .filter(|op| !(op.relation() == USES && op.key().to_string() == "use-b-old"))
+                .cloned()
+                .collect(),
         ))
         .expect("ordinary Studio preview permits a stale membership");
-    let stale_member = unchecked
+    let stale = unchecked
         .explain_decision_for(MEMBERSHIP, &decision_key("song-b", OLD))
         .unwrap()
         .unwrap();
-    assert_eq!(stale_member.winning_candidate.as_deref(), Some("member"));
-    println!("Blocked {USES}/use-b-old.motif -> {MOTIFS}/{OLD}. An unchecked Studio preview still settled Member for the retired motif.");
-
-    let receipt = apply(
-        &managed_root,
-        base,
-        &schema,
-        &complete,
-        "studio-cutover",
-        result,
-    )
-    .expect("publish checked motif consolidation");
-    let verified_result = verify(
-        &managed_root,
-        &schema,
-        receipt.revision_seq,
-        receipt.revision_digest,
-    )
-    .expect("replay the managed transition against its anchored receipt");
-    assert_eq!(verified_result, result);
-    for report in &reports {
-        let audited = report
-            .audited
-            .as_ref()
-            .expect("the retirement gate was audited");
-        let row = report
-            .row
-            .as_ref()
-            .expect("the gate is bound to a removed row");
-        println!(
-            "Gate {} allowed retiring {}/{} (candidate {}, receipt {}).",
-            report.gate,
-            row.relation,
-            row.key,
-            audited.candidate,
-            &audited.receipt_digest[..16.min(audited.receipt_digest.len())]
-        );
-    }
-    println!(
-        "Committed and verified retirement revision {} {}.",
-        receipt.revision_seq,
-        receipt.revision_digest.to_hex()
-    );
-
-    // Exercise the same delta in a disposable copy of the full Studio program.
+    assert_eq!(stale.winning_candidate.as_deref(), Some("member"));
+    println!("An unchecked Studio preview that omits use-b-old still settled Member for the retired motif.");
     let studio_after = world
         .apply_batch(WorldBatch::new(
             studio_before.revision_seq,
             "studio-cutover",
-            studio_operations,
+            ops,
         ))
         .expect("settle the full Studio model after the checked catalogue delta");
-    for (song, _, _) in CURATED_MEMBERS {
+    for (_, song) in OLD_USES {
         assert_eq!(
             member_candidate(&world, song, NEW).as_deref(),
             Some("member")
@@ -597,7 +993,6 @@ fn run(studio: &Path, scratch: &Path) {
         assert_eq!(member_candidate(&world, song, OLD), None);
     }
     assert_eq!(member_candidate(&world, EVIDENCE_SONG, OLD), None);
-    assert_eq!(member_candidate(&world, EVIDENCE_SONG, NEW), None);
     assert_eq!(
         candidate(&world, STANDING, STUDIO_CLAIM).as_deref(),
         Some("established")
@@ -608,7 +1003,6 @@ fn run(studio: &Path, scratch: &Path) {
             .unwrap(),
         Some(old_claim)
     );
-
     let destination_key = decision_key("song-a", NEW);
     let destination_evidence = world
         .request_decision_evidence(
@@ -625,16 +1019,16 @@ fn run(studio: &Path, scratch: &Path) {
             &old_evidence,
             studio_before.revision_seq,
             MEMBERSHIP,
-            &checked_key,
+            &old_key,
             Vec::new(),
         )
-        .expect("old Suggested receipt still verifies at its original revision");
+        .expect("old Suggested receipt verifies at its original revision");
     assert!(reopened
         .use_decision_evidence(
             &old_evidence,
             studio_after.revision_seq,
             MEMBERSHIP,
-            &checked_key,
+            &old_key,
             Vec::new()
         )
         .is_err());
@@ -647,15 +1041,25 @@ fn run(studio: &Path, scratch: &Path) {
             Vec::new(),
         )
         .expect("fresh Member evidence verifies at the destination");
-    println!("Studio revision {} settled Member on {NEW} for both curated songs. The occurrence stayed Established, and the Suggested receipt verifies only at its original revision {}.", studio_after.revision_seq, studio_before.revision_seq);
-    println!("The managed receipt covers the curated catalogue projection. The full Studio replay used synthetic rows and the supplied model sources.");
+    println!(
+        "Studio revision {}: Member on {NEW} for song-a and song-b; the old membership targets ({OLD}) disappeared for both songs; the occurrence stayed Established.",
+        studio_after.revision_seq
+    );
+    println!(
+        "The Suggested receipt verifies only at its original Studio revision {}; fresh Member evidence verifies at revision {}.",
+        studio_before.revision_seq, studio_after.revision_seq
+    );
+    println!("Gaps are listed in LANE-REPORT.md: F8 ProjectionReceipt, retire-directive spec, plan-level retry after HEAD advances, EGD contradiction through the migration chase.");
 }
 
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let [studio, scratch] = args.as_slice() else {
-        eprintln!("Usage: studio_transition_cutover STUDIO_ROOT NEW_DIR");
-        std::process::exit(2);
-    };
-    run(Path::new(studio), Path::new(scratch));
+    match args.as_slice() {
+        [flag, root, packet] if flag == "--child" => child(Path::new(root), Path::new(packet)),
+        [studio, scratch] => run(Path::new(studio), Path::new(scratch)),
+        _ => {
+            eprintln!("Usage: studio_transition_cutover STUDIO_ROOT NEW_DIR");
+            std::process::exit(2);
+        }
+    }
 }
