@@ -34,7 +34,7 @@ use crate::world::categorical::{
 use crate::world::session::transition_record_digest;
 use crate::world::transition_contract::{
     doc_digest, At, Engine, InputError, Matches, Meter, MeterLimits, Mode, Pattern, Pin, Query,
-    Ref, ReplayProfile, Require, Run, Scoped, Selection, Template, WireDoc, WorldIds,
+    Ref, ReplayProfile, Require, Rule2, Run, Scoped, Selection, Template, WireDoc, WorldIds,
 };
 use crate::world::{
     RelationDecl, WorldBatch, WorldBatchOp, WorldError, WorldKey, WorldManifest, WorldRevision,
@@ -362,21 +362,111 @@ pub struct UnitRequest {
     #[serde(with = "digest_json")]
     pub expected_result_digest: Digest,
     pub purpose: Purpose,
-    pub steps: Vec<RuleDto>,
+    pub steps: Vec<StepDto>,
 }
 
-/// `Rule` has no `PartialEq`; compare through its canonical encoding.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct RuleDto(pub Rule);
-impl PartialEq for RuleDto {
+/// One concrete step of a unit. `Rule` is the legacy form (a same-key update
+/// must be lowered to delete + add); `Rule2` is staged through `apply_rule2`, so
+/// a same-key update keeps every incoming reference. The legacy form keeps its
+/// exact old wire bytes, so existing records decode, digest and replay unchanged.
+#[derive(Clone, Debug)]
+pub enum StepDto {
+    Rule(Rule),
+    Rule2(Rule2),
+}
+/// Former name of the legacy-only step wrapper.
+pub type RuleDto = StepDto;
+
+impl PartialEq for StepDto {
     fn eq(&self, other: &Self) -> bool {
-        self.0.left == other.0.left
-            && self.0.interface == other.0.interface
-            && self.0.right == other.0.right
+        match (self, other) {
+            (Self::Rule(a), Self::Rule(b)) => {
+                a.left == b.left && a.interface == b.interface && a.right == b.right
+            }
+            (Self::Rule2(a), Self::Rule2(b)) => a == b,
+            _ => false,
+        }
     }
 }
-impl Eq for RuleDto {}
+impl Eq for StepDto {}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rule2Wire {
+    form: String,
+    rule: Rule2,
+}
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StepWire {
+    Two(Rule2Wire),
+    One(Rule),
+}
+const RULE2_FORM: &str = "rule2";
+
+impl Serialize for StepDto {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Rule(r) => r.serialize(s),
+            Self::Rule2(r) => Rule2Wire {
+                form: RULE2_FORM.into(),
+                rule: r.clone(),
+            }
+            .serialize(s),
+        }
+    }
+}
+impl<'de> Deserialize<'de> for StepDto {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match StepWire::deserialize(d)? {
+            StepWire::One(r) => Ok(Self::Rule(r)),
+            StepWire::Two(w) if w.form == RULE2_FORM => Ok(Self::Rule2(w.rule)),
+            StepWire::Two(_) => Err(serde::de::Error::custom("unknown step form")),
+        }
+    }
+}
+
+impl StepDto {
+    /// Stage this step on the in-memory intermediate rows. Returns the rows
+    /// before (as given) and after.
+    fn stage(
+        &self,
+        before: Rows,
+        schema: &Schema,
+        budget: &mut Budget,
+    ) -> Result<(Rows, Rows), PreviewError> {
+        match self {
+            Self::Rule(rule) => {
+                spend(
+                    budget,
+                    proof_gate::stage_cost_for_rows(before.len(), schema, rule),
+                )?;
+                let staged = stage_rows(before, schema, rule)?;
+                Ok((staged.before, staged.after))
+            }
+            Self::Rule2(rule) => {
+                let sides = rule.left.len() + rule.interface.len() + rule.right.len();
+                let fields = schema
+                    .relations
+                    .values()
+                    .map(|r| r.attributes.len() + r.arrows.len())
+                    .max()
+                    .unwrap_or(0);
+                spend(
+                    budget,
+                    before
+                        .len()
+                        .saturating_add(sides)
+                        .saturating_add(1)
+                        .saturating_mul(16 + fields * 4 + schema.equations.len() * 8),
+                )?;
+                let after = apply_rule2(schema, &before, rule)
+                    .map_err(|e| PreviewError::Document(format!("rule2 step refused: {e:?}")))?;
+                Ok((before, after))
+            }
+        }
+    }
+}
 
 const MAX_STEPS: usize = 64;
 
@@ -399,7 +489,31 @@ impl UnitRequest {
             request_key: request_key.to_owned(),
             expected_result_digest,
             purpose,
-            steps: steps.into_iter().map(RuleDto).collect(),
+            steps: steps.into_iter().map(StepDto::Rule).collect(),
+        };
+        request.digest()?;
+        Ok(request)
+    }
+    /// Build a request from explicit steps, which may include `Rule2` steps.
+    pub fn with_steps(
+        base: Base,
+        steps: Vec<StepDto>,
+        request_key: &str,
+        expected_result_digest: Digest,
+        purpose: Purpose,
+    ) -> Result<Self, PreviewError> {
+        if request_key.is_empty() || request_key.len() > MAX_REQUEST_KEY {
+            return Err(PreviewError::InvalidRequestKey);
+        }
+        if steps.is_empty() || steps.len() > MAX_STEPS {
+            return Err(PreviewError::InvalidRecord);
+        }
+        let request = Self {
+            base,
+            request_key: request_key.to_owned(),
+            expected_result_digest,
+            purpose,
+            steps,
         };
         request.digest()?;
         Ok(request)
@@ -858,13 +972,9 @@ fn derive_with(
     let mut step_changes: Vec<Vec<(RowId, Change)>> = Vec::new();
     for step in &request.steps {
         let before = results.last().unwrap_or(&ctx.parent);
-        spend(
-            budget,
-            proof_gate::stage_cost_for_rows(before.len(), schema, &step.0),
-        )?;
-        let staged = stage_rows(before.clone(), schema, &step.0)?;
-        step_changes.push(diff(&staged.before, &staged.after));
-        results.push(staged.after);
+        let (staged_before, staged_after) = step.stage(before.clone(), schema, budget)?;
+        step_changes.push(diff(&staged_before, &staged_after));
+        results.push(staged_after);
     }
     // An all-identity trace has no effective change and is never a revision.
     if step_changes.iter().all(Vec::is_empty) {
@@ -1108,6 +1218,25 @@ pub fn preview_unit(
     steps: Vec<Rule>,
     request_key: &str,
     purpose: Purpose,
+    budget: Budget,
+) -> Result<UnitRequest, PreviewError> {
+    preview_steps(
+        root,
+        base,
+        steps.into_iter().map(StepDto::Rule).collect(),
+        request_key,
+        purpose,
+        budget,
+    )
+}
+
+/// `preview_unit` for explicit steps, which may be `Rule2` (in-place) steps.
+pub fn preview_steps(
+    root: &Path,
+    base: Base,
+    steps: Vec<StepDto>,
+    request_key: &str,
+    purpose: Purpose,
     mut budget: Budget,
 ) -> Result<UnitRequest, PreviewError> {
     let (request, policy, parent) = plan_request(root, base, steps, request_key, purpose)?;
@@ -1126,13 +1255,29 @@ pub fn unchecked_request(
     request_key: &str,
     purpose: Purpose,
 ) -> Result<UnitRequest, PreviewError> {
+    unchecked_steps(
+        root,
+        base,
+        steps.into_iter().map(StepDto::Rule).collect(),
+        request_key,
+        purpose,
+    )
+}
+
+pub fn unchecked_steps(
+    root: &Path,
+    base: Base,
+    steps: Vec<StepDto>,
+    request_key: &str,
+    purpose: Purpose,
+) -> Result<UnitRequest, PreviewError> {
     plan_request(root, base, steps, request_key, purpose).map(|(request, _, _)| request)
 }
 
 fn plan_request(
     root: &Path,
     base: Base,
-    steps: Vec<Rule>,
+    steps: Vec<StepDto>,
     request_key: &str,
     purpose: Purpose,
 ) -> Result<(UnitRequest, ProofPolicyV2, Rows), PreviewError> {
@@ -1146,10 +1291,11 @@ fn plan_request(
         .map_err(PreviewError::InvalidSnapshot)?;
     // The result digest is determined by the steps alone.
     let mut rows = parent.clone();
+    let mut staging = Budget::new(usize::MAX / 2, 64);
     for step in &steps {
-        rows = stage_rows(rows, &policy.schema, step)?.after;
+        rows = step.stage(rows, &policy.schema, &mut staging)?.1;
     }
-    let request = UnitRequest::new(
+    let request = UnitRequest::with_steps(
         base,
         steps,
         request_key,
@@ -1513,9 +1659,9 @@ pub fn verify_violation(
 }
 
 fn rebuild(request: &UnitRequest) -> Result<UnitRequest, PreviewError> {
-    UnitRequest::new(
+    UnitRequest::with_steps(
         request.base,
-        request.steps.iter().map(|s| s.0.clone()).collect(),
+        request.steps.clone(),
         &request.request_key,
         request.expected_result_digest,
         request.purpose.clone(),
