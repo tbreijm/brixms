@@ -1,4 +1,5 @@
 //! Lane E acceptance: general plot / verify / execute / replan (F3).
+mod oracle_ops_support;
 use brix_kb::world::categorical::execute::{
     check_goal, drive, execute_next, plot, verify_completion, verify_plan, BoundIntent,
     DriveOutcome, Finish, Plan, Plot,
@@ -1050,20 +1051,17 @@ fn cross_world_frame_survives_foreign_delete() {
     assert!(residual
         .iter()
         .any(|b| matches!(b, Blocker::ForeignEdit { row } if row.key == "unrelated")));
-    // H: same sources, destination frame derived at q: the deletion is accepted.
+    // H: in place the destination frame may not start later than the origin
+    // (F3 contract line 465, Astra r2 B06): such a goal is not admitted, so the
+    // foreign deletion cannot be absorbed into a smaller frame.
     let h = Goal {
         dest_origin: q,
         ..w.goal.clone()
     };
     assert_ne!(doc_ref(&h).unwrap(), doc_ref(&w.goal).unwrap());
-    let rep = drive(&root, &h, &intent(&h), &mut big(), budget(), 8).unwrap();
-    assert!(matches!(rep.outcome, DriveOutcome::Satisfied(_)));
+    assert!(h.validate().is_err());
+    assert!(drive(&root, &h, &intent(&h), &mut big(), budget(), 8).is_err());
     let head = current_base(&root).unwrap();
-    // Verified zero-step satisfaction for H, still blocked for G at the same pin.
-    assert!(matches!(
-        fin(plot(&root, &h, head, &[], &mut big(), budget()).unwrap()),
-        Plot::Satisfied(_)
-    ));
     assert!(matches!(
         fin(plot(&root, &w.goal, head, &[], &mut big(), budget()).unwrap()),
         Plot::Blocked { .. }
@@ -2327,6 +2325,33 @@ fn foreign_existential_witness_cannot_erase_adopted_materialization() {
         .steps
         .iter()
         .any(|s| s.body.rule.right.contains_key(&id("credit", "c-a"))));
+    // The migration log alone verifies against the adopted intent (review2
+    // r2-cli follow-up): genuine docs accepted, missing or substituted refused.
+    {
+        use brix_kb::world::categorical::execute::verify_migration_log;
+        let log = &plan_a.migration.as_ref().unwrap().log;
+        let ok = verify_migration_log(&root, &goal, &adopt, p1, log, &docs, &mut big()).unwrap();
+        assert!(matches!(ok, Run::Finished(())));
+        assert!(verify_migration_log(&root, &goal, &adopt, p1, log, &[], &mut big()).is_err());
+        let (forged, _) = adoption_doc(&goal, p1, log_ref.clone(), birth, "c-evil");
+        assert!(
+            verify_migration_log(&root, &goal, &adopt, p1, log, &[forged], &mut big()).is_err()
+        );
+        let extra = AdoptionDoc {
+            requested_value: "unreferenced".into(),
+            ..doc.clone()
+        };
+        assert!(verify_migration_log(
+            &root,
+            &goal,
+            &adopt,
+            p1,
+            log,
+            &[doc.clone(), extra],
+            &mut big()
+        )
+        .is_err());
+    }
     // A foreign party inserts witness b at q before a is executed.
     let q = publish(&root, p1, vec![add_credit("c-b", "t1", "mix")], "foreign-b");
     // The generic check is satisfied by b: that is the trap.
@@ -3427,4 +3452,410 @@ fn review2_bound_key_lost_at_completion() {
         );
         panic!("bound completion must remain open");
     }
+}
+
+/// CQ-R2-2: an intent-less Finish certifies only its own supplied obligations;
+/// it can never complete a named goal, while `execute_next` always publishes
+/// its Finish bound to the goal.
+#[test]
+fn unbound_finish_never_completes_a_named_goal() {
+    use brix_kb::world::categorical::execute::{check_goal_with, Completion};
+    use brix_kb::world::categorical::plot::lower2;
+    use brix_kb::world::transition_preview::proof_publication::v2::{
+        finish_binding, FinishBinding,
+    };
+    let completion = |root: &std::path::Path, w: &World, q: Pin| {
+        let Run::Finished(Finish::Satisfied(check)) =
+            check_goal_with(root, &w.goal, q, &intent(&w.goal), &[], &mut big()).unwrap()
+        else {
+            panic!("goal not satisfied at {q:?}")
+        };
+        Completion {
+            target: q,
+            check: *check,
+            adoption_docs: vec![],
+        }
+    };
+    // Unbound: the obligations happen to equal the goal's, but no intent.
+    let w = seeded(&permissive(), &[("a", "draft", "one")]);
+    let root = w.fx.root();
+    let p = w.genesis_seeded;
+    let plan = ready(&w, p);
+    assert_eq!(plan.units.len(), 1);
+    let spec = fin(finish_spec(&root, &w.goal, p, &mut big()).unwrap());
+    let steps: Vec<_> = plan.units[0]
+        .steps
+        .iter()
+        .flat_map(|id| lower2(plan.steps.iter().find(|s| s.id == id.0).unwrap()))
+        .collect();
+    let req = v2::preview_steps(
+        &root,
+        p,
+        steps,
+        "unbound",
+        Purpose::Finish {
+            spec,
+            goal: Default::default(),
+        },
+        budget(),
+    )
+    .unwrap();
+    let q = v2::apply_unit(&root, &req, budget()).unwrap().child;
+    assert_eq!(finish_binding(&root, q).unwrap(), FinishBinding::Unbound);
+    let c = completion(&root, &w, q);
+    assert!(
+        verify_completion(&root, &w.goal, &intent(&w.goal), q, &c, &mut big()).is_err(),
+        "an unbound finish completed a named goal"
+    );
+    // Bound: execute_next publishes with the retained intent.
+    let w = seeded(&permissive(), &[("a", "draft", "one")]);
+    let root = w.fx.root();
+    let p = w.genesis_seeded;
+    let plan = ready(&w, p);
+    let r = fin(execute_next(
+        &root,
+        &w.goal,
+        &intent(&w.goal),
+        p,
+        &plan,
+        &mut big(),
+        budget(),
+    )
+    .unwrap());
+    assert_eq!(
+        finish_binding(&root, r.child).unwrap(),
+        FinishBinding::Goal(doc_ref(&w.goal).unwrap())
+    );
+    let c = completion(&root, &w, r.child);
+    verify_completion(&root, &w.goal, &intent(&w.goal), r.child, &c, &mut big()).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Oracle plot / verify_plan on gate-driven and update plans (B30)
+// ---------------------------------------------------------------------------
+
+fn oracle_plan_for(
+    op: &str,
+    goal: &Goal,
+    schema: &Schema,
+    now: (Pin, &Rows),
+    frame: &Rows,
+    gates: serde_json::Value,
+    plan: Option<serde_json::Value>,
+) -> (serde_json::Value, i32) {
+    use oracle_ops_support::{oracle, rows_json};
+    use serde_json::json;
+    let arr = |r: &Rows| rows_json(r)["rows"].clone();
+    let mut inputs: Vec<(&str, &str, serde_json::Value)> = vec![
+        (
+            "goal",
+            "brix.world.migration-goal@1",
+            serde_json::to_value(goal).unwrap(),
+        ),
+        (
+            "intent",
+            "brix.oracle.intent@1",
+            json!({"bindings": [], "adoption_refs": [], "adoptions": [],
+                   "target": serde_json::to_value(now.0).unwrap()}),
+        ),
+        (
+            "schema",
+            "brix.oracle.schema@1",
+            serde_json::to_value(schema).unwrap(),
+        ),
+        (
+            "plan_inputs",
+            "brix.oracle.plan@1",
+            json!({"sources": [{"seq": goal.origin.revision_seq, "rows": arr(frame)}],
+                   "frame": arr(frame), "now": arr(now.1), "gates": gates}),
+        ),
+    ];
+    if let Some(p) = plan {
+        inputs.push(("plan", "brix.world.migration-plan@1", p));
+    }
+    oracle(op, &inputs)
+}
+
+fn removal_gate(name: &str, formula: &Formula) -> serde_json::Value {
+    serde_json::json!([{"name": name, "role": "authorization",
+        "on": {"relation": "motif", "change": "remove"},
+        "formula": serde_json::to_value(formula).unwrap()}])
+}
+
+#[test]
+fn oracle_plot_and_verify_plan_agree_on_gate_driven_schedules() {
+    use oracle_ops_support::result_of;
+    type Case = (
+        &'static str,
+        Formula,
+        Vec<(&'static str, &'static str, &'static str)>,
+        usize,
+    );
+    let cases: Vec<Case> = vec![
+        (
+            "one use consumed at the parent",
+            needs_a_use_at_parent(),
+            vec![("a", "draft", "one")],
+            1,
+        ),
+        (
+            "two writes jointly consume the permission",
+            needs_a_use_at_parent(),
+            vec![("a", "draft", "one"), ("b", "draft", "two")],
+            1,
+        ),
+        (
+            "an enabling cut is needed",
+            needs_successor_at_parent(),
+            vec![("a", "draft", "one"), ("b", "draft", "two")],
+            2,
+        ),
+    ];
+    for (name, formula, uses, want_units) in cases {
+        let w = seeded(&gate_motif_removal(formula.clone()), uses.as_slice());
+        let root = w.fx.root();
+        let now = w.genesis_seeded;
+        let prod = ready(&w, now);
+        assert_eq!(prod.units.len(), want_units, "{name}");
+        let rows = scan_rows(&root, now);
+        let gates = removal_gate("motif-removal", &formula);
+        let call = |op: &str, gates: serde_json::Value, plan: Option<serde_json::Value>| {
+            oracle_plan_for(op, &w.goal, &schema(), (now, &rows), &rows, gates, plan)
+        };
+        let (a, code) = call("plot", gates.clone(), None);
+        assert_eq!(code, 0, "{name}: {a}");
+        let r = result_of(&a);
+        assert_eq!(r["outcome"], "ready", "{name}: {r}");
+        assert_eq!(
+            r["steps"],
+            serde_json::to_value(&prod.steps).unwrap(),
+            "{name}"
+        );
+        assert_eq!(
+            r["edges"],
+            serde_json::to_value(&prod.edges).unwrap(),
+            "{name}"
+        );
+        assert_eq!(
+            r["units"],
+            serde_json::to_value(&prod.units).unwrap(),
+            "{name}"
+        );
+        let plan_json = serde_json::to_value(&prod).unwrap();
+        let (a, _) = call("verify_plan", gates.clone(), Some(plan_json.clone()));
+        assert_eq!(result_of(&a)["verified"], true, "{name}: {a}");
+        // Without the gate the schedule collapses, so the gated plan is no
+        // longer the canonical one when it needs more than one unit.
+        let (a, _) = call("plot", serde_json::json!([]), None);
+        assert_eq!(
+            result_of(&a)["units"].as_array().unwrap().len(),
+            1,
+            "{name}"
+        );
+        if want_units == 2 {
+            let (a, _) = call(
+                "verify_plan",
+                serde_json::json!([]),
+                Some(plan_json.clone()),
+            );
+            assert_eq!(a["status"], "refused", "{name}: {a}");
+            // One merged unit with consistent digests fails the gate at its parent.
+            let mut t = plan_json.clone();
+            let all: Vec<_> = prod.units.iter().flat_map(|u| u.steps.clone()).collect();
+            t["units"] = serde_json::json!([{
+                "steps": all.iter().map(|d| d.0.to_hex()).collect::<Vec<_>>(),
+                "before": prod.units[0].before.0.to_hex(),
+                "after": prod.units[1].after.0.to_hex(),
+            }]);
+            let (a, _) = call("verify_plan", gates.clone(), Some(t));
+            let want = brix_csets_oracle::model::hex(&brix_csets_oracle::model::doc_digest(
+                "brix.oracle.refusal@1",
+                &oracle_ops_support::oj(&serde_json::json!({
+                    "refusal": "unit_gate_or_application_fails",
+                    "detail": {"unit": 0, "reason": "gate `motif-removal` is violated"}})),
+            ));
+            assert_eq!(a["witness"]["digest"], want, "{name}: {a}");
+        }
+    }
+    // A gate nothing can satisfy: production blocks, and so does the oracle.
+    let w = seeded(&grant_gated(), &[("a", "draft", "one")]);
+    let root = w.fx.root();
+    let rows = scan_rows(&root, w.genesis_seeded);
+    let Plot::Blocked { .. } =
+        fin(plot(&root, &w.goal, w.genesis_seeded, &[], &mut big(), budget()).unwrap())
+    else {
+        panic!("a retirement needing an absent grant row cannot be scheduled")
+    };
+    let granted = Formula::Exists {
+        var: "g".into(),
+        scope: Scope::All {
+            relation: "grant".into(),
+        },
+        body: Box::new(Formula::Cmp {
+            op: PropOp::Eq,
+            lhs: PropTerm::Field {
+                var: VarRef::Bound { name: "g".into() },
+                arrows: vec![],
+                field: "for_row".into(),
+            },
+            rhs: PropTerm::Field {
+                var: VarRef::Subject,
+                arrows: vec![],
+                field: "id".into(),
+            },
+        }),
+    };
+    let (a, code) = oracle_plan_for(
+        "plot",
+        &w.goal,
+        &schema(),
+        (w.genesis_seeded, &rows),
+        &rows,
+        removal_gate("needs-grant", &granted),
+        None,
+    );
+    assert_eq!(code, 0, "{a}");
+    assert_eq!(result_of(&a)["outcome"], "blocked", "{a}");
+}
+
+#[test]
+fn oracle_plot_and_verify_plan_agree_on_a_same_key_update_plan() {
+    use oracle_ops_support::result_of;
+    let (fx, goal, p) = pc_world(Grant::Permit);
+    let root = fx.root();
+    let plan = match fin(plot(&root, &goal, p, &[], &mut big(), budget()).unwrap()) {
+        Plot::Ready(plan) => plan,
+        other => panic!("expected Ready, got {other:?}"),
+    };
+    assert!(plan
+        .steps
+        .iter()
+        .any(|s| s.body.kind == brix_kb::world::categorical::plot::StepKind::Update));
+    let rows = scan_rows(&root, p);
+    let call = |op: &str, plan: Option<serde_json::Value>| {
+        oracle_plan_for(
+            op,
+            &goal,
+            &pc_schema(),
+            (p, &rows),
+            &rows,
+            serde_json::json!([]),
+            plan,
+        )
+    };
+    let (a, code) = call("plot", None);
+    assert_eq!(code, 0, "{a}");
+    let r = result_of(&a);
+    assert_eq!(r["outcome"], "ready", "{r}");
+    assert_eq!(r["steps"], serde_json::to_value(&plan.steps).unwrap());
+    assert_eq!(r["edges"], serde_json::to_value(&plan.edges).unwrap());
+    assert_eq!(r["units"], serde_json::to_value(&plan.units).unwrap());
+    let (a, _) = call("verify_plan", Some(serde_json::to_value(&plan).unwrap()));
+    assert_eq!(result_of(&a)["verified"], true, "{a}");
+    // A re-kinded edge or a dropped step is refused.
+    let mut t = serde_json::to_value(&plan).unwrap();
+    t["steps"].as_array_mut().unwrap().remove(0);
+    let (a, _) = call("verify_plan", Some(t));
+    assert_eq!(a["status"], "refused", "{a}");
+}
+
+/// The oracle planner and production `diff_steps` on one hand-built ground
+/// target: two heights under one owner, a coalesced producer pair and a
+/// producer that owns another step, so the strict-height grouping, the Arrow
+/// edges, the Because edges and the unit order are all exercised.
+#[test]
+fn oracle_plot_agrees_with_diff_steps_on_heights_owners_and_because_edges() {
+    use brix_csets_oracle::gate::GSchema;
+    use brix_csets_oracle::json::canon;
+    use brix_csets_oracle::matcher::Work;
+    use brix_csets_oracle::plan::{plot, MigOut, PlanIn, PlotOut};
+    use oracle_ops_support::oj;
+    use serde_json::json;
+    let s = pc_schema();
+    let rows: Rows = Rows::from([
+        (id("parent", "p"), fields(&[("label", "x")])),
+        (id("parent", "q"), fields(&[("label", "y")])),
+        (id("child", "c"), fields(&[("parent", "p")])),
+    ]);
+    // Event 0 produces p and c; event 1 also produces c and alone produces q.
+    let producers = BTreeMap::from([
+        (id("parent", "p"), BTreeSet::from([0u64])),
+        (id("child", "c"), BTreeSet::from([0u64, 1])),
+        (id("parent", "q"), BTreeSet::from([1u64])),
+    ]);
+    let g = diff_steps(
+        &s,
+        &Rows::new(),
+        &GroundTarget {
+            rows: rows.clone(),
+            producers: producers.clone(),
+        },
+        &mut big(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(g.steps.len(), 3, "heights split the owner-0 rows");
+    assert!(g.edges.iter().any(|e| e.kind == EdgeKind::Arrow));
+    assert!(g.edges.iter().any(|e| e.kind == EdgeKind::Because));
+    let Schedule::Found(units) = schedule(&g, &mut AcceptAll, &mut big()) else {
+        panic!()
+    };
+    // The oracle.
+    let ground = |r: &Rows| -> brix_csets_oracle::dpo::GRows {
+        r.iter()
+            .map(|(i, f)| ((i.relation.clone(), i.key.clone()), f.clone()))
+            .collect()
+    };
+    let zero = "0".repeat(64);
+    let goal = oj(
+        &json!({"origin": {"manifest_digest": zero, "revision_seq": 1, "revision_digest": zero},
+        "spec": {}}),
+    );
+    let schema = GSchema::decode(&oj(&serde_json::to_value(&s).unwrap())).unwrap();
+    let inp = PlanIn {
+        schema: &schema,
+        goal: &goal,
+        sources: vec![(1, ground(&Rows::new()))],
+        frame: ground(&Rows::new()),
+        now: ground(&Rows::new()),
+        gates: vec![],
+        final_check: None,
+        mig: Some(MigOut {
+            demanded: rows
+                .iter()
+                .map(|(i, f)| {
+                    (
+                        (i.relation.clone(), i.key.clone()),
+                        f.clone(),
+                        producers[i].clone(),
+                    )
+                })
+                .collect(),
+            denied: 0,
+            clash: None,
+            open: 0,
+            conflicts: vec![],
+        }),
+    };
+    let PlotOut::Ready(plan) = plot(&inp, &mut Work::unbounded()).unwrap() else {
+        panic!("expected a plan")
+    };
+    let wire = |j: &brix_csets_oracle::json::J| -> serde_json::Value {
+        serde_json::from_slice(&canon(j)).unwrap()
+    };
+    assert_eq!(
+        wire(&plan.steps_j()),
+        serde_json::to_value(&g.steps).unwrap()
+    );
+    assert_eq!(
+        wire(&plan.edges_j()),
+        serde_json::to_value(&g.edges).unwrap()
+    );
+    assert_eq!(
+        plan.units
+            .iter()
+            .map(|u| u.steps.clone())
+            .collect::<Vec<_>>(),
+        units
+    );
 }

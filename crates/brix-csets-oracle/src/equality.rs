@@ -7,10 +7,10 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    json::J,
+    json::{canon, J},
     matcher::{self, Inst},
     model::{
-        cmp_match, cmp_rowkey, cmp_value, Const, Digest32, Map, Match, Mode, Pattern, Query,
+        cmp_rowkey, cmp_value, enc_match, Const, Digest32, Map, Match, Mode, Pattern, Query,
         Require, RowKey, SymRow, Term, Value,
     },
 };
@@ -187,7 +187,7 @@ fn candidate_cmp(a: &Candidate, b: &Candidate) -> Ordering {
             let (aid, am) = a.egd_order.as_ref().unwrap();
             let (bid, bm) = b.egd_order.as_ref().unwrap();
             aid.cmp(bid)
-                .then_with(|| cmp_match(am, bm))
+                .then_with(|| canon(&enc_match(am)).cmp(&canon(&enc_match(bm))))
                 .then_with(|| cmp_value(&a.a, &b.a))
                 .then_with(|| cmp_value(&a.b, &b.b))
         }

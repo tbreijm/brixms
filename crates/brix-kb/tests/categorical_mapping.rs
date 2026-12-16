@@ -1476,3 +1476,63 @@ fn review2_mapping_zero_byte_budget() {
         "each construction copies or encodes nonempty rows"
     );
 }
+
+/// Pinned byte totals (input reservation + encoded output) of the one-row
+/// identity mapping; see `review2_mapping_byte_budget_between_charges`.
+const BYTES_DELTA: u64 = 609;
+const BYTES_SIGMA: u64 = 1412;
+const BYTES_PI: u64 = 849;
+
+#[test]
+fn review2_mapping_byte_budget_between_charges() {
+    let c = cat(&[("A", &[], &[])], &[]);
+    let k = checked(&c, &c, &morph(&c, &c, &[("A", "A")], &[], &[]));
+    let input = inst(&c, rows(&[("A", "a", &[])]));
+    let with = |bytes: u64| Meter::new(MeterLimits { bytes, ..big() });
+    let used = |run: &dyn Fn(&mut Meter) -> bool| {
+        let mut m = Meter::new(big());
+        assert!(run(&mut m), "the unconstrained run finishes");
+        m.used().bytes
+    };
+    type Op<'a> = &'a dyn Fn(&mut Meter) -> Run<()>;
+    let ops: [(&str, u64, Op); 3] = [
+        (
+            "delta",
+            BYTES_DELTA,
+            &|m| match delta_view(&k, &input, m).unwrap() {
+                Run::Finished(_) => Run::Finished(()),
+                Run::Unfinished(s) => Run::Unfinished(s),
+            },
+        ),
+        (
+            "sigma",
+            BYTES_SIGMA,
+            &|m| match sigma(&k, &input, m).unwrap() {
+                Run::Finished(_) => Run::Finished(()),
+                Run::Unfinished(s) => Run::Unfinished(s),
+            },
+        ),
+        ("pi", BYTES_PI, &|m| match pi(&k, &input, m).unwrap() {
+            Run::Finished(_) => Run::Finished(()),
+            Run::Unfinished(s) => Run::Unfinished(s),
+        }),
+    ];
+    for (name, total, op) in ops {
+        let measured = used(&|m| matches!(op(m), Run::Finished(_)));
+        eprintln!("{name}: measured {measured}");
+        // The input reservation alone fits strictly below `total`, and the
+        // output charge alone is nonzero, so `total - 1` is strictly between
+        // the input charge and input + output: dropping either charge lets the
+        // operation finish here.
+        assert!(total > 1, "{name}: pin the byte total");
+        assert_eq!(measured, total, "{name}: charges changed");
+        match op(&mut with(total - 1)) {
+            Run::Unfinished(stop) => assert_eq!(stop.limit, Limit::Bytes, "{name}"),
+            Run::Finished(_) => panic!("{name}: finished below input + output bytes"),
+        }
+        assert!(
+            matches!(op(&mut with(total)), Run::Finished(_)),
+            "{name}: input + output bytes suffice"
+        );
+    }
+}

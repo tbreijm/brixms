@@ -237,12 +237,59 @@ pub enum ProgramEvidence {
     CallerAttested,
 }
 
+/// The rows of one program pin together with how they were obtained. The
+/// authenticated form can only be built inside this module, by the checked
+/// journal reader ([`read_program_rows`]); the rows and the pin are bound to
+/// the label, so a reader cannot attach authentication to rows it chose.
+#[derive(Clone, Debug)]
+pub struct ProgramSnapshot {
+    rows: Rows,
+    pin: Pin,
+    authenticated: bool,
+}
+impl ProgramSnapshot {
+    /// Rows a caller supplied. Never authenticated pin evidence.
+    pub fn caller_attested(pin: Pin, rows: Rows) -> Self {
+        ProgramSnapshot {
+            rows,
+            pin,
+            authenticated: false,
+        }
+    }
+    fn authenticated(p: PinnedRows) -> Self {
+        ProgramSnapshot {
+            pin: p.pin,
+            rows: p.rows,
+            authenticated: true,
+        }
+    }
+    pub fn pin(&self) -> Pin {
+        self.pin
+    }
+    pub fn rows(&self) -> &Rows {
+        &self.rows
+    }
+    pub fn is_authenticated(&self) -> bool {
+        self.authenticated
+    }
+}
+
 /// Where the destination (program) side's rows come from.
 pub trait ProgramReader {
     fn rows_at(&self, pin: &Pin, m: &mut Meter) -> Result<Run<Rows>, DepError>;
-    /// The provenance of the rows this reader returns. Mandatory: a reader
-    /// states it, and the verifier records it.
+    /// What this reader CLAIMS about its rows. Informational only: the
+    /// verifier never trusts it; authentication comes from the sealed
+    /// [`ProgramSnapshot`] that [`ProgramReader::snapshot_at`] returns.
     fn provenance(&self) -> Provenance;
+    /// The rows at `pin`, labeled by how they were obtained. The default is
+    /// caller-attested; only the checked journal reader seals an
+    /// authenticated snapshot.
+    fn snapshot_at(&self, pin: &Pin, m: &mut Meter) -> Result<Run<ProgramSnapshot>, DepError> {
+        Ok(match self.rows_at(pin, m)? {
+            Run::Finished(rows) => Run::Finished(ProgramSnapshot::caller_attested(*pin, rows)),
+            Run::Unfinished(s) => Run::Unfinished(s),
+        })
+    }
 }
 
 /// A program world on disk, read through [`read_program_rows`].
@@ -258,6 +305,12 @@ impl ProgramReader for WorldProgram {
     }
     fn provenance(&self) -> Provenance {
         Provenance::AuthenticatedPin(AuthenticatedPinToken(()))
+    }
+    fn snapshot_at(&self, pin: &Pin, m: &mut Meter) -> Result<Run<ProgramSnapshot>, DepError> {
+        Ok(match read_program_rows(&self.root, *pin, m)? {
+            Run::Finished(p) => Run::Finished(ProgramSnapshot::authenticated(p)),
+            Run::Unfinished(s) => Run::Unfinished(s),
+        })
     }
 }
 
@@ -538,6 +591,8 @@ struct Snapshots {
     src_after: Rows,
     dest_before: Rows,
     dest_after: Rows,
+    /// Both program snapshots came sealed from the checked journal reader.
+    authenticated: bool,
 }
 
 macro_rules! fin {
@@ -579,13 +634,19 @@ fn read_snapshots(
     };
     let src_before = fin!(read(&source.parent)?);
     let src_after = fin!(read(&source.child)?);
-    let dest_before = fin!(program.rows_at(before, m)?);
-    let dest_after = fin!(program.rows_at(after, m)?);
+    let dest_before = fin!(program.snapshot_at(before, m)?);
+    let dest_after = fin!(program.snapshot_at(after, m)?);
+    // The sealed label must describe THESE pins.
+    if dest_before.pin != *before || dest_after.pin != *after {
+        return Err(invalid("program_snapshot_pin_mismatch"));
+    }
+    let authenticated = dest_before.authenticated && dest_after.authenticated;
     Ok(Run::Finished(Snapshots {
         src_before,
         src_after,
-        dest_before,
-        dest_after,
+        dest_before: dest_before.rows,
+        dest_after: dest_after.rows,
+        authenticated,
     }))
 }
 
@@ -667,6 +728,9 @@ pub struct VerifiedProjection {
     /// (no mapped source row), at each endpoint.
     extra_before: Rows,
     extra_after: Rows,
+    /// The mapped source snapshots (destination coordinates) at each endpoint.
+    mapped_before: Rows,
+    mapped_after: Rows,
     evidence: ProgramEvidence,
 }
 
@@ -769,9 +833,27 @@ impl VerifiedProjection {
                 relation,
                 arrow,
                 key,
-            } => rows
-                .into_iter()
-                .any(|(id, f)| &id.relation == relation && f.get(arrow).is_some_and(|v| v == key)),
+            } => {
+                if rows.into_iter().any(|(id, f)| {
+                    &id.relation == relation && f.get(arrow).is_some_and(|v| v == key)
+                }) {
+                    return true;
+                }
+                // The selection on the rows the map DOES account for: a
+                // predicate input the map does not carry (an undeclared
+                // field) can select differently in the actual snapshot than
+                // in the mapped one. Compare membership at BOTH endpoints.
+                let select = |rows: &Rows| -> BTreeSet<Id> {
+                    rows.iter()
+                        .filter(|(id, f)| {
+                            &id.relation == relation && f.get(arrow).is_some_and(|v| v == key)
+                        })
+                        .map(|(id, _)| id.clone())
+                        .collect()
+                };
+                select(&self.dest_before) != select(&self.mapped_before)
+                    || select(&self.dest_after) != select(&self.mapped_after)
+            }
         }
     }
 
@@ -974,9 +1056,12 @@ pub fn verify_projection(
         field_gaps,
         extra_before,
         extra_after,
-        evidence: match program.provenance() {
-            Provenance::AuthenticatedPin(_) => ProgramEvidence::AuthenticatedPin,
-            Provenance::CallerAttested => ProgramEvidence::CallerAttested,
+        mapped_before: mb.rows,
+        mapped_after: ma.rows,
+        evidence: if s.authenticated {
+            ProgramEvidence::AuthenticatedPin
+        } else {
+            ProgramEvidence::CallerAttested
         },
     }))
 }

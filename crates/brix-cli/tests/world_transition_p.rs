@@ -229,7 +229,6 @@ fn gate_world() -> GateWorld {
     let seed = vec![
         (rid("motif", "m1"), flds(&[])),
         (rid("motif", "m2"), flds(&[])),
-        (rid("grant", "g1"), flds(&[("for_row", "m1")])),
     ];
     let r = v2::preview_unit(
         &root,
@@ -240,7 +239,18 @@ fn gate_world() -> GateWorld {
         budget(),
     )
     .unwrap();
-    let p1 = v2::apply_unit(&root, &r, budget()).unwrap().child;
+    let seeded = v2::apply_unit(&root, &r, budget()).unwrap().child;
+    // The credential is issued by the owner entry point, never by a managed
+    // transition (C-1 l.95-99).
+    let p1 = v2::issue_credentials(
+        &root,
+        seeded,
+        vec![add(&[(rid("grant", "g1"), flds(&[("for_row", "m1")]))])],
+        "grant-m1",
+        budget(),
+    )
+    .unwrap()
+    .child;
     let r = v2::preview_unit(
         &root,
         p1,
@@ -390,13 +400,15 @@ fn a_tampered_retained_record_is_never_established() {
             let p = e.path();
             if p.is_dir() {
                 walk(&p, out);
-            } else if p.file_name().is_some_and(|n| n == "2.transition") {
+            } else if p.file_name().is_some_and(|n| n == "3.transition") {
                 *out = Some(p);
             }
         }
     }
     walk(&w.root, &mut record);
-    let record = record.expect("retained record of revision 2");
+    let record = record.expect(
+        "retained record of revision 3 (the retirement; revision 2 is the owner-issued grant)",
+    );
     let mut bytes = fs::read(&record).unwrap();
     let at = bytes.len() / 2;
     bytes[at] ^= 1;
@@ -456,16 +468,15 @@ fn recheck_proposed_gate_replays_an_unpublished_unit_and_never_publishes() {
     assert_eq!(v.value()["grade"], Value::Null);
     assert_eq!(v.value()["polarity"], "dual_holds");
     // A grant added first makes the same retirement establish at ITS parent.
-    let g = v2::preview_unit(
+    let p3 = v2::issue_credentials(
         &w.root,
         w.p2,
         vec![add(&[(rid("grant", "g2"), flds(&[("for_row", "m2")]))])],
         "grant-m2",
-        Purpose::Direct,
         budget(),
     )
-    .unwrap();
-    let p3 = v2::apply_unit(&w.root, &g, budget()).unwrap().child;
+    .unwrap()
+    .child;
     let good = v2::unchecked_request(
         &w.root,
         p3,

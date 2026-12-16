@@ -80,6 +80,12 @@ pub(crate) fn rows_of<'a>(
     .take_while(move |(id, _)| id.relation == relation)
 }
 
+/// Storage bound for one row: its id plus every field name and value.
+pub(crate) fn row_bytes(id: &RowId, fields: Option<&BTreeMap<String, String>>) -> u64 {
+    let f: usize = fields.map_or(0, |m| m.iter().map(|(k, v)| k.len() + v.len() + 4).sum());
+    (id.relation.len() + id.key.len() + f + 16) as u64
+}
+
 /// Follow `path` from `start`; returns every visited row id.
 pub(crate) fn walk_rows(
     f: &CheckedMorphism,
@@ -137,6 +143,8 @@ pub fn delta_view(
     let mut read: BTreeMap<String, ReadMode> = BTreeMap::new();
     for (c, rel) in &src.relations {
         let Some(dobj) = f.object(c) else { continue };
+        // Every relation visit is work, even when the relation is empty.
+        meter!(Limit::Work, 1);
         read.insert(dobj.to_string(), ReadMode::Positive);
         let steps: usize = rel
             .arrows
@@ -151,6 +159,8 @@ pub fn delta_view(
         for (id, _) in rows_of(rows, dobj) {
             meter!(Limit::Work, 1 + steps as u64);
             meter!(Limit::Rows, 1);
+            // Reserve the copied row's storage before allocating it.
+            meter!(Limit::Bytes, row_bytes(id, rows.get(id)));
             let mut fields = Map::new();
             let mut lineage: Map<Vec<Walk>> = Map::new();
             for a in rel.arrows.keys() {
@@ -241,7 +251,7 @@ pub fn delta_view(
         })
         .collect();
     let gaps: Vec<String> = uncovered.iter().map(|r| format!("uncovered:{r}")).collect();
-    Ok(Run::Finished(MapResult::Computed(View {
+    let view = View {
         base: j.pin(),
         morphism: f.reference().clone(),
         rows: out_rows,
@@ -251,5 +261,9 @@ pub fn delta_view(
             gaps,
         },
         uncovered,
-    })))
+    };
+    // The encoded result is charged before it is returned.
+    let bytes = crate::world::transition_contract::encode_doc(&view)?;
+    meter!(Limit::Bytes, bytes.len() as u64);
+    Ok(Run::Finished(MapResult::Computed(view)))
 }

@@ -21,44 +21,105 @@
 //! * mapping operations: `brix.oracle.map-schema@1`, `brix.oracle.map-morphism@1`,
 //!   `brix.oracle.map-instance@1` (see MAPPING-FORMAT.md).
 //!
-//! Operations: `match`, `dpo`, `chase`, `morphism`, `delta`, `sigma`, `pi`.
-//! Every other contract operation answers status `unsupported`, never a fake
-//! result.
+//! Operations: `match`, `dpo`, `chase`, `morphism`, `delta`, `sigma`, `pi`,
+//! `swap` (a rule pair applied in both orders), `verify_log` (an oracle chase
+//! log re-derived event by event), `record` (canonical bytes and digest of
+//! a named document), `gate` (an independent GatePropV1 ground evaluator,
+//! `brix.oracle.gate@1` plus `rows`) and `goal` (item-level constraint check
+//! of a ground target, `brix.oracle.goal@1` plus `rows`, see [`crate::goal`]).
+//! `plot` and `verify_plan` (see [`crate::plan`]: the canonical diff, step
+//! identities, edges and fewest-units schedule under formula gates) and
+//! `impact` (see [`crate::impact`]: the F6 footprint classification) are
+//! implemented from the contract's rules.
+//!
+//! Limits (`limits`): `work`, `bytes`, `firings`, `unions`, `rows`, `nulls`,
+//! `depth`, `matches`, `attempts`, all optional non-negative integers (an
+//! unknown name is refused). One meter runs through loading and search; an
+//! exhausted allowance is `unfinished` with `stop.limit`.
+//!
+//! Exit codes: 0 answered (completed, refused, contradicted, unfinished),
+//! 2 malformed fixture.
 
 use std::collections::BTreeMap;
 
-use crate::chase::{chase, Rule, Run};
+use crate::chase::{
+    chase_metered, dec_fire, enc_clash, verify_log_metered, Halt, ReplayError, Rule, Run,
+};
 use crate::dpo::{apply, GRows, OSchema};
 use crate::json::{canon, parse, Limits, OErr, J};
-use crate::matcher::{find_checked, FindOutcome, Inst};
+use crate::matcher::{find_work, FindOutcome, Inst, Work};
+use crate::migrate::Stop;
 use crate::model::{
     cmp_rowkey, dec_pattern, dec_pin, dec_query, dec_ref, dec_rule2, dec_sort, dec_symrow,
-    doc_bytes, doc_digest, enc_matches, enc_symrow, hex, Digest32, Pin, Ref, SymRow, F_PATTERN,
-    F_RULE2,
+    doc_bytes, doc_digest, enc_matches, enc_symrow, hex, Digest32, Matches, Pin, Ref, Rule2,
+    SymRow, F_PATTERN, F_RULE2,
 };
 
 pub const FIXTURE_FORMAT: &str = "brix.oracle.fixture@1";
 pub const ANSWER_FORMAT: &str = "brix.oracle.answer@1";
 pub const RESULT_FORMAT: &str = "brix.oracle.result@1";
 
-/// Operations the contract names but this build does not implement.
-const KNOWN_UNIMPLEMENTED: &[&str] = &[
-    "swap",
-    "plot",
-    "verify_log",
-    "verify_plan",
-    "goal",
-    "gate",
-    "impact",
-    "record",
-];
+/// The declared meter limits.
+#[derive(Clone, Debug)]
+struct Lim {
+    work: u64,
+    bytes: u64,
+    firings: u64,
+    unions: u64,
+    rows: u64,
+    nulls: u64,
+    depth: u64,
+    matches: u64,
+    attempts: u64,
+}
+
+impl Lim {
+    fn decode(l: &J) -> Result<Lim, OErr> {
+        let J::Obj(m) = l else {
+            return Err(OErr::new("$.body.limits", "expected an object"));
+        };
+        let mut lim = Lim {
+            work: u64::MAX,
+            bytes: u64::MAX,
+            firings: 100_000,
+            unions: u64::MAX,
+            rows: u64::MAX,
+            nulls: u64::MAX,
+            depth: 64,
+            matches: u64::MAX,
+            attempts: u64::MAX,
+        };
+        for (k, v) in m {
+            let path = format!("$.body.limits.{k}");
+            let J::Int(n) = v else {
+                return Err(OErr::new(path, "expected a count"));
+            };
+            let n = u64::try_from(*n).map_err(|_| OErr::new(&path, "expected a count"))?;
+            match k.as_str() {
+                "work" => lim.work = n,
+                "bytes" => lim.bytes = n,
+                "firings" => lim.firings = n,
+                "unions" => lim.unions = n,
+                "rows" => lim.rows = n,
+                "nulls" => lim.nulls = n,
+                "depth" => lim.depth = n,
+                "matches" => lim.matches = n,
+                "attempts" => lim.attempts = n,
+                _ => return Err(OErr::new(path, "unknown limit")),
+            }
+        }
+        Ok(lim)
+    }
+}
 
 struct Fixture {
     operation: String,
     inputs: Vec<(String, Ref)>,
     roots: Vec<Pin>,
     objects: BTreeMap<(String, Digest32), J>,
-    firings: usize,
+    lim: Lim,
+    /// The loading meter ran out before every object was read.
+    stop: Option<&'static str>,
 }
 
 fn keys_exact<'a>(j: &'a J, path: &str, keys: &[&str]) -> Result<Vec<&'a J>, OErr> {
@@ -125,7 +186,14 @@ fn decode_fixture(bytes: &[u8]) -> Result<Fixture, OErr> {
     let J::Arr(objs) = b[3] else {
         return Err(OErr::new("$.body.objects", "expected an array"));
     };
+    let lim = Lim::decode(b[4])?;
+    let plim = Limits {
+        depth: u32::try_from(lim.depth.min(64)).unwrap_or(64),
+        ..Limits::BETA1
+    };
     let mut objects = BTreeMap::new();
+    let mut stop = None;
+    let mut loaded: u64 = 0;
     for (i, o) in objs.iter().enumerate() {
         let path = format!("$.body.objects[{i}]");
         let f = keys_exact(o, &path, &["reference", "bytes_hex"])?;
@@ -134,7 +202,12 @@ fn decode_fixture(bytes: &[u8]) -> Result<Fixture, OErr> {
             text(f[1], &format!("{path}.bytes_hex"))?,
             &format!("{path}.bytes_hex"),
         )?;
-        let parsed = parse(&raw, &Limits::BETA1)?;
+        loaded = loaded.saturating_add(raw.len() as u64);
+        if loaded > lim.bytes {
+            stop = Some("bytes");
+            break;
+        }
+        let parsed = parse(&raw, &plim)?;
         if canon(&parsed) != raw {
             return Err(OErr::new(path, "object bytes are not canonical"));
         }
@@ -145,22 +218,40 @@ fn decode_fixture(bytes: &[u8]) -> Result<Fixture, OErr> {
         }
         objects.insert((reference.format, reference.digest), d[1].clone());
     }
-    let l = b[4];
-    let firings = match l.get("firings") {
-        Some(J::Int(n)) if *n >= 0 => usize::try_from(*n).unwrap_or(usize::MAX),
-        Some(_) => return Err(OErr::new("$.body.limits.firings", "expected a count")),
-        None => 100_000,
-    };
+    // Every declared input must resolve before anything is evaluated.
+    if stop.is_none() {
+        for (name, r) in &inputs {
+            if !objects.contains_key(&(r.format.clone(), r.digest)) {
+                return Err(OErr::new(
+                    format!("$.body.inputs.{name}"),
+                    "declared reference has no object",
+                ));
+            }
+        }
+    }
     Ok(Fixture {
         operation,
         inputs,
         roots,
         objects,
-        firings,
+        lim,
+        stop,
     })
 }
 
 impl Fixture {
+    /// The body of the named input whatever its format.
+    fn any_input(&self, name: &str) -> Result<&J, OErr> {
+        let (_, r) = self
+            .inputs
+            .iter()
+            .find(|(k, _)| k == name)
+            .ok_or_else(|| OErr::new(format!("$.body.inputs.{name}"), "missing input"))?;
+        self.objects
+            .get(&(r.format.clone(), r.digest))
+            .ok_or_else(|| OErr::new(format!("$.body.inputs.{name}"), "missing object"))
+    }
+
     /// The body of the named input; a missing name or object is refused.
     fn input(&self, name: &str, format: &str) -> Result<&J, OErr> {
         let (_, r) = self
@@ -204,11 +295,15 @@ enum Answer {
     Done(J),
     Unfinished(String),
     Refused(J),
+    /// A witnessed contradiction (e.g. a same-key clash), with both sides.
+    Contradicted(J),
     Invalid(OErr),
-    Unsupported(String),
 }
 
 fn run(fx: &Fixture) -> Answer {
+    if let Some(limit) = fx.stop {
+        return Answer::Unfinished(limit.into());
+    }
     match run_inner(fx) {
         Ok(a) => a,
         Err(e) => Answer::Invalid(e),
@@ -221,9 +316,20 @@ fn run_inner(fx: &Fixture) -> Result<Answer, OErr> {
             let pattern = dec_pattern(fx.input("pattern", F_PATTERN)?, "$.pattern")?;
             let query = dec_query(fx.input("query", "brix.oracle.query@1")?, "$.query")?;
             let inst = fx.instance("instance")?;
-            Ok(match find_checked(&inst, &pattern, &query)? {
-                FindOutcome::Certified(m) => Answer::Done(enc_matches(&m)),
-                FindOutcome::Undecided(_) => Answer::Unfinished("undecided".into()),
+            if inst.rows.len() as u64 > fx.lim.rows {
+                return Ok(Answer::Unfinished("rows".into()));
+            }
+            let mut work = Work::new(fx.lim.work);
+            Ok(match find_work(&inst, &pattern, &query, &mut work)? {
+                None => Answer::Unfinished("work".into()),
+                Some(FindOutcome::Certified(m)) => {
+                    if matches!(&m, Matches::Exhaustive(v) if v.len() as u64 > fx.lim.matches) {
+                        Answer::Unfinished("matches".into())
+                    } else {
+                        Answer::Done(enc_matches(&m))
+                    }
+                }
+                Some(FindOutcome::Undecided(_)) => Answer::Unfinished("undecided".into()),
             })
         }
         "dpo" => {
@@ -231,42 +337,44 @@ fn run_inner(fx: &Fixture) -> Result<Answer, OErr> {
             let schema = OSchema::from_json(&canon(schema))?;
             let rows = ground(fx.input("rows", "brix.oracle.rows@1")?)?;
             let rule = dec_rule2(fx.input("rule", F_RULE2)?, "$.rule")?;
+            if rows.len() as u64 > fx.lim.rows {
+                return Ok(Answer::Unfinished("rows".into()));
+            }
+            if !Work::new(fx.lim.work).charge(1 + rows.len() as u64) {
+                return Ok(Answer::Unfinished("work".into()));
+            }
             Ok(match apply(&schema, &rows, &rule) {
                 Ok(out) => Answer::Done(enc_ground(&out)),
                 Err(r) => Answer::Refused(J::obj(vec![("refusal", J::s(&format!("{r:?}")))])),
             })
         }
         "chase" => {
-            let rules = fx.input("rules", "brix.oracle.rules@1")?;
-            let f = keys_exact(rules, "$.rules", &["rules"])?;
-            let J::Arr(items) = f[0] else {
-                return Err(OErr::new("$.rules.rules", "expected an array"));
-            };
-            let mut rs = Vec::new();
-            for (i, it) in items.iter().enumerate() {
-                let p = format!("$.rules.rules[{i}]");
-                let g = keys_exact(it, &p, &["body", "head", "exists"])?;
-                let J::Obj(ex) = g[2] else {
-                    return Err(OErr::new(format!("{p}.exists"), "expected an object"));
-                };
-                let ex = ex
-                    .iter()
-                    .map(|(k, s)| Ok((k.clone(), dec_sort(s, &format!("{p}.exists.{k}"))?)))
-                    .collect::<Result<_, OErr>>()?;
-                rs.push(Rule::new(
-                    dec_pattern(g[0], &format!("{p}.body"))?,
-                    dec_pattern(g[1], &format!("{p}.head"))?,
-                    ex,
-                ));
-            }
+            let rs = decode_rules(fx.input("rules", "brix.oracle.rules@1")?)?;
             let inst = fx.instance("instance")?;
-            Ok(match chase(&inst, &rs, fx.firings) {
-                Run::Saturated(t) => Answer::Done(J::obj(vec![
-                    ("finish", J::s("saturated")),
-                    ("firings", J::Int(t.events.len() as i128)),
-                    ("rows", enc_rows(&t.target)),
-                ])),
-                Run::Unfinished { .. } => Answer::Unfinished("firings".into()),
+            if inst.rows.len() as u64 > fx.lim.rows {
+                return Ok(Answer::Unfinished("rows".into()));
+            }
+            let budget = usize::try_from(fx.lim.firings).unwrap_or(usize::MAX);
+            let mut work = Work::new(fx.lim.work);
+            Ok(match chase_metered(&inst, &rs, budget, &mut work) {
+                Ok(Run::Saturated(t)) => {
+                    let nulls: usize = t.events.iter().map(|e| e.births.len()).sum();
+                    if nulls as u64 > fx.lim.nulls {
+                        Answer::Unfinished("nulls".into())
+                    } else if t.target.rows.len() as u64 > fx.lim.rows {
+                        Answer::Unfinished("rows".into())
+                    } else {
+                        Answer::Done(J::obj(vec![
+                            ("finish", J::s("saturated")),
+                            ("firings", J::Int(t.events.len() as i128)),
+                            ("rows", enc_rows(&t.target)),
+                        ]))
+                    }
+                }
+                Ok(Run::Unfinished { .. }) => Answer::Unfinished("firings".into()),
+                Err(Halt::Clash(c)) => Answer::Contradicted(enc_clash(&c)),
+                Err(Halt::Work) => Answer::Unfinished("work".into()),
+                Err(Halt::Invalid(e)) => Answer::Invalid(e),
             })
         }
         op @ ("morphism" | "delta" | "sigma" | "pi") => {
@@ -297,6 +405,16 @@ fn run_inner(fx: &Fixture) -> Result<Answer, OErr> {
                     fx.input("instance", "brix.oracle.map-instance@1")?.clone(),
                 ));
             }
+            if !Work::new(fx.lim.work).charge(1) {
+                return Ok(Answer::Unfinished("work".into()));
+            }
+            pairs.push((
+                "budget".into(),
+                J::obj(vec![
+                    ("max_work", J::Int(fx.lim.work.min(5_000_000) as i128)),
+                    ("max_rows", J::Int(fx.lim.rows.min(100_000) as i128)),
+                ]),
+            ));
             let response = crate::morphism::run_request_json(&canon(&J::Obj(pairs)));
             let status = response.get("status").and_then(|s| match s {
                 J::Str(s) => Some(s.as_str()),
@@ -311,12 +429,610 @@ fn run_inner(fx: &Fixture) -> Result<Answer, OErr> {
                 _ => Answer::Done(response),
             })
         }
-        other if KNOWN_UNIMPLEMENTED.contains(&other) => Ok(Answer::Unsupported(other.into())),
+        "swap" => swap(fx),
+        "gate" => gate_op(fx),
+        "goal" => goal_op(fx),
+        "verify_log" => verify_chase_log(fx),
+        "record" => record(fx),
+        "plot" => plan_op(fx, false),
+        "verify_plan" => plan_op(fx, true),
+        "impact" => impact_op(fx),
         other => Err(OErr::new(
             "$.body.operation",
             format!("unknown operation `{other}`"),
         )),
     }
+}
+
+/// `gate`: evaluate a GatePropV1 formula over ground rows at a subject.
+fn gate_op(fx: &Fixture) -> Result<Answer, OErr> {
+    let g = fx.input("gate", "brix.oracle.gate@1")?;
+    let schema = crate::gate::GSchema::decode(
+        g.get("schema")
+            .ok_or_else(|| OErr::new("$.gate.schema", "missing field"))?,
+    )?;
+    let formula = g
+        .get("formula")
+        .ok_or_else(|| OErr::new("$.gate.formula", "missing field"))?;
+    let subject = match g.get("subject") {
+        None | Some(J::Null) => None,
+        Some(s) => match (s.get("relation"), s.get("key")) {
+            (Some(J::Str(r)), Some(J::Str(k))) => Some((r.clone(), k.clone())),
+            _ => return Err(OErr::new("$.gate.subject", "expected a row id or null")),
+        },
+    };
+    let rows = ground(fx.input("rows", "brix.oracle.rows@1")?)?;
+    let mut work = Work::new(fx.lim.work);
+    Ok(
+        match crate::gate::evaluate(
+            &schema,
+            &rows,
+            subject,
+            formula,
+            &mut work,
+            fx.lim.rows,
+            fx.lim.depth,
+        ) {
+            crate::gate::GateOutcome::Judged { holds, witness } => Answer::Done(J::obj(vec![
+                (
+                    "verdict",
+                    J::s(if holds { "satisfied" } else { "violated" }),
+                ),
+                ("witness", witness),
+            ])),
+            crate::gate::GateOutcome::Unresolved(why) => Answer::Refused(J::obj(vec![
+                ("refusal", J::s("unresolved")),
+                ("reason", J::s(&why)),
+            ])),
+            crate::gate::GateOutcome::Stopped(limit) => Answer::Unfinished(limit.into()),
+        },
+    )
+}
+
+/// `goal`: item-level constraint check of a ground target.
+fn goal_op(fx: &Fixture) -> Result<Answer, OErr> {
+    let goal = fx.input("goal", "brix.oracle.goal@1")?;
+    let rows = ground(fx.input("rows", "brix.oracle.rows@1")?)?;
+    let mut work = Work::new(fx.lim.work);
+    Ok(match crate::goal::check(goal, &rows, &mut work)? {
+        crate::goal::GoalOutcome::Stopped(l) => Answer::Unfinished(l.into()),
+        crate::goal::GoalOutcome::Checked(items) => Answer::Done(J::obj(vec![
+            ("satisfied", J::Bool(items.iter().all(|i| i.satisfied))),
+            (
+                "items",
+                J::Arr(
+                    items
+                        .iter()
+                        .map(|i| {
+                            J::obj(vec![
+                                ("item", J::s(&i.name)),
+                                ("satisfied", J::Bool(i.satisfied)),
+                                ("witness", i.witness.clone()),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+        ])),
+    })
+}
+
+/// `swap`: apply `first` then `second`, and `second` then `first`, to the
+/// same rows; report both outcomes and whether the orders agree.
+fn swap(fx: &Fixture) -> Result<Answer, OErr> {
+    let schema = OSchema::from_json(&canon(fx.input("schema", "brix.oracle.schema@1")?))?;
+    let rows = ground(fx.input("rows", "brix.oracle.rows@1")?)?;
+    let first = dec_rule2(fx.input("first", F_RULE2)?, "$.first")?;
+    let second = dec_rule2(fx.input("second", F_RULE2)?, "$.second")?;
+    if rows.len() as u64 > fx.lim.rows {
+        return Ok(Answer::Unfinished("rows".into()));
+    }
+    if !Work::new(fx.lim.work).charge(2 * (1 + rows.len() as u64)) {
+        return Ok(Answer::Unfinished("work".into()));
+    }
+    let order = |a: &Rule2, b: &Rule2| -> Result<GRows, String> {
+        let mid = apply(&schema, &rows, a).map_err(|r| format!("first step: {r:?}"))?;
+        apply(&schema, &mid, b).map_err(|r| format!("second step: {r:?}"))
+    };
+    let (ab, ba) = (order(&first, &second), order(&second, &first));
+    let outcome = |r: &Result<GRows, String>| match r {
+        Ok(g) => J::obj(vec![("status", J::s("applied")), ("result", enc_ground(g))]),
+        Err(why) => J::obj(vec![("status", J::s("refused")), ("refusal", J::s(why))]),
+    };
+    let commutes = match (&ab, &ba) {
+        (Ok(x), Ok(y)) => x == y,
+        (Err(_), Err(_)) => true,
+        _ => false,
+    };
+    Ok(Answer::Done(J::obj(vec![
+        ("first_then_second", outcome(&ab)),
+        ("second_then_first", outcome(&ba)),
+        ("commutes", J::Bool(commutes)),
+    ])))
+}
+
+/// `verify_log`: re-derive a chase log event by event. A log tagged
+/// `brix.world.chase-log@1` is a production migration log, checked against
+/// the independently named goal, intent and rows; otherwise an oracle chase
+/// log.
+fn verify_chase_log(fx: &Fixture) -> Result<Answer, OErr> {
+    if fx
+        .inputs
+        .iter()
+        .any(|(k, r)| k == "log" && r.format == "brix.world.chase-log@1")
+    {
+        return verify_migration_log(fx);
+    }
+    let rules = decode_rules(fx.input("rules", "brix.oracle.rules@1")?)?;
+    let inst = fx.instance("instance")?;
+    let log = fx.input("log", "brix.oracle.chase-log@1")?;
+    let f = keys_exact(log, "$.log", &["events"])?;
+    let J::Arr(items) = f[0] else {
+        return Err(OErr::new("$.log.events", "expected an array"));
+    };
+    let claimed = items
+        .iter()
+        .enumerate()
+        .map(|(i, e)| dec_fire(e, &format!("$.log.events[{i}]")))
+        .collect::<Result<Vec<_>, _>>()?;
+    if inst.rows.len() as u64 > fx.lim.rows {
+        return Ok(Answer::Unfinished("rows".into()));
+    }
+    let budget = usize::try_from(fx.lim.firings).unwrap_or(usize::MAX);
+    let mut work = Work::new(fx.lim.work);
+    Ok(
+        match verify_log_metered(&inst, &rules, &claimed, budget, &mut work) {
+            Err(Halt::Clash(c)) => Answer::Contradicted(enc_clash(&c)),
+            Err(Halt::Work) => Answer::Unfinished("work".into()),
+            Err(Halt::Invalid(e)) => Answer::Invalid(e),
+            Ok(Ok(Run::Saturated(t))) => Answer::Done(J::obj(vec![
+                ("verified", J::Bool(true)),
+                ("events", J::Int(t.events.len() as i128)),
+                ("rows", enc_rows(&t.target)),
+            ])),
+            Ok(Ok(Run::Unfinished { .. })) => Answer::Unfinished("firings".into()),
+            Ok(Err(e)) => {
+                let (kind, at) = match e {
+                    ReplayError::Truncated { at } => ("truncated", at),
+                    ReplayError::WrongNextEvent { at } => ("wrong_next_event", at),
+                };
+                Answer::Refused(J::obj(vec![
+                    ("refusal", J::s(kind)),
+                    ("event", J::Int(at as i128)),
+                ]))
+            }
+        },
+    )
+}
+
+/// `verify_log` over a production migration log (F3, C-5/C-6): the expected
+/// goal, intent (bindings, adoptions, target pin) and origin/destination rows
+/// are supplied separately; every event is re-derived by the oracle's own
+/// chase and compared byte for byte.
+fn verify_migration_log(fx: &Fixture) -> Result<Answer, OErr> {
+    let log = fx.input("log", "brix.world.chase-log@1")?;
+    let goal = fx.input("goal", "brix.world.migration-goal@1")?;
+    let origin = ground(fx.input("origin", "brix.oracle.rows@1")?)?;
+    let dest = ground(fx.input("dest", "brix.oracle.rows@1")?)?;
+    let it = decode_intent(fx.input("intent", "brix.oracle.intent@1")?)?;
+    let refuse = |why: &str, at: usize| {
+        Ok(Answer::Refused(J::obj(vec![
+            ("refusal", J::s(why)),
+            ("event", J::Int(at as i128)),
+        ])))
+    };
+    let mut work = Work::new(fx.lim.work);
+    let mut firings = Work::new(fx.lim.firings);
+    Ok(
+        match replay_claimed(log, goal, &origin, &dest, &it, &mut work, &mut firings) {
+            Err(Stop::Work) => Answer::Unfinished("work".into()),
+            Err(Stop::Firings) => Answer::Unfinished("firings".into()),
+            Err(Stop::Invalid(why)) => Answer::Invalid(OErr::new("$", why)),
+            Ok(Err((why, at))) => return refuse(why, at),
+            Ok(Ok((r, events))) => Answer::Done(J::obj(vec![
+                ("verified", J::Bool(true)),
+                ("events", J::Int(events as i128)),
+                ("denied", J::Int(r.denied as i128)),
+                ("clash", r.clash.unwrap_or(J::Null)),
+                (
+                    "demanded",
+                    J::Arr(
+                        r.demanded
+                            .iter()
+                            .map(|((rel, key), f, prod)| {
+                                J::obj(vec![
+                                    (
+                                        "id",
+                                        J::obj(vec![("relation", J::s(rel)), ("key", J::s(key))]),
+                                    ),
+                                    (
+                                        "fields",
+                                        J::Obj(
+                                            f.iter().map(|(k, v)| (k.clone(), J::s(v))).collect(),
+                                        ),
+                                    ),
+                                    (
+                                        "producers",
+                                        J::Arr(
+                                            prod.iter().map(|p| J::Int(i128::from(*p))).collect(),
+                                        ),
+                                    ),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
+            ])),
+        },
+    )
+}
+
+/// The intent of a migration run: operator bindings, adoption references,
+/// the target pin and the resolved adoptions.
+struct Intent {
+    bindings: Vec<J>,
+    refs: J,
+    target: J,
+    adoptions: Vec<crate::migrate::Adoption>,
+}
+
+fn decode_intent(intent: &J) -> Result<Intent, OErr> {
+    use crate::migrate::Adoption;
+    let get = |k: &str| {
+        intent
+            .get(k)
+            .cloned()
+            .ok_or_else(|| OErr::new(format!("$.intent.{k}"), "missing field"))
+    };
+    let J::Arr(bindings) = get("bindings")? else {
+        return Err(OErr::new("$.intent.bindings", "expected an array"));
+    };
+    let mut adoptions = Vec::new();
+    if let Some(J::Arr(items)) = intent.get("adoptions") {
+        for (i, a) in items.iter().enumerate() {
+            let p = format!("$.intent.adoptions[{i}]");
+            let (Some(J::Str(b)), Some(J::Str(v)), Some(r)) =
+                (a.get("birth"), a.get("value"), a.get("adoption"))
+            else {
+                return Err(OErr::new(p, "expected birth, value and adoption"));
+            };
+            let birth = crate::model::dec_ref(
+                &J::obj(vec![("format", J::s("x")), ("digest", J::s(b))]),
+                &p,
+            )?
+            .digest;
+            adoptions.push(Adoption {
+                birth,
+                value: v.clone(),
+                adoption: r.clone(),
+            });
+        }
+    }
+    Ok(Intent {
+        bindings,
+        refs: get("adoption_refs")?,
+        target: get("target")?,
+        adoptions,
+    })
+}
+
+fn goal_ref_j(goal: &J) -> J {
+    J::obj(vec![
+        ("format", J::s("brix.world.migration-goal@1")),
+        (
+            "digest",
+            J::Str(hex(&doc_digest("brix.world.migration-goal@1", goal))),
+        ),
+    ])
+}
+
+/// `Ok(Err((refusal, event)))` is a log that is not the canonical one.
+type ReplayOutcome =
+    Result<Result<(crate::migrate::Replayed, usize), (&'static str, usize)>, crate::migrate::Stop>;
+
+/// Replay a claimed migration log against the expected goal and intent:
+/// `Ok(Err((refusal, event)))` when it is not the canonical log.
+fn replay_claimed(
+    log: &J,
+    goal: &J,
+    origin: &GRows,
+    dest: &GRows,
+    it: &Intent,
+    work: &mut Work,
+    firings: &mut Work,
+) -> ReplayOutcome {
+    use crate::migrate::Chase;
+    let spec = goal
+        .get("spec")
+        .ok_or_else(|| Stop::Invalid("$.goal.spec: missing field".into()))?;
+    let same = |a: Option<&J>, b: &J| a.is_some_and(|a| canon(a) == canon(b));
+    let header_ok = same(log.get("goal"), &goal_ref_j(goal))
+        && same(log.get("current"), &it.target)
+        && same(log.get("bindings"), &J::Arr(it.bindings.clone()))
+        && same(log.get("adoptions"), &it.refs);
+    if !header_ok {
+        return Ok(Err(("log_is_for_another_intent", 0)));
+    }
+    let Some(J::Arr(events)) = log.get("events") else {
+        return Err(Stop::Invalid("$.log.events: expected an array".into()));
+    };
+    let mut chase = Chase::new(
+        spec,
+        origin,
+        dest,
+        &it.bindings,
+        &it.adoptions,
+        work,
+        firings,
+    )?;
+    for (k, claimed) in events.iter().enumerate() {
+        let Some(expected) = chase.step()? else {
+            return Ok(Err(("events_past_saturation", k)));
+        };
+        if canon(&expected) != canon(claimed) {
+            return Ok(Err(("not_the_canonical_next_event", k)));
+        }
+    }
+    if chase.step()?.is_some() {
+        return Ok(Err(("log_stops_before_saturation", events.len())));
+    }
+    Ok(Ok((chase.finish(), events.len())))
+}
+
+/// `plot` and `verify_plan` (see [`crate::plan`]). Inputs: `goal`
+/// (`brix.world.migration-goal@1`), `intent` (`brix.oracle.intent@1`),
+/// `schema` (`brix.oracle.schema@1`) and `plan_inputs` (`brix.oracle.plan@1`:
+/// `sources` `[{seq, rows}]`, `frame`, `now`, `gates`, optional `final_check`);
+/// `verify_plan` adds the supplied `plan` (`brix.world.migration-plan@1`).
+fn plan_op(fx: &Fixture, verify: bool) -> Result<Answer, OErr> {
+    use crate::plan::{decode_gates, diagnose, plot, MigOut, PlanIn, PlotOut};
+    let goal = fx.input("goal", "brix.world.migration-goal@1")?;
+    let it = decode_intent(fx.input("intent", "brix.oracle.intent@1")?)?;
+    let schema = crate::gate::GSchema::decode(fx.input("schema", "brix.oracle.schema@1")?)?;
+    let pi = fx.input("plan_inputs", "brix.oracle.plan@1")?;
+    let supplied = if verify {
+        Some(fx.input("plan", "brix.world.migration-plan@1")?)
+    } else {
+        None
+    };
+    let rows_of = |j: Option<&J>, path: &str| -> Result<GRows, OErr> {
+        ground(&J::obj(vec![(
+            "rows",
+            j.cloned().ok_or_else(|| OErr::new(path, "missing field"))?,
+        )]))
+    };
+    let mut sources = Vec::new();
+    let Some(J::Arr(srcs)) = pi.get("sources") else {
+        return Err(OErr::new("$.plan_inputs.sources", "expected an array"));
+    };
+    for (i, s) in srcs.iter().enumerate() {
+        let p = format!("$.plan_inputs.sources[{i}]");
+        let Some(J::Int(seq)) = s.get("seq") else {
+            return Err(OErr::new(format!("{p}.seq"), "expected a count"));
+        };
+        sources.push((
+            u64::try_from(*seq).map_err(|_| OErr::new(format!("{p}.seq"), "expected a count"))?,
+            rows_of(s.get("rows"), &format!("{p}.rows"))?,
+        ));
+    }
+    if sources.is_empty() {
+        return Err(OErr::new("$.plan_inputs.sources", "needs the origin pin"));
+    }
+    let frame = rows_of(pi.get("frame"), "$.plan_inputs.frame")?;
+    let now = rows_of(pi.get("now"), "$.plan_inputs.now")?;
+    let gates = decode_gates(pi.get("gates").unwrap_or(&J::Arr(vec![])))?;
+    let final_check = match pi.get("final_check") {
+        None | Some(J::Null) => None,
+        Some(c) => Some(c),
+    };
+    let st_empty =
+        !matches!(goal.get("spec").and_then(|s| s.get("st")), Some(J::Arr(a)) if !a.is_empty());
+    let mut work = Work::new(fx.lim.work);
+    let mut firings = Work::new(fx.lim.firings);
+    // The migration chase, verified or derived by the oracle's own chase.
+    let mut mig = None;
+    let refuse = |why: &str, detail: J| {
+        Ok(Answer::Refused(J::obj(vec![
+            ("refusal", J::s(why)),
+            ("detail", detail),
+        ])))
+    };
+    if let Some(plan) = supplied {
+        let same = |a: Option<&J>, b: &J| a.is_some_and(|a| canon(a) == canon(b));
+        if !same(plan.get("goal"), &goal_ref_j(goal))
+            || !same(plan.get("bindings"), &J::Arr(it.bindings.clone()))
+            || !same(plan.get("adoptions"), &it.refs)
+        {
+            return refuse("plan_is_for_another_intent", J::Null);
+        }
+        if !same(plan.get("current"), &it.target) {
+            return refuse("plan_is_bound_to_another_parent", J::Null);
+        }
+        let want_spec = goal.get("spec_ref").cloned().unwrap_or(J::Null);
+        if !same(Some(plan.get("spec").unwrap_or(&J::Null)), &want_spec) {
+            return refuse("plan_names_another_spec", J::Null);
+        }
+        let record = plan.get("migration").filter(|m| !matches!(m, J::Null));
+        if st_empty != record.is_none() {
+            return refuse("migration_record_does_not_match_the_goal", J::Null);
+        }
+        if let Some(rec) = record {
+            let log = rec
+                .get("log")
+                .ok_or_else(|| OErr::new("$.plan.migration.log", "missing field"))?;
+            match replay_claimed(log, goal, &sources[0].1, &now, &it, &mut work, &mut firings) {
+                Err(Stop::Work) => return Ok(Answer::Unfinished("work".into())),
+                Err(Stop::Firings) => return Ok(Answer::Unfinished("firings".into())),
+                Err(Stop::Invalid(why)) => return Ok(Answer::Invalid(OErr::new("$", why))),
+                Ok(Err((why, at))) => {
+                    return refuse(
+                        "migration_log_rejected",
+                        J::obj(vec![("reason", J::s(why)), ("event", J::Int(at as i128))]),
+                    )
+                }
+                Ok(Ok(_)) => {}
+            }
+        }
+    }
+    if !st_empty {
+        use crate::migrate::Chase;
+        let spec = goal
+            .get("spec")
+            .ok_or_else(|| OErr::new("$.goal.spec", "missing field"))?;
+        let run = (|| -> Result<MigOut, Stop> {
+            let mut chase = Chase::new(
+                spec,
+                &sources[0].1,
+                &now,
+                &it.bindings,
+                &it.adoptions,
+                &mut work,
+                &mut firings,
+            )?;
+            let (mut open, mut conflicts) = (0usize, Vec::new());
+            while let Some(ev) = chase.step()? {
+                match ev.get("kind") {
+                    Some(J::Str(k)) if k == "open" => open += 1,
+                    Some(J::Str(k)) if k == "conflict" || k == "tgd_conflict" => {
+                        if let Some(r) = ev.get("row") {
+                            if let (Some(J::Str(a)), Some(J::Str(b))) =
+                                (r.get("relation"), r.get("key"))
+                            {
+                                conflicts.push((
+                                    (a.clone(), b.clone()),
+                                    "demanded row key is occupied by an incompatible row".into(),
+                                ));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let r = chase.finish();
+            Ok(MigOut {
+                demanded: r.demanded,
+                denied: r.denied,
+                clash: r.clash,
+                open,
+                conflicts,
+            })
+        })();
+        match run {
+            Ok(m) => mig = Some(m),
+            Err(Stop::Work) => return Ok(Answer::Unfinished("work".into())),
+            Err(Stop::Firings) => return Ok(Answer::Unfinished("firings".into())),
+            Err(Stop::Invalid(why)) => return Ok(Answer::Invalid(OErr::new("$", why))),
+        }
+    }
+    let inp = PlanIn {
+        schema: &schema,
+        goal,
+        sources,
+        frame,
+        now,
+        gates,
+        final_check,
+        mig,
+    };
+    let out = match plot(&inp, &mut work) {
+        Ok(o) => o,
+        Err(crate::plan::Stop::Limit(l)) => return Ok(Answer::Unfinished(l.into())),
+        Err(crate::plan::Stop::Invalid(why)) => return Ok(Answer::Invalid(OErr::new("$", why))),
+    };
+    let outcome = |name: &str, rest: Vec<(&str, J)>| {
+        let mut v = vec![("outcome", J::s(name))];
+        v.extend(rest);
+        J::obj(v)
+    };
+    Ok(match (out, supplied) {
+        (PlotOut::Contradicted(c), None) => Answer::Contradicted(c),
+        (PlotOut::Ready(p), None) => Answer::Done(outcome(
+            "ready",
+            vec![
+                ("steps", p.steps_j()),
+                ("edges", p.edges_j()),
+                ("units", p.units_j()),
+            ],
+        )),
+        (PlotOut::Satisfied { checked }, None) => {
+            Answer::Done(outcome("satisfied", vec![("checked", J::Bool(checked))]))
+        }
+        (PlotOut::Blocked(r), None) => {
+            Answer::Done(outcome("blocked", vec![("residual", J::Arr(r))]))
+        }
+        (PlotOut::NeedsBindings(n), None) => {
+            Answer::Done(outcome("needs_bindings", vec![("open", J::Int(n as i128))]))
+        }
+        (PlotOut::Ready(p), Some(plan)) => match diagnose(&p, plan, &inp, &mut work) {
+            Err(crate::plan::Stop::Limit(l)) => return Ok(Answer::Unfinished(l.into())),
+            Err(crate::plan::Stop::Invalid(why)) => {
+                return Ok(Answer::Invalid(OErr::new("$", why)))
+            }
+            Ok(Some((why, detail))) => return refuse(why, detail),
+            Ok(None) => Answer::Done(J::obj(vec![
+                ("verified", J::Bool(true)),
+                ("steps", J::Int(p.step_ids().len() as i128)),
+                ("units", J::Int(p.units.len() as i128)),
+            ])),
+        },
+        (_, Some(_)) => return refuse("no_plan_is_derivable_at_the_expected_target", J::Null),
+    })
+}
+
+/// `impact` (F6 footprint classification, see [`crate::impact`]): `before` and
+/// `after` rows plus the `claims` document (`brix.oracle.impact@1`).
+fn impact_op(fx: &Fixture) -> Result<Answer, OErr> {
+    let before = ground(fx.input("before", "brix.oracle.rows@1")?)?;
+    let after = ground(fx.input("after", "brix.oracle.rows@1")?)?;
+    let claims = fx.input("claims", "brix.oracle.impact@1")?;
+    let mut work = Work::new(fx.lim.work);
+    Ok(
+        match crate::impact::impact(claims, &before, &after, &mut work)? {
+            Ok(report) => Answer::Done(report),
+            Err(limit) => Answer::Unfinished(limit.into()),
+        },
+    )
+}
+
+/// `record`: the canonical bytes and digest of the named document.
+fn record(fx: &Fixture) -> Result<Answer, OErr> {
+    let (_, r) = fx
+        .inputs
+        .iter()
+        .find(|(k, _)| k == "record")
+        .ok_or_else(|| OErr::new("$.body.inputs.record", "missing input"))?;
+    let body = fx.any_input("record")?;
+    let bytes = doc_bytes(&r.format, body);
+    Ok(Answer::Done(J::obj(vec![
+        ("format", J::s(&r.format)),
+        ("digest", J::Str(hex(&doc_digest(&r.format, body)))),
+        ("canonical_bytes", J::Int(bytes.len() as i128)),
+    ])))
+}
+
+fn decode_rules(rules: &J) -> Result<Vec<Rule>, OErr> {
+    let f = keys_exact(rules, "$.rules", &["rules"])?;
+    let J::Arr(items) = f[0] else {
+        return Err(OErr::new("$.rules.rules", "expected an array"));
+    };
+    let mut rs = Vec::new();
+    for (i, it) in items.iter().enumerate() {
+        let p = format!("$.rules.rules[{i}]");
+        let g = keys_exact(it, &p, &["body", "head", "exists"])?;
+        let J::Obj(ex) = g[2] else {
+            return Err(OErr::new(format!("{p}.exists"), "expected an object"));
+        };
+        let ex = ex
+            .iter()
+            .map(|(k, s)| Ok((k.clone(), dec_sort(s, &format!("{p}.exists.{k}"))?)))
+            .collect::<Result<_, OErr>>()?;
+        rs.push(Rule::new(
+            dec_pattern(g[0], &format!("{p}.body"))?,
+            dec_pattern(g[1], &format!("{p}.head"))?,
+            ex,
+        ));
+    }
+    Ok(rs)
 }
 
 fn ground(j: &J) -> Result<GRows, OErr> {
@@ -442,12 +1158,12 @@ pub fn answer_bytes(input: &[u8]) -> (Vec<u8>, i32) {
             )),
             0,
         ),
-        Answer::Unsupported(op) => (
+        Answer::Contradicted(body) => (
             canon(&answer_doc(
-                "unsupported",
+                "contradicted",
                 None,
+                Some(("brix.oracle.clash@1", &body)),
                 None,
-                Some(J::obj(vec![("limit", J::s(&format!("operation:{op}")))])),
             )),
             0,
         ),

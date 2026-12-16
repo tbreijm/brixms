@@ -3,15 +3,17 @@
 //! The fixtures supply complete heads and instances with unique row keys. The
 //! model is schema-less: an arrow field is an ordinary constant of sort
 //! `Key(target)`, so arrow-bearing schemas (the Studio catalogue) chase as is.
-//! Identical rows are set-unioned; divergent same-key heads are outside this model, as are admission, EGDs, denials, and pin
-//! authentication. This oracle uses Cartesian matching and re-enumerates
+//! Identical rows are set-unioned; divergent same-key heads are a witnessed
+//! [`Clash`] (never a panic); admission, EGDs, denials and pin
+//! authentication are outside this model. This oracle uses Cartesian matching and re-enumerates
 //! every active trigger after each event.
 
 use crate::{
-    json::J,
-    matcher::{self, Inst},
+    json::{OErr, J},
+    matcher::{self, Inst, Work},
     model::{
-        cmp_match, cmp_rowkey, doc_digest, enc_pattern, enc_sort, enc_value, hex, Digest32, Map,
+        cmp_match, cmp_rowkey, dec_match, dec_symrow, dec_value, digest, doc_digest, enc_match,
+        enc_pattern, enc_sort, enc_symrow, enc_value, exact, hex, map_of, string, Digest32, Map,
         Match, Mode, Null, Pattern, Query, Require, RowKey, Sort, SymRow, Term, Value,
     },
 };
@@ -101,13 +103,51 @@ pub enum ReplayError {
     WrongNextEvent { at: usize },
 }
 
-fn matches(inst: &Inst, pattern: &Pattern, seed: Map<Value>) -> Vec<Match> {
+/// Why a chase cannot return a [`Run`].
+#[derive(Clone, Debug)]
+pub enum Halt {
+    /// Two head occurrences force one row to disagree (witnessed, both sides).
+    Clash(Box<Clash>),
+    /// The work allowance ran out.
+    Work,
+    /// The rules or instance are not well typed for this oracle.
+    Invalid(OErr),
+}
+
+/// A key-FD clash: one row id, two incompatible rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Clash {
+    pub rule: Digest32,
+    pub trigger: Match,
+    /// Index the firing would have had in the log.
+    pub event: usize,
+    pub field: String,
+    pub existing: SymRow,
+    pub incoming: SymRow,
+    /// Log index of the event that produced `existing`; `None` is the input.
+    pub existing_origin: Option<usize>,
+}
+
+fn matches(
+    inst: &Inst,
+    pattern: &Pattern,
+    seed: Map<Value>,
+    work: &mut Work,
+) -> Result<Vec<Match>, Halt> {
     let query = Query {
         mode: Mode::Arbitrary,
         require: Require::All,
         seed,
     };
-    matcher::all_matches(inst, pattern, &query).expect("well-typed positive fixture")
+    match matcher::all_matches_work(inst, pattern, &query, work) {
+        Err(e) => Err(Halt::Invalid(e)),
+        Ok(None) => Err(Halt::Work),
+        Ok(Some((_, true))) => Err(Halt::Invalid(OErr::new(
+            "$",
+            "symbolic match outcome is undecided",
+        ))),
+        Ok(Some((found, false))) => Ok(found),
+    }
 }
 
 fn head_seed(rule: &Rule, trigger: &Match) -> Map<Value> {
@@ -187,41 +227,106 @@ pub fn fire(rule: &Rule, trigger: Match) -> Fire {
     }
 }
 
-fn next<'a>(inst: &Inst, rules: &'a [Rule]) -> Option<(&'a Rule, Match)> {
+fn next<'a>(
+    inst: &Inst,
+    rules: &'a [Rule],
+    work: &mut Work,
+) -> Result<Option<(&'a Rule, Match)>, Halt> {
     let mut active = Vec::new();
     for rule in rules {
-        for trigger in matches(inst, &rule.body, Map::new()) {
-            if matches(inst, &rule.head, head_seed(rule, &trigger)).is_empty() {
+        for trigger in matches(inst, &rule.body, Map::new(), work)? {
+            if matches(inst, &rule.head, head_seed(rule, &trigger), work)?.is_empty() {
                 active.push((rule, trigger));
             }
         }
     }
-    active
+    Ok(active
         .into_iter()
         .min_by(|(left_rule, left_trigger), (right_rule, right_trigger)| {
             (!left_rule.existentials.is_empty(), left_rule.id)
                 .cmp(&(!right_rule.existentials.is_empty(), right_rule.id))
                 .then_with(|| cmp_match(left_trigger, right_trigger))
-        })
+        }))
 }
 
 pub fn is_saturated(inst: &Inst, rules: &[Rule]) -> bool {
-    next(inst, rules).is_none()
+    next(inst, rules, &mut Work::unbounded())
+        .expect("an unbounded meter cannot be exhausted")
+        .is_none()
 }
 
-fn add_head(target: &mut Inst, head: &[SymRow]) {
-    for row in head {
+/// The first field on which two rows with one id disagree (a missing field
+/// disagrees with a present one).
+fn first_field_difference(a: &SymRow, b: &SymRow) -> Option<String> {
+    let mut names: Vec<&String> = a.fields.keys().chain(b.fields.keys()).collect();
+    names.sort();
+    names.dedup();
+    names
+        .into_iter()
+        .find(|n| a.fields.get(*n) != b.fields.get(*n))
+        .cloned()
+}
+
+/// Stage every head occurrence; two occurrences of one row id that disagree
+/// are a witnessed clash naming both rows and where the first came from.
+fn add_head(
+    target: &mut Inst,
+    event: &Fire,
+    at: usize,
+    prior: &[Fire],
+    initial: &Inst,
+) -> Result<(), Halt> {
+    for (pos, row) in event.rows.iter().enumerate() {
         match target.rows.iter().find(|old| old.id == row.id) {
-            Some(old) => assert_eq!(old, row, "divergent same-key rows are outside the oracle"),
+            Some(old) if old == row => {}
+            Some(old) => {
+                let field = first_field_difference(old, row).unwrap_or_default();
+                let existing_origin = prior
+                    .iter()
+                    .position(|e| e.rows.iter().any(|r| r.id == row.id))
+                    .or_else(|| {
+                        event.rows[..pos]
+                            .iter()
+                            .any(|r| r.id == row.id)
+                            .then_some(at)
+                    });
+                debug_assert!(
+                    existing_origin.is_some() || initial.rows.iter().any(|r| r.id == row.id)
+                );
+                return Err(Halt::Clash(Box::new(Clash {
+                    rule: event.rule,
+                    trigger: event.trigger.clone(),
+                    event: at,
+                    field,
+                    existing: old.clone(),
+                    incoming: row.clone(),
+                    existing_origin,
+                })));
+            }
             None => target.rows.push(row.clone()),
         }
     }
+    Ok(())
 }
 
-/// Count active firings only. Full Cartesian scans are not metered; the
-/// allowance does not attempt to model production's work or memory limits.
+/// Count active firings only; the work meter is unbounded and a divergent
+/// head is a [`Halt`] (use [`chase_metered`] to receive it as a value).
 pub fn chase(initial: &Inst, rules: &[Rule], firing_budget: usize) -> Run {
-    run(initial, rules, None, firing_budget).expect("no claimed log")
+    chase_metered(initial, rules, firing_budget, &mut Work::unbounded())
+        .expect("well-typed, non-clashing positive fixture")
+}
+
+/// The chase under one work meter, reporting a clash or exhaustion as a value.
+pub fn chase_metered(
+    initial: &Inst,
+    rules: &[Rule],
+    firing_budget: usize,
+    work: &mut Work,
+) -> Result<Run, Halt> {
+    match run(initial, rules, None, firing_budget, work)? {
+        Ok(r) => Ok(r),
+        Err(_) => unreachable!("no claimed log"),
+    }
 }
 
 /// Independently replay the order, payloads, and terminal saturation claim.
@@ -239,7 +344,25 @@ pub fn verify_log_bounded(
     claimed: &[Fire],
     firing_budget: usize,
 ) -> Result<Run, ReplayError> {
-    run(initial, rules, Some(claimed), firing_budget)
+    verify_log_metered(
+        initial,
+        rules,
+        claimed,
+        firing_budget,
+        &mut Work::unbounded(),
+    )
+    .expect("an unbounded meter cannot be exhausted or clash on a claimed log")
+}
+
+/// Replay under one work meter; a clash or exhaustion is a [`Halt`].
+pub fn verify_log_metered(
+    initial: &Inst,
+    rules: &[Rule],
+    claimed: &[Fire],
+    firing_budget: usize,
+    work: &mut Work,
+) -> Result<Result<Run, ReplayError>, Halt> {
+    run(initial, rules, Some(claimed), firing_budget, work)
 }
 
 fn run(
@@ -247,36 +370,139 @@ fn run(
     rules: &[Rule],
     claim: Option<&[Fire]>,
     firing_budget: usize,
-) -> Result<Run, ReplayError> {
+    work: &mut Work,
+) -> Result<Result<Run, ReplayError>, Halt> {
     let mut target = initial.clone();
-    let mut events = Vec::new();
-    while let Some((rule, trigger)) = next(&target, rules) {
+    let mut events: Vec<Fire> = Vec::new();
+    while let Some((rule, trigger)) = next(&target, rules, work)? {
         let at = events.len();
         if at == firing_budget {
-            return Ok(Run::Unfinished {
+            return Ok(Ok(Run::Unfinished {
                 checkpoint: target,
                 events,
                 frontier: Frontier {
                     next_rule: rule.id,
                     next_trigger: trigger,
                 },
-            });
+            }));
         }
         let event = fire(rule, trigger);
         if let Some(claimed) = claim {
             match claimed.get(at) {
-                None => return Err(ReplayError::Truncated { at }),
+                None => return Ok(Err(ReplayError::Truncated { at })),
                 Some(candidate) if candidate != &event => {
-                    return Err(ReplayError::WrongNextEvent { at });
+                    return Ok(Err(ReplayError::WrongNextEvent { at }));
                 }
                 Some(_) => (),
             }
         }
-        add_head(&mut target, &event.rows);
+        add_head(&mut target, &event, at, &events, initial)?;
         events.push(event);
     }
     if claim.is_some_and(|claimed| claimed.len() > events.len()) {
-        return Err(ReplayError::WrongNextEvent { at: events.len() });
+        return Ok(Err(ReplayError::WrongNextEvent { at: events.len() }));
     }
-    Ok(Run::Saturated(Trace { target, events }))
+    Ok(Ok(Run::Saturated(Trace { target, events })))
+}
+
+/// Canonical encoding of a log event.
+pub fn enc_fire(f: &Fire) -> J {
+    J::obj(vec![
+        ("rule", J::Str(hex(&f.rule))),
+        ("trigger", enc_match(&f.trigger)),
+        ("rows", J::Arr(f.rows.iter().map(enc_symrow).collect())),
+        (
+            "births",
+            J::Arr(
+                f.births
+                    .iter()
+                    .map(|b| {
+                        J::obj(vec![
+                            ("null", enc_value(&Value::Null(b.null.clone()))),
+                            ("rule", J::Str(hex(&b.rule))),
+                            ("slot", J::s(&b.slot)),
+                            (
+                                "frontier",
+                                J::Obj(
+                                    b.frontier
+                                        .iter()
+                                        .map(|(k, v)| (k.clone(), enc_value(v)))
+                                        .collect(),
+                                ),
+                            ),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+    ])
+}
+
+/// Decode a log event written by [`enc_fire`].
+pub fn dec_fire(j: &J, path: &str) -> Result<Fire, OErr> {
+    let v = exact(j, path, &["rule", "trigger", "rows", "births"])?;
+    let J::Arr(rows) = v[2] else {
+        return Err(OErr::new(format!("{path}.rows"), "expected an array"));
+    };
+    let J::Arr(births) = v[3] else {
+        return Err(OErr::new(format!("{path}.births"), "expected an array"));
+    };
+    let births = births
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            let p = format!("{path}.births[{i}]");
+            let g = exact(b, &p, &["null", "rule", "slot", "frontier"])?;
+            let Value::Null(null) = dec_value(g[0], &format!("{p}.null"))? else {
+                return Err(OErr::new(format!("{p}.null"), "expected a null"));
+            };
+            Ok(Birth {
+                null,
+                rule: digest(g[1], &format!("{p}.rule"))?,
+                slot: string(g[2], &format!("{p}.slot"))?,
+                frontier: map_of(g[3], &format!("{p}.frontier"), dec_value)?,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Fire {
+        rule: digest(v[0], &format!("{path}.rule"))?,
+        trigger: dec_match(v[1], &format!("{path}.trigger"))?,
+        rows: rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| dec_symrow(r, &format!("{path}.rows[{i}]")))
+            .collect::<Result<_, _>>()?,
+        births,
+    })
+}
+
+/// The witness of a clash: both rows, both origins and the firing.
+pub fn enc_clash(c: &Clash) -> J {
+    J::obj(vec![
+        ("kind", J::s("key_fd")),
+        ("rule", J::Str(hex(&c.rule))),
+        ("event", J::Int(c.event as i128)),
+        ("trigger", enc_match(&c.trigger)),
+        ("relation", J::s(&c.incoming.id.relation)),
+        ("key", enc_value(&c.incoming.id.key)),
+        ("field", J::s(&c.field)),
+        (
+            "existing",
+            J::obj(vec![
+                ("row", enc_symrow(&c.existing)),
+                (
+                    "origin",
+                    c.existing_origin
+                        .map_or(J::s("input"), |i| J::Int(i as i128)),
+                ),
+            ]),
+        ),
+        (
+            "incoming",
+            J::obj(vec![
+                ("row", enc_symrow(&c.incoming)),
+                ("origin", J::Int(c.event as i128)),
+            ]),
+        ),
+    ])
 }

@@ -221,19 +221,18 @@ fn same_key_update_through_policy_v2_keeps_incoming_references() {
     assert_eq!(refusal.kind, FailureKind::ProofViolated);
     assert_eq!(fs::read(root.join("HEAD")).unwrap(), head);
     // Grant, then the update commits in place: the referencing `use` survives.
-    let g = v2::preview_unit(
+    // The credential is issued by the owner entry point (C-1 l.95-99).
+    let g = v2::issue_credentials(
         &root,
         base,
         vec![add(&[row("grant", "g1", &[("for_motif", "m1")])])],
         "grant",
-        Purpose::Direct,
         budget(),
     )
-    .and_then(|r| v2::apply2(&root, &r, budget()).map_err(|_| PreviewError::InvalidRecord))
     .unwrap();
     let req = v2::preview_steps(
         &root,
-        g.edge.child,
+        g.child,
         vec![update_m1("a", "b")],
         "update",
         Purpose::Direct,
@@ -243,7 +242,7 @@ fn same_key_update_through_policy_v2_keeps_incoming_references() {
     // The legacy lowering of the same change dangles the referencing child.
     assert!(v2::unchecked_request(
         &root,
-        g.edge.child,
+        g.child,
         vec![
             del(&[row("motif", "m1", &[("label", "a")])]),
             add(&[row("motif", "m1", &[("label", "b")])])
@@ -718,4 +717,31 @@ fn review2_impact_replays_published_steps_only() {
             "a different trace with the same net was authenticated for the published pins"
         );
     }
+}
+
+#[test]
+fn published_steps_replay_with_their_real_intermediate_states() {
+    use brix_kb::world::categorical::PinnedStore;
+    use brix_kb::world::impact::delta::VerifiedEdge;
+    use brix_kb::world::transition_contract::{Meter, MeterLimits, Run};
+    let (dir, root, base) = world("real-trace", &permissive(BTreeMap::new(), vec![]));
+    let steps = vec![update_m1("a", "b"), update_m1("b", "a")];
+    let req = v2::preview_steps(&root, base, steps, "real", Purpose::Direct, budget()).unwrap();
+    let rec = v2::apply2(&root, &req, budget()).unwrap();
+    let (store, _) = PinnedStore::open_proof_world(&root).unwrap();
+    let mut m = Meter::new(MeterLimits {
+        work: 10_000_000,
+        rows: 10000,
+        bytes: 10_000_000,
+        ..Default::default()
+    });
+    let edge = match VerifiedEdge::published(&store, base, rec.edge.child, &mut m) {
+        Ok(Run::Finished(e)) => e,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(edge.steps(), 2);
+    assert_ne!(edge.rows(1), edge.rows(0));
+    assert_eq!(edge.rows(2), edge.rows(0));
+    drop(store);
+    fs::remove_dir_all(&dir).unwrap();
 }

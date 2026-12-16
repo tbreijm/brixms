@@ -221,15 +221,15 @@ fn policy_v2_edge_replays_in_a_fresh_process_and_refuses_unauthorized_removal() 
         .unwrap(),
     )
     .unwrap();
-    let granted = v2::preview_unit(
+    // The credential is issued by the owner entry point, never by a managed
+    // transition (C-1 l.95-99).
+    let granted = v2::issue_credentials(
         &root,
         seeded.child,
         vec![rule(&[], &[row("grant", "g1", &[("for_motif", "m1")])])],
         "grant",
-        Purpose::Direct,
         budget(),
     )
-    .and_then(|r| v2::apply_unit(&root, &r, budget()))
     .unwrap();
     assert_ne!(fs::read(root.join("HEAD")).unwrap(), head);
     let receipt = v2::preview_unit(

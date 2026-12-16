@@ -406,6 +406,7 @@ pub fn decision_impact(
                 digest: D::from_bytes([0; 32]),
             }),
         }),
+        source_violation: None,
         destination,
     }))
 }

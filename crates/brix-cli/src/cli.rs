@@ -3502,13 +3502,15 @@ Commands:
         verify-completion  {{goal: Doc, intent, target, completion: Doc}}
         verify             {{edge}}
         verify-plan        {{goal: Doc, intent, target, artifact: Ref}}   + --artifact plan file
-        verify-log         {{goal: Doc, spec: Doc, artifact: Ref}}        + --artifact log file
+        verify-log         read-only log (read-only-log@2): {{goal: Doc, spec: Doc, artifact: Ref}}
+                           migration log (chase-log@1): {{goal: Doc, intent, target: Pin, [adoption_docs: [Doc]], artifact: Ref}}
+                           + --artifact log file; dispatched by the artifact's format
         verify-view        {{kind: delta|sigma|pi, other_schema, morphism: Doc, pin, artifact: Ref}}
                                                                         + --artifact view file
         morphism-check     {{source_schema, target_schema, morphism: Doc}}
         delta|sigma|pi     {{other_schema, morphism: Doc, pin}}  (world holds the target for delta,
                                                                 the source for sigma and pi)
-        impact             {{from, to, scope, [claims]}}
+        impact             {{from, to | edge, scope, [claims]}}  (edge: every step and net; set fields reject duplicates)
         recheck-claim      {{target: claim | applied_gate | proposed_gate | read_finish | retained_violation}}
                            (proposed_gate also takes --artifact REQUEST_FILE, the unit request the
                            target's reference names; read_finish also takes --artifact BOUND_INTENT_FILE and

@@ -2677,6 +2677,41 @@ fn review2_continue_checks_policy_but_spec_is_final() {
 }
 
 #[test]
+fn review2_multi_unit_execute_reports_every_edge_impact() {
+    let w = world(
+        two_unit_policy(),
+        &[("a", "draft", "one"), ("b", "draft", "two")],
+        &["draft"],
+        false,
+    );
+    let (_, plan) = plotted(&w);
+    let units = plan["body"]["units"].as_array().unwrap().len();
+    assert!(units >= 2, "need a multi-unit plan, got {units}");
+    let mut req = exec_input(&w, w.seeded, &plan, units - 1);
+    req["scope"] = json!({"kind":"explicit","keys":[]});
+    let r = run(&w, "execute-next", &req, &[]);
+    assert_eq!(r.code, 0, "{}", r.json);
+    let receipts = r.value()["receipts"].as_array().unwrap();
+    let impacts = r.value()["impacts"].as_array().unwrap();
+    assert!(receipts.len() >= 2);
+    assert_eq!(
+        impacts.len(),
+        receipts.len(),
+        "one impact per committed edge"
+    );
+    for (receipt, impact) in receipts.iter().zip(impacts) {
+        assert_eq!(impact["kind"], "finished", "{impact}");
+        let v = &impact["value"];
+        assert_eq!(v["parent"], receipt["edge"]["parent"]);
+        assert_eq!(v["child"]["kind"], "published");
+        let sites = v["sites"].as_array().unwrap();
+        assert!(sites.len() >= 2, "steps plus net: {v}");
+        assert_eq!(sites.last().unwrap()["site"]["kind"], "net");
+    }
+    assert_eq!(&r.value()["impact"], impacts.last().unwrap());
+}
+
+#[test]
 fn review2_stdout_failure_after_commit() {
     let w = world(permissive(), &[], &["draft"], false);
     let (_, plan) = plotted(&w);

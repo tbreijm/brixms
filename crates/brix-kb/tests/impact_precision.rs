@@ -3,6 +3,7 @@
 //! `Stable`; `decision_impact` now narrows it to the relations the lowered
 //! relation graph can reach from the decide's source relation, and cross-checks
 //! every `Stable` verdict against the independent destination recomputation.
+mod oracle_ops_support;
 use brix_kb::world::decision_deps::{
     record_decision_deps, static_footprint, DecisionDepRequest, DecisionDeps,
 };
@@ -270,4 +271,114 @@ fn stable_is_sound_against_independent_recomputation_over_random_edits() {
     }
     assert!(stable > 0, "the walk never produced a Stable verdict");
     assert!(moved > 0, "the walk never changed a decision");
+}
+
+// ---------------------------------------------------------------------------
+// Oracle impact on the relation-level decision footprint (B30)
+// ---------------------------------------------------------------------------
+
+/// The production footprint of `from`, the edited rows and the production
+/// target values, classified by the oracle; compared with `decision_impact`.
+#[allow(clippy::too_many_arguments)]
+fn oracle_decision_impact(
+    footprint: &BTreeSet<String>,
+    from: Pin,
+    to: Pin,
+    edited: &[(&str, &str)],
+    prod: &ClaimImpact,
+) -> serde_json::Value {
+    use serde_json::json;
+    let point = |p: Pin| {
+        serde_json::to_value(brix_kb::world::transition_contract::Point::Published(p)).unwrap()
+    };
+    let locus = json!({"side": "source", "at": point(from)});
+    let deps = json!({
+        "loci": [locus.clone()], "rows": [], "idents": [], "gaps": [], "complete": true,
+        "scans": footprint.iter().map(|r| json!({
+            "locus": locus.clone(), "extent": {"kind": "all", "relation": r},
+            "mode": "positive"})).collect::<Vec<_>>()});
+    let after_rows = json!({"rows": edited.iter().map(|(rel, key)| json!({
+        "id": {"relation": rel, "key": key}, "fields": {}})).collect::<Vec<_>>()});
+    let target = |c: &Option<brix_kb::world::impact::transport::ClaimRef>| {
+        c.as_ref()
+            .map(|c| json!({"target_id": serde_json::to_value(c).unwrap()["target_id"].clone()}))
+    };
+    let claims = json!({
+        "from": point(from), "to": point(to), "identities": [],
+        "identities_attested": true, "before_complete": true, "after_complete": true,
+        "claims": [{"key": serde_json::to_value(&prod.key).unwrap(),
+            "before": target(&prod.before), "after": target(&prod.after),
+            "deps": deps,
+            "after_value": serde_json::to_value(prod.after.as_ref().unwrap()).unwrap()["target_id"].clone()}]});
+    let (a, code) = oracle_ops_support::oracle(
+        "impact",
+        &[
+            ("before", "brix.oracle.rows@1", json!({"rows": []})),
+            ("after", "brix.oracle.rows@1", after_rows),
+            ("claims", "brix.oracle.impact@1", claims),
+        ],
+    );
+    assert_eq!(code, 0, "{a}");
+    oracle_ops_support::result_of(&a)["claims"][0]["value_impact"].clone()
+}
+
+#[test]
+fn oracle_impact_agrees_with_the_relation_level_decision_footprint() {
+    let (dir, mut w) = world("oracle");
+    w.apply_batch(WorldBatch::new(
+        1,
+        "unrelated",
+        vec![upsert("root::notes", "n1", &[("about", "e1")])],
+    ))
+    .unwrap();
+    w.apply_batch(WorldBatch::new(
+        2,
+        "other-block",
+        vec![upsert("root::blocked", "someone", &[])],
+    ))
+    .unwrap();
+    w.apply_batch(WorldBatch::new(
+        3,
+        "block-e1",
+        vec![upsert("root::blocked", "e1", &[])],
+    ))
+    .unwrap();
+    let r: Vec<_> = (1..=4).map(|i| request(&w, i, "e1")).collect();
+    let fp = static_footprint(&dir.0, &r[0]).unwrap().expect("closes");
+    let rec = record(&dir.0, &r[0]);
+    // (destination revision, rows edited on the way, production kind)
+    let cases = [
+        (1usize, vec![("root::notes", "n1")], "stable"),
+        (
+            2,
+            vec![("root::notes", "n1"), ("root::blocked", "someone")],
+            "may_change",
+        ),
+        (
+            3,
+            vec![
+                ("root::notes", "n1"),
+                ("root::blocked", "someone"),
+                ("root::blocked", "e1"),
+            ],
+            "changed",
+        ),
+    ];
+    for (to, edited, kind) in cases {
+        let c = impact(&dir.0, &r[0], r[to].pin, &rec);
+        let want = serde_json::to_value(&c.value_impact).unwrap();
+        assert_eq!(want["kind"], kind, "production, revision {}", to + 1);
+        let got = oracle_decision_impact(&fp, r[0].pin, r[to].pin, &edited, &c);
+        assert_eq!(got["kind"], want["kind"], "oracle, revision {}", to + 1);
+        if kind == "may_change" {
+            // The edit hit the whole-relation scan of `blocked`, nothing else.
+            let rels: BTreeSet<String> = got["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|h| h["row"]["relation"].as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(rels, BTreeSet::from(["root::blocked".to_string()]));
+        }
+    }
 }

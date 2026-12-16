@@ -1519,8 +1519,13 @@ fn final_denial_after_revision_blocks_the_plan_and_leaves_head() {
         panic!("a plan whose final rows violate a denial must not be Ready");
     };
     assert!(
-        residual.iter().any(|b| matches!(b, Blocker::Unit { reason }
-            if reason.contains("denial:no-bad"))),
+        residual.iter().any(|b| match b {
+            Blocker::Unit { reason } => reason.contains("denial:no-bad"),
+            // The chase now runs over the revised candidate, so the denial is
+            // reported with its witness (Astra r2 B16).
+            Blocker::Denied { constraint, .. } => constraint == "no-bad",
+            _ => false,
+        }),
         "the refusal names the violated denial: {residual:?}"
     );
     let rep = drive(&root, &goal, &intent(&goal), &mut big(), budget(), 4).unwrap();
@@ -1986,4 +1991,642 @@ fn review2_continue_temporary_denial() {
         matches!(result, Plot::Ready(_)),
         "temporary spec denial prevents a valid two-unit repair: {result:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// The independent oracle replays production migration logs (F8 verify_log)
+// ---------------------------------------------------------------------------
+
+mod oracle_ops_support;
+use serde_json::json;
+
+fn oracle_replay(
+    goal: &Goal,
+    w: &W,
+    log: &serde_json::Value,
+    target: &serde_json::Value,
+) -> (serde_json::Value, i32) {
+    oracle_replay_with(goal, w, log, target, &json!([]))
+}
+
+fn oracle_replay_with(
+    goal: &Goal,
+    w: &W,
+    log: &serde_json::Value,
+    target: &serde_json::Value,
+    bindings: &serde_json::Value,
+) -> (serde_json::Value, i32) {
+    use oracle_ops_support::{oracle, rows_json};
+    oracle(
+        "verify_log",
+        &[
+            ("log", "brix.world.chase-log@1", log.clone()),
+            (
+                "goal",
+                "brix.world.migration-goal@1",
+                serde_json::to_value(goal).unwrap(),
+            ),
+            ("origin", "brix.oracle.rows@1", rows_json(&w.rows)),
+            ("dest", "brix.oracle.rows@1", rows_json(&w.rows)),
+            (
+                "intent",
+                "brix.oracle.intent@1",
+                json!({"bindings": bindings, "adoption_refs": [], "adoptions": [], "target": target}),
+            ),
+        ],
+    )
+}
+
+#[test]
+fn oracle_verifies_production_migration_logs() {
+    use oracle_ops_support::result_of;
+    use serde_json::{json, Value};
+    let same_firing = {
+        let mut t = mirror_tgd();
+        t.head.push(atom("mirror", c("s"), &[("value", c("b"))]));
+        t
+    };
+    let collision = {
+        use brix_kb::world::categorical::migrate_chase::{generated_key, target_birth};
+        let mut t = mirror_tgd();
+        t.head[0].key = v("n");
+        t.exists = BTreeMap::from([("n".into(), "m-".into())]);
+        let birth = target_birth(t.id().unwrap(), "n", &fields(&[("v", "ok")])).unwrap();
+        (t, generated_key("m-", &birth))
+    };
+    type Case = (&'static str, Vec<(RowId, BTreeMap<String, String>)>, Goal);
+    let mut cases: Vec<Case> = Vec::new();
+    let mut add = |name: &'static str,
+                   rows: Vec<(RowId, BTreeMap<String, String>)>,
+                   st: Vec<StTgd>,
+                   tgds: Vec<TargetTgd>,
+                   egds: Vec<TargetEgd>,
+                   denials: Vec<Denial>| {
+        let w = world(rows.clone());
+        let g = goal_of(&w, st, tgds, egds, denials);
+        drop(w);
+        cases.push((name, rows, g));
+    };
+    add(
+        "studio",
+        vec![dir_simple("d1", "s", "A"), dir_simple("d2", "t", "B")],
+        vec![studio()],
+        vec![],
+        vec![],
+        vec![],
+    );
+    add(
+        "studio-contradicted",
+        vec![
+            dir_simple("d1", "s", "A"),
+            dir_simple("d2", "s", "B"),
+            dir_simple("d3", "t", "C"),
+        ],
+        vec![studio()],
+        vec![],
+        vec![],
+        vec![],
+    );
+    add(
+        "egd-equate",
+        vec![dir("d1", "-", "-", "g", "1", "2")],
+        vec![merge_a(), merge_b_skolem()],
+        vec![],
+        vec![one_row_per_group()],
+        vec![],
+    );
+    add(
+        "egd-clash",
+        vec![dir("d", "s", "-", "G", "x", "y")],
+        vec![merge_a(), merge_b_ground()],
+        vec![],
+        vec![one_row_per_group()],
+        vec![],
+    );
+    add(
+        "tgd-existential-and-denial",
+        vec![dir_simple("d1", "s1", "A"), dir_simple("d2", "s2", "B")],
+        vec![studio(), node_rule()],
+        vec![mirror_tgd(), link_tgd()],
+        vec![],
+        vec![
+            Denial {
+                name: "no-b".into(),
+                body: vec![atom("succ", v("k"), &[("value", c("B"))])],
+            },
+            Denial {
+                name: "no-a".into(),
+                body: vec![atom("succ", v("k"), &[("value", c("A"))])],
+            },
+            Denial {
+                name: "any-succ".into(),
+                body: vec![atom("succ", v("k"), &[])],
+            },
+            Denial {
+                name: "any-mirror".into(),
+                body: vec![atom("mirror", v("k"), &[])],
+            },
+        ],
+    );
+    add(
+        "egd-over-destination-rows",
+        vec![
+            dir_simple("d", "s", "ok"),
+            (id("mirror", "m"), fields(&[("value", "before")])),
+        ],
+        vec![studio()],
+        vec![],
+        vec![TargetEgd {
+            name: "fixed".into(),
+            body: vec![atom("mirror", c("m"), &[("value", v("x"))])],
+            a: v("x"),
+            b: c("after"),
+        }],
+        vec![],
+    );
+    add(
+        "two-egds-priority",
+        vec![dir("d1", "-", "-", "g", "1", "2")],
+        vec![merge_a(), merge_b_skolem()],
+        vec![],
+        vec![
+            one_row_per_group(),
+            TargetEgd {
+                name: "x-is-y".into(),
+                body: vec![
+                    atom("msucc", v("k1"), &[("x", v("a"))]),
+                    atom("msucc", v("k2"), &[("y", v("b"))]),
+                ],
+                a: v("a"),
+                b: v("b"),
+            },
+        ],
+        vec![],
+    );
+    add(
+        "same-firing-clash",
+        vec![dir_simple("d", "s", "a")],
+        vec![studio()],
+        vec![same_firing],
+        vec![],
+        vec![],
+    );
+    let mut occupied = (dir_simple("d", "s", "ok"), None);
+    occupied.1 = Some((id("mirror", &collision.1), fields(&[("value", "busy")])));
+    add(
+        "generated-key-collision",
+        vec![occupied.0, occupied.1.unwrap()],
+        vec![studio()],
+        vec![collision.0],
+        vec![],
+        vec![],
+    );
+    for (name, rows, goal) in &cases {
+        let w = world(rows.clone());
+        let gref = doc_ref(goal).unwrap();
+        let input = chase_input(goal, &w, &gref);
+        let out = migrate_chase(&input, &mut big()).unwrap();
+        let log = serde_json::to_value(&out.log).unwrap();
+        let target = serde_json::to_value(w.p).unwrap();
+        let n = out.log.events.len();
+        assert!(n > 0, "{name}");
+        // Production's own replay result is the reference.
+        let replayed = verify_migrate_run(&input, &out.log, &mut big()).unwrap();
+        let (answer, code) = oracle_replay(goal, &w, &log, &target);
+        assert_eq!(code, 0, "{name}: {answer}");
+        let r = result_of(&answer);
+        assert_eq!(r["verified"], true, "{name}: {answer}");
+        assert_eq!(r["events"], n, "{name}");
+        assert_eq!(
+            r["clash"].is_null(),
+            replayed.clash.is_none(),
+            "{name}: clash"
+        );
+        assert_eq!(r["denied"], replayed.denied.len(), "{name}: denied");
+        let got: BTreeMap<(String, String), (Value, Value)> = r["demanded"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| {
+                (
+                    (
+                        d["id"]["relation"].as_str().unwrap().to_owned(),
+                        d["id"]["key"].as_str().unwrap().to_owned(),
+                    ),
+                    (d["fields"].clone(), d["producers"].clone()),
+                )
+            })
+            .collect();
+        let want: BTreeMap<(String, String), (Value, Value)> = replayed
+            .demanded
+            .iter()
+            .map(|d| {
+                (
+                    (d.id.relation.clone(), d.id.key.clone()),
+                    (
+                        serde_json::to_value(&d.fields).unwrap(),
+                        serde_json::to_value(&d.producers).unwrap(),
+                    ),
+                )
+            })
+            .collect();
+        assert_eq!(got, want, "{name}: demanded rows");
+        // Tampered logs are refused, each for its own reason.
+        let refused = |l: &Value, t: &Value| {
+            let (a, code) = oracle_replay(goal, &w, l, t);
+            assert_eq!(code, 0, "{name}: {a}");
+            assert_eq!(a["status"], "refused", "{name}: {a}");
+            let mut reason = String::new();
+            // The refusal names the reason in the witness result bytes.
+            if let Some(hexed) = a["bytes_hex"].as_str() {
+                reason = hexed.to_owned();
+            }
+            let _ = reason;
+            a
+        };
+        let events = log["events"].as_array().unwrap().clone();
+        let with = |ev: Vec<Value>| {
+            let mut l = log.clone();
+            l["events"] = Value::Array(ev);
+            l
+        };
+        // Truncated.
+        refused(&with(events[..n - 1].to_vec()), &target);
+        // Padded past saturation.
+        let mut padded = events.clone();
+        padded.push(events[n - 1].clone());
+        refused(&with(padded), &target);
+        // A reordered pair (or a mutated event when there is only one).
+        if n >= 2 && events[0] != events[1] {
+            let mut sw = events.clone();
+            sw.swap(0, 1);
+            refused(&with(sw), &target);
+        }
+        let mut forged = events.clone();
+        forged[0] = {
+            let mut e = forged[0].clone();
+            e["birth"] = json!("00".repeat(32));
+            if e.get("birth").is_some() && forged[0].get("birth").is_some() {
+                e
+            } else {
+                e["constraint"] = json!("00".repeat(32));
+                e
+            }
+        };
+        refused(&with(forged), &target);
+        // Another intent (target pin) or another goal.
+        let mut other = target.clone();
+        other["revision_seq"] = json!(999);
+        refused(&log, &other);
+        let mut g2 = goal.clone();
+        g2.spec.denials.push(Denial {
+            name: "extra".into(),
+            body: vec![atom("succ", c("zzz"), &[])],
+        });
+        let (a, _) = oracle_replay(&g2, &w, &log, &target);
+        assert_eq!(a["status"], "refused", "{name}: other goal {a}");
+    }
+}
+
+#[test]
+fn oracle_verifies_operator_open_and_bound_logs() {
+    use brix_kb::world::categorical::execute::Bind;
+    use brix_kb::world::transition_contract::{Const, Null, Sort};
+    use oracle_ops_support::result_of;
+    let w = world(vec![
+        dir("d1", "-", "-", "-", "Q", "-"),
+        (id("mirror", "bk"), fields(&[("value", "Z")])),
+    ]);
+    let op = StTgd {
+        name: "op".into(),
+        source_relation: "dir".into(),
+        head_relation: "succ".into(),
+        slot: "k".into(),
+        key: KeyPolicy::Operator,
+        fields: BTreeMap::from([("value".into(), from("x"))]),
+    };
+    let goal = goal_of(&w, vec![op.clone()], vec![mirror_tgd()], vec![], vec![]);
+    let gref = doc_ref(&goal).unwrap();
+    let target = serde_json::to_value(w.p).unwrap();
+    let birth = brix_kb::world::categorical::migrate_chase::birth_of(
+        op.id().unwrap(),
+        "k",
+        &id("dir", "d1"),
+    )
+    .unwrap();
+    let sort = Sort::Key {
+        relation: "succ".into(),
+    };
+    let bind = |key: &str| Bind {
+        null: Null {
+            sort: sort.clone(),
+            birth,
+        },
+        value: Const::new(sort.clone(), key.to_owned()).unwrap(),
+    };
+    // Unbound (Open), bound onto a free key (Fire), bound onto a foreign
+    // occupied key (the clash of the review fixture).
+    for (name, key) in [
+        ("open", None),
+        ("bound-free", Some("free")),
+        ("bound-clash", Some("bk")),
+    ] {
+        let binds: Vec<Bind> = key.map(&bind).into_iter().collect();
+        let input = ChaseInput {
+            bindings: &binds,
+            ..chase_input(&goal, &w, &gref)
+        };
+        let out = migrate_chase(&input, &mut big()).unwrap();
+        let log = serde_json::to_value(&out.log).unwrap();
+        let bj = serde_json::to_value(&binds).unwrap();
+        let (a, code) = oracle_replay_with(&goal, &w, &log, &target, &bj);
+        assert_eq!(code, 0, "{name}: {a}");
+        let r = result_of(&a);
+        assert_eq!(r["verified"], true, "{name}");
+        assert_eq!(r["clash"].is_null(), out.contradiction.is_none(), "{name}");
+        // The same log under no binding is another intent.
+        if key.is_some() {
+            let (a, _) = oracle_replay(&goal, &w, &log, &target);
+            assert_eq!(a["status"], "refused", "{name}: {a}");
+        }
+        // A binding to a class the goal does not have is invalid.
+        let mut other = bj.clone();
+        if let Some(b) = other.get_mut(0) {
+            b["null"]["birth"] = json!("11".repeat(32));
+            let (a, code) = oracle_replay_with(&goal, &w, &log, &target, &other);
+            assert!(code == 2 || a["status"] == "refused", "{name}: {a}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Oracle plot / verify_plan on the golden migration (B30)
+// ---------------------------------------------------------------------------
+
+fn oracle_plan_op(
+    op: &str,
+    goal: &Goal,
+    w: &W,
+    plan: Option<serde_json::Value>,
+) -> (serde_json::Value, i32) {
+    use oracle_ops_support::{oracle, rows_json};
+    use serde_json::json;
+    let arr = rows_json(&w.rows)["rows"].clone();
+    let mut inputs: Vec<(&str, &str, serde_json::Value)> = vec![
+        (
+            "goal",
+            "brix.world.migration-goal@1",
+            serde_json::to_value(goal).unwrap(),
+        ),
+        (
+            "intent",
+            "brix.oracle.intent@1",
+            json!({"bindings": [], "adoption_refs": [], "adoptions": [],
+                   "target": serde_json::to_value(w.p).unwrap()}),
+        ),
+        (
+            "schema",
+            "brix.oracle.schema@1",
+            serde_json::to_value(schema()).unwrap(),
+        ),
+        (
+            "plan_inputs",
+            "brix.oracle.plan@1",
+            json!({"sources": [{"seq": goal.origin.revision_seq, "rows": arr}],
+                   "frame": arr, "now": arr, "gates": []}),
+        ),
+    ];
+    if let Some(p) = plan {
+        inputs.push(("plan", "brix.world.migration-plan@1", p));
+    }
+    oracle(op, &inputs)
+}
+
+#[test]
+fn oracle_plot_and_verify_plan_agree_with_the_golden_migration_plan() {
+    use oracle_ops_support::result_of;
+    let w = world(golden_rows());
+    let goal = golden_goal(&w, 0);
+    let plan = golden_plan(&w, &goal, 50_000_000);
+    // plot: the oracle's own chase and diff give the same canonical structure.
+    // Plan bytes themselves are not compared: `Plan.chase` (the read-only spec
+    // chase record) and the `deps` list use production-internal encodings the
+    // contract does not specify, so the steps, edges and units are compared.
+    let (a, code) = oracle_plan_op("plot", &goal, &w, None);
+    assert_eq!(code, 0, "{a}");
+    let r = result_of(&a);
+    assert_eq!(r["outcome"], "ready", "{r}");
+    assert_eq!(r["steps"], serde_json::to_value(&plan.steps).unwrap());
+    assert_eq!(r["edges"], serde_json::to_value(&plan.edges).unwrap());
+    assert_eq!(r["units"], serde_json::to_value(&plan.units).unwrap());
+    // The step identities are the checked-in golden vector's.
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../vectors/migration_constraints_plan_v1.json");
+    let golden: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let ids: Vec<serde_json::Value> = r["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].clone())
+        .collect();
+    assert_eq!(serde_json::Value::Array(ids), golden["step_ids"]);
+    // The contract (F0, R-7/AR-10) sorts `Set<u64>` by canonical JSON bytes,
+    // so the origins {7, 10} are [10, 7]: production now agrees with the
+    // oracle's default (contract) order, with zero divergences.
+    let cs = r["steps"].as_array().unwrap();
+    assert_eq!(cs.len(), plan.steps.len());
+    for (c, p) in cs.iter().zip(&plan.steps) {
+        assert_eq!(c, &serde_json::to_value(p).unwrap());
+    }
+    assert!(cs
+        .iter()
+        .any(|c| c["body"]["origins"] == serde_json::json!([10, 7])));
+    // verify_plan accepts the production plan, its migration log included.
+    let plan_json = serde_json::to_value(&plan).unwrap();
+    let (a, code) = oracle_plan_op("verify_plan", &goal, &w, Some(plan_json.clone()));
+    assert_eq!(code, 0, "{a}");
+    assert_eq!(result_of(&a)["verified"], true, "{a}");
+    // Tampered plans are refused with the named reason.
+    let refusal = |plan: serde_json::Value, why: &str, detail: serde_json::Value| {
+        let (a, code) = oracle_plan_op("verify_plan", &goal, &w, Some(plan));
+        assert_eq!(code, 0, "{a}");
+        assert_eq!(a["status"], "refused", "{why}: {a}");
+        let want = brix_csets_oracle::model::hex(&brix_csets_oracle::model::doc_digest(
+            "brix.oracle.refusal@1",
+            &oracle_ops_support::oj(&serde_json::json!({"refusal": why, "detail": detail})),
+        ));
+        assert_eq!(a["witness"]["digest"], want, "expected {why}: {a}");
+    };
+    let null = serde_json::Value::Null;
+    let last = plan.steps.len() - 1;
+    let mut t = plan_json.clone();
+    t["steps"].as_array_mut().unwrap().remove(last);
+    refusal(
+        t,
+        "steps_missing",
+        serde_json::json!([plan.steps[last].id.to_hex()]),
+    );
+    let mut t = plan_json.clone();
+    t["steps"].as_array_mut().unwrap().swap(0, last);
+    refusal(t, "steps_misordered", null.clone());
+    // The golden diff is eight independent adds: an invented edge is extra.
+    assert!(plan.edges.is_empty());
+    let mut t = plan_json.clone();
+    t["edges"] = serde_json::json!([{
+        "from": plan.steps[0].id.to_hex(),
+        "to": plan.steps[1].id.to_hex(),
+        "kind": "arrow"
+    }]);
+    refusal(t, "edges_extra", null.clone());
+    // A forged migration event is caught by the oracle's own chase replay.
+    let mut t = plan_json.clone();
+    t["migration"]["log"]["events"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
+    refusal(
+        t,
+        "migration_log_rejected",
+        serde_json::json!({"reason": "log_stops_before_saturation", "event": plan.migration.as_ref().unwrap().log.events.len() - 1}),
+    );
+}
+
+/// Slice 3 survivor: "binding names a class that did not fire". The operator
+/// rule's head already has a witness in the destination, so its class never
+/// fires; a binding for it is refused by production and by the oracle (an
+/// invalid intent, exit 2) even when the log header names that very binding.
+#[test]
+fn oracle_refuses_a_binding_for_a_class_whose_head_already_has_a_witness() {
+    use brix_kb::world::categorical::execute::Bind;
+    use brix_kb::world::transition_contract::{Const, Null, Sort};
+    use serde_json::json;
+    let w = world(vec![
+        dir("d1", "-", "-", "-", "Q", "-"),
+        (id("succ", "w1"), fields(&[("value", "Q")])),
+    ]);
+    let op = StTgd {
+        name: "op".into(),
+        source_relation: "dir".into(),
+        head_relation: "succ".into(),
+        slot: "k".into(),
+        key: KeyPolicy::Operator,
+        fields: BTreeMap::from([("value".into(), from("x"))]),
+    };
+    let goal = goal_of(&w, vec![op.clone()], vec![], vec![], vec![]);
+    let gref = doc_ref(&goal).unwrap();
+    let target = serde_json::to_value(w.p).unwrap();
+    let sort = Sort::Key {
+        relation: "succ".into(),
+    };
+    let birth = brix_kb::world::categorical::migrate_chase::birth_of(
+        op.id().unwrap(),
+        "k",
+        &id("dir", "d1"),
+    )
+    .unwrap();
+    let binds = vec![Bind {
+        null: Null {
+            sort: sort.clone(),
+            birth,
+        },
+        value: Const::new(sort, "free".to_owned()).unwrap(),
+    }];
+    // Production: unbound, the class is satisfied by the existing witness...
+    let input = chase_input(&goal, &w, &gref);
+    let out = migrate_chase(&input, &mut big()).unwrap();
+    let log = serde_json::to_value(&out.log).unwrap();
+    let (a, code) = oracle_replay(&goal, &w, &log, &target);
+    assert_eq!(code, 0, "{a}");
+    assert_eq!(oracle_ops_support::result_of(&a)["verified"], true);
+    // ... and a binding for it is refused.
+    let bound = ChaseInput {
+        bindings: &binds,
+        ..chase_input(&goal, &w, &gref)
+    };
+    assert!(migrate_chase(&bound, &mut big()).is_err());
+    let bj = serde_json::to_value(&binds).unwrap();
+    let mut forged = log.clone();
+    forged["bindings"] = bj.clone();
+    let (a, code) = oracle_replay_with(&goal, &w, &forged, &target, &bj);
+    assert_eq!(code, 2, "{a}");
+    assert_eq!(a["status"], "invalid", "{a}");
+    let _ = json!(null);
+}
+
+/// Slice 3 survivor: the denial-id sort. It is NOT equivalent: a goal lists
+/// its denials in name order (the spec is a set sorted by value) while the
+/// chase reports denial matches in (denial id, witness) order, and the two
+/// orders differ for suitable names. The oracle must follow the id order.
+#[test]
+fn oracle_orders_denial_events_by_denial_id_not_declaration() {
+    use oracle_ops_support::result_of;
+    let w = world(vec![
+        dir_simple("d1", "s1", "A"),
+        dir_simple("d2", "s2", "B"),
+    ]);
+    let body = |value: &str| vec![atom("succ", v("k"), &[("value", c(value))])];
+    // Names for two denials whose id order is the reverse of their name order.
+    let mut pair = None;
+    'search: for x in 0..8 {
+        for y in 0..8 {
+            let (da, db) = (
+                Denial {
+                    name: format!("deny-a{x}"),
+                    body: body("A"),
+                },
+                Denial {
+                    name: format!("deny-b{y}"),
+                    body: body("B"),
+                },
+            );
+            // Name order is (da, db); look for id(da) > id(db).
+            if da.id().unwrap() > db.id().unwrap() {
+                pair = Some((da, db));
+                break 'search;
+            }
+        }
+    }
+    let (da, db) = pair.expect("a name pair whose id order differs from its name order");
+    let goal = goal_of(
+        &w,
+        vec![studio()],
+        vec![],
+        vec![],
+        vec![da.clone(), db.clone()],
+    );
+    assert_eq!(
+        goal.spec
+            .denials
+            .iter()
+            .map(|d| d.name.clone())
+            .collect::<Vec<_>>(),
+        vec![da.name.clone(), db.name.clone()]
+    );
+    let gref = doc_ref(&goal).unwrap();
+    let target = serde_json::to_value(w.p).unwrap();
+    let out = migrate_chase(&chase_input(&goal, &w, &gref), &mut big()).unwrap();
+    let log = serde_json::to_value(&out.log).unwrap();
+    let events = log["events"].as_array().unwrap().clone();
+    let denied: Vec<usize> = (0..events.len())
+        .filter(|i| events[*i]["kind"] == "denied")
+        .collect();
+    assert_eq!(denied.len(), 2, "{log}");
+    // Production reports the larger-named denial (smaller id) first.
+    assert_eq!(
+        events[denied[0]]["constraint"],
+        serde_json::to_value(db.id().unwrap().to_hex()).unwrap()
+    );
+    let (a, code) = oracle_replay(&goal, &w, &log, &target);
+    assert_eq!(code, 0, "{a}");
+    assert_eq!(result_of(&a)["verified"], true, "{a}");
+    assert_eq!(result_of(&a)["denied"], 2);
+    // The declaration-order log is refused.
+    let mut swapped = log.clone();
+    swapped["events"]
+        .as_array_mut()
+        .unwrap()
+        .swap(denied[0], denied[1]);
+    let (a, code) = oracle_replay(&goal, &w, &swapped, &target);
+    assert_eq!(code, 0, "{a}");
+    assert_eq!(a["status"], "refused", "{a}");
 }

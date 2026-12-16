@@ -1,0 +1,57 @@
+#![allow(dead_code)]
+//! Shared fixture plumbing for running the oracle executable entry point.
+use brix_csets_oracle::json::{canon, parse, Limits, J};
+use brix_csets_oracle::model::{doc_bytes, doc_digest, hex};
+use brix_kb::world::transition_preview::Rows;
+use serde_json::{json, Value};
+
+pub fn oj(v: &Value) -> J {
+    parse(v.to_string().as_bytes(), &Limits::BETA1).unwrap()
+}
+
+pub fn object(format: &str, body: &Value) -> (Value, Value) {
+    let body = oj(body);
+    let reference = json!({"format": format, "digest": hex(&doc_digest(format, &body))});
+    let bytes: String = doc_bytes(format, &body)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    (
+        reference.clone(),
+        json!({"reference": reference, "bytes_hex": bytes}),
+    )
+}
+
+/// Run the oracle on one fixture; `(answer body, exit code)`.
+pub fn oracle(op: &str, inputs: &[(&str, &str, Value)]) -> (Value, i32) {
+    let mut refs = serde_json::Map::new();
+    let mut objects = Vec::new();
+    for (name, format, body) in inputs {
+        let (r, o) = object(format, body);
+        refs.insert((*name).to_owned(), r);
+        objects.push(o);
+    }
+    let fixture = json!({"format": "brix.oracle.fixture@1", "body": {
+        "operation": op, "inputs": refs, "roots": [], "objects": objects,
+        "limits": {"firings": 1000}}});
+    let (bytes, code) = brix_csets_oracle::fixture::answer_bytes(fixture.to_string().as_bytes());
+    let answer: Value = serde_json::from_slice(&bytes).unwrap();
+    (answer["body"].clone(), code)
+}
+
+/// The oracle's completed result document body.
+pub fn result_of(answer: &Value) -> Value {
+    assert_eq!(answer["status"], "completed", "{answer}");
+    let hexed = answer["bytes_hex"].as_str().unwrap();
+    let bytes: Vec<u8> = (0..hexed.len() / 2)
+        .map(|i| u8::from_str_radix(&hexed[2 * i..2 * i + 2], 16).unwrap())
+        .collect();
+    let doc: Value =
+        serde_json::from_slice(&canon(&parse(&bytes, &Limits::BETA1).unwrap())).unwrap();
+    doc["body"].clone()
+}
+
+pub fn rows_json(rows: &Rows) -> Value {
+    json!({"rows": rows.iter().map(|(id, f)| json!({
+        "id": {"relation": id.relation, "key": id.key}, "fields": f})).collect::<Vec<_>>()})
+}

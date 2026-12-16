@@ -184,6 +184,17 @@ fn unit(
     steps: Vec<Rule>,
     key: &str,
 ) -> Result<ProofPublicationReceipt, PreviewError> {
+    // C-1 l.95-99: credentials are issued by the owner entry point, never by
+    // an ordinary managed transition. A unit that writes only grant rows is an
+    // issuance; anything else is an ordinary unit.
+    let only_grants = steps.iter().all(|r| {
+        [&r.left, &r.interface, &r.right]
+            .into_iter()
+            .all(|side| side.keys().all(|id| id.relation == "grant"))
+    });
+    if only_grants {
+        return issue_credentials(root, base, steps, key, budget());
+    }
     let request = preview_unit(root, base, steps, key, Purpose::Direct, budget())?;
     apply_unit(root, &request, budget())
 }
@@ -288,7 +299,8 @@ fn unit_publishes_with_site_reports_and_replays() {
     };
     assert_eq!(proof.grade.as_deref(), Some("proven"));
     assert_eq!(proof.trusted_components, ["brix-kernel", "inst"]);
-    assert!(record.sites[1].reports.is_empty());
+    // The net diff removes m1, so the net site owes its own judgment (F2 l.372).
+    assert_eq!(record.sites[1].reports.len(), 1);
     assert_eq!(
         verify(&root, &receipt, budget()).unwrap().receipt(),
         &receipt
@@ -345,9 +357,9 @@ fn checked_split_migration_cannot_mint_its_own_grant() {
         Purpose::Direct,
         budget(),
     );
-    assert!(
-        matches!(combined, Err(PreviewError::ProofViolated { ref gate, .. }) if gate == "requires-grant")
-    );
+    // Refused: an ordinary unit may not write the credential (and the gate
+    // would read the parent in any case).
+    assert!(combined.is_err());
     // Hand-built, it is refused by the writer as well.
     let hand = UnitRequest::new(
         base,
@@ -368,7 +380,20 @@ fn checked_split_migration_cannot_mint_its_own_grant() {
     // m1 removed while g1 -> m1 dangles, so the structural check refuses first.
     assert!(apply_unit(&root, &hand.unwrap(), budget()).is_err());
     assert_eq!(head_bytes(&dir), head);
-    // Two units: the grant is published first, then genuinely pre-exists.
+    // An ordinary unit cannot issue the credential at all (C-1 l.95-99).
+    assert!(matches!(
+        preview_unit(
+            &root,
+            base,
+            vec![add(&[r("grant", "g1", &[("for_motif", "m1")])])],
+            "g",
+            Purpose::Direct,
+            budget(),
+        ),
+        Err(PreviewError::PolicyDenied { .. })
+    ));
+    // The owner issues it independently; it then genuinely pre-exists, and the
+    // ordinary writer may consume (but never remove) it.
     let g = unit(
         &root,
         base,
@@ -376,12 +401,22 @@ fn checked_split_migration_cannot_mint_its_own_grant() {
         "g",
     )
     .unwrap();
-    let both = vec![
-        del(&[r("grant", "g1", &[("for_motif", "m1")])]),
-        del(&[r("motif", "m1", &[("label", "a")])]),
-    ];
-    // The grant exists at this unit's parent and the unit removes it too.
-    unit(&root, g.child, both, "retire").unwrap();
+    assert!(preview_unit(
+        &root,
+        g.child,
+        vec![del(&[r("grant", "g1", &[("for_motif", "m1")])])],
+        "withdraw",
+        Purpose::Direct,
+        budget(),
+    )
+    .is_err());
+    unit(
+        &root,
+        g.child,
+        vec![del(&[r("motif", "m1", &[("label", "a")])])],
+        "retire",
+    )
+    .unwrap();
 }
 
 #[test]
@@ -520,10 +555,7 @@ fn manual_apply_cannot_omit_mandatory_gate() {
         id("motif", "m2"),
         BTreeMap::from([("label".into(), "b".into())]),
     );
-    let ok_steps = vec![
-        del(&[r("grant", "g1", &[("for_motif", "m1")])]),
-        del(&[r("motif", "m1", &[("label", "a")])]),
-    ];
+    let ok_steps = vec![del(&[r("motif", "m1", &[("label", "a")])])];
     let receipt = unit(&root, g.child, ok_steps, "ok").unwrap();
     verify(&root, &receipt, budget()).unwrap();
     let r1 = rewrite(&root, &receipt, |rec| rec.sites[1].reports.clear());
@@ -607,6 +639,18 @@ fn recheck_applied_gate_replays_and_refuses_a_consistently_rehashed_forgery() {
 
 /// Blocker 2 (Astra 6.3): the shared finish-gate verifier replays every policy
 /// `FinishIntegrity` gate at an exact published target, with no unit involved.
+fn finish_intent(target: Base) -> FinishIntent {
+    FinishIntent::new(
+        Ref {
+            format: "brix.world.goal@1".into(),
+            digest: Digest::from_bytes([3; 32]),
+        },
+        target,
+        &[],
+        &[],
+    )
+}
+
 #[test]
 fn recheck_finish_gates_replays_policy_finish_gates_at_a_published_pin() {
     let policy = ProofPolicyV2::new(
@@ -635,15 +679,36 @@ fn recheck_finish_gates_replays_policy_finish_gates_at_a_published_pin() {
     let (dir, base) = seeded(&policy);
     let root = dir.root();
     let head = head_bytes(&dir);
-    match recheck_finish_gates(&root, base, None, budget()).unwrap() {
+    match recheck_finish_gates(&root, &finish_intent(base), None, &mut budget()).unwrap() {
         FinishGates::Violated(j) => {
             assert_eq!(j.gate, "always-false");
             assert!(!j.positive);
             assert_eq!(j.site, Site::Finish);
+            // The dual is retained outside HEAD and replays for its intent only.
+            assert_eq!(j.evidence.format, VIOLATION_FORMAT);
+            let v =
+                verify_finish_violation(&root, &finish_intent(base), &j.evidence, &mut budget())
+                    .unwrap();
+            assert_eq!(v.gate(), "always-false");
+            let mut other = finish_intent(base);
+            other.goal.digest = Digest::from_bytes([4; 32]);
+            assert!(
+                verify_finish_violation(&root, &other, &j.evidence, &mut budget()).is_err(),
+                "a dual must not replay under another goal's intent"
+            );
+            let kept = load_finish_intent(&root, &finish_intent(base).digest().unwrap()).unwrap();
+            assert_eq!(kept, finish_intent(base));
         }
         other => panic!("a false finish gate must be violated: {other:?}"),
     }
-    match recheck_finish_gates(&root, base, Some("always-true"), budget()).unwrap() {
+    match recheck_finish_gates(
+        &root,
+        &finish_intent(base),
+        Some("always-true"),
+        &mut budget(),
+    )
+    .unwrap()
+    {
         FinishGates::Holds(js) => {
             assert_eq!(js.len(), 1);
             assert!(js[0].positive);
@@ -656,7 +721,7 @@ fn recheck_finish_gates_replays_policy_finish_gates_at_a_published_pin() {
         revision_digest: Digest::from_bytes([9; 32]),
         ..base
     };
-    assert!(recheck_finish_gates(&root, wrong, None, budget()).is_err());
+    assert!(recheck_finish_gates(&root, &finish_intent(wrong), None, &mut budget()).is_err());
     assert_eq!(head_bytes(&dir), head);
 }
 
@@ -682,8 +747,22 @@ fn every_unit_gate_runs_on_zero_net_trace() {
     };
     let trace = || {
         vec![
-            add(&[r("grant", "g1", &[("for_motif", "m1")])]),
-            del(&[r("grant", "g1", &[("for_motif", "m1")])]),
+            Rule {
+                left: Rows::from([r("motif", "m1", &[("label", "a")])]),
+                interface: Rows::from([r("motif", "m1", &[("label", "a")])]),
+                right: Rows::from([
+                    r("motif", "m1", &[("label", "a")]),
+                    r("use", "u1", &[("motif", "m1")]),
+                ]),
+            },
+            Rule {
+                left: Rows::from([
+                    r("motif", "m1", &[("label", "a")]),
+                    r("use", "u1", &[("motif", "m1")]),
+                ]),
+                interface: Rows::from([r("motif", "m1", &[("label", "a")])]),
+                right: Rows::from([r("motif", "m1", &[("label", "a")])]),
+            },
         ]
     };
     // "Every motif at the parent is labelled a": true for the empty seed parent,
@@ -1035,6 +1114,7 @@ fn finish_record_requires_recomputed_finish_even_without_gates() {
         rec.finish = Some(FinishCheck {
             spec: Digest::from_bytes([3; 32]),
             outcome: "satisfied".into(),
+            goal: None,
         })
     });
     assert!(matches!(
@@ -1052,7 +1132,7 @@ fn finish_record_requires_recomputed_finish_even_without_gates() {
     let direct = unit(
         &dir2.root(),
         base2,
-        vec![add(&[r("grant", "gy", &[("for_motif", "m9")])])],
+        vec![add(&[r("motif", "gy", &[("label", "y")])])],
         "d",
     )
     .unwrap();
@@ -1088,8 +1168,8 @@ fn site_record_decodes_before_it_can_be_trusted() {
         &root,
         g.child,
         vec![
-            del(&[r("grant", "g1", &[("for_motif", "m1")])]),
             del(&[r("motif", "m1", &[("label", "a")])]),
+            add(&[r("motif", "m5", &[("label", "e")])]),
         ],
         "two",
     )
@@ -1391,7 +1471,7 @@ fn crash_on_both_sides_of_head_recovers_the_same_intent() {
         let request = preview_unit(
             &root,
             base,
-            vec![add(&[r("grant", "g1", &[("for_motif", "m1")])])],
+            vec![add(&[r("motif", "m3", &[("label", "c")])])],
             "g",
             Purpose::Direct,
             budget(),
@@ -1448,9 +1528,14 @@ fn concurrent_writers_from_one_parent_publish_at_most_one_successor() {
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
     assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    // A loser either sees the advanced HEAD (stale) or, under load, times out
+    // on the writer lock (`COMMIT_LOCK_WAIT`). Both are clean, retryable
+    // refusals that publish nothing; exactly one successor is the invariant.
     assert!(results.iter().filter(|r| r.is_err()).all(|r| matches!(
         r,
-        Err(PreviewError::World(WorldError::StaleBaseRevision { .. }))
+        Err(PreviewError::World(
+            WorldError::StaleBaseRevision { .. } | WorldError::WorldLocked(_)
+        ))
     )));
     assert_eq!(
         current_base(&root).unwrap().revision_seq,
@@ -2317,7 +2402,7 @@ fn apply2_edge_replays_through_verify_edge() {
     let req = preview_unit(
         &root,
         base,
-        vec![add(&[r("grant", "g1", &[("for_motif", "m1")])])],
+        vec![add(&[r("motif", "m3", &[("label", "c")])])],
         "g",
         Purpose::Direct,
         budget(),
@@ -2531,4 +2616,57 @@ fn review2_rehashed_record_drops_final_goal() {
         "unchanged FinishCheck {:?} verified for a weaker record",
         updated.finish
     );
+}
+
+#[test]
+fn continue_or_intent_finish_without_retained_goal_is_refused() {
+    use crate::world::categorical::final_goal::FinalGoal;
+    let policy = ProofPolicyV2::new(
+        schema(),
+        actions(Grant::Permit, Grant::Permit),
+        BTreeMap::new(),
+        vec![],
+    );
+    let (dir, base) = seeded(&policy);
+    let root = dir.root();
+    let goal = Ref {
+        format: "brix.world.migration-goal@1".into(),
+        digest: Digest::from_bytes([9; 32]),
+    };
+    let step = || vec![add(&[r("grant", "g1", &[("for_motif", "m1")])])];
+    // A Continue names a goal it does not retain.
+    let cont = unchecked_request(
+        &root,
+        base,
+        step(),
+        "c",
+        Purpose::Continue {
+            goal: goal.clone(),
+            bindings: vec![],
+            adoptions: vec![],
+        },
+    )
+    .unwrap();
+    assert!(apply2(&root, &cont, budget()).is_err());
+    // A Finish that claims an intent but retains no goal document.
+    let claims = unchecked_request(
+        &root,
+        base,
+        step(),
+        "f",
+        Purpose::Finish {
+            spec: finish_spec(),
+            goal: FinalGoal {
+                intent: Some(crate::world::categorical::execute::BoundIntent {
+                    goal,
+                    bindings: vec![],
+                    adoptions: vec![],
+                }),
+                ..Default::default()
+            },
+        },
+    )
+    .unwrap();
+    assert!(apply2(&root, &claims, budget()).is_err());
+    assert_eq!(current_base(&root).unwrap(), base);
 }

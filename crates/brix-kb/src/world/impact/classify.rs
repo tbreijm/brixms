@@ -347,6 +347,7 @@ pub enum ValueImpact {
         comparison: Ref,
     },
     Unknown {
+        #[serde(with = "super::super::transition_contract::wire_set_json")]
         reasons: BTreeSet<String>,
     },
 }
@@ -426,9 +427,8 @@ pub fn hits(deps: &Deps, delta: &VerifiedDelta) -> Vec<Hit> {
 
 /// Classify a VERIFIED record against an exact delta. `Stable` requires:
 /// every locus is the delta's source point, the record is complete, no
-/// identity is unattested, and nothing the record read is edited. Any hit is
-/// `MayChange` (the intersection stands even for an incomplete record, but
-/// only when the coordinates are comparable).
+/// identity is unattested, and nothing the record read is edited. Any hit on
+/// a complete record is `MayChange`; an incomplete record is always `Unknown`.
 pub fn classify(deps: &Deps, delta: &VerifiedDelta) -> ValueImpact {
     let mut reasons = BTreeSet::new();
     for l in &deps.loci {
@@ -444,14 +444,20 @@ pub fn classify(deps: &Deps, delta: &VerifiedDelta) -> ValueImpact {
     if !reasons.is_empty() {
         return ValueImpact::Unknown { reasons };
     }
-    let found = hits(deps, delta);
-    if !found.is_empty() {
-        return ValueImpact::MayChange { hits: found };
-    }
+    // A partial extraction cannot support any settled verdict, not even a
+    // hit: what the record missed could be what changed. A hit stays
+    // diagnostic, named in the reasons.
     if !deps.complete {
         let mut r: BTreeSet<String> = deps.gaps.iter().cloned().collect();
         r.insert("incomplete_dependency_record".to_string());
+        if !hits(deps, delta).is_empty() {
+            r.insert("hit_on_incomplete_record".to_string());
+        }
         return ValueImpact::Unknown { reasons: r };
+    }
+    let found = hits(deps, delta);
+    if !found.is_empty() {
+        return ValueImpact::MayChange { hits: found };
     }
     if !deps.idents.is_empty() && !delta.identities_attested() {
         return ValueImpact::unknown("identity_coordinates_unattested");

@@ -1136,7 +1136,7 @@ fn egd_candidate(
     } else {
         Some(super::Instance::new(cat, rows.to_vec())?)
     };
-    let mut best: Option<((D, Match), EqualityCandidate)> = None;
+    let mut best: Option<((D, Vec<u8>), EqualityCandidate)> = None;
     for (i, body) in spec.equalities.iter().enumerate() {
         let decl = &spec.spec.equalities[i];
         let id = doc_digest(&EgdConstraintDoc {
@@ -1181,7 +1181,8 @@ fn egd_candidate(
             for o in occ.iter().filter(|o| ids.contains(&o.row.id)) {
                 support.extend(o.support.iter().cloned());
             }
-            let key = (id, witness.clone());
+            // C-6 (l.156): active egds order by (constraint digest, canonical Match bytes).
+            let key = (id, canonical_json(&witness)?);
             let candidate = EqualityCandidate {
                 cause: ReadOnlyEqualityCause::Egd {
                     constraint: id,

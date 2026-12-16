@@ -11,7 +11,7 @@ use super::super::super::proof_gate::{
     self, decision,
     decision::{DecisionInputs, DecisionRequirement},
     instantiate::{self, formula_digest, FormulaInput},
-    prop::{AdmitCtx, Formula, ProofLimits},
+    prop::{AdmitCtx, Formula, ProofLimits, PropTerm, Scope, VarRef},
     wire::{GateBinding, GateEvidence, GateReport2, Trigger},
     ProofGateRole,
 };
@@ -28,14 +28,15 @@ use crate::world::categorical::chase::{
     admit_read_only_spec, check_read_only_goal, ReadOnlyFinish, ReadOnlyGoal, ReadOnlySpec,
 };
 use crate::world::categorical::final_goal::FinalGoal;
-use crate::world::categorical::match_search::{find, Instance};
+use crate::world::categorical::match_search::{find, validate_seed, Instance};
 use crate::world::categorical::{
     apply_rule2, check_pattern, check_template, instantiate_detailed, Catalogue, PinnedStore,
 };
 use crate::world::session::transition_record_digest;
 use crate::world::transition_contract::{
-    doc_digest, At, Engine, InputError, Matches, Meter, MeterLimits, Mode, Pattern, Pin, Query,
-    Ref, ReplayProfile, Require, Rule2, Run, Scoped, Selection, Template, WireDoc, WorldIds,
+    doc_digest, encode_doc, At, Engine, InputError, Matches, Meter, MeterLimits, Mode, Pattern,
+    Pin, Query, Ref, ReplayProfile, Require, Rule2, Run, Scoped, Selection, Template, WireDoc,
+    WorldIds,
 };
 use crate::world::{
     RelationDecl, WorldBatch, WorldBatchOp, WorldError, WorldKey, WorldManifest, WorldRevision,
@@ -48,6 +49,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 const POLICY_TAG: &str = "brix.world.proof-world-policy@2";
+const FINAL_GOAL_TAG: &str = "brix.world.finish-goal@1";
+/// Request-key prefix of a credential-issuance unit (C-1 l.95-99). Only the
+/// owner entry point `issue_credentials` may publish one; the ordinary writers
+/// refuse the prefix, and replay accepts it because the retained key says so.
+const ISSUE_PREFIX: &str = "issue:";
+
 const REQUEST_TAG: &str = "brix.world.transition.request@2";
 pub(super) const RECORD_FORMAT: &str = "brix.world.proof-transition-record@2";
 
@@ -147,6 +154,11 @@ pub struct ProofPolicyV2 {
     /// instantiation of. The guard is policy, never read from a request.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub guards: Vec<TemplateGuard>,
+    /// Relations that hold approval credentials: ordinary managed transitions
+    /// may not write them (C-1 l.95-99). Declared by the policy owner; the
+    /// attribute-scoped `Exists` pattern is also recognized without it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credentials: Vec<String>,
 }
 
 /// `selection_guard`: the unit's whole step list must equal the expansion of
@@ -176,7 +188,12 @@ impl ProofPolicyV2 {
             gates,
             denials,
             guards: Vec::new(),
+            credentials: Vec::new(),
         }
+    }
+    pub fn with_credentials(mut self, credentials: Vec<String>) -> Self {
+        self.credentials = credentials;
+        self
     }
     pub fn with_guards(mut self, guards: Vec<TemplateGuard>) -> Self {
         self.guards = guards;
@@ -187,6 +204,81 @@ impl ProofPolicyV2 {
     }
     pub fn digest(&self) -> Result<Digest, PreviewError> {
         document_digest(POLICY_TAG, self)
+    }
+
+    /// Approval-credential relations (C-1 l.95-99, F2 l.366). A relation is a
+    /// credential when the policy declares it, or when an Authorization gate
+    /// quantifies existentially over it and matches a free (non-key) attribute
+    /// of the bound row against the gated subject: an "issued for X" label that
+    /// any writer could otherwise mint. Structural facts reached through arrows
+    /// (a `use` of the subject) remain ordinary state preconditions.
+    pub(super) fn credential_relations(&self) -> BTreeSet<String> {
+        fn rooted(t: &PropTerm, bound: Option<&str>) -> bool {
+            match (t, bound) {
+                (
+                    PropTerm::Field {
+                        var: VarRef::Subject,
+                        ..
+                    },
+                    None,
+                ) => true,
+                (
+                    PropTerm::Field {
+                        var: VarRef::Bound { name },
+                        ..
+                    },
+                    Some(b),
+                ) => name == b,
+                _ => false,
+            }
+        }
+        fn scoped_to_subject(f: &Formula, var: &str, key: &str) -> bool {
+            match f {
+                Formula::True | Formula::False => false,
+                Formula::Cmp { lhs, rhs, .. } => {
+                    let free = |t: &PropTerm| {
+                        matches!(t, PropTerm::Field { arrows, field, .. }
+                            if rooted(t, Some(var)) && arrows.is_empty() && field != key)
+                    };
+                    (free(lhs) && rooted(rhs, None)) || (free(rhs) && rooted(lhs, None))
+                }
+                Formula::And { a, b } | Formula::Or { a, b } => {
+                    scoped_to_subject(a, var, key) || scoped_to_subject(b, var, key)
+                }
+                Formula::ForAll { body, .. } | Formula::Exists { body, .. } => {
+                    scoped_to_subject(body, var, key)
+                }
+            }
+        }
+        fn walk(f: &Formula, schema: &Schema, out: &mut BTreeSet<String>) {
+            match f {
+                Formula::True | Formula::False | Formula::Cmp { .. } => {}
+                Formula::And { a, b } | Formula::Or { a, b } => {
+                    walk(a, schema, out);
+                    walk(b, schema, out);
+                }
+                Formula::ForAll { body, .. } => walk(body, schema, out),
+                Formula::Exists { var, scope, body } => {
+                    if let Scope::All { relation } = scope {
+                        if let Some(decl) = schema.relations.get(relation) {
+                            if scoped_to_subject(body, var, &decl.key_field) {
+                                out.insert(relation.clone());
+                            }
+                        }
+                    }
+                    walk(body, schema, out);
+                }
+            }
+        }
+        let mut out: BTreeSet<String> = self.credentials.iter().cloned().collect();
+        for gate in self.gates.values() {
+            if gate.role == ProofGateRole::Authorization {
+                if let Requirement::KernelHolds { prop, .. } = &gate.requirement {
+                    walk(prop, &self.schema, &mut out);
+                }
+            }
+        }
+        out
     }
 
     pub(super) fn validate(&self) -> Result<(), PreviewError> {
@@ -253,6 +345,13 @@ impl ProofPolicyV2 {
                 _ => return Err(PreviewError::InvalidSchema),
             }
         }
+        if self
+            .credentials
+            .iter()
+            .any(|c| !self.actions.contains_key(c))
+        {
+            return Err(PreviewError::InvalidSchema);
+        }
         let mut guarded = BTreeSet::new();
         for guard in &self.guards {
             let admitted = matches!(
@@ -269,8 +368,13 @@ impl ProofPolicyV2 {
             }
             let cat =
                 Catalogue::new(self.schema.clone()).map_err(|_| PreviewError::InvalidSchema)?;
+            // The seed is admitted against the checked template at init and
+            // open: names, sorts and catalogue, as the matcher would.
             match check_template(&cat, guard.template.clone(), &mut meter_for(100_000)) {
-                Ok(Run::Finished(_)) => {}
+                Ok(Run::Finished(checked)) => {
+                    validate_seed(checked.left(), &guard.query)
+                        .map_err(|_| PreviewError::InvalidSchema)?;
+                }
                 _ => return Err(PreviewError::InvalidSchema),
             }
         }
@@ -356,6 +460,25 @@ pub enum Purpose {
         #[serde(default, skip_serializing_if = "FinalGoal::is_empty")]
         goal: FinalGoal,
     },
+    /// A non-final unit of a goal: it retains the goal, bindings and adoptions
+    /// it was derived under (F2 `Purpose::Continue`), with the goal document
+    /// itself in [`UnitRequest::intent`]. Per-step policy still applies at
+    /// every step; the spec's final constraints are judged only by the Finish.
+    Continue {
+        goal: Ref,
+        bindings: Vec<crate::world::categorical::execute::Bind>,
+        adoptions: Vec<Ref>,
+    },
+}
+
+/// The source closure a `Continue` or intent-carrying `Finish` retains: the
+/// authoritative goal document and the adoption documents its intent names.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetainedIntent {
+    pub goal: crate::world::categorical::plot::Goal,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub adoption_docs: Vec<crate::world::categorical::migrate_chase::AdoptionDoc>,
 }
 
 /// An ordered unit of concrete rule steps against one pinned parent.
@@ -368,6 +491,9 @@ pub struct UnitRequest {
     pub expected_result_digest: Digest,
     pub purpose: Purpose,
     pub steps: Vec<StepDto>,
+    /// The retained goal closure of a `Continue` or intent-carrying `Finish`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<Box<RetainedIntent>>,
 }
 
 /// One concrete step of a unit. `Rule` is the legacy form (a same-key update
@@ -495,6 +621,7 @@ impl UnitRequest {
             expected_result_digest,
             purpose,
             steps: steps.into_iter().map(StepDto::Rule).collect(),
+            intent: None,
         };
         request.digest()?;
         Ok(request)
@@ -519,9 +646,15 @@ impl UnitRequest {
             expected_result_digest,
             purpose,
             steps,
+            intent: None,
         };
         request.digest()?;
         Ok(request)
+    }
+    /// The same request retaining its goal closure.
+    pub fn with_intent(mut self, intent: Option<Box<RetainedIntent>>) -> Self {
+        self.intent = intent;
+        self
     }
     pub fn digest(&self) -> Result<Digest, PreviewError> {
         document_digest(REQUEST_TAG, self)
@@ -549,6 +682,31 @@ pub struct FinishCheck {
     pub spec: Digest,
     /// Always `satisfied`: any other outcome is a refusal, never a record.
     pub outcome: String,
+    /// The digest of the full final-goal obligations judged (absent when there
+    /// were none), so a record whose obligations were weakened and rehashed no
+    /// longer equals the independent derivation (Astra r2 B02).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "opt_digest_json"
+    )]
+    pub goal: Option<Digest>,
+}
+
+mod opt_digest_json {
+    use super::Digest;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    pub fn serialize<S: Serializer>(v: &Option<Digest>, s: S) -> Result<S::Ok, S::Error> {
+        v.as_ref().map(Digest::to_hex).serialize(s)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Digest>, D::Error> {
+        match Option::<String>::deserialize(d)? {
+            None => Ok(None),
+            Some(t) => crate::world::transition_contract::parse_digest_hex(&t)
+                .map(Some)
+                .map_err(serde::de::Error::custom),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -621,6 +779,10 @@ struct Derived {
     finish: Option<FinishCheck>,
 }
 
+fn is_issuance(request: &UnitRequest) -> bool {
+    request.request_key.starts_with(ISSUE_PREFIX)
+}
+
 fn unit_site() -> RowId {
     RowId {
         relation: "<unit>".into(),
@@ -631,11 +793,21 @@ fn unit_site() -> RowId {
 fn check_grants(
     policy: &ProofPolicyV2,
     changes: &[(RowId, Change)],
+    issuing: bool,
     budget: &mut Budget,
 ) -> Result<(), PreviewError> {
+    // C-1 (l.95-99), F2 (l.366): a relation an Authorization gate can be
+    // satisfied from by ADDING rows (an `Exists` scope) is an approval
+    // credential. No ordinary managed transition may write, remove, update or
+    // re-key such a row, so a writer cannot issue the approval it consumes.
+    let credentials = policy.credential_relations();
     for (id, change) in changes {
         spend(budget, 1)?;
-        if policy.actions[&id.relation].grant(*change) == Grant::Deny {
+        // An issuance unit writes credentials and nothing else; every other
+        // unit writes no credential at all.
+        if credentials.contains(&id.relation) != issuing
+            || policy.actions[&id.relation].grant(*change) == Grant::Deny
+        {
             return Err(PreviewError::PolicyDenied {
                 subject: id.clone(),
                 change: change.label(),
@@ -743,7 +915,7 @@ fn guard_expansion(
     parent: &Rows,
     parent_digest: Digest,
     budget: &mut Budget,
-) -> Result<Vec<Rows>, PreviewError> {
+) -> Result<(Vec<Rule2>, Vec<Rows>), PreviewError> {
     let denied = |why: &'static str| PreviewError::PolicyDenied {
         subject: unit_site(),
         change: why,
@@ -799,7 +971,7 @@ fn guard_expansion(
         rows = apply_rule2(&policy.schema, &rows, rule).map_err(|_| denied("guard"))?;
         out.push(rows.clone());
     }
-    Ok(out)
+    Ok((rules, out))
 }
 
 /// The retained dual evidence of a refused gate (`brix.world.gate-violation@1`).
@@ -1016,7 +1188,7 @@ fn derive_with(
                 change: "guard",
             });
         }
-        let expected = guard_expansion(
+        let (expected_rules, expected) = guard_expansion(
             policy,
             first,
             request,
@@ -1024,7 +1196,28 @@ fn derive_with(
             ctx.parent_digest,
             budget,
         )?;
-        if expected != results {
+        // The request's ordered rules must BE the canonical expansion: every
+        // side of every rule at every position, not merely the same results.
+        let exact = request.steps.len() == expected_rules.len()
+            && request
+                .steps
+                .iter()
+                .zip(&expected_rules)
+                .all(|(step, rule)| match step {
+                    StepDto::Rule2(r) => r == rule,
+                    // The legacy step form is the same rule with row maps.
+                    StepDto::Rule(r) => {
+                        let side = |rows: &[crate::world::transition_contract::Row]| {
+                            rows.iter()
+                                .map(|row| (row.id.clone(), row.fields.clone()))
+                                .collect::<Rows>()
+                        };
+                        r.left == side(&rule.left)
+                            && r.interface == side(&rule.interface)
+                            && r.right == side(&rule.right)
+                    }
+                });
+        if !exact || expected != results {
             return Err(PreviewError::PolicyDenied {
                 subject: unit_site(),
                 change: "guard",
@@ -1042,7 +1235,7 @@ fn derive_with(
     let mut before_digest = ctx.parent_digest;
     for (i, (rows, changes)) in results.iter().zip(&step_changes).enumerate() {
         let site = Site::Step { index: i as u32 };
-        check_grants(policy, changes, budget)?;
+        check_grants(policy, changes, is_issuance(request), budget)?;
         let after_digest = result_digest(rows, schema);
         let reqs = requirements(policy, changes, false, false, budget)?;
         let mut reports = Vec::new();
@@ -1062,18 +1255,10 @@ fn derive_with(
 
     // Net site: the unit delta, plus every EveryUnit gate even if the net is empty.
     let net = diff(&ctx.parent, &final_rows);
-    check_grants(policy, &net, budget)?;
-    let covered = |id: &RowId, c: Change| {
-        step_changes
-            .iter()
-            .any(|step| step.iter().any(|(i, k)| i == id && *k == c))
-    };
-    let uncovered: Vec<_> = net
-        .iter()
-        .filter(|(id, c)| !covered(id, *c))
-        .cloned()
-        .collect();
-    let reqs = requirements(policy, &uncovered, true, false, budget)?;
+    check_grants(policy, &net, is_issuance(request), budget)?;
+    // Net requirements come from the full net diff: a step that touched the
+    // same subject never suppresses the net-site judgment.
+    let reqs = requirements(policy, &net, true, false, budget)?;
     let mut reports = Vec::new();
     for req in &reqs {
         reports.push(ctx.judge(
@@ -1129,6 +1314,124 @@ fn derive_with(
     })
 }
 
+/// Independently re-derive what a goal-carrying request must carry (Astra r2
+/// B02; F2 lines 334-346, 372-374, F3 line 471). A `Continue` or an
+/// intent-carrying `Finish` must retain its goal document; the goal's content
+/// address, bindings, adoptions and pinned source closure are validated at the
+/// request's own parent, and a `Finish` must equal the finish spec and the full
+/// final obligations derived from that retained intent. A caller-supplied
+/// subset therefore never stands in for the goal. A `Finish` with no intent is
+/// the hand-built low-level form and carries only what its caller states.
+fn check_intent(root: &Path, request: &UnitRequest) -> Result<(), PreviewError> {
+    use crate::world::categorical::execute as ex;
+    let fail = || Err(PreviewError::InvalidRecord);
+    let (spec, final_goal, intent) = match (&request.purpose, &request.intent) {
+        (Purpose::Direct, None) => return Ok(()),
+        (Purpose::Direct, Some(_)) | (Purpose::Continue { .. }, None) => return fail(),
+        (Purpose::Finish { goal, .. }, None) => {
+            return if goal.intent.is_none() {
+                Ok(())
+            } else {
+                fail()
+            }
+        }
+        (Purpose::Finish { goal, .. }, Some(_)) if goal.intent.is_none() => return fail(),
+        (
+            Purpose::Continue {
+                goal,
+                bindings,
+                adoptions,
+            },
+            Some(retained),
+        ) => (
+            None,
+            None,
+            (
+                ex::BoundIntent {
+                    goal: goal.clone(),
+                    bindings: bindings.clone(),
+                    adoptions: adoptions.clone(),
+                },
+                retained,
+            ),
+        ),
+        (Purpose::Finish { spec, goal }, Some(retained)) => (
+            Some(spec),
+            Some(goal),
+            (
+                goal.intent.clone().ok_or(PreviewError::InvalidRecord)?,
+                retained,
+            ),
+        ),
+    };
+    let (bound, retained) = intent;
+    let docs = &retained.adoption_docs;
+    let mut meter = meter_for(5_000_000);
+    let base = request.base;
+    let exec = |e: ex::ExecError| match e {
+        ex::ExecError::Preview(p) => p,
+        _ => PreviewError::InvalidRecord,
+    };
+    match (spec, final_goal) {
+        (Some(spec), Some(goal)) => {
+            let derived = ex::derive_finish(root, &retained.goal, base, &bound, docs, &mut meter)
+                .map_err(exec)?;
+            let (want_spec, want_goal) = match derived {
+                Run::Finished(v) => v,
+                Run::Unfinished(_) => return Err(PreviewError::BudgetExceeded),
+            };
+            let mut carried = goal.clone();
+            carried.intent = None;
+            let same_spec = document_digest(FINAL_GOAL_TAG, spec)?
+                == document_digest(FINAL_GOAL_TAG, &want_spec)?;
+            if !same_spec || carried != want_goal {
+                return fail();
+            }
+        }
+        _ => match ex::verify_intent(root, &retained.goal, base, &bound, docs, &mut meter)
+            .map_err(exec)?
+        {
+            Run::Finished(()) => {}
+            Run::Unfinished(_) => return Err(PreviewError::BudgetExceeded),
+        },
+    }
+    Ok(())
+}
+
+/// What the published record at a pin says about goal completion.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "binding", content = "goal", rename_all = "snake_case")]
+pub enum FinishBinding {
+    /// The record at the pin is not a Finish (or the pin has no record).
+    NoFinish,
+    /// An intent-less Finish: it certifies only the obligations its caller
+    /// supplied and is never evidence for any named goal.
+    Unbound,
+    /// A Finish whose retained intent names this goal.
+    Goal(Ref),
+}
+
+/// The finish binding of the record that produced `pin`. A record must replay
+/// (its own verification is `verify_edge`); this reads what it claims.
+pub fn finish_binding(root: &Path, pin: Base) -> Result<FinishBinding, PreviewError> {
+    let world = WorldSession::open_transition_for_views(root)?;
+    let Ok(policy) = load_v2(&world) else {
+        return Ok(FinishBinding::NoFinish);
+    };
+    let snap = pinned_snapshot_with_program(&world, pin, &policy.schema, policy.digest()?)?;
+    if snap.revision.transition_digest.is_none() {
+        return Ok(FinishBinding::NoFinish);
+    }
+    let (record, _) = retained_record(&world, &snap.revision)?;
+    Ok(match &record.request.purpose {
+        Purpose::Finish { goal, .. } => match &goal.intent {
+            Some(i) => FinishBinding::Goal(i.goal.clone()),
+            None => FinishBinding::Unbound,
+        },
+        _ => FinishBinding::NoFinish,
+    })
+}
+
 fn check_finish(
     policy: &ProofPolicyV2,
     request: &UnitRequest,
@@ -1143,6 +1446,9 @@ fn check_finish(
         Ok(Run::Finished(c)) => c,
         _ => return Err(PreviewError::InvalidRecord),
     };
+    goal_constraints
+        .check_typed(&cat)
+        .map_err(|_| PreviewError::InvalidRecord)?;
     let program = policy.digest()?;
     let ids = WorldIds {
         schema: cat.digest(),
@@ -1178,6 +1484,11 @@ fn check_finish(
         Ok(Run::Finished(ReadOnlyFinish::Satisfied)) => Ok(FinishCheck {
             spec: checked.digest(),
             outcome: "satisfied".into(),
+            goal: if goal_constraints.is_empty() {
+                None
+            } else {
+                Some(document_digest(FINAL_GOAL_TAG, goal_constraints)?)
+            },
         }),
         Ok(Run::Unfinished(_)) => Err(PreviewError::BudgetExceeded),
         _ => Err(PreviewError::InvalidRecord),
@@ -1252,11 +1563,137 @@ pub fn preview_steps(
     steps: Vec<StepDto>,
     request_key: &str,
     purpose: Purpose,
+    budget: Budget,
+) -> Result<UnitRequest, PreviewError> {
+    preview_steps_with_intent(root, base, steps, request_key, purpose, None, budget)
+}
+
+/// `preview_steps` for a `Continue` or intent-carrying `Finish`, retaining the
+/// goal closure it was derived from.
+pub fn preview_steps_with_intent(
+    root: &Path,
+    base: Base,
+    steps: Vec<StepDto>,
+    request_key: &str,
+    purpose: Purpose,
+    intent: Option<Box<RetainedIntent>>,
     mut budget: Budget,
 ) -> Result<UnitRequest, PreviewError> {
-    let (request, policy, parent) = plan_request(root, base, steps, request_key, purpose)?;
+    let (request, policy, parent) = plan_request(root, base, steps, request_key, purpose, intent)?;
+    check_intent(root, &request)?;
     derive(&policy, &request, parent, &mut budget)?;
     Ok(request)
+}
+
+/// As [`preview_steps`], also returning the verified step maps (CLI impact):
+/// `maps[0]` is the parent, `maps[i + 1]` the rows after step `i`, for both
+/// rule forms.
+pub fn preview_steps_with_maps(
+    root: &Path,
+    base: Base,
+    steps: Vec<StepDto>,
+    request_key: &str,
+    purpose: Purpose,
+    mut budget: Budget,
+) -> Result<(UnitRequest, Vec<Rows>), PreviewError> {
+    let (request, policy, parent) = plan_request(root, base, steps, request_key, purpose, None)?;
+    check_intent(root, &request)?;
+    let derived = derive(&policy, &request, parent.clone(), &mut budget)?;
+    let mut maps = vec![parent];
+    maps.extend(derived.results);
+    Ok((request, maps))
+}
+
+/// The step maps of a published edge, replayed from its retained record after
+/// the edge itself verifies (`maps[0]` parent, `maps[i + 1]` after step `i`,
+/// the last equal to the child's rows).
+pub fn edge_step_maps(
+    root: &Path,
+    edge: &Edge,
+    mut budget: Budget,
+) -> Result<Vec<Rows>, PreviewError> {
+    verify_edge(root, edge, budget)?;
+    let world = WorldSession::open_transition_for_views(root)?;
+    let policy = load_v2(&world)?;
+    let program = policy.digest()?;
+    let child = pinned_snapshot_with_program(&world, edge.child, &policy.schema, program)?;
+    let (record, _) = retained_record(&world, &child.revision)?;
+    let parent_snap = pinned_snapshot_with_program(&world, edge.parent, &policy.schema, program)?;
+    let before = scan(&parent_snap, &policy.schema)?;
+    let derived = derive(&policy, &record.request, before.clone(), &mut budget)?;
+    let mut maps = vec![before];
+    maps.extend(derived.results);
+    Ok(maps)
+}
+
+/// Policy admission of a pair of rules in both orders (C-3 l.119, F2 l.372):
+/// each order must be a checked unit under the managed policy (denials, grants,
+/// guards and every gate), and both orders must owe the same obligations.
+/// Returns the first reason the pair is not order-independent, or `None`.
+pub fn orders_admitted(
+    root: &Path,
+    base: Base,
+    a: &Rule2,
+    b: &Rule2,
+    budget: Budget,
+) -> Result<Option<&'static str>, PreviewError> {
+    let mut owed: Vec<BTreeSet<(String, Option<RowId>, String)>> = Vec::new();
+    let mut digests = Vec::new();
+    for (name, steps) in [("ab", [a, b]), ("ba", [b, a])] {
+        let steps: Vec<StepDto> = steps.iter().map(|r| StepDto::Rule2((*r).clone())).collect();
+        let (request, policy, parent) =
+            plan_request(root, base, steps, name, Purpose::Direct, None)?;
+        let mut spent = budget;
+        match derive(&policy, &request, parent, &mut spent) {
+            Ok(derived) => {
+                digests.push(request.expected_result_digest);
+                owed.push(
+                    derived
+                        .sites
+                        .iter()
+                        .flat_map(|s| &s.reports)
+                        .map(|r| {
+                            (
+                                r.target.gate.clone(),
+                                r.target.subject.clone(),
+                                format!("{:?}", r.target.action),
+                            )
+                        })
+                        .collect(),
+                );
+            }
+            Err(PreviewError::BudgetExceeded) => return Err(PreviewError::BudgetExceeded),
+            Err(_) => return Ok(Some(name)),
+        }
+    }
+    if digests[0] != digests[1] || owed[0] != owed[1] {
+        return Ok(Some("obligations"));
+    }
+    Ok(None)
+}
+
+/// Owner entry point: publish approval credentials. The unit may change only
+/// credential relations, is checked and replayed like any unit, and is the only
+/// path that can write them (C-1 l.95-99: issuance independent of the writer).
+pub fn issue_credentials(
+    root: &Path,
+    base: Base,
+    steps: Vec<Rule>,
+    request_key: &str,
+    budget: Budget,
+) -> Result<ProofPublicationReceipt, PreviewError> {
+    let key = format!("{ISSUE_PREFIX}{request_key}");
+    let (request, policy, parent) = plan_request(
+        root,
+        base,
+        steps.into_iter().map(StepDto::Rule).collect(),
+        &key,
+        Purpose::Direct,
+        None,
+    )?;
+    let mut spent = budget;
+    derive(&policy, &request, parent, &mut spent)?;
+    apply_inner(root, &request, budget, true).0
 }
 
 /// Build the request for a unit without running any gate. It carries no
@@ -1286,7 +1723,7 @@ pub fn unchecked_steps(
     request_key: &str,
     purpose: Purpose,
 ) -> Result<UnitRequest, PreviewError> {
-    plan_request(root, base, steps, request_key, purpose).map(|(request, _, _)| request)
+    plan_request(root, base, steps, request_key, purpose, None).map(|(request, _, _)| request)
 }
 
 fn plan_request(
@@ -1295,6 +1732,7 @@ fn plan_request(
     steps: Vec<StepDto>,
     request_key: &str,
     purpose: Purpose,
+    intent: Option<Box<RetainedIntent>>,
 ) -> Result<(UnitRequest, ProofPolicyV2, Rows), PreviewError> {
     let world = WorldSession::open_transition_for_views(root)?;
     let policy = load_v2(&world)?;
@@ -1316,7 +1754,8 @@ fn plan_request(
         request_key,
         result_digest(&rows, &policy.schema),
         purpose,
-    )?;
+    )?
+    .with_intent(intent);
     Ok((request, policy, parent))
 }
 
@@ -1326,7 +1765,7 @@ pub fn apply_unit(
     request: &UnitRequest,
     budget: Budget,
 ) -> Result<ProofPublicationReceipt, PreviewError> {
-    apply_inner(root, request, budget).0
+    apply_inner(root, request, budget, false).0
 }
 
 type Applied = (
@@ -1336,10 +1775,10 @@ type Applied = (
 );
 
 /// Apply, and on a violated gate retain its dual under `<root>/violations`.
-fn apply_inner(root: &Path, request: &UnitRequest, budget: Budget) -> Applied {
+fn apply_inner(root: &Path, request: &UnitRequest, budget: Budget, issuing: bool) -> Applied {
     let slot = ViolationSlot::default();
     let out = WorldSession::with_transition_writer(root, |world| {
-        let result = apply_core(world, request, budget, &slot);
+        let result = apply_core(world, request, budget, &slot, issuing);
         let evidence = match (&result, slot.borrow().as_ref()) {
             (Err(PreviewError::ProofViolated { .. }), Some(v)) => persist_violation(root, v).ok(),
             _ => None,
@@ -1553,7 +1992,7 @@ pub fn apply2(
     request: &UnitRequest,
     budget: Budget,
 ) -> Result<ApplyReceipt, ApplyError> {
-    let (result, violation, evidence) = apply_inner(root, request, budget);
+    let (result, violation, evidence) = apply_inner(root, request, budget, false);
     match result {
         Ok(receipt) => Ok(ApplyReceipt::from(&receipt)),
         Err(PreviewError::DeliveryIndeterminate {
@@ -1605,6 +2044,46 @@ pub fn verify_edge(
     };
     verify_committed(&world, &policy, &receipt, &mut budget)?;
     Ok(VerifiedEdge { edge: edge.clone() })
+}
+
+/// The exact row maps a PUBLISHED edge passed through: the retained record is
+/// verified (structure, gates, batch) and its retained steps are staged one by
+/// one from `parent_rows`. `maps[i]` is the result of step `i`. Impact replay
+/// consumes this instead of caller-supplied steps.
+pub(in crate::world) fn published_trace(
+    root: &Path,
+    parent: Pin,
+    child: Pin,
+    parent_rows: &Rows,
+) -> Result<Vec<Rows>, PreviewError> {
+    let world = WorldSession::open_transition_for_views(root)?;
+    let policy = load_v2(&world)?;
+    let program = policy.digest()?;
+    let snap = pinned_snapshot_with_program(&world, child, &policy.schema, program)?;
+    let (record, record_digest) = retained_record(&world, &snap.revision)?;
+    let expected = ProofPublicationReceipt {
+        parent,
+        child,
+        request_digest: record.request.digest()?,
+        record_digest,
+        result_digest: record.request.expected_result_digest,
+        request_key: snap.revision.idempotency_key.clone(),
+        is_idempotent_replay: false,
+    };
+    verify_committed(
+        &world,
+        &policy,
+        &expected,
+        &mut Budget::new(usize::MAX / 2, 64),
+    )?;
+    let mut staging = Budget::new(usize::MAX / 2, 64);
+    let mut rows = parent_rows.clone();
+    let mut out = Vec::new();
+    for step in &record.request.steps {
+        rows = step.stage(rows, &policy.schema, &mut staging)?.1;
+        out.push(rows.clone());
+    }
+    Ok(out)
 }
 
 /// A refusal replayed by a fresh process: the named gate really judged false.
@@ -1686,6 +2165,7 @@ fn rebuild(request: &UnitRequest) -> Result<UnitRequest, PreviewError> {
         request.expected_result_digest,
         request.purpose.clone(),
     )
+    .map(|r| r.with_intent(request.intent.clone()))
 }
 
 /// One gate's judgment as replayed from a unit (lane P: `recheck_at` gate
@@ -1814,18 +2294,96 @@ pub enum FinishGates {
     Violated(Box<GateJudgment>),
 }
 
-/// The ONE verifier of policy finish gates at a published target. Plot's
-/// zero-step path, finish, verify-completion and the explicit ReadFinish
-/// recheck all call it (through `check_goal`): the target rows are re-read
-/// from the authenticated journal at the exact pin and every `FinishIntegrity`
-/// gate (or only `only`) is judged on them under a synthetic read-only
-/// binding. Nothing is published and HEAD never moves.
-pub fn recheck_finish_gates(
+pub const FINISH_INTENT_FORMAT: &str = "brix.world.finish-intent@1";
+
+/// The exact read-only finish question: goal, actual target pin, canonical
+/// bindings and adoptions (`brix.world.finish-intent@1`). Its digest is the
+/// request digest every read-path finish gate binds, so two different goals
+/// (or bindings) at one pin never share a judgment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FinishIntent {
+    pub goal: Ref,
+    #[serde(with = "crate::world::transition_contract::pin_strict")]
+    pub target: Pin,
+    pub bindings: Vec<crate::world::categorical::execute::Bind>,
+    pub adoptions: Vec<Ref>,
+}
+impl WireDoc for FinishIntent {
+    const FORMAT: &'static str = FINISH_INTENT_FORMAT;
+}
+impl FinishIntent {
+    /// Canonicalize: assignments and adoptions sorted and deduplicated.
+    pub fn new(
+        goal: Ref,
+        target: Pin,
+        bindings: &[crate::world::categorical::execute::Bind],
+        adoptions: &[Ref],
+    ) -> Self {
+        let mut bindings = bindings.to_vec();
+        bindings.sort();
+        bindings.dedup();
+        let mut adoptions = adoptions.to_vec();
+        adoptions.sort_by_key(|r| (r.format.clone(), r.digest.to_hex()));
+        adoptions.dedup();
+        Self {
+            goal,
+            target,
+            bindings,
+            adoptions,
+        }
+    }
+    pub fn digest(&self) -> Result<Digest, PreviewError> {
+        doc_digest(self).map_err(|e| PreviewError::Document(e.to_string()))
+    }
+    pub fn reference(&self) -> Result<Ref, PreviewError> {
+        Ok(Ref {
+            format: FINISH_INTENT_FORMAT.to_owned(),
+            digest: self.digest()?,
+        })
+    }
+}
+
+fn finish_intent_path(root: &Path, digest: &Digest) -> std::path::PathBuf {
+    violations_dir(root).join(format!("finish-intent-{}.json", digest.to_hex()))
+}
+
+fn write_content_addressed(path: &Path, bytes: &[u8]) -> Result<(), PreviewError> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(WorldError::from)?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, bytes).map_err(WorldError::from)?;
+    std::fs::rename(&tmp, path).map_err(WorldError::from)?;
+    Ok(())
+}
+
+/// Load a persisted finish intent by digest (retained beside a violation).
+pub fn load_finish_intent(root: &Path, digest: &Digest) -> Result<FinishIntent, PreviewError> {
+    let bytes = read_document(&finish_intent_path(root, digest))?;
+    let intent: FinishIntent = crate::world::transition_contract::decode_doc_canonical(
+        &bytes,
+        &crate::world::transition_contract::WireLimits::V1,
+    )
+    .map_err(|e| PreviewError::Document(e.to_string()))?;
+    if intent.digest()? != *digest {
+        return Err(PreviewError::InvalidRecord);
+    }
+    Ok(intent)
+}
+
+enum FinishRun {
+    Holds(Vec<GateReport2>),
+    Violated(Box<GateViolation>),
+}
+
+fn finish_run(
     root: &Path,
-    target: Base,
+    intent: &FinishIntent,
     only: Option<&str>,
-    mut budget: Budget,
-) -> Result<FinishGates, PreviewError> {
+    budget: &mut Budget,
+) -> Result<FinishRun, PreviewError> {
+    let target = intent.target;
     let world = WorldSession::open_transition_for_views(root)?;
     let policy = load_v2(&world)?;
     let program = policy.digest()?;
@@ -1835,7 +2393,7 @@ pub fn recheck_finish_gates(
         .schema
         .validate_rows(&rows)
         .map_err(PreviewError::InvalidSnapshot)?;
-    spend(&mut budget, rows.len().saturating_add(1))?;
+    spend(budget, rows.len().saturating_add(1))?;
     let rows_digest = result_digest(&rows, &policy.schema);
     let request = UnitRequest {
         base: target,
@@ -1843,8 +2401,8 @@ pub fn recheck_finish_gates(
         expected_result_digest: rows_digest,
         purpose: Purpose::Direct,
         steps: Vec::new(),
+        intent: None,
     };
-    let request_digest = request.digest()?;
     let slot = ViolationSlot::default();
     let ctx = Ctx {
         policy: &policy,
@@ -1856,42 +2414,103 @@ pub fn recheck_finish_gates(
                 .map_err(|e| PreviewError::Document(e.to_string()))?,
         },
         request: &request,
-        request_digest,
+        // The binding's request is the finish intent, never a synthetic
+        // empty request shared by every goal.
+        request_digest: intent.digest()?,
         parent: rows.clone(),
         parent_digest: rows_digest,
         unit_result: rows_digest,
         violation: &slot,
     };
-    let evidence = Ref {
-        format: "brix.world.transition.request@2".to_owned(),
-        digest: request_digest,
-    };
     let mut out = Vec::new();
-    for req in requirements(&policy, &[], false, true, &mut budget)? {
+    for req in requirements(&policy, &[], false, true, budget)? {
         if only.is_some_and(|g| g != req.gate) {
             continue;
         }
-        match ctx.judge(
-            &Site::Finish,
-            rows_digest,
-            rows_digest,
-            &rows,
-            &req,
-            &mut budget,
-        ) {
-            Ok(report) => out.push(judgment_of(&report, &Site::Finish, evidence.clone())),
+        match ctx.judge(&Site::Finish, rows_digest, rows_digest, &rows, &req, budget) {
+            Ok(report) => out.push(report),
             Err(PreviewError::ProofViolated { .. }) => {
                 let v = slot.into_inner().ok_or(PreviewError::InvalidRecord)?;
-                return Ok(FinishGates::Violated(Box::new(judgment_of(
-                    &v.report,
-                    &Site::Finish,
-                    evidence,
-                ))));
+                return Ok(FinishRun::Violated(Box::new(v)));
             }
             Err(e) => return Err(e),
         }
     }
-    Ok(FinishGates::Holds(out))
+    Ok(FinishRun::Holds(out))
+}
+
+/// The ONE verifier of policy finish gates at a published target. Plot's
+/// zero-step path, finish, verify-completion and the explicit ReadFinish
+/// recheck all call it (through `check_goal`): the target rows are re-read
+/// from the authenticated journal at the exact pin and every `FinishIntegrity`
+/// gate (or only `only`) is judged on them, bound to the exact finish intent
+/// (`brix.world.finish-intent@1`). Nothing is published and HEAD never moves.
+/// The caller's `budget` is drawn down in place: an exhausted allowance is an
+/// interruption, never a verdict. A checked dual is persisted outside HEAD
+/// together with the finish intent; its judgment carries the replayable
+/// `brix.world.gate-violation@1` reference.
+pub fn recheck_finish_gates(
+    root: &Path,
+    intent: &FinishIntent,
+    only: Option<&str>,
+    budget: &mut Budget,
+) -> Result<FinishGates, PreviewError> {
+    match finish_run(root, intent, only, budget)? {
+        FinishRun::Holds(reports) => {
+            let evidence = intent.reference()?;
+            Ok(FinishGates::Holds(
+                reports
+                    .iter()
+                    .map(|r| judgment_of(r, &Site::Finish, evidence.clone()))
+                    .collect(),
+            ))
+        }
+        FinishRun::Violated(v) => {
+            let evidence = persist_violation(root, &v)?;
+            write_content_addressed(
+                &finish_intent_path(root, &intent.digest()?),
+                &encode_doc(intent).map_err(|e| PreviewError::Document(e.to_string()))?,
+            )?;
+            Ok(FinishGates::Violated(Box::new(judgment_of(
+                &v.report,
+                &Site::Finish,
+                evidence,
+            ))))
+        }
+    }
+}
+
+/// Replay a read-finish dual: the retained violation names `intent`, and
+/// re-running the gate at the intent's target produces exactly that dual.
+pub fn verify_finish_violation(
+    root: &Path,
+    intent: &FinishIntent,
+    evidence: &Ref,
+    budget: &mut Budget,
+) -> Result<VerifiedViolation, PreviewError> {
+    if evidence.format != VIOLATION_FORMAT {
+        return Err(PreviewError::InvalidRecord);
+    }
+    let bytes =
+        read_document(&violations_dir(root).join(format!("{}.json", evidence.digest.to_hex())))?;
+    let blob = GateViolation::from_json(&bytes)?;
+    if blob.digest()? != evidence.digest
+        || blob.request != intent.digest()?
+        || blob.site != Site::Finish
+        || blob.report.is_positive()
+    {
+        return Err(PreviewError::InvalidRecord);
+    }
+    let gate = blob.report.target.gate.clone();
+    match finish_run(root, intent, Some(&gate), budget)? {
+        FinishRun::Violated(v) if *v == blob => Ok(VerifiedViolation {
+            gate,
+            site: blob.site.clone(),
+            subject: blob.report.target.subject.clone(),
+            evidence: evidence.clone(),
+        }),
+        _ => Err(PreviewError::InvalidRecord),
+    }
 }
 
 /// What re-deriving a proposed (unpublished) unit says about one gate.
@@ -1961,7 +2580,7 @@ fn apply_locked(
     request: &UnitRequest,
     budget: Budget,
 ) -> Result<ProofPublicationReceipt, PreviewError> {
-    apply_core(world, request, budget, &ViolationSlot::default())
+    apply_core(world, request, budget, &ViolationSlot::default(), false)
 }
 
 fn apply_core(
@@ -1969,7 +2588,16 @@ fn apply_core(
     request: &UnitRequest,
     mut budget: Budget,
     violation: &ViolationSlot,
+    issuing: bool,
 ) -> Result<ProofPublicationReceipt, PreviewError> {
+    // An ordinary writer never publishes an issuance unit, and the owner entry
+    // point publishes nothing else.
+    if is_issuance(request) != issuing {
+        return Err(PreviewError::PolicyDenied {
+            subject: unit_site(),
+            change: "issuance",
+        });
+    }
     let request = rebuild(request)?;
     let request_digest = request.digest()?;
     let policy = load_v2(world)?;
@@ -2025,6 +2653,9 @@ fn apply_core(
         .schema
         .validate_rows(&parent)
         .map_err(PreviewError::InvalidSnapshot)?;
+    // The retained goal closure is validated and every final obligation is
+    // re-derived from it before anything is derived or minted.
+    check_intent(&world.root, &request)?;
     // Reserve the independent child scan the retained-edge verifier will repeat.
     spend(
         &mut budget,
@@ -2106,6 +2737,7 @@ pub(super) fn verify_committed(
     let (record, record_digest) = retained_record(world, revision)?;
     spend(budget, encode_document(&record)?.len())?;
     rebuild(&record.request)?;
+    check_intent(&world.root, &record.request)?;
     if record_digest != expected.record_digest
         || record.request.digest()? != expected.request_digest
         || record.request.base != expected.parent

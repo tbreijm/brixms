@@ -25,6 +25,38 @@ pub struct Inst {
     pub rows: Vec<SymRow>,
 }
 
+/// The oracle's work meter: one unit per Cartesian tuple examined (and one
+/// per scan started). Exhaustion is a scoped stop, never a partial answer.
+#[derive(Clone, Debug)]
+pub struct Work {
+    pub limit: u64,
+    pub used: u64,
+}
+
+impl Work {
+    pub fn new(limit: u64) -> Self {
+        Self { limit, used: 0 }
+    }
+
+    pub fn unbounded() -> Self {
+        Self::new(u64::MAX)
+    }
+
+    /// Charge `n` units; false means the allowance is exhausted.
+    pub fn charge(&mut self, n: u64) -> bool {
+        match self.used.checked_add(n) {
+            Some(total) if total <= self.limit => {
+                self.used = total;
+                true
+            }
+            _ => {
+                self.used = self.limit;
+                false
+            }
+        }
+    }
+}
+
 fn resolve(t: &Term, env: &Map<Value>) -> Option<Value> {
     match t {
         Term::Var(v) => env.get(v).cloned(),
@@ -145,7 +177,21 @@ pub fn all_matches(inst: &Inst, pat: &Pattern, q: &Query) -> Result<Vec<Match>, 
 }
 
 fn all_matches_checked(inst: &Inst, pat: &Pattern, q: &Query) -> Result<(Vec<Match>, bool), OErr> {
+    Ok(all_matches_work(inst, pat, q, &mut Work::unbounded())?
+        .expect("an unbounded meter cannot be exhausted"))
+}
+
+/// Metered enumeration: `None` when the work allowance ran out.
+pub fn all_matches_work(
+    inst: &Inst,
+    pat: &Pattern,
+    q: &Query,
+    work: &mut Work,
+) -> Result<Option<(Vec<Match>, bool)>, OErr> {
     check_seed(pat, q)?;
+    if !work.charge(1) {
+        return Ok(None);
+    }
     let labels: Vec<(&String, &crate::model::Atom)> = pat.rows.iter().collect();
     // Candidate list of each label: every row of that relation.
     let cands: Vec<Vec<&SymRow>> = labels
@@ -163,6 +209,9 @@ fn all_matches_checked(inst: &Inst, pat: &Pattern, q: &Query) -> Result<(Vec<Mat
     if cands.iter().all(|c| !c.is_empty()) {
         let mut idx = vec![0usize; labels.len()];
         'tuples: loop {
+            if !work.charge(1) {
+                return Ok(None);
+            }
             match try_tuple(&labels, &cands, &idx, pat, q) {
                 TupleOutcome::Match(m) => found.push(m),
                 TupleOutcome::Undecided => undecided = true,
@@ -184,7 +233,7 @@ fn all_matches_checked(inst: &Inst, pat: &Pattern, q: &Query) -> Result<(Vec<Mat
     }
     found.sort_by(cmp_match);
     found.dedup_by(|a, b| cmp_match(a, b) == Ordering::Equal);
-    Ok((found, undecided))
+    Ok(Some((found, undecided)))
 }
 
 enum TupleOutcome {
@@ -275,14 +324,27 @@ pub fn find(inst: &Inst, pat: &Pattern, q: &Query) -> Result<Matches, OErr> {
 /// Oracle `match` operation reporting symbolic uncertainty separately from
 /// certified absence/uniqueness/exhaustiveness.
 pub fn find_checked(inst: &Inst, pat: &Pattern, q: &Query) -> Result<FindOutcome, OErr> {
-    let (all, undecided) = all_matches_checked(inst, pat, q)?;
+    Ok(find_work(inst, pat, q, &mut Work::unbounded())?
+        .expect("an unbounded meter cannot be exhausted"))
+}
+
+/// [`find_checked`] under a work meter; `None` when the allowance ran out.
+pub fn find_work(
+    inst: &Inst,
+    pat: &Pattern,
+    q: &Query,
+    work: &mut Work,
+) -> Result<Option<FindOutcome>, OErr> {
+    let Some((all, undecided)) = all_matches_work(inst, pat, q, work)? else {
+        return Ok(None);
+    };
     let certified = match q.require {
         Require::Exists | Require::Absent => !all.is_empty(),
         Require::Unique => all.len() >= 2,
         Require::All => false,
     };
     if undecided && !certified {
-        return Ok(FindOutcome::Undecided(all));
+        return Ok(Some(FindOutcome::Undecided(all)));
     }
-    Ok(FindOutcome::Certified(classify(q.require, all)))
+    Ok(Some(FindOutcome::Certified(classify(q.require, all))))
 }

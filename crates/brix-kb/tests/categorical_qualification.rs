@@ -426,10 +426,11 @@ fn oracle_executable_entry_point_agrees_with_production_match() {
     assert_eq!(code, 2);
     assert_eq!(bad["body"]["status"], "invalid");
     assert_eq!(bad["body"]["result"], Value::Null);
-    // An unimplemented contract operation is explicit, not a fake answer.
+    // Every contract operation has a handler: absent inputs are malformed,
+    // never an unconditional "unsupported" with exit 0 (review2 B30).
     let (u, code) = answer(fixture("gate", json!({}), vec![]));
-    assert_eq!(code, 0);
-    assert_eq!(u["body"]["status"], "unsupported");
+    assert_eq!(code, 2);
+    assert_eq!(u["body"]["status"], "invalid");
     // Tampered object bytes (digest no longer matches the reference).
     let mut tampered = i_obj.clone();
     tampered["bytes_hex"] = json!(format!("{}00", tampered["bytes_hex"].as_str().unwrap()));

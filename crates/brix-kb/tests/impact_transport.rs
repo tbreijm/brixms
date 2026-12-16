@@ -1,4 +1,5 @@
 //! Lane I: impact and proof transport (F6) acceptance.
+mod oracle_ops_support;
 use std::collections::{BTreeMap, BTreeSet};
 
 use brix_canon::{CanonWriter, Digest, Domain};
@@ -7,11 +8,11 @@ use brix_kb::world::impact::classify::{
     classify, extract, ClaimEvaluator, ClaimKey, ClaimKind, Deps, Evaluated, Extractors, Precision,
     ReadView, ValueImpact,
 };
-use brix_kb::world::impact::delta::{verify_delta, VerifiedEdge};
+use brix_kb::world::impact::delta::{verify_delta, EdgeProvenance, VerifiedEdge};
 use brix_kb::world::impact::transport::{
-    default_scope, impact, impact_edge, preview_with_impact, recheck_at, record_deps, ClaimRef,
-    ClaimSource, Destination, EvidenceValidity, Inventory, InventoryScope, Membership, Recheck,
-    RecheckTarget, ScopeChoice,
+    default_scope, impact, impact_edge, preview_with_impact, recheck_at, record_deps, verify_deps,
+    ClaimRef, ClaimSource, Destination, EvidenceValidity, Inventory, InventoryScope, Membership,
+    Recheck, RecheckTarget, ScopeChoice,
 };
 use brix_kb::world::transition_contract::{
     doc_ref, encode_doc, Limit, Meter, MeterLimits, Pin, Point, ReadMode, Ref, Run, WorldIds,
@@ -808,17 +809,27 @@ mod ar1 {
             }),
         }
     }
-    /// Integrity of a lock add: its motif exists in the step result.
+    /// Integrity of a lock add: its motif exists in the result, or it names the
+    /// retired motif `m1`. The witness retires `m1` in the same unit as the
+    /// lock add, and net integrity runs on the full net diff (F2 l.372, B01),
+    /// so the net result must still satisfy the gate; `ghost` never does.
     fn motif_exists() -> Formula {
-        Formula::Exists {
-            var: s("m"),
-            scope: Scope::All {
-                relation: s("motif"),
-            },
-            body: Box::new(Formula::Cmp {
+        Formula::Or {
+            a: Box::new(Formula::Exists {
+                var: s("m"),
+                scope: Scope::All {
+                    relation: s("motif"),
+                },
+                body: Box::new(Formula::Cmp {
+                    op: PropOp::Eq,
+                    lhs: field(VarRef::Bound { name: s("m") }, "id"),
+                    rhs: field(VarRef::Subject, "for_motif"),
+                }),
+            }),
+            b: Box::new(Formula::Cmp {
                 op: PropOp::Eq,
-                lhs: field(VarRef::Bound { name: s("m") }, "id"),
-                rhs: field(VarRef::Subject, "for_motif"),
+                lhs: field(VarRef::Subject, "for_motif"),
+                rhs: lit("m1"),
             }),
         }
     }
@@ -1404,4 +1415,458 @@ fn review2_incomplete_deps_do_not_establish() {
         matches!(c.value_impact, ValueImpact::Unknown { .. }),
         "extraction is incomplete"
     );
+}
+
+#[test]
+fn violated_source_carries_verified_negative_evidence_without_a_grade() {
+    struct Denied;
+    impl ClaimEvaluator for Denied {
+        fn kind(&self) -> ClaimKind {
+            ClaimKind::Decision
+        }
+        fn identity(&self) -> Digest {
+            d(123)
+        }
+        fn enumerate(&self, r: &Rows) -> Option<Vec<ClaimKey>> {
+            CountIn.enumerate(r)
+        }
+        fn evaluate(&self, k: &ClaimKey, view: &mut ReadView<'_>) -> Evaluated {
+            if view.get("item", &k.entity).is_some() {
+                Evaluated::Violated(d(23))
+            } else {
+                Evaluated::Absent
+            }
+        }
+    }
+    let mut ex = Extractors::new();
+    ex.register(Box::new(Denied));
+    let before = rows(&[item("a", "1")]);
+    let st = store(vec![before.clone(), before.clone()]);
+    let mut hints = Hints::default();
+    for at in [p(0), p(1)] {
+        hints.retain(&ex, &before, &at);
+    }
+    let delta = fin(verify_delta(&st, pin(0), pin(1), &mut meter()));
+    let r = fin(impact(&st, &ex, &delta, &hints, &REG, &mut meter()));
+    let c = claim(&r, "a");
+    assert!(c.source_grade.is_none());
+    let neg = c.source_violation.as_ref().expect("negative evidence kept");
+    assert_eq!(neg.at, pin(0));
+    let src = c.before.as_ref().unwrap();
+    assert_eq!(Some(&neg.evidence), src.evidence.as_ref());
+    // Verifiable: the evidence re-derives, and re-derives as a violation.
+    let v = fin(verify_deps(
+        &st,
+        &ex,
+        &hints,
+        src,
+        &neg.evidence,
+        &mut meter(),
+    ));
+    assert!(v.violated());
+    // A positive source carries none.
+    let mut ex2 = Extractors::new();
+    ex2.register(Box::new(CountIn));
+    let mut h2 = Hints::default();
+    for at in [p(0), p(1)] {
+        h2.retain(&ex2, &before, &at);
+    }
+    let r2 = fin(impact(&st, &ex2, &delta, &h2, &REG, &mut meter()));
+    assert!(claim(&r2, "a").source_violation.is_none());
+    assert!(claim(&r2, "a").source_grade.is_some());
+}
+
+#[test]
+fn caller_supplied_published_trace_is_labelled_caller_attested() {
+    let w0 = rows(&[item("a", "1"), item("b", "2")]);
+    let steps = vec![rule(&[item("b", "2")], &[]), rule(&[], &[item("b", "2")])];
+    let st = store(vec![w0.clone(), w0.clone()]);
+    let edge = match VerifiedEdge::replay(&st, pin(0), Some(pin(1)), &steps, &mut meter()).unwrap()
+    {
+        Run::Finished(e) => e,
+        _ => panic!(),
+    };
+    assert_eq!(edge.provenance(), EdgeProvenance::CallerAttested);
+    let mut hints = Hints::default();
+    for i in 0..=edge.steps() {
+        hints.retain(&ex(), edge.rows(i), edge.point(i));
+    }
+    let r = fin(impact_edge(&st, &ex(), &edge, &hints, &REG, &mut meter()));
+    assert_eq!(r.provenance, EdgeProvenance::CallerAttested);
+    let json = serde_json::to_value(&r).unwrap();
+    assert_eq!(json["provenance"], "caller_attested");
+    // A preview is not labelled published either.
+    let pre = match VerifiedEdge::replay(&st, pin(0), None, &steps, &mut meter()).unwrap() {
+        Run::Finished(e) => e,
+        _ => panic!(),
+    };
+    assert_eq!(pre.provenance(), EdgeProvenance::Preview);
+}
+
+// ---------------------------------------------------------------------------
+// Oracle impact (B30, F8: compare Stable/MayChange/Changed/Unknown with the
+// complete destination reevaluation)
+// ---------------------------------------------------------------------------
+
+/// `(kind, hits, reasons)` of a production value impact, reasons without the
+/// underscores production drops in its locus-side spelling.
+fn norm_prod(v: &ValueImpact) -> (String, BTreeSet<String>, BTreeSet<String>) {
+    let j = serde_json::to_value(v).unwrap();
+    let hits = j["hits"]
+        .as_array()
+        .map(|h| h.iter().map(|x| x.to_string()).collect())
+        .unwrap_or_default();
+    let reasons = j["reasons"]
+        .as_array()
+        .map(|r| {
+            r.iter()
+                .map(|x| x.as_str().unwrap().replace('_', ""))
+                .collect()
+        })
+        .unwrap_or_default();
+    (j["kind"].as_str().unwrap().to_owned(), hits, reasons)
+}
+
+fn norm_oracle(v: &serde_json::Value) -> (String, BTreeSet<String>, BTreeSet<String>) {
+    let hits = v["hits"]
+        .as_array()
+        .map(|h| h.iter().map(|x| x.to_string()).collect())
+        .unwrap_or_default();
+    let reasons = v["reasons"]
+        .as_array()
+        .map(|r| {
+            r.iter()
+                .map(|x| x.as_str().unwrap().replace('_', ""))
+                .collect()
+        })
+        .unwrap_or_default();
+    (v["kind"].as_str().unwrap().to_owned(), hits, reasons)
+}
+
+fn run_oracle_impact(before: &Rows, after: &Rows, claims: serde_json::Value) -> serde_json::Value {
+    use oracle_ops_support::{oracle, result_of, rows_json};
+    let (a, code) = oracle(
+        "impact",
+        &[
+            ("before", "brix.oracle.rows@1", rows_json(before)),
+            ("after", "brix.oracle.rows@1", rows_json(after)),
+            ("claims", "brix.oracle.impact@1", claims),
+        ],
+    );
+    assert_eq!(code, 0, "{a}");
+    result_of(&a)
+}
+
+#[test]
+fn oracle_impact_agrees_with_production_on_every_world_pair() {
+    use serde_json::json;
+    let worlds = all_worlds();
+    let st = store(worlds.clone());
+    let e = ex();
+    let mut hints = Hints::default();
+    for (i, w) in worlds.iter().enumerate() {
+        hints.retain(&e, w, &p(i as u64));
+    }
+    let (mut kinds, mut compared) = (BTreeSet::new(), 0);
+    for i in 0..worlds.len() {
+        for j in 0..worlds.len() {
+            let delta = fin(verify_delta(
+                &st,
+                pin(i as u64),
+                pin(j as u64),
+                &mut meter(),
+            ));
+            let r = fin(impact(&st, &e, &delta, &hints, &REG, &mut meter()));
+            let keys: BTreeSet<ClaimKey> = r
+                .before_inventory
+                .claims
+                .iter()
+                .chain(r.after_inventory.claims.iter())
+                .map(|c| c.key.clone())
+                .collect();
+            let target = |inv: &Inventory, k: &ClaimKey| {
+                inv.claims.iter().find(|c| &c.key == k).map(
+                    |c| json!({"target_id": serde_json::to_value(c).unwrap()["target_id"].clone()}),
+                )
+            };
+            let claims: Vec<serde_json::Value> = keys
+                .iter()
+                .map(|k| {
+                    let deps = extract(&e, k, &worlds[i], &p(i as u64))
+                        .filter(|_| target(&r.before_inventory, k).is_some())
+                        .map(|(_, d)| serde_json::to_value(d).unwrap());
+                    let after_value = match extract(&e, k, &worlds[j], &p(j as u64)) {
+                        Some((Evaluated::Value(v), _)) => json!(v.to_hex()),
+                        _ => serde_json::Value::Null,
+                    };
+                    json!({"key": k, "before": target(&r.before_inventory, k),
+                           "after": target(&r.after_inventory, k),
+                           "deps": deps, "after_value": after_value})
+                })
+                .collect();
+            let doc = json!({
+                "from": serde_json::to_value(p(i as u64)).unwrap(),
+                "to": serde_json::to_value(p(j as u64)).unwrap(),
+                "identities": serde_json::to_value(&delta.delta().identities).unwrap(),
+                "identities_attested": delta.identities_attested(),
+                "before_complete": r.before_inventory.complete,
+                "after_complete": r.after_inventory.complete,
+                "claims": claims});
+            let got = run_oracle_impact(&worlds[i], &worlds[j], doc);
+            assert_eq!(
+                got["edits"],
+                serde_json::to_value(&delta.delta().edits).unwrap(),
+                "{i}->{j}"
+            );
+            for c in &r.claims {
+                let g = got["claims"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|x| x["key"] == serde_json::to_value(&c.key).unwrap())
+                    .unwrap_or_else(|| panic!("{i}->{j}: no oracle claim {:?}", c.key));
+                assert_eq!(
+                    g["membership"],
+                    serde_json::to_value(c.membership).unwrap(),
+                    "{i}->{j} {}",
+                    c.key.entity
+                );
+                let (pk, ph, pr) = norm_prod(&c.value_impact);
+                let (ok, oh, or) = norm_oracle(&g["value_impact"]);
+                assert_eq!(pk, ok, "{i}->{j} {}", c.key.entity);
+                assert_eq!(ph, oh, "{i}->{j} {}", c.key.entity);
+                assert_eq!(pr, or, "{i}->{j} {}", c.key.entity);
+                kinds.insert(pk);
+                compared += 1;
+            }
+        }
+    }
+    assert!(compared > 500, "{compared}");
+    for k in ["stable", "may_change", "changed"] {
+        assert!(kinds.contains(k), "no {k} case: {kinds:?}");
+    }
+}
+
+#[test]
+fn oracle_impact_refuses_what_production_classifies_unknown() {
+    use serde_json::json;
+    let w0 = rows(&[item("a", "1"), item("b", "2"), link("l1", "a")]);
+    let w1 = rows(&[
+        item("a", "1"),
+        item("b", "2"),
+        item("c", "3"),
+        link("l1", "a"),
+    ]);
+    let st = store(vec![w0.clone(), w1.clone()]);
+    let e = ex();
+    let delta = fin(verify_delta(&st, pin(0), pin(1), &mut meter()));
+    let (_, good) = extract(&e, &key("b"), &w0, &p(0)).unwrap();
+    assert!(good.complete);
+    let tamper: Vec<(&str, Deps)> = vec![
+        ("untouched", good.clone()),
+        ("incomplete", {
+            let mut d = good.clone();
+            d.complete = false;
+            d.gaps = vec![s("opaque_read")];
+            d
+        }),
+        ("another_point", {
+            let mut d = good.clone();
+            for l in &mut d.loci {
+                l.at = p(1);
+            }
+            d
+        }),
+        ("not_source_side", {
+            let mut d = good.clone();
+            for l in &mut d.loci {
+                l.side = brix_kb::world::impact::classify::ReadSide::SiteBefore;
+            }
+            d
+        }),
+        ("no_locus", {
+            let mut d = good.clone();
+            d.loci.clear();
+            d
+        }),
+        ("unattested_identity", {
+            let mut d = good.clone();
+            d.idents
+                .push(brix_kb::world::impact::classify::DepIdentity {
+                    dimension: s("program"),
+                    name: s("x"),
+                    value: Digest::from_bytes([5; 32]),
+                });
+            d
+        }),
+        ("reads_the_inserted_row", {
+            let mut d = good.clone();
+            d.rows.push(brix_kb::world::impact::classify::ReadRow {
+                locus: d.rows.first().map(|r| r.locus.clone()).unwrap_or(
+                    brix_kb::world::impact::classify::Locus {
+                        side: brix_kb::world::impact::classify::ReadSide::Source,
+                        at: p(0),
+                    },
+                ),
+                row: rid("item", "c"),
+            });
+            d
+        }),
+        ("scans_the_relation", {
+            let mut d = good.clone();
+            d.scans.push(brix_kb::world::impact::classify::ScanRead {
+                locus: brix_kb::world::impact::classify::Locus {
+                    side: brix_kb::world::impact::classify::ReadSide::Source,
+                    at: p(0),
+                },
+                extent: brix_kb::world::transition_contract::Extent::All {
+                    relation: s("item"),
+                },
+                mode: ReadMode::Positive,
+            });
+            d
+        }),
+    ];
+    let mut kinds = BTreeSet::new();
+    for (name, deps) in tamper {
+        let want = classify(&deps, &delta);
+        let doc = json!({
+            "from": serde_json::to_value(p(0)).unwrap(),
+            "to": serde_json::to_value(p(1)).unwrap(),
+            "identities": [], "identities_attested": delta.identities_attested(),
+            "before_complete": true, "after_complete": true,
+            "claims": [{"key": key("b"),
+                "before": {"target_id": d(1).to_hex()}, "after": {"target_id": d(1).to_hex()},
+                "deps": serde_json::to_value(&deps).unwrap(), "after_value": d(1).to_hex()}]});
+        let got = run_oracle_impact(&w0, &w1, doc);
+        let (ok, oh, or) = norm_oracle(&got["claims"][0]["value_impact"]);
+        let (pk, ph, pr) = norm_prod(&want);
+        // `changed` needs a differing destination value: the harness gave an
+        // equal one, so a production MayChange stays MayChange here.
+        assert_eq!((pk.clone(), ph, pr), (ok, oh, or), "{name}");
+        kinds.insert(pk);
+    }
+    assert!(kinds.contains("stable") && kinds.contains("may_change") && kinds.contains("unknown"));
+    // A claim with no verified footprint, and one absent at the source.
+    let doc = json!({
+        "from": serde_json::to_value(p(0)).unwrap(),
+        "to": serde_json::to_value(p(1)).unwrap(),
+        "identities": [], "identities_attested": true,
+        "before_complete": true, "after_complete": true,
+        "claims": [
+            {"key": key("a"), "before": {"target_id": d(1).to_hex()}, "after": null,
+             "deps": null, "after_value": null},
+            {"key": key("c"), "before": null, "after": {"target_id": d(2).to_hex()},
+             "deps": null, "after_value": null}]});
+    let got = run_oracle_impact(&w0, &w1, doc);
+    let by = |e: &str| {
+        got["claims"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["key"]["entity"] == e)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(by("a")["value_impact"]["reasons"], json!(["missing_deps"]));
+    assert_eq!(by("a")["membership"], "disappeared");
+    assert_eq!(
+        by("c")["value_impact"]["reasons"],
+        json!(["no_source_claim"])
+    );
+    assert_eq!(by("c")["membership"], "appeared");
+}
+
+/// A claim that reads nothing, so its (complete) footprint is untouched by any
+/// edit, yet whose entity vanishes when its row is removed.
+struct Ghost;
+impl ClaimEvaluator for Ghost {
+    fn kind(&self) -> ClaimKind {
+        ClaimKind::DataClaim
+    }
+    fn identity(&self) -> Digest {
+        d(78)
+    }
+    fn enumerate(&self, rows: &Rows) -> Option<Vec<ClaimKey>> {
+        Some(if rows.contains_key(&rid("item", "a")) {
+            vec![ghost_key()]
+        } else {
+            vec![]
+        })
+    }
+    fn evaluate(&self, _: &ClaimKey, _: &mut ReadView<'_>) -> Evaluated {
+        Evaluated::Value(d(1))
+    }
+}
+fn ghost_key() -> ClaimKey {
+    ClaimKey {
+        kind: ClaimKind::DataClaim,
+        name: s("ghost"),
+        entity: s("g"),
+        params: d(0),
+    }
+}
+
+#[test]
+fn oracle_impact_never_calls_a_vanished_claim_stable() {
+    use serde_json::json;
+    let w0 = rows(&[item("a", "1")]);
+    let w1 = rows(&[]);
+    let st = store(vec![w0.clone(), w1.clone()]);
+    let mut exg = Extractors::new();
+    exg.register(Box::new(Ghost));
+    let mut hints = Hints::default();
+    let r0 = record_deps(&exg, &ghost_key(), &w0, &p(0))
+        .unwrap()
+        .unwrap();
+    hints.blobs.insert(r0.reference.clone(), r0.bytes.clone());
+    for (i, claims) in [(0u64, vec![r0.claim.clone()]), (1, vec![])] {
+        hints.inv.insert(
+            serde_json::to_string(&p(i)).unwrap(),
+            Inventory {
+                scope: InventoryScope::RegisteredWorld,
+                claims,
+                complete: true,
+                missing_scopes: BTreeSet::new(),
+            },
+        );
+    }
+    let delta = fin(verify_delta(&st, pin(0), pin(1), &mut meter()));
+    let report = fin(impact(&st, &exg, &delta, &hints, &REG, &mut meter()));
+    let c = report.claims.iter().find(|c| c.key == ghost_key()).unwrap();
+    assert_eq!(c.membership, Membership::Disappeared);
+    let (pk, _, pr) = norm_prod(&c.value_impact);
+    assert_eq!(pk, "unknown");
+    assert!(pr.contains("disappearedwithoutdependencyhit"), "{pr:?}");
+    // The oracle agrees, and so does it when the endpoint inventories are not
+    // complete: absence is then not a finding (`membership: unknown`).
+    let (_, deps) = extract(&exg, &ghost_key(), &w0, &p(0)).unwrap();
+    let doc = |before_complete: bool, after_complete: bool| {
+        json!({
+            "from": serde_json::to_value(p(0)).unwrap(),
+            "to": serde_json::to_value(p(1)).unwrap(),
+            "identities": [], "identities_attested": true,
+            "before_complete": before_complete, "after_complete": after_complete,
+            "claims": [{"key": ghost_key(),
+                "before": {"target_id": serde_json::to_value(&r0.claim).unwrap()["target_id"].clone()},
+                "after": null, "deps": serde_json::to_value(&deps).unwrap(),
+                "after_value": null}]})
+    };
+    let got = run_oracle_impact(&w0, &w1, doc(true, true));
+    assert_eq!(got["claims"][0]["membership"], "disappeared");
+    let (ok, _, or) = norm_oracle(&got["claims"][0]["value_impact"]);
+    assert_eq!((ok, or), (pk, pr));
+    let got = run_oracle_impact(&w0, &w1, doc(true, false));
+    assert_eq!(got["claims"][0]["membership"], "unknown");
+    // And a claim only the destination has is `appeared` only when the SOURCE
+    // inventory is complete.
+    let appeared = |before_complete: bool| {
+        let mut body = doc(before_complete, true);
+        body["claims"][0]["before"] = serde_json::Value::Null;
+        body["claims"][0]["after"] = json!({"target_id": d(1).to_hex()});
+        body["claims"][0]["deps"] = serde_json::Value::Null;
+        run_oracle_impact(&w0, &w1, body)["claims"][0]["membership"].clone()
+    };
+    assert_eq!(appeared(true), "appeared");
+    assert_eq!(appeared(false), "unknown");
 }

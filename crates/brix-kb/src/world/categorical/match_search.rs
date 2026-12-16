@@ -461,7 +461,10 @@ impl<'a> Search<'a> {
     }
 }
 
-fn validate_seed(p: &CheckedPattern, q: &Query) -> Result<BTreeMap<String, Value>, InputError> {
+pub(crate) fn validate_seed(
+    p: &CheckedPattern,
+    q: &Query,
+) -> Result<BTreeMap<String, Value>, InputError> {
     let mut out = BTreeMap::new();
     for (name, v) in &q.seed {
         let path = format!("$.query.seed.{name}");

@@ -214,6 +214,14 @@ pub enum Origin {
         constraint: D,
         event: u64,
     },
+    /// One labelled head atom of a single TGD firing: both occurrences of a
+    /// same-firing key clash stay individually attributable (C-5 l.148).
+    Head {
+        #[serde(with = "digest_hex")]
+        constraint: D,
+        event: u64,
+        atom: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -271,6 +279,18 @@ pub enum MEvent {
         witness: Env,
         produced: Vec<ProducedRow>,
         births: Vec<TargetBirth>,
+    },
+    /// A TGD's generated existential key is physically occupied by an
+    /// incompatible row. Not a contradiction (F3 l.461): the null class is
+    /// retained, nothing is staged, and the occupied row and the required
+    /// row are both named; the trigger stays blocked until rebinding.
+    TgdConflict {
+        #[serde(with = "digest_hex")]
+        constraint: D,
+        witness: Env,
+        row: RowId,
+        existing: Fields,
+        required: Fields,
     },
     /// A declared denial has a match in the saturated target.
     Denied {
@@ -738,35 +758,98 @@ fn frontier_of(tgd: &super::migrate_constraints::TargetTgd, env: &Env) -> Env {
         .collect()
 }
 
+/// A same-firing key clash: two head atoms force different rigid values on
+/// one field of one row.
+struct HeadClash {
+    relation: String,
+    key: String,
+    field: String,
+    a: String,
+    b: String,
+    atoms: [u64; 2],
+}
+
 /// The head rows of a TGD firing under a complete `env` (existentials
-/// included), merged per row id; two atoms of one head must agree.
+/// included), merged per row id. Every labelled occurrence is staged; the
+/// least disagreement (relation, key, field, ordered values) is returned as
+/// a clash with both occurrences instead of collapsing the head early.
 fn head_rows(
     tgd: &super::migrate_constraints::TargetTgd,
     env: &Env,
-) -> Result<Vec<ProducedRow>, MigrateError> {
-    let mut out: BTreeMap<RowId, Fields> = BTreeMap::new();
-    for atom in &tgd.head {
-        let bad = || MigrateError::Input(format!("target tgd `{}`: unbound head term", tgd.name));
+) -> Result<(Vec<ProducedRow>, Option<HeadClash>), MigrateError> {
+    let bad = || MigrateError::Input(format!("target tgd `{}`: unbound head term", tgd.name));
+    let mut occurrences: Vec<(u64, RowId, Fields)> = Vec::new();
+    for (i, atom) in tgd.head.iter().enumerate() {
         let id = atom_row(atom, env).ok_or_else(bad)?;
         let mut fields = Fields::new();
         for (f, term) in &atom.fields {
             fields.insert(f.clone(), resolve(term, env).ok_or_else(bad)?);
         }
-        let row = out.entry(id).or_default();
-        for (f, v) in fields {
-            if row.get(&f).is_some_and(|have| *have != v) {
-                return Err(MigrateError::Input(format!(
-                    "target tgd `{}`: head atoms disagree on field `{f}`",
-                    tgd.name
-                )));
+        occurrences.push((i as u64, id, fields));
+    }
+    let mut out: BTreeMap<RowId, (u64, Fields)> = BTreeMap::new();
+    type Order = (String, String, String, String, String);
+    let mut clash: Option<(Order, HeadClash)> = None;
+    for (atom, id, fields) in occurrences {
+        match out.get_mut(&id) {
+            None => {
+                out.insert(id, (atom, fields));
             }
-            row.insert(f, v);
+            Some((first, row)) => {
+                if let Some((field, a, b)) = first_difference(row, &fields) {
+                    let order = (
+                        id.relation.clone(),
+                        id.key.clone(),
+                        field.clone(),
+                        a.clone(),
+                        b.clone(),
+                    );
+                    if clash.as_ref().is_none_or(|(old, _)| order < *old) {
+                        clash = Some((
+                            order,
+                            HeadClash {
+                                relation: id.relation.clone(),
+                                key: id.key.clone(),
+                                field,
+                                a,
+                                b,
+                                atoms: [*first, atom],
+                            },
+                        ));
+                    }
+                } else {
+                    for (f, v) in fields {
+                        row.entry(f).or_insert(v);
+                    }
+                }
+            }
         }
     }
-    Ok(out
-        .into_iter()
-        .map(|(id, fields)| ProducedRow { id, fields })
-        .collect())
+    Ok((
+        out.into_iter()
+            .map(|(id, (_, fields))| ProducedRow { id, fields })
+            .collect(),
+        clash.map(|(_, c)| c),
+    ))
+}
+
+/// The origins of a same-firing clash: the firing's support plus both head
+/// occurrences.
+fn head_clash_origins(
+    id: D,
+    event: u64,
+    support: &BTreeSet<Origin>,
+    c: &HeadClash,
+) -> BTreeSet<Origin> {
+    let mut origins = support.clone();
+    for atom in c.atoms {
+        origins.insert(Origin::Head {
+            constraint: id,
+            event,
+            atom,
+        });
+    }
+    origins
 }
 
 /// A pending constraint step (selection key: existential class, rule, tie).
@@ -800,6 +883,8 @@ struct Engine<'a, 'b> {
     tgd_ids: Vec<(D, usize)>,
     egd_ids: Vec<(D, usize)>,
     denial_ids: Vec<(D, usize)>,
+    /// Target-TGD triggers parked on a generated-key collision.
+    blocked: BTreeSet<(usize, Env)>,
 }
 
 impl<'a, 'b> Engine<'a, 'b> {
@@ -854,6 +939,7 @@ impl<'a, 'b> Engine<'a, 'b> {
             tgd_ids,
             egd_ids,
             denial_ids,
+            blocked: BTreeSet::new(),
         })
     }
 
@@ -970,6 +1056,19 @@ impl<'a, 'b> Engine<'a, 'b> {
         });
     }
 
+    /// C-8 l.172 / F0 l.253: an active ST firing is charged one firing before
+    /// it happens. On exhaustion the chase stops at the prior consistent
+    /// checkpoint (the log so far) with the unexamined rule named.
+    fn credit(&self, ti: usize, m: &mut Meter) -> Result<(), MigrateError> {
+        m.charge(Limit::Firings, 1).map_err(|l| {
+            self.stopped(
+                l,
+                crate::world::transition_contract::Phase::SourceBody,
+                Some(self.trigs[ti].rule),
+            )
+        })
+    }
+
     /// The ST-trigger event (the slice-4 semantics, one trigger at a time).
     fn st_event(&mut self, ti: usize, m: &mut Meter) -> Result<(), MigrateError> {
         m.charge(Limit::Work, 1 + self.inp.dest.len() as u64 / 8)
@@ -1002,6 +1101,7 @@ impl<'a, 'b> Engine<'a, 'b> {
             };
             match self.lookup(&row) {
                 None => {
+                    self.credit(ti, m)?;
                     self.stage(row.clone(), &head, ev_idx, [src_origin]);
                     self.events.push(MEvent::Fire {
                         rule,
@@ -1108,12 +1208,15 @@ impl<'a, 'b> Engine<'a, 'b> {
                         );
                     }
                 }
-                None => self.stage(
-                    row.clone(),
-                    &head,
-                    ev_idx,
-                    [src_origin, Origin::Binding { birth }],
-                ),
+                None => {
+                    self.credit(ti, m)?;
+                    self.stage(
+                        row.clone(),
+                        &head,
+                        ev_idx,
+                        [src_origin, Origin::Binding { birth }],
+                    )
+                }
             }
             self.adopted_atoms.push((row.clone(), head));
             self.events.push(MEvent::Adopted {
@@ -1187,6 +1290,7 @@ impl<'a, 'b> Engine<'a, 'b> {
                                 .into(),
                         ));
                     }
+                    self.credit(ti, m)?;
                     self.stage(
                         row.clone(),
                         &head,
@@ -1245,6 +1349,7 @@ impl<'a, 'b> Engine<'a, 'b> {
                         required: head,
                     });
                 } else {
+                    self.credit(ti, m)?;
                     self.nulls.insert(row.key.clone());
                     self.stage(row.clone(), &head, ev_idx, [src_origin]);
                     self.events.push(MEvent::Fire {
@@ -1406,6 +1511,9 @@ impl<'a, 'b> Engine<'a, 'b> {
                 let envs = match_indexed(&tgd.body, v, &Env::new(), m)
                     .map_err(|l| self.stopped(l, Phase::TargetBody, Some(*id)))?;
                 for env in envs {
+                    if self.blocked.contains(&(*i, env.clone())) {
+                        continue;
+                    }
                     let ext = match_indexed(&tgd.head, v, &env, m)
                         .map_err(|l| self.stopped(l, Phase::HeadExtension, Some(*id)))?;
                     if ext.is_empty() {
@@ -1453,7 +1561,7 @@ impl<'a, 'b> Engine<'a, 'b> {
                 key,
             });
         }
-        let rows = head_rows(tgd, &full)?;
+        let (rows, head_clash) = head_rows(tgd, &full)?;
         let ev_idx = self.events.len() as u64;
         let mut support: BTreeSet<Origin> = BTreeSet::from([Origin::Derived {
             constraint: id,
@@ -1462,6 +1570,44 @@ impl<'a, 'b> Engine<'a, 'b> {
         for atom in &tgd.body {
             if let Some(r) = atom_row(atom, &env) {
                 support.extend(self.origins_of(&r));
+            }
+        }
+        if let Some(c) = head_clash {
+            let origins = head_clash_origins(id, ev_idx, &support, &c);
+            self.emit_clash(
+                ClashCause::KeyFd {
+                    relation: c.relation,
+                    key: c.key,
+                    field: c.field,
+                },
+                c.a,
+                c.b,
+                origins,
+            );
+            return Ok(());
+        }
+        // A generated key that is physically occupied is a binding conflict,
+        // not a contradiction: the null class is retained (F3 l.461).
+        for r in &rows {
+            if !births.iter().any(|b| b.key == r.id.key) {
+                continue;
+            }
+            if let Some(existing) = self.lookup(&r.id) {
+                if first_difference(&existing, &r.fields).is_some() {
+                    self.conflicts.insert(MConflict {
+                        row: r.id.clone(),
+                        reason: "generated key of a target tgd existential is occupied by an incompatible row".into(),
+                    });
+                    self.blocked.insert((i, env.clone()));
+                    self.events.push(MEvent::TgdConflict {
+                        constraint: id,
+                        witness: env,
+                        row: r.id.clone(),
+                        existing,
+                        required: r.fields.clone(),
+                    });
+                    return Ok(());
+                }
             }
         }
         for r in &rows {
@@ -1575,6 +1721,7 @@ struct Replay<'a, 'b> {
     denied_emitted: usize,
     pending_clash: Option<Collision>,
     clash: Option<MEvent>,
+    blocked: BTreeSet<(usize, Env)>,
 }
 
 impl<'a, 'b> Replay<'a, 'b> {
@@ -1734,6 +1881,9 @@ impl<'a, 'b> Replay<'a, 'b> {
             for (id, i) in &tgd_ids {
                 let tgd = &cons.tgds[*i];
                 for env in match_scan(&tgd.body, r, &Env::new(), m).map_err(MigrateError::Limit)? {
+                    if self.blocked.contains(&(*i, env.clone())) {
+                        continue;
+                    }
                     if match_scan(&tgd.head, r, &env, m)
                         .map_err(MigrateError::Limit)?
                         .is_empty()
@@ -1853,7 +2003,7 @@ impl<'a, 'b> Replay<'a, 'b> {
                 key,
             });
         }
-        let rows = head_rows(tgd, &full)?;
+        let (rows, head_clash) = head_rows(tgd, &full)?;
         let mut support: BTreeSet<Origin> = BTreeSet::from([Origin::Derived {
             constraint: id,
             event: k,
@@ -1861,6 +2011,36 @@ impl<'a, 'b> Replay<'a, 'b> {
         for atom in &tgd.body {
             if let Some(r) = atom_row(atom, &env) {
                 support.extend(self.origins_of(&r));
+            }
+        }
+        if let Some(c) = head_clash {
+            let origins = head_clash_origins(id, k, &support, &c);
+            return Ok(self.clash_event(
+                ClashCause::KeyFd {
+                    relation: c.relation,
+                    key: c.key,
+                    field: c.field,
+                },
+                c.a,
+                c.b,
+                origins,
+            ));
+        }
+        for r in &rows {
+            if !births.iter().any(|b| b.key == r.id.key) {
+                continue;
+            }
+            if let Some(existing) = self.find_row(&r.id) {
+                if first_difference(&existing, &r.fields).is_some() {
+                    self.blocked.insert((i, env.clone()));
+                    return Ok(MEvent::TgdConflict {
+                        constraint: id,
+                        witness: env,
+                        row: r.id.clone(),
+                        existing,
+                        required: r.fields.clone(),
+                    });
+                }
             }
         }
         for r in &rows {
@@ -1912,6 +2092,7 @@ impl<'a, 'b> Replay<'a, 'b> {
             let row = RowId { relation: rel, key };
             return Ok(match self.find_row(&row) {
                 None => {
+                    m.charge(Limit::Firings, 1).map_err(MigrateError::Limit)?;
                     self.add(&row, &head, k, vec![src_origin]);
                     MEvent::Fire {
                         rule,
@@ -2009,6 +2190,7 @@ impl<'a, 'b> Replay<'a, 'b> {
                         }
                     }
                     None => {
+                        m.charge(Limit::Firings, 1).map_err(MigrateError::Limit)?;
                         self.add(&row, &head, k, vec![src_origin, bind_origin]);
                         MEvent::Adopted {
                             rule,
@@ -2070,6 +2252,7 @@ impl<'a, 'b> Replay<'a, 'b> {
                                 "binding names a null class that did not fire".into(),
                             ));
                         }
+                        m.charge(Limit::Firings, 1).map_err(MigrateError::Limit)?;
                         self.add(&row, &head, k, vec![src_origin, bind_origin]);
                         MEvent::Fire {
                             rule,
@@ -2112,6 +2295,7 @@ impl<'a, 'b> Replay<'a, 'b> {
                                 required: head,
                             },
                             None => {
+                                m.charge(Limit::Firings, 1).map_err(MigrateError::Limit)?;
                                 self.nulls.insert(row.key.clone());
                                 self.add(&row, &head, k, vec![src_origin]);
                                 MEvent::Fire {
@@ -2161,6 +2345,7 @@ pub fn verify_migrate_run(
         denied_emitted: 0,
         pending_clash: None,
         clash: None,
+        blocked: BTreeSet::new(),
     };
     let mut denied = Vec::new();
     for (k, ev) in log.events.iter().enumerate() {

@@ -53,6 +53,13 @@ pub struct FinalGoal {
     pub revisions: Vec<FinalRow>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub st: Vec<FinalSt>,
+    /// The complete bound intent this goal was derived from (goal, bindings,
+    /// adoptions). When present the publisher and every replay independently
+    /// re-derive ALL the obligations above (and the finish spec) from the
+    /// retained goal document and refuse any difference, so a caller-supplied
+    /// subset is never trusted (Astra r2 B02; F2 lines 334-346, 372-374).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<super::execute::BoundIntent>,
 }
 
 impl FinalGoal {
@@ -62,6 +69,48 @@ impl FinalGoal {
             && self.denials.is_empty()
             && self.revisions.is_empty()
             && self.st.is_empty()
+            && self.intent.is_none()
+    }
+
+    /// Typed admission of every retained obligation against the catalogue
+    /// (Astra r2 B07): constraint fields, revised-row and ST fields must be
+    /// declared, so a misspelling is rejected rather than read as absence.
+    pub fn check_typed(&self, cat: &super::Catalogue) -> Result<(), String> {
+        super::migrate_constraints::Constraints {
+            tgds: &self.tgds,
+            egds: &self.egds,
+            denials: &self.denials,
+        }
+        .check_typed(cat)?;
+        let declared = |relation: &str, f: &str| {
+            cat.value_fields(relation)
+                .is_some_and(|fs| fs.contains_key(f))
+        };
+        for r in &self.revisions {
+            if !cat.has_relation(&r.relation) {
+                return Err(format!("revision names unknown relation `{}`", r.relation));
+            }
+            if let Some(fs) = &r.fields {
+                if let Some(f) = fs.keys().find(|f| !declared(&r.relation, f)) {
+                    return Err(format!(
+                        "revision of `{}` names unknown field `{f}`",
+                        r.relation
+                    ));
+                }
+            }
+        }
+        for s in &self.st {
+            if !cat.has_relation(&s.relation) {
+                return Err(format!("st item names unknown relation `{}`", s.relation));
+            }
+            if let Some(f) = s.head.keys().find(|f| !declared(&s.relation, f)) {
+                return Err(format!(
+                    "st item of `{}` names unknown field `{f}`",
+                    s.relation
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Every item judged on `rows`, as `(name, satisfied)`.

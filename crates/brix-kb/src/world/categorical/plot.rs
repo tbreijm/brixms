@@ -55,6 +55,7 @@ pub enum StepOwner {
 #[serde(deny_unknown_fields)]
 pub struct StepBody {
     pub kind: StepKind,
+    #[serde(with = "super::super::transition_contract::wire_set_json")]
     pub origins: BTreeSet<u64>,
     pub owner: StepOwner,
     pub rule: Rule,
@@ -1003,6 +1004,12 @@ impl Goal {
         let bad = |why: &str| Err(InputError::new("$.goal", why));
         if self.dest_origin.manifest_digest != self.origin.manifest_digest {
             return bad("dest_origin is outside the origin's world");
+        }
+        // In place (one world) the destination frame is derived at the origin
+        // itself: a later dest_origin would drop a foreign deletion's protected
+        // row from the frame (Astra r2 B06; F3 contract line 465).
+        if self.dest_origin != self.origin {
+            return bad("in place, dest_origin must equal origin");
         }
         if let Some(named) = &self.spec_ref {
             if *named != self.spec.spec_ref()? {

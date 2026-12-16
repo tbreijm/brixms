@@ -34,7 +34,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::delta::rows_of;
+use super::delta::{row_bytes, rows_of};
 use super::morphism::{
     path_class_digest, CheckedMorphism, MapResult, MappingConflict, FORMAT_PI_FAMILY_KEY,
     FORMAT_PI_VIEW,
@@ -285,6 +285,20 @@ pub fn pi_ordered(
         commas.insert(d.as_str(), list);
     }
 
+    // The product enumeration reads every comma component's carrier and the
+    // compatibility of its rows, including empty and failed alternatives.
+    let mut read_rels: BTreeSet<String> = BTreeSet::new();
+    for list in commas.values() {
+        read_rels.extend(list.iter().map(|c| c.c.clone()));
+    }
+    meter!(Limit::Work, read_rels.len() as u64);
+    meter!(
+        Limit::Bytes,
+        rows.iter()
+            .map(|(id, r)| row_bytes(id, Some(r)))
+            .sum::<u64>()
+    );
+
     // Links, determinations and the static scalar check, per target object.
     let mut ctxs: BTreeMap<&str, (Vec<Link>, Vec<Det>)> = BTreeMap::new();
     for d in dsch.relations.keys() {
@@ -418,7 +432,6 @@ pub fn pi_ordered(
     };
     let mut out: Vec<Family> = Vec::new();
     let mut flat = Rows::new();
-    let mut read_rels: BTreeSet<String> = BTreeSet::new();
     for (d, fams) in &families_of {
         let list = &commas[*d];
         let rel = &dsch.relations[*d];
@@ -476,7 +489,6 @@ pub fn pi_ordered(
                 key,
             };
             let rel_set: BTreeSet<String> = list.iter().map(|c| c.c.clone()).collect();
-            read_rels.extend(rel_set.iter().cloned());
             flat.insert(id.clone(), fields.clone());
             out.push(Family {
                 row: Row { id, fields },
@@ -525,10 +537,13 @@ pub fn pi_ordered(
     };
     let morphism = f.reference().clone();
     let _ = doc_ref::<Pi>;
-    Ok(Run::Finished(MapResult::Computed(Pi {
+    let result = Pi {
         origin: i.pin(),
         morphism,
         families: out,
         deps,
-    })))
+    };
+    let bytes = crate::world::transition_contract::encode_doc(&result)?;
+    meter!(Limit::Bytes, bytes.len() as u64);
+    Ok(Run::Finished(MapResult::Computed(result)))
 }

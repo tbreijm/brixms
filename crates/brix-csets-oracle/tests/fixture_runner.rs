@@ -214,7 +214,8 @@ fn malformed_missing_tampered_and_unimplemented_are_explicit() {
     assert_eq!(code, 2);
     // Not even JSON.
     assert_eq!(run(b"not json").1, 2);
-    // Contract operations this build does not implement say so.
+    // Every contract operation has a handler: with its inputs absent each is
+    // refused as malformed (exit 2), never an unconditional "unsupported" 0.
     for op in [
         "swap",
         "plot",
@@ -226,12 +227,8 @@ fn malformed_missing_tampered_and_unimplemented_are_explicit() {
         "record",
     ] {
         let (answer, code, _) = run(&fixture(op, vec![], vec![]));
-        assert_eq!(code, 0, "{op}");
-        assert_eq!(
-            body(&answer).get("status"),
-            Some(&J::s("unsupported")),
-            "{op}"
-        );
+        assert_eq!(code, 2, "{op}");
+        assert_eq!(body(&answer).get("status"), Some(&J::s("invalid")), "{op}");
         assert_eq!(body(&answer).get("result"), Some(&J::Null), "{op}");
     }
     // An unknown operation is malformed, not unsupported.
@@ -366,4 +363,87 @@ fn review2_oracle_same_key() {
     );
     let answer = j(String::from_utf8(out.stdout).unwrap().trim_end());
     assert!(body(&answer).get("status").is_some());
+}
+
+const SAME_KEY_RULES: &str = r#"{"rules":[{
+    "body":{"vars":{"k":{"kind":"key","relation":"A"}},"rows":{"x":{"relation":"A","key":{"kind":"var","value":"k"},"fields":{}}},"tests":[]},
+    "head":{"vars":{},"rows":{
+      "y":{"relation":"B","key":{"kind":"const","value":{"sort":{"kind":"key","relation":"B"},"text":"made"}},"fields":{"v":{"kind":"const","value":{"sort":{"kind":"attr","ty":"str"},"text":"a"}}}},
+      "z":{"relation":"B","key":{"kind":"const","value":{"sort":{"kind":"key","relation":"B"},"text":"made"}},"fields":{"v":{"kind":"const","value":{"sort":{"kind":"attr","ty":"str"},"text":"b"}}}}
+    },"tests":[]}, "exists":{}}]}"#;
+
+#[test]
+fn same_key_clash_is_witnessed_with_both_rows() {
+    let (rr, ro) = object("brix.oracle.rules@1", &j(SAME_KEY_RULES));
+    let (ir, io) = a_instance();
+    let (answer, code, _) = run(&fixture(
+        "chase",
+        vec![("rules", rr), ("instance", ir)],
+        vec![ro, io],
+    ));
+    assert_eq!(code, 0);
+    assert_eq!(body(&answer).get("status"), Some(&J::s("contradicted")));
+    assert_eq!(body(&answer).get("result"), Some(&J::Null));
+    assert!(matches!(body(&answer).get("witness"), Some(J::Obj(_))));
+}
+
+#[test]
+fn verify_log_rejects_an_empty_claim_for_an_active_trigger() {
+    let rules = r#"{"rules":[{
+        "body":{"vars":{"k":{"kind":"key","relation":"A"}},"rows":{"x":{"relation":"A","key":{"kind":"var","value":"k"},"fields":{}}},"tests":[]},
+        "head":{"vars":{},"rows":{"y":{"relation":"B","key":{"kind":"const","value":{"sort":{"kind":"key","relation":"B"},"text":"made"}},"fields":{}}},"tests":[]},
+        "exists":{}}]}"#;
+    let (rr, ro) = object("brix.oracle.rules@1", &j(rules));
+    let (ir, io) = a_instance();
+    let (lr, lo) = object("brix.oracle.chase-log@1", &j(r#"{"events":[]}"#));
+    let (answer, code, _) = run(&fixture(
+        "verify_log",
+        vec![("rules", rr), ("instance", ir), ("log", lr)],
+        vec![ro, io, lo],
+    ));
+    assert_eq!(code, 0);
+    assert_eq!(body(&answer).get("status"), Some(&J::s("refused")));
+}
+
+#[test]
+fn every_contract_operation_has_a_real_handler() {
+    // `impact` with real inputs completes (exit 0) with a classification, and
+    // none of the eight operations can answer `not_computable` (exit 3).
+    let (br, bo) = object(
+        "brix.oracle.rows@1",
+        &j(r#"{"rows":[{"id":{"relation":"item","key":"a"},"fields":{"n":"1"}}]}"#),
+    );
+    let (ar, ao) = object("brix.oracle.rows@1", &j(r#"{"rows":[]}"#));
+    let point = r#"{"kind":"published","value":{"manifest_digest":"0000000000000000000000000000000000000000000000000000000000000000","revision_seq":1,"revision_digest":"0000000000000000000000000000000000000000000000000000000000000000"}}"#;
+    let (cr, co) = object(
+        "brix.oracle.impact@1",
+        &j(&format!(
+            r#"{{"from":{point},"to":{point},"identities":[],"identities_attested":true,
+            "before_complete":true,"after_complete":true,"claims":[{{"key":{{"kind":"data_claim","name":"c","entity":"a","params":"00"}},
+            "before":{{"target_id":"aa"}},"after":null,
+            "deps":{{"loci":[{{"side":"source","at":{point}}}],"rows":[{{"locus":{{"side":"source","at":{point}}},"row":{{"relation":"item","key":"a"}}}}],
+            "scans":[],"idents":[],"gaps":[],"complete":true}},"after_value":null}}]}}"#
+        )),
+    );
+    let (answer, code, _) = run(&fixture(
+        "impact",
+        vec![("before", br), ("after", ar), ("claims", cr)],
+        vec![bo, ao, co],
+    ));
+    assert_eq!(code, 0, "{answer:?}");
+    assert_eq!(body(&answer).get("status"), Some(&J::s("completed")));
+    for op in [
+        "swap",
+        "plot",
+        "verify_log",
+        "verify_plan",
+        "goal",
+        "gate",
+        "impact",
+        "record",
+    ] {
+        let (answer, code, _) = run(&fixture(op, vec![], vec![]));
+        assert_ne!(code, 3, "{op}");
+        assert_ne!(body(&answer).get("status"), Some(&J::s("not_computable")));
+    }
 }

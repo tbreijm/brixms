@@ -921,3 +921,30 @@ fn replay_profile_beta1_values() {
     assert_eq!(FORMAT_REPLAY_PROFILE, "brix.world.replay-profile@1");
     round_trip(&p);
 }
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct U64Set {
+    #[serde(with = "wire_set_json")]
+    origins: BTreeSet<u64>,
+}
+
+#[test]
+fn set_u64_sorts_by_canonical_json_bytes_not_numerically() {
+    // F0 R-7/AR-10: every other wire `Set<T>`, `Set<u64>` included, sorts by
+    // canonical JSON member bytes, so "10" < "7".
+    let set = U64Set {
+        origins: BTreeSet::from([7, 10]),
+    };
+    let text = round_trip(&set);
+    assert_eq!(text, r#"{"origins":[10,7]}"#);
+    // Stored canonical output in numeric order is refused as non-canonical.
+    let numeric = r#"{"origins":[7,10]}"#;
+    assert!(decode_canonical::<U64Set>(numeric.as_bytes(), &limits()).is_err());
+    // Duplicates are refused; the canonical order decodes.
+    assert!(admit::<U64Set>(r#"{"origins":[7,7]}"#).is_err());
+    assert_eq!(
+        decode_canonical::<U64Set>(text.as_bytes(), &limits()).unwrap(),
+        set
+    );
+}

@@ -1,0 +1,1644 @@
+//! Independent planner: `plot` and `verify_plan` (F3 "Plot and finish",
+//! AR-4/AR-5/AR-6, V-4/V-17; F8 oracle).
+//!
+//! Written from the contract's plan-step, diff and schedule rules with plain
+//! maps and linear scans; it imports nothing from production. From the goal,
+//! the source rows, the destination rows and the (already verified) migration
+//! demands it derives the ground target, diffs it against the destination
+//! into canonical steps and structural edges, hashes every step as a
+//! `brix.world.plan-step@1` document, and searches ordered partitions of the
+//! diff (fewest units, then lexicographic) with every candidate unit judged by
+//! the oracle's own gate evaluator:
+//!
+//! * the unit's steps are applied one after the other with a checked
+//!   application (left side matched exactly, key freshness, no dangling arrow);
+//! * Authorization gates are evaluated at the unit's immutable parent, once per
+//!   changed row; Integrity gates at the unit's result, and a `finish`
+//!   Integrity gate at the result of the last unit only;
+//! * the last unit must reach the ground target exactly.
+//!
+//! Not modelled (stated, not guessed): grants, per-subject successors,
+//! EveryUnit, step denials, net checks and the replay-profile fit of the
+//! production policy kernel. Only formula gates are simulated.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use brix_canon::{CanonWriter, Domain};
+
+use crate::dpo::GRows;
+use crate::gate::{evaluate, GSchema, GateOutcome};
+use crate::json::{canon, sort_set_by_canon, OErr, J};
+use crate::matcher::Work;
+use crate::model::{dec_pin, doc_digest, hex, Digest32};
+
+pub type Id = (String, String);
+type Fields = BTreeMap<String, String>;
+
+pub const STEP_FORMAT: &str = "brix.world.plan-step@1";
+/// Largest diff the exhaustive schedule search accepts (a profile constant).
+pub const MAX_STEPS: usize = 10;
+
+#[derive(Debug)]
+pub enum Stop {
+    Limit(&'static str),
+    Invalid(String),
+}
+
+fn invalid<T>(why: impl Into<String>) -> Result<T, Stop> {
+    Err(Stop::Invalid(why.into()))
+}
+
+fn charge(w: &mut Work, n: u64) -> Result<(), Stop> {
+    if w.charge(n) {
+        Ok(())
+    } else {
+        Err(Stop::Limit("work"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wire helpers
+// ---------------------------------------------------------------------------
+
+fn id_j(id: &Id) -> J {
+    J::obj(vec![("relation", J::s(&id.0)), ("key", J::s(&id.1))])
+}
+
+fn fields_j(f: &Fields) -> J {
+    J::Obj(f.iter().map(|(k, v)| (k.clone(), J::s(v))).collect())
+}
+
+fn rows_j(rows: &GRows) -> J {
+    J::Arr(
+        rows.iter()
+            .map(|(i, f)| J::obj(vec![("id", id_j(i)), ("fields", fields_j(f))]))
+            .collect(),
+    )
+}
+
+fn str_of(j: Option<&J>, what: &str) -> Result<String, Stop> {
+    match j {
+        Some(J::Str(s)) => Ok(s.clone()),
+        _ => invalid(format!("{what}: expected a string")),
+    }
+}
+
+fn row_id(j: Option<&J>, what: &str) -> Result<Id, Stop> {
+    let j = j.ok_or_else(|| Stop::Invalid(format!("{what}: missing")))?;
+    Ok((
+        str_of(j.get("relation"), what)?,
+        str_of(j.get("key"), what)?,
+    ))
+}
+
+fn text_map(j: Option<&J>, what: &str) -> Result<Fields, Stop> {
+    match j {
+        Some(J::Obj(m)) => m
+            .iter()
+            .map(|(k, v)| Ok((k.clone(), str_of(Some(v), what)?)))
+            .collect(),
+        _ => invalid(format!("{what}: expected an object")),
+    }
+}
+
+fn arr<'a>(j: &'a J, key: &str) -> &'a [J] {
+    match j.get(key) {
+        Some(J::Arr(v)) => v,
+        _ => &[],
+    }
+}
+
+fn unhex(s: &str) -> Option<Digest32> {
+    if s.len() != 64 || !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// Canonical digest of a logical row set (`brix.world.plan.rows@1`).
+pub fn rows_digest(rows: &GRows) -> Digest32 {
+    let mut w = CanonWriter::new();
+    w.write_tag("brix.world.plan.rows@1");
+    w.write_uint(rows.len() as u64);
+    for ((rel, key), fields) in rows {
+        w.write_str(rel);
+        w.write_str(key);
+        w.write_uint(fields.len() as u64);
+        for (k, v) in fields {
+            w.write_str(k);
+            w.write_str(v);
+        }
+    }
+    *w.digest(Domain::Value).as_bytes()
+}
+
+// ---------------------------------------------------------------------------
+// Gates
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    Add,
+    Remove,
+    Update,
+}
+
+#[derive(Clone, Debug)]
+pub enum On {
+    Row(String, Change),
+    Finish,
+}
+
+#[derive(Clone, Debug)]
+pub struct Gate {
+    pub name: String,
+    pub authorization: bool,
+    pub on: On,
+    pub formula: J,
+}
+
+/// `[{name, role: authorization|integrity, on: {relation, change}|"finish",
+/// formula}]`.
+pub fn decode_gates(j: &J) -> Result<Vec<Gate>, OErr> {
+    let J::Arr(items) = j else {
+        return Err(OErr::new("$.gates", "expected an array"));
+    };
+    let mut out = Vec::new();
+    for (i, g) in items.iter().enumerate() {
+        let p = format!("$.gates[{i}]");
+        let text = |k: &str| match g.get(k) {
+            Some(J::Str(s)) => Ok(s.clone()),
+            _ => Err(OErr::new(format!("{p}.{k}"), "expected a string")),
+        };
+        let authorization = match text("role")?.as_str() {
+            "authorization" => true,
+            "integrity" => false,
+            _ => return Err(OErr::new(format!("{p}.role"), "unknown role")),
+        };
+        let on = match g.get("on") {
+            Some(J::Str(s)) if s == "finish" => On::Finish,
+            Some(o) => {
+                let relation = match o.get("relation") {
+                    Some(J::Str(s)) => s.clone(),
+                    _ => return Err(OErr::new(format!("{p}.on.relation"), "expected a string")),
+                };
+                let change = match o.get("change") {
+                    Some(J::Str(s)) if s == "add" => Change::Add,
+                    Some(J::Str(s)) if s == "remove" => Change::Remove,
+                    Some(J::Str(s)) if s == "update" => Change::Update,
+                    _ => return Err(OErr::new(format!("{p}.on.change"), "unknown change")),
+                };
+                On::Row(relation, change)
+            }
+            None => return Err(OErr::new(format!("{p}.on"), "missing field")),
+        };
+        out.push(Gate {
+            name: text("name")?,
+            authorization,
+            on,
+            formula: g
+                .get("formula")
+                .cloned()
+                .ok_or_else(|| OErr::new(format!("{p}.formula"), "missing field"))?,
+        });
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// The goal's rewire structure
+// ---------------------------------------------------------------------------
+
+struct Spec {
+    manifest: Digest32,
+    /// (victim, into)
+    rewires: Vec<(Id, Id)>,
+    revise: Vec<(Id, Fields)>,
+    /// (relation, arrow, victim)
+    retire: Vec<(String, String, Id)>,
+}
+
+fn decode_spec(goal: &J) -> Result<Spec, Stop> {
+    let origin = goal
+        .get("origin")
+        .ok_or_else(|| Stop::Invalid("goal.origin: missing".into()))?;
+    let pin = dec_pin(origin, "$.goal.origin").map_err(|e| Stop::Invalid(e.reason))?;
+    let spec = goal
+        .get("spec")
+        .ok_or_else(|| Stop::Invalid("goal.spec: missing".into()))?;
+    let mut rewires = Vec::new();
+    for r in arr(spec, "rewires") {
+        rewires.push((
+            row_id(r.get("victim"), "rewire victim")?,
+            row_id(r.get("into"), "rewire into")?,
+        ));
+    }
+    let mut revise = Vec::new();
+    for r in arr(spec, "revise") {
+        revise.push((
+            row_id(r.get("row"), "revision row")?,
+            text_map(r.get("set"), "revision set")?,
+        ));
+    }
+    let mut retire = Vec::new();
+    for r in arr(spec, "retire") {
+        retire.push((
+            str_of(r.get("relation"), "retire relation")?,
+            str_of(r.get("arrow"), "retire arrow")?,
+            row_id(r.get("victim"), "retire victim")?,
+        ));
+    }
+    Ok(Spec {
+        manifest: pin.manifest_digest,
+        rewires,
+        revise,
+        retire,
+    })
+}
+
+struct Obligation {
+    source: Id,
+    source_fields: Fields,
+    successor: Id,
+    successor_fields: Fields,
+}
+
+fn successor_id(manifest: &Digest32, source: &Id, replaced: &[(String, Id, Id)]) -> Id {
+    let mut w = CanonWriter::new();
+    w.write_tag("brix.world.migration.rewire-key@1");
+    w.write_bytes(manifest);
+    w.write_str(&source.0);
+    w.write_str(&source.1);
+    for (arrow, victim, into) in replaced {
+        w.write_str(arrow);
+        w.write_str(&victim.0);
+        w.write_str(&victim.1);
+        w.write_str(&into.0);
+        w.write_str(&into.1);
+    }
+    (
+        source.0.clone(),
+        format!("rewire/{}", hex(w.digest(Domain::Value).as_bytes())),
+    )
+}
+
+fn retires(spec: &Spec, schema: &GSchema, id: &Id, fields: &Fields) -> bool {
+    spec.retire.iter().any(|(rel, arrow, victim)| {
+        id.0 == *rel
+            && fields.get(arrow) == Some(&victim.1)
+            && schema.arrows(rel).and_then(|a| a.get(arrow)) == Some(&victim.0)
+    })
+}
+
+fn obligations(
+    spec: &Spec,
+    schema: &GSchema,
+    sources: &[(u64, GRows)],
+    work: &mut Work,
+) -> Result<Vec<Obligation>, Stop> {
+    for (rel, arrow, victim) in &spec.retire {
+        if schema.arrows(rel).and_then(|a| a.get(arrow)) != Some(&victim.0) {
+            return invalid("a retirement names an undeclared relation or arrow");
+        }
+    }
+    let victims: BTreeMap<&Id, &Id> = spec.rewires.iter().map(|(v, i)| (v, i)).collect();
+    let mut out: Vec<(u64, Obligation)> = Vec::new();
+    for (seq, rows) in sources {
+        for (id, fields) in rows {
+            charge(work, 1)?;
+            let Some(arrows) = schema.arrows(&id.0) else {
+                continue;
+            };
+            if retires(spec, schema, id, fields) {
+                continue;
+            }
+            let mut replaced: Vec<(String, Id, Id)> = Vec::new();
+            for (arrow, target_rel) in arrows {
+                let Some(key) = fields.get(arrow) else {
+                    continue;
+                };
+                let target = (target_rel.clone(), key.clone());
+                if let Some(into) = victims.get(&target) {
+                    replaced.push((arrow.clone(), target, (*into).clone()));
+                }
+            }
+            if replaced.is_empty() {
+                continue;
+            }
+            if victims.contains_key(id) {
+                return invalid("a victim row is itself a source of the rewire");
+            }
+            if let Some((_, existing)) = out.iter().find(|(_, o)| o.source == *id) {
+                if existing.source_fields != *fields {
+                    return invalid("a source row differs across enrolled pins");
+                }
+                continue;
+            }
+            let successor = successor_id(&spec.manifest, id, &replaced);
+            let mut successor_fields = fields.clone();
+            for (arrow, _, into) in &replaced {
+                successor_fields.insert(arrow.clone(), into.1.clone());
+            }
+            out.push((
+                *seq,
+                Obligation {
+                    source: id.clone(),
+                    source_fields: fields.clone(),
+                    successor,
+                    successor_fields,
+                },
+            ));
+        }
+    }
+    out.sort_by(|a, b| (a.0, &a.1.source).cmp(&(b.0, &b.1.source)));
+    Ok(out.into_iter().map(|(_, o)| o).collect())
+}
+
+// ---------------------------------------------------------------------------
+// The ground target
+// ---------------------------------------------------------------------------
+
+/// What the migration chase demands (supplied by the caller from the
+/// oracle's own chase, with the chase-local producer events).
+pub struct MigOut {
+    pub demanded: Vec<(Id, Fields, BTreeSet<u64>)>,
+    pub denied: usize,
+    pub clash: Option<J>,
+    pub open: usize,
+    /// `(row, reason)` of a generated-key conflict.
+    pub conflicts: Vec<(Id, String)>,
+}
+
+struct Target {
+    rows: GRows,
+    producers: BTreeMap<Id, BTreeSet<u64>>,
+}
+
+fn blocker(kind: &str, rest: Vec<(&str, J)>) -> J {
+    J::kind(kind, rest)
+}
+
+enum Derived {
+    Target(Target),
+    Blocked(Vec<J>),
+}
+
+fn derive_target(
+    spec: &Spec,
+    schema: &GSchema,
+    obs: &[Obligation],
+    demanded: &[(Id, Fields, BTreeSet<u64>)],
+    frame: &GRows,
+    now: &GRows,
+    work: &mut Work,
+) -> Result<Derived, Stop> {
+    let victims: BTreeSet<&Id> = spec.rewires.iter().map(|(v, _)| v).collect();
+    let sources: BTreeSet<&Id> = obs.iter().map(|o| &o.source).collect();
+    let revised: BTreeSet<&Id> = spec.revise.iter().map(|(r, _)| r).collect();
+    let retiring: BTreeSet<Id> = frame
+        .iter()
+        .filter(|(id, f)| retires(spec, schema, id, f))
+        .map(|(id, _)| id.clone())
+        .collect();
+    let mut blockers: Vec<J> = Vec::new();
+    let mut target = now.clone();
+    let mut producers: BTreeMap<Id, BTreeSet<u64>> = BTreeMap::new();
+
+    for (id, fields) in frame {
+        charge(work, 1)?;
+        if sources.contains(id)
+            || victims.contains(id)
+            || revised.contains(id)
+            || retiring.contains(id)
+        {
+            continue;
+        }
+        if now.get(id) != Some(fields) {
+            blockers.push(blocker("foreign_edit", vec![("row", id_j(id))]));
+        }
+    }
+    let mut released: BTreeSet<Id> = BTreeSet::new();
+    for (event, ob) in obs.iter().enumerate() {
+        charge(work, 1 + ob.successor_fields.len() as u64)?;
+        match (now.get(&ob.source), now.get(&ob.successor)) {
+            (Some(actual), _) if *actual != ob.source_fields => {
+                blockers.push(blocker("source_changed", vec![("row", id_j(&ob.source))]));
+            }
+            (Some(_), Some(actual)) if *actual == ob.successor_fields => {
+                released.insert(ob.source.clone());
+                target.remove(&ob.source);
+            }
+            (Some(_), Some(_)) => blockers.push(blocker(
+                "successor_occupied",
+                vec![
+                    ("source", id_j(&ob.source)),
+                    ("successor", id_j(&ob.successor)),
+                ],
+            )),
+            (Some(_), None) => {
+                released.insert(ob.source.clone());
+                target.remove(&ob.source);
+                target.insert(ob.successor.clone(), ob.successor_fields.clone());
+                producers
+                    .entry(ob.successor.clone())
+                    .or_default()
+                    .insert(event as u64);
+            }
+            (None, Some(actual)) if *actual != ob.successor_fields => blockers.push(blocker(
+                "successor_occupied",
+                vec![
+                    ("source", id_j(&ob.source)),
+                    ("successor", id_j(&ob.successor)),
+                ],
+            )),
+            (None, Some(_)) => {}
+            (None, None) => {
+                target.insert(ob.successor.clone(), ob.successor_fields.clone());
+                producers
+                    .entry(ob.successor.clone())
+                    .or_default()
+                    .insert(event as u64);
+            }
+        }
+    }
+    let offset = obs.len() as u64;
+    for (id, fields, prod) in demanded {
+        charge(work, 1 + fields.len() as u64)?;
+        match now.get(id) {
+            None => {
+                target.insert(id.clone(), fields.clone());
+                producers
+                    .entry(id.clone())
+                    .or_default()
+                    .extend(prod.iter().map(|e| offset + e));
+            }
+            Some(f) if fields.iter().all(|(k, v)| f.get(k) == Some(v)) => {}
+            Some(_) => blockers.push(blocker(
+                "null_conflict",
+                vec![
+                    ("row", id_j(id)),
+                    (
+                        "reason",
+                        J::s("demanded row key is occupied by an incompatible row"),
+                    ),
+                ],
+            )),
+        }
+    }
+    for row in &retiring {
+        charge(work, 1)?;
+        if let Some(fields) = now.get(row) {
+            if frame.get(row) != Some(fields) {
+                blockers.push(blocker("foreign_edit", vec![("row", id_j(row))]));
+            }
+            target.remove(row);
+        }
+    }
+    for victim in &victims {
+        charge(work, 1)?;
+        if let Some(fields) = now.get(*victim) {
+            if frame.get(*victim) != Some(fields) {
+                blockers.push(blocker("foreign_edit", vec![("row", id_j(victim))]));
+            }
+            target.remove(*victim);
+        }
+    }
+    for (row, set) in &spec.revise {
+        charge(work, 1 + set.len() as u64)?;
+        if schema.arrows(&row.0).is_none() {
+            blockers.push(blocker("target_missing", vec![("row", id_j(row))]));
+            continue;
+        }
+        let mut bad = false;
+        for field in set.keys() {
+            if !schema.has_attribute(&row.0, field) {
+                blockers.push(blocker(
+                    "bad_revision",
+                    vec![("row", id_j(row)), ("field", J::s(field))],
+                ));
+                bad = true;
+            }
+        }
+        let (Some(original), Some(current)) = (frame.get(row), now.get(row)) else {
+            blockers.push(blocker("target_missing", vec![("row", id_j(row))]));
+            continue;
+        };
+        if bad {
+            continue;
+        }
+        let mut revised_fields = original.clone();
+        revised_fields.extend(set.iter().map(|(k, v)| (k.clone(), v.clone())));
+        if *current == revised_fields {
+        } else if current == original {
+            target.insert(row.clone(), revised_fields);
+        } else {
+            blockers.push(blocker("foreign_edit", vec![("row", id_j(row))]));
+        }
+    }
+    for (_, into) in &spec.rewires {
+        if !now.contains_key(into) {
+            blockers.push(blocker("target_missing", vec![("row", id_j(into))]));
+        }
+    }
+    for (id, fields) in now {
+        charge(work, 1)?;
+        if released.contains(id) || retiring.contains(id) {
+            continue;
+        }
+        let Some(arrows) = schema.arrows(&id.0) else {
+            continue;
+        };
+        for (arrow, target_rel) in arrows {
+            let Some(key) = fields.get(arrow) else {
+                continue;
+            };
+            let t = (target_rel.clone(), key.clone());
+            if (victims.contains(&t) && !victims.contains(id))
+                || released.contains(&t)
+                || retiring.contains(&t)
+            {
+                blockers.push(blocker(
+                    "foreign_reference",
+                    vec![
+                        ("source", id_j(id)),
+                        ("arrow", J::s(arrow)),
+                        ("target", id_j(&t)),
+                    ],
+                ));
+            }
+        }
+    }
+    if blockers.is_empty() {
+        Ok(Derived::Target(Target {
+            rows: target,
+            producers,
+        }))
+    } else {
+        Ok(Derived::Blocked(sort_set_by_canon(blockers)))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The diff
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    Add,
+    Update,
+    Delete,
+}
+
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Kind::Add => "add",
+            Kind::Update => "update",
+            Kind::Delete => "delete",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Owner {
+    Event(u64),
+    Row(Id),
+}
+
+#[derive(Clone, Debug)]
+pub struct Rule {
+    left: GRows,
+    interface: GRows,
+    right: GRows,
+}
+
+#[derive(Clone, Debug)]
+pub struct Step {
+    pub id: Digest32,
+    kind: Kind,
+    origins: BTreeSet<u64>,
+    owner: Owner,
+    rule: Rule,
+    members: Vec<Id>,
+    context: BTreeSet<Id>,
+    reads_new: bool,
+}
+
+fn owner_j(o: &Owner) -> J {
+    match o {
+        Owner::Event(e) => J::obj(vec![("kind", J::s("event")), ("value", J::Int(*e as i128))]),
+        Owner::Row(id) => J::obj(vec![("kind", J::s("row")), ("value", id_j(id))]),
+    }
+}
+
+fn body_j(s: &Step) -> J {
+    J::obj(vec![
+        ("kind", J::s(s.kind.name())),
+        (
+            "origins",
+            J::Arr(sort_set_by_canon(
+                s.origins.iter().map(|e| J::Int(i128::from(*e))).collect(),
+            )),
+        ),
+        ("owner", owner_j(&s.owner)),
+        (
+            "rule",
+            J::obj(vec![
+                ("left", rows_j(&s.rule.left)),
+                ("interface", rows_j(&s.rule.interface)),
+                ("right", rows_j(&s.rule.right)),
+            ]),
+        ),
+    ])
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Edge {
+    pub from: Digest32,
+    pub to: Digest32,
+    /// Declaration order: arrow, delete_order, key_reuse, gate_barrier, because.
+    pub kind: u8,
+}
+
+const EDGE_NAMES: [&str; 5] = [
+    "arrow",
+    "delete_order",
+    "key_reuse",
+    "gate_barrier",
+    "because",
+];
+
+fn heights(schema: &GSchema) -> Result<BTreeMap<String, u32>, Stop> {
+    fn go(
+        schema: &GSchema,
+        rel: &str,
+        done: &mut BTreeMap<String, u32>,
+        open: &mut Vec<String>,
+    ) -> Result<u32, Stop> {
+        if let Some(h) = done.get(rel) {
+            return Ok(*h);
+        }
+        if open.iter().any(|r| r == rel) {
+            return invalid("catalogue arrows are cyclic");
+        }
+        let Some(arrows) = schema.arrows(rel) else {
+            return invalid(format!("unknown relation {rel}"));
+        };
+        open.push(rel.to_owned());
+        let mut h = 0;
+        for t in arrows.values() {
+            h = h.max(1 + go(schema, t, done, open)?);
+        }
+        open.pop();
+        done.insert(rel.to_owned(), h);
+        Ok(h)
+    }
+    let mut done = BTreeMap::new();
+    for r in schema.relation_names() {
+        go(schema, &r, &mut done, &mut Vec::new())?;
+    }
+    Ok(done)
+}
+
+fn arrow_targets(schema: &GSchema, id: &Id, f: &Fields) -> Vec<Id> {
+    schema
+        .arrows(&id.0)
+        .map(|a| {
+            a.iter()
+                .filter_map(|(arrow, t)| f.get(arrow).map(|k| (t.clone(), k.clone())))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn arrow_signature(schema: &GSchema, id: &Id, f: &Fields) -> Vec<(String, String)> {
+    schema
+        .arrows(&id.0)
+        .map(|a| {
+            a.keys()
+                .filter_map(|k| f.get(k).map(|v| (k.clone(), v.clone())))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Transitive arrow targets of `seeds` outside `exclude`, read at `rows`.
+fn closure(
+    schema: &GSchema,
+    rows: &GRows,
+    seeds: &[Id],
+    exclude: &BTreeSet<Id>,
+    work: &mut Work,
+) -> Result<Result<GRows, Id>, Stop> {
+    let mut queue: Vec<Id> = Vec::new();
+    for s in seeds {
+        if let Some(f) = rows.get(s) {
+            queue.extend(arrow_targets(schema, s, f));
+        }
+    }
+    let mut seen: BTreeSet<Id> = BTreeSet::new();
+    let mut out = GRows::new();
+    while !queue.is_empty() {
+        queue.sort();
+        queue.dedup();
+        let id = queue.remove(0);
+        charge(work, 1)?;
+        if exclude.contains(&id) || !seen.insert(id.clone()) {
+            continue;
+        }
+        let Some(f) = rows.get(&id) else {
+            return Ok(Err(id));
+        };
+        queue.extend(arrow_targets(schema, &id, f));
+        out.insert(id, f.clone());
+    }
+    Ok(Ok(out))
+}
+
+fn finish_step(s: &mut Step) {
+    s.id = doc_digest(STEP_FORMAT, &body_j(s));
+}
+
+struct Graph {
+    steps: Vec<Step>,
+    edges: Vec<Edge>,
+}
+
+fn diff(schema: &GSchema, now: &GRows, target: &Target, work: &mut Work) -> Result<Graph, Stop> {
+    let h = heights(schema)?;
+    let t = &target.rows;
+    let mut adds: Vec<Id> = Vec::new();
+    let mut deletes: Vec<Id> = Vec::new();
+    let mut updates: Vec<Id> = Vec::new();
+    let mut reuse: BTreeSet<Id> = BTreeSet::new();
+    let keys: BTreeSet<&Id> = now.keys().chain(t.keys()).collect();
+    for id in keys {
+        charge(work, 1)?;
+        match (now.get(id), t.get(id)) {
+            (None, Some(_)) => adds.push(id.clone()),
+            (Some(_), None) => deletes.push(id.clone()),
+            (Some(old), Some(new)) if old != new => {
+                if arrow_signature(schema, id, old) == arrow_signature(schema, id, new) {
+                    updates.push(id.clone());
+                } else {
+                    deletes.push(id.clone());
+                    adds.push(id.clone());
+                    reuse.insert(id.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    let owner_of = |id: &Id| match target.producers.get(id).and_then(|s| s.iter().next()) {
+        Some(e) => Owner::Event(*e),
+        None => Owner::Row(id.clone()),
+    };
+    let support = |ids: &[Id]| -> BTreeSet<u64> {
+        ids.iter()
+            .filter_map(|i| target.producers.get(i))
+            .flatten()
+            .copied()
+            .collect()
+    };
+    let blank = |kind, owner, origins, rule, members: Vec<Id>, context, reads_new| Step {
+        id: [0; 32],
+        kind,
+        origins,
+        owner,
+        rule,
+        members,
+        context,
+        reads_new,
+    };
+    let mut steps: Vec<Step> = Vec::new();
+    let mut groups: BTreeMap<(Owner, u32), Vec<Id>> = BTreeMap::new();
+    for id in &adds {
+        groups
+            .entry((owner_of(id), h[&id.0]))
+            .or_default()
+            .push(id.clone());
+    }
+    for ((owner, _), members) in groups {
+        let exclude: BTreeSet<Id> = members.iter().cloned().collect();
+        let ctx = match closure(schema, t, &members, &exclude, work)? {
+            Ok(c) => c,
+            Err(m) => {
+                return invalid(format!(
+                    "target row {}/{} is dangling in the ground target",
+                    m.0, m.1
+                ))
+            }
+        };
+        let mut right = ctx.clone();
+        for m in &members {
+            right.insert(m.clone(), t[m].clone());
+        }
+        let rule = Rule {
+            left: ctx.clone(),
+            interface: ctx.clone(),
+            right,
+        };
+        let origins = support(&members);
+        steps.push(blank(
+            Kind::Add,
+            owner,
+            origins,
+            rule,
+            members,
+            ctx.keys().cloned().collect(),
+            true,
+        ));
+    }
+    for id in &updates {
+        let exclude = BTreeSet::from([id.clone()]);
+        let ctx = match closure(schema, t, std::slice::from_ref(id), &exclude, work)? {
+            Ok(c) => c,
+            Err(m) => return invalid(format!("target row {}/{} is dangling", m.0, m.1)),
+        };
+        let mut left = ctx.clone();
+        left.insert(id.clone(), now[id].clone());
+        let mut right = ctx.clone();
+        right.insert(id.clone(), t[id].clone());
+        let rule = Rule {
+            left,
+            interface: ctx.clone(),
+            right,
+        };
+        steps.push(blank(
+            Kind::Update,
+            owner_of(id),
+            support(std::slice::from_ref(id)),
+            rule,
+            vec![id.clone()],
+            ctx.keys().cloned().collect(),
+            true,
+        ));
+    }
+    for id in &deletes {
+        let exclude = BTreeSet::from([id.clone()]);
+        let ctx = match closure(schema, now, std::slice::from_ref(id), &exclude, work)? {
+            Ok(c) => c,
+            Err(m) => return invalid(format!("current row {}/{} is dangling", m.0, m.1)),
+        };
+        let mut left = ctx.clone();
+        left.insert(id.clone(), now[id].clone());
+        let rule = Rule {
+            left,
+            interface: ctx.clone(),
+            right: ctx.clone(),
+        };
+        steps.push(blank(
+            Kind::Delete,
+            Owner::Row(id.clone()),
+            BTreeSet::new(),
+            rule,
+            vec![id.clone()],
+            ctx.keys().cloned().collect(),
+            false,
+        ));
+    }
+    for s in &mut steps {
+        finish_step(s);
+    }
+    steps.sort_by_key(|s| (s.kind, s.id));
+    if steps.windows(2).any(|w| w[0].id == w[1].id) {
+        return invalid("duplicate step id");
+    }
+    // Edges.
+    let mut produced_by: BTreeMap<Id, Digest32> = BTreeMap::new();
+    let mut destroyed_by: BTreeMap<Id, Digest32> = BTreeMap::new();
+    for s in &steps {
+        for m in &s.members {
+            if s.kind != Kind::Delete {
+                produced_by.insert(m.clone(), s.id);
+            }
+            if s.kind != Kind::Add {
+                destroyed_by.insert(m.clone(), s.id);
+            }
+        }
+    }
+    let mut edges: BTreeSet<Edge> = BTreeSet::new();
+    for s in &steps {
+        for c in &s.context {
+            charge(work, 1)?;
+            if s.reads_new {
+                if let Some(p) = produced_by.get(c).filter(|p| **p != s.id) {
+                    edges.insert(Edge {
+                        from: *p,
+                        to: s.id,
+                        kind: 0,
+                    });
+                }
+            } else if let Some(d) = destroyed_by.get(c).filter(|d| **d != s.id) {
+                edges.insert(Edge {
+                    from: s.id,
+                    to: *d,
+                    kind: 1,
+                });
+            }
+        }
+    }
+    for id in &reuse {
+        if let (Some(d), Some(a)) = (destroyed_by.get(id), produced_by.get(id)) {
+            edges.insert(Edge {
+                from: *d,
+                to: *a,
+                kind: 2,
+            });
+        }
+    }
+    let owner_step: BTreeMap<u64, Digest32> = steps
+        .iter()
+        .filter_map(|s| match s.owner {
+            Owner::Event(e) => Some((e, s.id)),
+            Owner::Row(_) => None,
+        })
+        .collect();
+    for s in &steps {
+        for o in &s.origins {
+            if let Some(owner) = owner_step.get(o).filter(|w| **w != s.id) {
+                edges.insert(Edge {
+                    from: *owner,
+                    to: s.id,
+                    kind: 4,
+                });
+            }
+        }
+    }
+    Ok(Graph {
+        steps,
+        edges: edges.into_iter().collect(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Checked application and gate simulation
+// ---------------------------------------------------------------------------
+
+/// Apply one step with the checked DPO discipline; `Err` is the refusal.
+fn apply_checked(rows: &mut GRows, schema: &GSchema, rule: &Rule) -> Result<(), String> {
+    for (id, f) in &rule.left {
+        if rows.get(id) != Some(f) {
+            return Err(format!(
+                "left row {}/{} does not match at the parent",
+                id.0, id.1
+            ));
+        }
+    }
+    let removed: Vec<Id> = rule
+        .left
+        .keys()
+        .filter(|k| !rule.interface.contains_key(*k))
+        .cloned()
+        .collect();
+    for id in &removed {
+        rows.remove(id);
+    }
+    let added: Vec<(&Id, &Fields)> = rule
+        .right
+        .iter()
+        .filter(|(k, _)| !rule.interface.contains_key(*k))
+        .collect();
+    for (id, f) in &added {
+        if rows.contains_key(*id) {
+            return Err(format!("key {}/{} is occupied", id.0, id.1));
+        }
+        rows.insert((*id).clone(), (*f).clone());
+    }
+    // Result validity: no arrow of any row points at an absent row.
+    for (id, f) in rows.iter() {
+        for t in arrow_targets(schema, id, f) {
+            if !rows.contains_key(&t) {
+                return Err(format!(
+                    "{}/{} would reference the absent {}/{}",
+                    id.0, id.1, t.0, t.1
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The row-level changes a step makes: `(id, change)`.
+fn changes(rule: &Rule) -> Vec<(Id, Change)> {
+    let mut out = Vec::new();
+    let gone: BTreeSet<&Id> = rule
+        .left
+        .keys()
+        .filter(|k| !rule.interface.contains_key(*k))
+        .collect();
+    let made: BTreeSet<&Id> = rule
+        .right
+        .keys()
+        .filter(|k| !rule.interface.contains_key(*k))
+        .collect();
+    for id in gone.union(&made) {
+        let c = match (gone.contains(*id), made.contains(*id)) {
+            (true, true) => Change::Update,
+            (true, false) => Change::Remove,
+            _ => Change::Add,
+        };
+        out.push(((*id).clone(), c));
+    }
+    out
+}
+
+enum Trial {
+    Accept(GRows),
+    Reject(String),
+}
+
+struct Sim<'a> {
+    schema: &'a GSchema,
+    gates: &'a [Gate],
+    target: &'a GRows,
+    work: &'a mut Work,
+}
+
+impl Sim<'_> {
+    fn gate(
+        &mut self,
+        g: &Gate,
+        rows: &GRows,
+        subject: Option<&Id>,
+    ) -> Result<Option<String>, Stop> {
+        let subject = subject.filter(|s| rows.contains_key(*s)).cloned();
+        match evaluate(
+            self.schema,
+            rows,
+            subject,
+            &g.formula,
+            self.work,
+            u64::MAX,
+            64,
+        ) {
+            GateOutcome::Judged { holds: true, .. } => Ok(None),
+            GateOutcome::Judged { holds: false, .. } => {
+                Ok(Some(format!("gate `{}` is violated", g.name)))
+            }
+            GateOutcome::Unresolved(why) => {
+                Ok(Some(format!("gate `{}` is unresolved: {why}", g.name)))
+            }
+            GateOutcome::Stopped(l) => Err(Stop::Limit(l)),
+        }
+    }
+
+    /// Simulate one unit (an ordered list of steps) at `parent`.
+    fn trial(&mut self, parent: &GRows, steps: &[&Step], last: bool) -> Result<Trial, Stop> {
+        let mut rows = parent.clone();
+        for s in steps {
+            if let Err(why) = apply_checked(&mut rows, self.schema, &s.rule) {
+                return Ok(Trial::Reject(why));
+            }
+        }
+        let gates = self.gates;
+        for s in steps {
+            for (id, change) in changes(&s.rule) {
+                for g in gates {
+                    let On::Row(rel, on) = &g.on else { continue };
+                    if *rel != id.0 || *on != change {
+                        continue;
+                    }
+                    let at = if g.authorization { parent } else { &rows };
+                    if let Some(why) = self.gate(g, at, Some(&id))? {
+                        return Ok(Trial::Reject(why));
+                    }
+                }
+            }
+        }
+        if last {
+            if rows != *self.target {
+                return Ok(Trial::Reject(
+                    "the last unit does not reach the ground target".into(),
+                ));
+            }
+            for g in gates {
+                if matches!(g.on, On::Finish) {
+                    if let Some(why) = self.gate(g, &rows, None)? {
+                        return Ok(Trial::Reject(why));
+                    }
+                }
+            }
+        }
+        Ok(Trial::Accept(rows))
+    }
+}
+
+enum Found {
+    Units(Vec<Vec<usize>>),
+    Exhausted(Vec<String>),
+    Unsupported(String),
+}
+
+struct Search<'a, 'b> {
+    sim: Sim<'a>,
+    graph: &'b Graph,
+    prereq: Vec<u32>,
+    full: u32,
+    failed: BTreeSet<(u32, usize)>,
+    witnesses: Vec<String>,
+}
+
+impl Search<'_, '_> {
+    fn solve(
+        &mut self,
+        rows: &GRows,
+        done: u32,
+        units_left: usize,
+        acc: &mut Vec<Vec<usize>>,
+    ) -> Result<bool, Stop> {
+        if units_left == 0 || self.failed.contains(&(done, units_left)) {
+            return Ok(false);
+        }
+        let mut chosen = Vec::new();
+        let ok = self.extend(rows, done, units_left, &mut chosen, 0, acc)?;
+        if !ok {
+            self.failed.insert((done, units_left));
+        }
+        Ok(ok)
+    }
+
+    fn extend(
+        &mut self,
+        rows: &GRows,
+        done: u32,
+        units_left: usize,
+        chosen: &mut Vec<usize>,
+        mask: u32,
+        acc: &mut Vec<Vec<usize>>,
+    ) -> Result<bool, Stop> {
+        // A shorter equal prefix comes first: try the unit as it stands.
+        if !chosen.is_empty() {
+            let after = done | mask;
+            if (units_left == 1) == (after == self.full)
+                && self.try_unit(rows, units_left, chosen, after, acc)?
+            {
+                return Ok(true);
+            }
+        }
+        for i in 0..self.graph.steps.len() {
+            let bit = 1u32 << i;
+            if (done | mask) & bit != 0 || self.prereq[i] & !(done | mask) != 0 {
+                continue;
+            }
+            chosen.push(i);
+            let found = self.extend(rows, done, units_left, chosen, mask | bit, acc)?;
+            chosen.pop();
+            if found {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn try_unit(
+        &mut self,
+        rows: &GRows,
+        units_left: usize,
+        chosen: &[usize],
+        after: u32,
+        acc: &mut Vec<Vec<usize>>,
+    ) -> Result<bool, Stop> {
+        charge(self.sim.work, 1 + chosen.len() as u64)?;
+        let steps: Vec<&Step> = chosen.iter().map(|i| &self.graph.steps[*i]).collect();
+        let last = units_left == 1;
+        match self.sim.trial(rows, &steps, last)? {
+            Trial::Reject(why) => {
+                if self.witnesses.len() < 16 && !self.witnesses.contains(&why) {
+                    self.witnesses.push(why);
+                }
+                Ok(false)
+            }
+            Trial::Accept(child) => {
+                acc.push(chosen.to_vec());
+                if last || self.solve(&child, after, units_left - 1, acc)? {
+                    return Ok(true);
+                }
+                acc.pop();
+                Ok(false)
+            }
+        }
+    }
+}
+
+fn schedule(
+    graph: &Graph,
+    now: &GRows,
+    schema: &GSchema,
+    gates: &[Gate],
+    target: &GRows,
+    work: &mut Work,
+) -> Result<Found, Stop> {
+    let n = graph.steps.len();
+    if n > MAX_STEPS {
+        return Ok(Found::Unsupported(format!(
+            "diff has {n} steps; the exhaustive search profile allows {MAX_STEPS}"
+        )));
+    }
+    let index: BTreeMap<Digest32, usize> = graph
+        .steps
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.id, i))
+        .collect();
+    let mut prereq = vec![0u32; n];
+    for e in graph.edges.iter().filter(|e| e.kind != 4) {
+        let (Some(&a), Some(&b)) = (index.get(&e.from), index.get(&e.to)) else {
+            return Ok(Found::Unsupported("edge names an unknown step".into()));
+        };
+        prereq[b] |= 1 << a;
+    }
+    let full = (1u32 << n) - 1;
+    let mut done = 0u32;
+    while let Some(i) = (0..n).find(|i| done & (1 << i) == 0 && prereq[*i] & !done == 0) {
+        done |= 1 << i;
+    }
+    if done != full {
+        return Ok(Found::Unsupported(
+            "structural prerequisites are cyclic".into(),
+        ));
+    }
+    let mut search = Search {
+        sim: Sim {
+            schema,
+            gates,
+            target,
+            work,
+        },
+        graph,
+        prereq,
+        full,
+        failed: BTreeSet::new(),
+        witnesses: Vec::new(),
+    };
+    for k in 1..=n {
+        let mut acc = Vec::new();
+        if search.solve(now, 0, k, &mut acc)? {
+            return Ok(Found::Units(acc));
+        }
+    }
+    Ok(Found::Exhausted(search.witnesses))
+}
+
+// ---------------------------------------------------------------------------
+// plot
+// ---------------------------------------------------------------------------
+
+pub struct PlanIn<'a> {
+    pub schema: &'a GSchema,
+    pub goal: &'a J,
+    /// Source pins' rows in canonical order: `(revision_seq, rows)`.
+    pub sources: Vec<(u64, GRows)>,
+    pub frame: GRows,
+    pub now: GRows,
+    pub gates: Vec<Gate>,
+    /// A `brix.oracle.goal@1` document judged at the ground target.
+    pub final_check: Option<&'a J>,
+    pub mig: Option<MigOut>,
+}
+
+pub struct Unit {
+    pub steps: Vec<usize>,
+    pub before: Digest32,
+    pub after: Digest32,
+}
+
+pub struct Plan {
+    graph: Graph,
+    pub units: Vec<Unit>,
+    pub target: GRows,
+}
+
+impl Plan {
+    pub fn steps_j(&self) -> J {
+        J::Arr(
+            self.graph
+                .steps
+                .iter()
+                .map(|s| J::obj(vec![("id", J::Str(hex(&s.id))), ("body", body_j(s))]))
+                .collect(),
+        )
+    }
+    pub fn edges_j(&self) -> J {
+        J::Arr(
+            self.graph
+                .edges
+                .iter()
+                .map(|e| {
+                    J::obj(vec![
+                        ("from", J::Str(hex(&e.from))),
+                        ("to", J::Str(hex(&e.to))),
+                        ("kind", J::s(EDGE_NAMES[usize::from(e.kind)])),
+                    ])
+                })
+                .collect(),
+        )
+    }
+    pub fn units_j(&self) -> J {
+        J::Arr(
+            self.units
+                .iter()
+                .map(|u| {
+                    J::obj(vec![
+                        (
+                            "steps",
+                            J::Arr(
+                                u.steps
+                                    .iter()
+                                    .map(|i| J::Str(hex(&self.graph.steps[*i].id)))
+                                    .collect(),
+                            ),
+                        ),
+                        ("before", J::Str(hex(&u.before))),
+                        ("after", J::Str(hex(&u.after))),
+                    ])
+                })
+                .collect(),
+        )
+    }
+    pub fn step_ids(&self) -> Vec<Digest32> {
+        self.graph.steps.iter().map(|s| s.id).collect()
+    }
+}
+
+pub enum PlotOut {
+    Ready(Box<Plan>),
+    Satisfied { checked: bool },
+    Blocked(Vec<J>),
+    NeedsBindings(usize),
+    Contradicted(J),
+}
+
+const STRUCTURAL: [&str; 6] = [
+    "frame",
+    "retired:",
+    "retired-directive:",
+    "successor:",
+    "source-released:",
+    "no-reference-to-victim",
+];
+
+/// Unsatisfied constraint items of the final check at `rows`.
+fn violated(check: &J, rows: &GRows, work: &mut Work) -> Result<Vec<String>, Stop> {
+    match crate::goal::check(check, rows, work).map_err(|e| Stop::Invalid(e.reason))? {
+        crate::goal::GoalOutcome::Stopped(l) => Err(Stop::Limit(l)),
+        crate::goal::GoalOutcome::Checked(items) => Ok(items
+            .into_iter()
+            .filter(|i| !i.satisfied && !STRUCTURAL.iter().any(|p| i.name.starts_with(p)))
+            .map(|i| i.name)
+            .collect()),
+    }
+}
+
+pub fn plot(inp: &PlanIn, work: &mut Work) -> Result<PlotOut, Stop> {
+    let spec = decode_spec(inp.goal)?;
+    if let Some(m) = &inp.mig {
+        if let Some(c) = &m.clash {
+            return Ok(PlotOut::Contradicted(c.clone()));
+        }
+        if m.denied > 0 {
+            return Ok(PlotOut::Blocked(vec![blocker(
+                "denied",
+                vec![("count", J::Int(m.denied as i128))],
+            )]));
+        }
+        if m.open > 0 {
+            return Ok(PlotOut::NeedsBindings(m.open));
+        }
+        if !m.conflicts.is_empty() {
+            return Ok(PlotOut::Blocked(
+                m.conflicts
+                    .iter()
+                    .map(|(row, why)| {
+                        blocker(
+                            "null_conflict",
+                            vec![("row", id_j(row)), ("reason", J::s(why))],
+                        )
+                    })
+                    .collect(),
+            ));
+        }
+    }
+    let obs = obligations(&spec, inp.schema, &inp.sources, work)?;
+    let empty = Vec::new();
+    let demanded = inp.mig.as_ref().map_or(&empty, |m| &m.demanded);
+    let target = match derive_target(
+        &spec, inp.schema, &obs, demanded, &inp.frame, &inp.now, work,
+    )? {
+        Derived::Blocked(b) => return Ok(PlotOut::Blocked(b)),
+        Derived::Target(t) => t,
+    };
+    if let Some(check) = inp.final_check {
+        let bad = violated(check, &target.rows, work)?;
+        if !bad.is_empty() {
+            return Ok(PlotOut::Blocked(
+                bad.into_iter()
+                    .map(|n| {
+                        blocker(
+                            "unit",
+                            vec![("reason", J::Str(format!("final rows violate {n}")))],
+                        )
+                    })
+                    .collect(),
+            ));
+        }
+    }
+    let graph = diff(inp.schema, &inp.now, &target, work)?;
+    if graph.steps.is_empty() {
+        return Ok(match inp.final_check {
+            None => PlotOut::Satisfied { checked: false },
+            Some(check) => {
+                match crate::goal::check(check, &inp.now, work)
+                    .map_err(|e| Stop::Invalid(e.reason))?
+                {
+                    crate::goal::GoalOutcome::Stopped(l) => return Err(Stop::Limit(l)),
+                    crate::goal::GoalOutcome::Checked(items) => {
+                        let open: Vec<J> = items
+                            .iter()
+                            .filter(|i| !i.satisfied)
+                            .map(|i| blocker("unit", vec![("reason", J::s(&i.name))]))
+                            .collect();
+                        if open.is_empty() {
+                            PlotOut::Satisfied { checked: true }
+                        } else {
+                            PlotOut::Blocked(open)
+                        }
+                    }
+                }
+            }
+        });
+    }
+    match schedule(&graph, &inp.now, inp.schema, &inp.gates, &target.rows, work)? {
+        Found::Exhausted(w) => Ok(PlotOut::Blocked(
+            w.into_iter()
+                .map(|r| blocker("unit", vec![("reason", J::Str(r))]))
+                .collect(),
+        )),
+        Found::Unsupported(r) => Ok(PlotOut::Blocked(vec![blocker(
+            "unit",
+            vec![("reason", J::Str(r))],
+        )])),
+        Found::Units(order) => {
+            let mut rows = inp.now.clone();
+            let mut units = Vec::new();
+            for unit in order {
+                let before = rows_digest(&rows);
+                for i in &unit {
+                    let r = &graph.steps[*i].rule;
+                    for id in r.left.keys().filter(|k| !r.interface.contains_key(*k)) {
+                        rows.remove(id);
+                    }
+                    for (id, f) in r
+                        .right
+                        .iter()
+                        .filter(|(k, _)| !r.interface.contains_key(*k))
+                    {
+                        rows.insert(id.clone(), f.clone());
+                    }
+                }
+                units.push(Unit {
+                    steps: unit,
+                    before,
+                    after: rows_digest(&rows),
+                });
+            }
+            Ok(PlotOut::Ready(Box::new(Plan {
+                graph,
+                units,
+                target: target.rows,
+            })))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// verify_plan
+// ---------------------------------------------------------------------------
+
+/// The refusal name and detail for a supplied plan that is not the derived
+/// one, or `None` when it is the canonical plan.
+pub fn diagnose(
+    derived: &Plan,
+    supplied: &J,
+    inp: &PlanIn,
+    work: &mut Work,
+) -> Result<Option<(&'static str, J)>, Stop> {
+    let refuse = |why, detail| Ok(Some((why, detail)));
+    // Steps: every supplied id must be the digest of its own body.
+    let mut got: Vec<(Digest32, &J)> = Vec::new();
+    for s in arr(supplied, "steps") {
+        let (Some(J::Str(id)), Some(body)) = (s.get("id"), s.get("body")) else {
+            return refuse("step_is_malformed", J::Null);
+        };
+        let Some(id) = unhex(id) else {
+            return refuse("step_is_malformed", J::Null);
+        };
+        if doc_digest(STEP_FORMAT, body) != id {
+            return refuse("step_id_is_not_its_body_digest", J::Str(hex(&id)));
+        }
+        got.push((id, s));
+    }
+    let want: Vec<Digest32> = derived.step_ids();
+    let have: BTreeSet<Digest32> = got.iter().map(|(i, _)| *i).collect();
+    let need: BTreeSet<Digest32> = want.iter().copied().collect();
+    if have.len() != got.len() {
+        return refuse("steps_extra", J::s("duplicate step"));
+    }
+    let list = |s: Vec<&Digest32>| J::Arr(s.into_iter().map(|d| J::Str(hex(d))).collect());
+    let missing: Vec<&Digest32> = need.difference(&have).collect();
+    if !missing.is_empty() {
+        return refuse("steps_missing", list(missing));
+    }
+    let extra: Vec<&Digest32> = have.difference(&need).collect();
+    if !extra.is_empty() {
+        return refuse("steps_extra", list(extra));
+    }
+    if got.iter().map(|(i, _)| *i).collect::<Vec<_>>() != want {
+        return refuse("steps_misordered", J::Null);
+    }
+    // Edges.
+    let derived_edges = derived.edges_j();
+    let (J::Arr(want_e), got_e) = (&derived_edges, arr(supplied, "edges")) else {
+        unreachable!()
+    };
+    let key = |j: &J| canon(j);
+    let wset: BTreeSet<Vec<u8>> = want_e.iter().map(key).collect();
+    let gset: BTreeSet<Vec<u8>> = got_e.iter().map(key).collect();
+    if wset.difference(&gset).next().is_some() {
+        return refuse("edges_missing", J::Null);
+    }
+    if gset.difference(&wset).next().is_some() || gset.len() != got_e.len() {
+        return refuse("edges_extra", J::Null);
+    }
+    if want_e.iter().map(key).collect::<Vec<_>>() != got_e.iter().map(key).collect::<Vec<_>>() {
+        return refuse("edges_misordered", J::Null);
+    }
+    // Units: replay the supplied schedule independently.
+    let index: BTreeMap<Digest32, usize> = want.iter().enumerate().map(|(i, d)| (*d, i)).collect();
+    let mut prereq = vec![0u32; want.len()];
+    for e in derived.graph.edges.iter().filter(|e| e.kind != 4) {
+        prereq[index[&e.to]] |= 1 << index[&e.from];
+    }
+    let units = arr(supplied, "units");
+    let mut done = 0u32;
+    let mut rows = inp.now.clone();
+    let mut sim = Sim {
+        schema: inp.schema,
+        gates: &inp.gates,
+        target: &derived.target,
+        work,
+    };
+    for (n, u) in units.iter().enumerate() {
+        let mut chosen = Vec::new();
+        for s in arr(u, "steps") {
+            let Some(i) = (match s {
+                J::Str(h) => unhex(h).and_then(|d| index.get(&d).copied()),
+                _ => None,
+            }) else {
+                return refuse("unit_names_an_unknown_step", J::Int(n as i128));
+            };
+            if done & (1 << i) != 0 || chosen.contains(&i) {
+                return refuse("unit_repeats_a_step", J::Int(n as i128));
+            }
+            if prereq[i] & !(done | chosen.iter().fold(0, |m, c| m | (1u32 << c))) != 0 {
+                return refuse("unit_order_violates_an_edge", J::Int(n as i128));
+            }
+            chosen.push(i);
+        }
+        if chosen.is_empty() {
+            return refuse("unit_is_empty", J::Int(n as i128));
+        }
+        done |= chosen.iter().fold(0, |m, c| m | (1u32 << c));
+        let last = n + 1 == units.len();
+        let steps: Vec<&Step> = chosen.iter().map(|i| &derived.graph.steps[*i]).collect();
+        let before = rows_digest(&rows);
+        if u.get("before").map(canon) != Some(canon(&J::Str(hex(&before)))) {
+            return refuse("unit_digest_mismatch", J::Int(n as i128));
+        }
+        match sim.trial(&rows, &steps, last)? {
+            Trial::Reject(why) => {
+                return refuse(
+                    "unit_gate_or_application_fails",
+                    J::obj(vec![("unit", J::Int(n as i128)), ("reason", J::Str(why))]),
+                )
+            }
+            Trial::Accept(child) => rows = child,
+        }
+        if u.get("after").map(canon) != Some(canon(&J::Str(hex(&rows_digest(&rows))))) {
+            return refuse("unit_digest_mismatch", J::Int(n as i128));
+        }
+    }
+    if done != (1u32 << want.len()) - 1 {
+        return refuse("plan_does_not_cover_the_diff", J::Null);
+    }
+    // A valid schedule that is not the winner is still refused.
+    let derived_units = derived.units_j();
+    if canon(&derived_units) != canon(&J::Arr(units.to_vec())) {
+        return refuse("not_the_canonical_schedule", J::Null);
+    }
+    Ok(None)
+}

@@ -1629,6 +1629,10 @@ pub struct Meter {
     depth_now: u32,
     live_rows: Arc<AtomicU64>,
     live_nulls: Arc<AtomicU64>,
+    /// The operator's kernel proof allowance (`--limit kernel_steps`), when
+    /// one was set. Read paths that replay policy gates draw it down instead
+    /// of creating a fresh budget.
+    kernel: Option<brix_kernel::Budget>,
 }
 
 impl Meter {
@@ -1639,7 +1643,25 @@ impl Meter {
             depth_now: 0,
             live_rows: Arc::new(AtomicU64::new(0)),
             live_nulls: Arc::new(AtomicU64::new(0)),
+            kernel: None,
         }
+    }
+
+    /// Set the remaining kernel proof allowance for gate replays on this meter.
+    pub fn set_kernel_budget(&mut self, budget: brix_kernel::Budget) {
+        self.kernel = Some(budget);
+    }
+
+    /// The remaining kernel proof allowance: the operator's when set, else the
+    /// default replay allowance.
+    pub fn kernel_budget(&self) -> brix_kernel::Budget {
+        self.kernel
+            .unwrap_or_else(|| brix_kernel::Budget::new(5_000_000, 64))
+    }
+
+    /// Record what a gate replay left of the kernel allowance.
+    pub fn restore_kernel_budget(&mut self, remaining: brix_kernel::Budget) {
+        self.kernel = Some(remaining);
     }
 
     pub fn limits(&self) -> &MeterLimits {

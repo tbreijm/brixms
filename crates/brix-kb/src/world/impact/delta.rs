@@ -195,6 +195,26 @@ pub(crate) fn candidate_point(parent: Pin, step: Option<u32>, rows: &Rows) -> Po
     }
 }
 
+/// How the intermediate states of an edge were established.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeProvenance {
+    /// Re-derived from the retained record's verified steps on an
+    /// authenticated world.
+    PublishedTrace,
+    /// The caller supplied the steps and the store retains none to check them
+    /// against: a published child pin does not make the trace published.
+    CallerAttested,
+    /// An unpublished preview: the child lives only in the candidate namespace.
+    #[default]
+    Preview,
+}
+impl EdgeProvenance {
+    pub fn is_preview(&self) -> bool {
+        *self == EdgeProvenance::Preview
+    }
+}
+
 /// A published edge `parent -> child` (or a previewed unpublished one) whose
 /// every intermediate map was replayed from its steps against the parent's
 /// pinned rows. The last replayed map is compared with the child's rows.
@@ -205,6 +225,7 @@ pub struct VerifiedEdge {
     /// `maps[0]` is the parent; `maps[i + 1]` the result of step `i`.
     maps: Vec<Rows>,
     points: Vec<Point>,
+    provenance: EdgeProvenance,
 }
 
 /// Published edge coordinates (a `RecheckTarget` names an edge by these).
@@ -254,6 +275,89 @@ impl VerifiedEdge {
             })?;
             maps.push(staged.after);
         }
+        // A published child on an authenticated world: the intermediate
+        // states must be the ones the retained record's verified steps pass
+        // through. Freely supplied steps that reach the same endpoint stay
+        // out of the published namespace.
+        if let (Some(pin), Some(root)) = (child, store.world_root()) {
+            if store.is_proof_world() {
+                let trace =
+                    crate::world::transition_preview::proof_publication::v2::published_trace(
+                        root, parent, pin, &maps[0],
+                    )
+                    .map_err(|e| DepError::Invalid {
+                        reason: format!("published steps do not verify: {e}"),
+                    })?;
+                if trace[..] != maps[1..] {
+                    return Err(DepError::Invalid {
+                        reason: "supplied steps are not the published steps of the edge".into(),
+                    });
+                }
+            }
+        }
+        let provenance = match child {
+            None => EdgeProvenance::Preview,
+            Some(_) if store.is_proof_world() => EdgeProvenance::PublishedTrace,
+            Some(_) => EdgeProvenance::CallerAttested,
+        };
+        Self::assemble(store, parent, child, maps, provenance, m)
+    }
+
+    /// The impact edge of a PUBLISHED unit, built from the retained record's
+    /// verified steps (Rule or Rule2) staged one by one from the parent's
+    /// rows. Nothing the caller supplies enters the published namespace.
+    pub fn published(
+        store: &PinnedStore,
+        parent: Pin,
+        child: Pin,
+        m: &mut Meter,
+    ) -> Result<Run<VerifiedEdge>, DepError> {
+        let Some(root) = store.world_root().filter(|_| store.is_proof_world()) else {
+            return Err(DepError::Incompatible {
+                dimension: "published_edge_needs_an_authenticated_managed_world".into(),
+            });
+        };
+        let (parent_rows, _lease) = match rows_of(store, &parent, m)? {
+            Ok(v) => v,
+            Err(l) => return unfinished(l),
+        };
+        let trace = crate::world::transition_preview::proof_publication::v2::published_trace(
+            root,
+            parent,
+            child,
+            &parent_rows,
+        )
+        .map_err(|e| DepError::Invalid {
+            reason: format!("published steps do not verify: {e}"),
+        })?;
+        if trace.is_empty() {
+            return Err(DepError::Invalid {
+                reason: "an edge needs at least one step".into(),
+            });
+        }
+        if let Err(l) = m.charge(Limit::Work, parent_rows.len() as u64 + trace.len() as u64) {
+            return unfinished(l);
+        }
+        let mut maps = vec![parent_rows];
+        maps.extend(trace);
+        Self::assemble(
+            store,
+            parent,
+            Some(child),
+            maps,
+            EdgeProvenance::PublishedTrace,
+            m,
+        )
+    }
+
+    fn assemble(
+        store: &PinnedStore,
+        parent: Pin,
+        child: Option<Pin>,
+        maps: Vec<Rows>,
+        provenance: EdgeProvenance,
+        m: &mut Meter,
+    ) -> Result<Run<VerifiedEdge>, DepError> {
         let last = maps.last().cloned().unwrap_or_default();
         let child_point = match child {
             Some(pin) => {
@@ -283,6 +387,76 @@ impl VerifiedEdge {
             child: child_point,
             maps,
             points,
+            provenance,
+        }))
+    }
+
+    /// How this edge's intermediate states were established.
+    pub fn provenance(&self) -> EdgeProvenance {
+        self.provenance
+    }
+
+    /// Build an edge from retained verified step maps (`maps[0]` the parent,
+    /// `maps[i + 1]` the rows after step `i`), for either rule form. The
+    /// parent map and, for a published `child`, the last map are compared with
+    /// the pinned rows; nothing else is trusted.
+    pub fn from_maps(
+        store: &PinnedStore,
+        parent: Pin,
+        child: Option<Pin>,
+        maps: Vec<Rows>,
+        m: &mut Meter,
+    ) -> Result<Run<VerifiedEdge>, DepError> {
+        if maps.len() < 2 {
+            return Err(DepError::Invalid {
+                reason: "an edge needs at least one step".into(),
+            });
+        }
+        let (parent_rows, _lease) = match rows_of(store, &parent, m)? {
+            Ok(v) => v,
+            Err(l) => return unfinished(l),
+        };
+        if parent_rows != maps[0] {
+            return Err(DepError::Invalid {
+                reason: "the first step map is not the parent's rows".into(),
+            });
+        }
+        let last = &maps[maps.len() - 1];
+        let child_point = match child {
+            Some(pin) => {
+                let (child_rows, _l) = match rows_of(store, &pin, m)? {
+                    Ok(v) => v,
+                    Err(l) => return unfinished(l),
+                };
+                if &child_rows != last {
+                    return Err(DepError::Invalid {
+                        reason: "the step maps do not produce the child's rows".into(),
+                    });
+                }
+                Point::Published(pin)
+            }
+            None => candidate_point(parent, None, last),
+        };
+        let mut points = vec![Point::Published(parent)];
+        for (i, rows) in maps.iter().enumerate().skip(1) {
+            if i == maps.len() - 1 {
+                points.push(child_point.clone());
+            } else {
+                points.push(candidate_point(parent, Some((i - 1) as u32), rows));
+            }
+        }
+        Ok(Run::Finished(VerifiedEdge {
+            parent,
+            child: child_point,
+            maps,
+            points,
+            // Supplied maps: a published child is only caller-attested here;
+            // published edges come from `VerifiedEdge::published` (B11).
+            provenance: if child.is_some() {
+                EdgeProvenance::CallerAttested
+            } else {
+                EdgeProvenance::Preview
+            },
         }))
     }
 

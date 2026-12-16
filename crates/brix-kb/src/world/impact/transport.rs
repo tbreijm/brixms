@@ -24,7 +24,7 @@ use super::classify::{
     ValueImpact, FORMAT_DEPENDENCIES,
 };
 use super::delta::{
-    identity_changes, rows_of, unfinished, Delta, Edge, VerifiedDelta, VerifiedEdge,
+    identity_changes, rows_of, unfinished, Delta, Edge, EdgeProvenance, VerifiedDelta, VerifiedEdge,
 };
 use brix_canon::{CanonWriter, Domain};
 use brix_kernel::Budget;
@@ -59,6 +59,7 @@ pub struct Inventory {
     pub scope: InventoryScope,
     pub claims: Vec<ClaimRef>,
     pub complete: bool,
+    #[serde(with = "super::super::transition_contract::wire_set_json")]
     pub missing_scopes: BTreeSet<String>,
 }
 
@@ -161,7 +162,22 @@ pub struct ClaimImpact {
     pub value_impact: ValueImpact,
     pub receipt_valid_at: EvidenceValidity,
     pub source_grade: Option<AtGrade>,
+    /// A verified VIOLATED judgment at the source: negative evidence, never a
+    /// grade (D-REFUTE).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_violation: Option<SourceViolation>,
     pub destination: Destination,
+}
+
+/// Verified negative evidence at the source endpoint of an impact claim.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceViolation {
+    #[serde(with = "pin_strict")]
+    pub at: Pin,
+    pub witness: Ref,
+    /// The verified dependency record the violation was re-derived from.
+    pub evidence: Ref,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,6 +211,10 @@ pub struct EdgeImpact {
     pub parent: Pin,
     pub child: Point,
     pub sites: Vec<SiteImpact>,
+    /// How the intermediate states were established. Omitted for a preview;
+    /// `caller_attested` means the trace is NOT an authenticated published one.
+    #[serde(default, skip_serializing_if = "EdgeProvenance::is_preview")]
+    pub provenance: EdgeProvenance,
 }
 impl WireDoc for EdgeImpact {
     const FORMAT: &'static str = FORMAT_EDGE_IMPACT;
@@ -726,8 +746,10 @@ pub(crate) fn impact_rows(
             // keep `receipt` as computed
             let _ = v;
         }
+        // Grades belong to positive judgments over complete extraction only
+        // (D-REFUTE): a violated source, or a partial record, gets none.
         let source_grade = match (&source_deps, &d.from) {
-            (Some(v), Point::Published(p)) => Some(AtGrade {
+            (Some(v), Point::Published(p)) if !v.violated && v.deps.complete => Some(AtGrade {
                 at: *p,
                 target: v.claim.target_id,
                 issuer: v.deps.extractor.digest.to_hex(),
@@ -760,6 +782,9 @@ pub(crate) fn impact_rows(
                         target: target_ref(&a.target_id),
                         evidence: r.clone(),
                     },
+                    Ok(v) if !v.deps.complete => Destination::Pending {
+                        reason: "destination_dependencies_incomplete".into(),
+                    },
                     Ok(v) => match &d.to {
                         Point::Candidate { .. } => Destination::Pending {
                             reason: "candidate_point_issues_no_published_grade".into(),
@@ -785,6 +810,14 @@ pub(crate) fn impact_rows(
                 },
             },
         };
+        let source_violation = match (&source_deps, &d.from) {
+            (Some(v), Point::Published(p)) if v.violated => Some(SourceViolation {
+                at: *p,
+                witness: target_ref(&v.claim.target_id),
+                evidence: v.reference.clone(),
+            }),
+            _ => Option::None,
+        };
         out.push(ClaimImpact {
             key: key.clone(),
             before,
@@ -793,6 +826,7 @@ pub(crate) fn impact_rows(
             value_impact,
             receipt_valid_at: receipt,
             source_grade,
+            source_violation,
             destination,
         });
     }
@@ -899,6 +933,7 @@ pub fn impact_edge(
         parent: edge.parent(),
         child: edge.child().clone(),
         sites,
+        provenance: edge.provenance(),
     }))
 }
 
@@ -943,6 +978,7 @@ pub struct ImpactSummary {
     pub unknown: usize,
     pub before_complete: bool,
     pub after_complete: bool,
+    #[serde(with = "super::super::transition_contract::wire_set_json")]
     pub missing_scopes: BTreeSet<String>,
     /// All values stable: complete scope at both pins, equal verified key
     /// sets and `Stable` for each common key. False for an Explicit scope's
@@ -1169,6 +1205,11 @@ fn gate_outcome_at(
 fn gate_error(e: PreviewError) -> Result<Run<Recheck>, DepError> {
     match e {
         PreviewError::BudgetExceeded => unfinished(Limit::Work),
+        // A policy cap (gate limits) is not a dependency error and not a
+        // verdict: the recheck is Pending with the cap and its scope named.
+        PreviewError::GateInconclusive { gate, reason } => Ok(Run::Finished(Recheck::Pending {
+            reason: format!("gate_inconclusive:{gate}:{reason}"),
+        })),
         other => Err(DepError::Invalid {
             reason: format!("gate recheck refused: {other}"),
         }),
@@ -1247,7 +1288,14 @@ pub fn recheck_read_finish_at(
     if let Err(l) = m.charge(Limit::Work, 1) {
         return unfinished(l);
     }
-    match v2::recheck_finish_gates(root, *at, Some(gate), budget) {
+    let finish = v2::FinishIntent::new(
+        intent.goal.clone(),
+        *at,
+        &intent.bindings,
+        &intent.adoptions,
+    );
+    let mut budget = budget;
+    match v2::recheck_finish_gates(root, &finish, Some(gate), &mut budget) {
         Ok(v2::FinishGates::Holds(js)) => Ok(Run::Finished(match js.into_iter().next() {
             Some(j) => gate_outcome_at(j, None, Some(*at)),
             None => Recheck::Pending {

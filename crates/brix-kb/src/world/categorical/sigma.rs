@@ -274,6 +274,12 @@ pub fn sigma_ordered(
 
     // Term universe: (source element, path from its image object).
     meter!(Limit::Work, 1 + src.len() as u64);
+    meter!(
+        Limit::Bytes,
+        src.iter()
+            .map(|(id, r)| super::delta::row_bytes(id, Some(r)))
+            .sum::<u64>()
+    );
     meter!(Limit::Nulls, src.len() as u64);
     let mut base = Vec::with_capacity(src.len());
     let mut first = Vec::with_capacity(src.len());
@@ -673,18 +679,20 @@ pub fn sigma_ordered(
         fixes,
     };
     let generated = doc_ref(&collage)?;
-    Ok(Run::Finished(MapResult::Computed((
-        Sigma {
-            origin,
-            morphism,
-            generated,
-            chase: Saturated {
-                unions,
-                classes: class_out,
-                rows: out_rows,
-            },
-            obligations: Vec::new(),
+    let sigma = Sigma {
+        origin,
+        morphism,
+        generated,
+        chase: Saturated {
+            unions,
+            classes: class_out,
+            rows: out_rows,
         },
-        collage,
-    ))))
+        obligations: Vec::new(),
+    };
+    // The encoded results are charged before they are returned.
+    let bytes = crate::world::transition_contract::encode_doc(&sigma)?.len()
+        + crate::world::transition_contract::encode_doc(&collage)?.len();
+    meter!(Limit::Bytes, bytes as u64);
+    Ok(Run::Finished(MapResult::Computed((sigma, collage))))
 }

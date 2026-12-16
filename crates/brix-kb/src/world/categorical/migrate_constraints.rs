@@ -12,7 +12,10 @@
 //! linear scan, used by the log verifier). They share only [`unify`], the
 //! one-atom-one-row definition of a match.
 
-use crate::world::transition_contract::{doc_digest, InputError, Limit, Meter, WireDoc, D};
+use super::Catalogue;
+use crate::world::transition_contract::{
+    doc_digest, Const, InputError, Limit, Meter, Sort, WireDoc, D,
+};
 use crate::world::transition_preview::RowId;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -181,13 +184,7 @@ impl Constraints<'_> {
 
     /// Every relation named by a constraint must exist in the catalogue.
     pub fn check_relations(&self, known: &dyn Fn(&str) -> bool) -> Result<(), String> {
-        let atoms = self
-            .tgds
-            .iter()
-            .flat_map(|t| t.body.iter().chain(t.head.iter()))
-            .chain(self.egds.iter().flat_map(|e| e.body.iter()))
-            .chain(self.denials.iter().flat_map(|d| d.body.iter()));
-        for a in atoms {
+        for a in self.atoms() {
             if !known(&a.relation) {
                 return Err(format!(
                     "constraint names relation `{}` outside the catalogue",
@@ -196,6 +193,102 @@ impl Constraints<'_> {
             }
         }
         Ok(())
+    }
+
+    fn atoms(&self) -> impl Iterator<Item = &PAtom> {
+        self.tgds
+            .iter()
+            .flat_map(|t| t.body.iter().chain(t.head.iter()))
+            .chain(self.egds.iter().flat_map(|e| e.body.iter()))
+            .chain(self.denials.iter().flat_map(|d| d.body.iter()))
+    }
+
+    /// Typed admission against the catalogue (Astra r2 B07): every atom names
+    /// a catalogue relation, every field is a declared value field of it, every
+    /// constant is canonical for its sort, and every variable has one sort
+    /// across all of its occurrences within its constraint. A misspelled field
+    /// is an error, never an absent (unmatched) one.
+    pub fn check_typed(&self, cat: &Catalogue) -> Result<(), String> {
+        self.check_relations(&|r| cat.has_relation(r))?;
+        let atom_sorts = |a: &PAtom, vars: &mut BTreeMap<String, Sort>, who: &str| {
+            let sorts = cat.value_fields(&a.relation).unwrap_or_default();
+            let mut term = |t: &PTerm, sort: Sort, what: &str| match t {
+                PTerm::Const { value } => Const::new(sort, value.clone())
+                    .map(|_| ())
+                    .map_err(|e| format!("{who}: constant `{value}` for {what}: {e}")),
+                PTerm::Var { name } => match vars.get(name) {
+                    Some(have) if sort_class(have) != sort_class(&sort) => Err(format!(
+                        "{who}: variable `{name}` is used at two sorts ({have:?} and {sort:?})"
+                    )),
+                    _ => {
+                        vars.entry(name.clone()).or_insert(sort);
+                        Ok(())
+                    }
+                },
+            };
+            term(&a.key, cat.key_sort(&a.relation), "the key")?;
+            for (f, t) in &a.fields {
+                let Some(sort) = sorts.get(f) else {
+                    return Err(format!(
+                        "{who}: relation `{}` has no field `{f}`",
+                        a.relation
+                    ));
+                };
+                term(t, sort.clone(), &format!("field `{f}`"))?;
+            }
+            Ok::<(), String>(())
+        };
+        let judge = |who: String, atoms: &[&PAtom], eq: Option<(&PTerm, &PTerm)>| {
+            let mut vars = BTreeMap::new();
+            for a in atoms {
+                atom_sorts(a, &mut vars, &who)?;
+            }
+            if let Some((a, b)) = eq {
+                let sort_of = |t: &PTerm| match t {
+                    PTerm::Var { name } => vars.get(name).cloned(),
+                    PTerm::Const { .. } => None,
+                };
+                if let (Some(x), Some(y)) = (sort_of(a), sort_of(b)) {
+                    if sort_class(&x) != sort_class(&y) {
+                        return Err(format!("{who}: equated terms have different sorts"));
+                    }
+                }
+                for (t, other) in [(a, b), (b, a)] {
+                    if let (PTerm::Const { value }, Some(sort)) = (t, sort_of(other)) {
+                        Const::new(sort, value.clone())
+                            .map_err(|e| format!("{who}: constant `{value}`: {e}"))?;
+                    }
+                }
+            }
+            Ok::<(), String>(())
+        };
+        for t in self.tgds {
+            let atoms: Vec<&PAtom> = t.body.iter().chain(t.head.iter()).collect();
+            judge(format!("target tgd `{}`", t.name), &atoms, None)?;
+        }
+        for e in self.egds {
+            let atoms: Vec<&PAtom> = e.body.iter().collect();
+            judge(
+                format!("target egd `{}`", e.name),
+                &atoms,
+                Some((&e.a, &e.b)),
+            )?;
+        }
+        for d in self.denials {
+            let atoms: Vec<&PAtom> = d.body.iter().collect();
+            judge(format!("denial `{}`", d.name), &atoms, None)?;
+        }
+        Ok(())
+    }
+}
+
+/// Keys and strings are opaque text and join freely; other scalar sorts join
+/// only their own kind.
+fn sort_class(s: &Sort) -> Option<crate::world::transition_contract::Attr> {
+    use crate::world::transition_contract::Attr;
+    match s {
+        Sort::Key { .. } | Sort::Attr { ty: Attr::Str } => None,
+        Sort::Attr { ty } => Some(*ty),
     }
 }
 

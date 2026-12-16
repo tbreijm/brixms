@@ -1,8 +1,9 @@
 //! `brix-csets-oracle`: reads ONE `brix.oracle.fixture@1` document on stdin and
 //! writes ONE `brix.oracle.answer@1` document on stdout.
 //!
-//! Exit codes: 0 answered (any status), 2 unreadable or malformed fixture
-//! (a refusal answer is still printed).
+//! Exit codes: 0 answered (completed, refused, contradicted, unfinished),
+//! 2 unreadable or malformed fixture, 3 operation the oracle cannot compute
+//! (a structured answer is still printed).
 
 use std::io::{Read, Write};
 

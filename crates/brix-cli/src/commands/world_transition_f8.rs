@@ -19,10 +19,10 @@ use brix_kb::world::categorical::chase::{
 };
 use brix_kb::world::categorical::delta::{delta_view, View};
 use brix_kb::world::categorical::execute::{
-    check_goal, execute_next, plot, verify_completion, verify_plan, Bind, BoundIntent, Completion,
-    Finish, Plan, Plot,
+    check_goal, execute_next, plot, verify_completion, verify_migration_log, verify_plan, Bind,
+    BoundIntent, Completion, Finish, Plan, Plot,
 };
-use brix_kb::world::categorical::migrate_chase::MEvent;
+use brix_kb::world::categorical::migrate_chase::{AdoptionDoc, MEvent, MigrateLog};
 use brix_kb::world::categorical::morphism::{
     check_morphism, CheckedMorphism, MapCheck, MapResult, MappingKind, Morphism, RetainedArtifacts,
     VerifyContext,
@@ -35,11 +35,10 @@ use brix_kb::world::categorical::{
     PinnedStore,
 };
 use brix_kb::world::impact::classify::Extractors;
-use brix_kb::world::impact::delta::verify_delta;
+use brix_kb::world::impact::delta::{verify_delta, VerifiedEdge};
 use brix_kb::world::impact::transport::{
-    impact, preview_with_impact, recheck_at_with, recheck_proposed_gate_at, recheck_read_finish_at,
+    impact, impact_edge, recheck_at_with, recheck_proposed_gate_at, recheck_read_finish_at,
     ClaimRef, ClaimSource, EdgeImpact, Inventory, InventoryScope, Recheck, RecheckTarget,
-    SiteImpact,
 };
 use brix_kb::world::projection::{
     resolve_projection_inventory, verify_projection, ProjectionMap, ProjectionReceipt,
@@ -55,7 +54,7 @@ use brix_kb::world::transition_preview::proof_gate::wire::Site as GateSite;
 use brix_kb::world::transition_preview::proof_publication::v2::{
     self, ApplyReceipt, Edge as PubEdge, Purpose, Refusal, StepDto, UnitRequest,
 };
-use brix_kb::world::transition_preview::{PreviewError, Rule, Schema};
+use brix_kb::world::transition_preview::{PreviewError, Schema};
 use brix_kernel::Budget;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -329,13 +328,47 @@ fn read_value(path: &Path) -> Result<Value, Fail> {
     parse_strict(&bytes, &WireLimits::V1).map_err(Fail::from)
 }
 
-/// Decode a request object into a strict struct (unknown fields refused).
+/// Set-valued request fields (`scope.keys`, `missing_scopes`): the strict
+/// decoding of `transition_contract::wire_set_json` rejects a duplicate member
+/// instead of absorbing it (F0 247, F8 702).
+const SET_FIELDS: [&str; 2] = ["keys", "missing_scopes"];
+
+fn reject_duplicate_members(value: &Value, at: &str) -> Result<(), Fail> {
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map {
+                let here = format!("{at}.{k}");
+                if let (true, Value::Array(items)) = (SET_FIELDS.contains(&k.as_str()), v) {
+                    let mut seen = BTreeSet::new();
+                    for item in items {
+                        let mut bytes = Vec::new();
+                        write_canonical_value(item, &mut bytes).map_err(Fail::input)?;
+                        if !seen.insert(bytes) {
+                            return Err(Fail::input(format!("{here}: duplicate set member")));
+                        }
+                    }
+                }
+                reject_duplicate_members(v, &here)?;
+            }
+            Ok(())
+        }
+        Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .try_for_each(|(i, v)| reject_duplicate_members(v, &format!("{at}[{i}]"))),
+        _ => Ok(()),
+    }
+}
+
+/// Decode a request object into a strict struct (unknown fields refused,
+/// duplicate set members refused).
 fn request<T: DeserializeOwned>(args: &F8Args) -> Result<T, Fail> {
     let path = args
         .input
         .as_ref()
         .ok_or_else(|| Fail::usage("missing --input FILE"))?;
     let value = read_value(path)?;
+    reject_duplicate_members(&value, "$")?;
     serde_json::from_value(value).map_err(|e| Fail::input(format!("input: {e}")))
 }
 
@@ -401,9 +434,13 @@ pub fn execute(args: &F8Args) -> u8 {
         Ok(v) => v,
         Err(f) => return emit_failure(args, MeterLimits::default(), &MeterLimits::default(), f),
     };
+    // The operator's kernel allowance reaches every gate replay through the
+    // meter: read paths draw it down, they never mint their own.
+    let mut meter = Meter::new(limits);
+    meter.set_kernel_budget(budget);
     let mut cx = Cx {
         args,
-        meter: Meter::new(limits),
+        meter,
         budget,
     };
     let result = dispatch(&mut cx);
@@ -421,13 +458,18 @@ pub fn execute(args: &F8Args) -> u8 {
                 committed: out.committed,
             };
             match serde_json::from_value::<Run<Value>>(out.outcome) {
-                Ok(outcome) => emit(
-                    RESULT_FORMAT,
-                    &Response {
-                        outcome,
-                        run: report,
-                    },
-                ),
+                Ok(outcome) => {
+                    let committed = report.committed.clone();
+                    if let Err(e) = emit(
+                        RESULT_FORMAT,
+                        &Response {
+                            outcome,
+                            run: report,
+                        },
+                    ) {
+                        return delivery_indeterminate(&committed, &e);
+                    }
+                }
                 Err(e) => {
                     eprintln!("internal: outcome is not a Run: {e}");
                     return EXIT_USAGE_OR_IO;
@@ -437,6 +479,18 @@ pub fn execute(args: &F8Args) -> u8 {
         }
         Err(f) => emit_failure(args, limits, &used, f),
     }
+}
+
+/// The response could not be delivered after the commit (F8 702, 714): the
+/// original keys and the confirmed prefix go to stderr and the exit is nonzero;
+/// a retry with the same keys returns the receipts.
+fn delivery_indeterminate(committed: &[ApplyReceipt], cause: &str) -> u8 {
+    let keys: Vec<&str> = committed.iter().map(|r| r.request_key.as_str()).collect();
+    let receipts = serde_json::to_string(committed).unwrap_or_default();
+    eprintln!(
+        "delivery_indeterminate: {cause}; committed request_keys {keys:?}; retry with the same request_key; receipts {receipts}"
+    );
+    EXIT_USAGE_OR_IO
 }
 
 fn emit_failure(args: &F8Args, limits: MeterLimits, used: &MeterLimits, f: Fail) -> u8 {
@@ -450,29 +504,45 @@ fn emit_failure(args: &F8Args, limits: MeterLimits, used: &MeterLimits, f: Fail)
         stop: f.stop.map(|stop| *stop),
         committed: f.committed,
     };
-    emit(
+    let committed = report.committed.clone();
+    let exit = f.exit;
+    match emit(
         ERROR_FORMAT,
         &RunFailure {
             error: *f.error,
             run: report,
             residual: f.residual.map(|residual| *residual),
         },
-    );
-    f.exit
+    ) {
+        Ok(()) => exit,
+        Err(e) => delivery_indeterminate(&committed, &e),
+    }
 }
 
 /// Canonical bytes of `Doc{format, body}` followed by a newline.
-fn emit<T: Serialize>(format: &str, body: &T) {
+fn emit<T: Serialize>(format: &str, body: &T) -> Result<(), String> {
     let value = json!({"format": format, "body": body});
     let mut out = Vec::new();
-    match write_canonical_value(&value, &mut out) {
-        Ok(()) => {
-            out.push(b'\n');
-            use std::io::Write;
-            let _ = std::io::stdout().write_all(&out);
+    write_canonical_value(&value, &mut out)
+        .map_err(|e| format!("cannot canonicalize the response: {e:?}"))?;
+    out.push(b'\n');
+    use std::io::Write;
+    // `std::io::Stdout` treats EBADF (a closed or read-only descriptor) as
+    // success, which would lose a committed response silently; write through a
+    // duplicate of the descriptor so every failure is reported.
+    #[cfg(unix)]
+    let mut sink: Box<dyn Write> = {
+        use std::os::fd::AsFd;
+        match std::io::stdout().as_fd().try_clone_to_owned() {
+            Ok(fd) => Box::new(std::fs::File::from(fd)),
+            Err(e) => return Err(format!("cannot open the response stream: {e}")),
         }
-        Err(e) => eprintln!("cannot canonicalize the response: {e:?}"),
-    }
+    };
+    #[cfg(not(unix))]
+    let mut sink: Box<dyn Write> = Box::new(std::io::stdout().lock());
+    sink.write_all(&out)
+        .and_then(|()| sink.flush())
+        .map_err(|e| format!("cannot write the response: {e}"))
 }
 
 fn dispatch(cx: &mut Cx) -> Result<Out, Fail> {
@@ -607,11 +677,11 @@ struct IndependenceReq {
 
 fn cmd_independence(cx: &mut Cx) -> Result<Out, Fail> {
     let req: IndependenceReq = request(cx.args)?;
-    let (_root, store, _ids) = open_world(cx.args)?;
+    let (root, store, _ids) = open_world(cx.args)?;
     let a: Rule2 = doc(&req.a)?;
     let b: Rule2 = doc(&req.b)?;
     let (ra, rb) = (doc_ref(&a)?, doc_ref(&b)?);
-    let verdict = finished!(independent(
+    let mut verdict = finished!(independent(
         &store,
         req.pin,
         &a,
@@ -619,6 +689,15 @@ fn cmd_independence(cx: &mut Cx) -> Result<Out, Fail> {
         req.mode,
         &mut cx.meter
     )?);
+    // C-3 l.119: both orders must also be admitted by the managed policy.
+    if verdict == brix_kb::world::transition_contract::Indep::Confirmed {
+        if let Some(why) = v2::orders_admitted(&root, req.pin, &a, &b, cx.budget)? {
+            verdict = brix_kb::world::transition_contract::Indep::Conflict {
+                reason: format!("policy_order_refused:{why}"),
+                rows: Default::default(),
+            };
+        }
+    }
     let exit = match verdict {
         brix_kb::world::transition_contract::Indep::Confirmed => EXIT_SUCCESS,
         _ => EXIT_REJECTED_OR_UNKNOWN,
@@ -676,8 +755,10 @@ fn claim_source(path: &Option<PathBuf>) -> Result<FileClaims, Fail> {
     match path {
         None => Ok(FileClaims(Vec::new())),
         Some(p) => {
-            let file: ClaimFile = serde_json::from_value(read_value(p)?)
-                .map_err(|e| Fail::input(format!("claims: {e}")))?;
+            let value = read_value(p)?;
+            reject_duplicate_members(&value, "$.claims")?;
+            let file: ClaimFile =
+                serde_json::from_value(value).map_err(|e| Fail::input(format!("claims: {e}")))?;
             Ok(FileClaims(file.inventories))
         }
     }
@@ -701,18 +782,73 @@ struct PreviewReq {
     scope: Option<InventoryScope>,
 }
 
+/// Replay `maps` (parent, then the rows after each step) and classify every
+/// step and the net edge, for either rule form.
+fn edge_impact_from_maps(
+    store: &PinnedStore,
+    parent: Pin,
+    child: Option<Pin>,
+    maps: Vec<brix_kb::world::transition_preview::Rows>,
+    claims: &dyn ClaimSource,
+    scope: &InventoryScope,
+    meter: &mut Meter,
+) -> Result<Run<EdgeImpact>, DepError> {
+    match VerifiedEdge::from_maps(store, parent, child, maps, meter)? {
+        Run::Unfinished(stop) => Ok(Run::Unfinished(stop)),
+        Run::Finished(edge) => impact_edge(store, &Extractors::new(), &edge, claims, scope, meter),
+    }
+}
+
+/// Impact of a PUBLISHED edge: the edge verifies (every gate report and batch
+/// replayed), then its steps come from the retained, verified trace
+/// (`VerifiedEdge::published`, labelled `PublishedTrace`). Supplied step maps
+/// are never trusted for a published child (B11).
+fn published_edge_impact(
+    store: &PinnedStore,
+    root: &Path,
+    edge: &PubEdge,
+    claims: &dyn ClaimSource,
+    scope: &InventoryScope,
+    budget: Budget,
+    meter: &mut Meter,
+) -> Result<Run<EdgeImpact>, String> {
+    v2::verify_edge(root, edge, budget).map_err(|e| format!("{e:?}"))?;
+    match VerifiedEdge::published(store, edge.parent, edge.child, meter)
+        .map_err(|e| format!("{e:?}"))?
+    {
+        Run::Unfinished(stop) => Ok(Run::Unfinished(stop)),
+        Run::Finished(e) => impact_edge(store, &Extractors::new(), &e, claims, scope, meter)
+            .map_err(|e| format!("{e:?}")),
+    }
+}
+
+/// An interrupted impact must name what it did not examine (C-8 172, F8 707).
+fn name_unexamined(
+    mut stop: Stop,
+    at: Pin,
+    constraint: brix_kb::world::transition_contract::D,
+    label: &str,
+) -> Stop {
+    if stop.unsearched.is_empty() {
+        stop.unsearched
+            .push(brix_kb::world::transition_contract::Cursor {
+                phase: brix_kb::world::transition_contract::Phase::Impact,
+                scope: brix_kb::world::transition_contract::WorkScope::Subtree {
+                    at: Point::Published(at),
+                    constraint,
+                    prefix: Map::new(),
+                    label: label.into(),
+                    first_key: None,
+                },
+            });
+    }
+    stop
+}
+
 fn cmd_preview(cx: &mut Cx) -> Result<Out, Fail> {
     let req: PreviewReq = request(cx.args)?;
     let (root, store, _ids) = open_world(cx.args)?;
-    let legacy: Option<Vec<Rule>> = req
-        .steps
-        .iter()
-        .map(|s| match s {
-            StepDto::Rule(r) => Some(r.clone()),
-            StepDto::Rule2(_) => None,
-        })
-        .collect();
-    let unit = v2::preview_steps(
+    let (unit, maps) = v2::preview_steps_with_maps(
         &root,
         req.base,
         req.steps.clone(),
@@ -722,25 +858,30 @@ fn cmd_preview(cx: &mut Cx) -> Result<Out, Fail> {
     )?;
     let claims = claim_source(&req.claims)?;
     let scope = req.scope.clone().unwrap_or(InventoryScope::RegisteredWorld);
-    let impact_value = match legacy {
-        None => json!({
-            "kind": "unsupported",
-            "reason": "rule2_steps_have_no_impact_replay"
-        }),
-        Some(rules) => match preview_with_impact(
-            &store,
-            &Extractors::new(),
-            req.base,
-            &rules,
-            &claims,
-            &scope,
-            &mut cx.meter,
-        ) {
+    let impact_value =
+        match edge_impact_from_maps(&store, req.base, None, maps, &claims, &scope, &mut cx.meter) {
             Ok(Run::Finished(edge)) => json!({"kind": "finished", "value": edge.sites}),
-            Ok(Run::Unfinished(stop)) => json!({"kind": "unfinished", "value": stop}),
+            Ok(Run::Unfinished(stop)) => {
+                // Nothing was published, so the post-commit exception does not
+                // apply: the interruption is the outcome (F8 707, 714-719).
+                let stop = name_unexamined(
+                    stop,
+                    req.base,
+                    unit.digest().map_err(Fail::input)?,
+                    "impact:step_replay_and_inventory",
+                );
+                let steps = unit.steps.len() as u64;
+                let mut f = Fail::refused("unfinished", "the preview impact was interrupted")
+                    .residual(Residual::Unevaluated {
+                        obligation: vec![req.request_key.clone()],
+                        remaining_units: vec![steps],
+                        cursor: stop.unsearched.clone(),
+                    });
+                f.stop = Some(Box::new(stop));
+                return Err(f);
+            }
             Err(e) => json!({"kind": "unknown", "reason": format!("{e:?}")}),
-        },
-    };
+        };
     Ok(Out::finished(&json!({"request": unit, "impact": impact_value})).pin(req.base))
 }
 
@@ -808,7 +949,7 @@ struct ExecReq {
 
 fn cmd_execute_next(cx: &mut Cx) -> Result<Out, Fail> {
     let req: ExecReq = request(cx.args)?;
-    let (root, store, _ids) = open_world(cx.args)?;
+    let (root, _store, _ids) = open_world(cx.args)?;
     let goal: Goal = doc(&req.goal)?;
     let plan: Plan = doc(&req.plan)?;
     let plan_ref = doc_ref(&plan)?;
@@ -864,41 +1005,71 @@ fn cmd_execute_next(cx: &mut Cx) -> Result<Out, Fail> {
     // A valid commit with incomplete impact reporting still returns the
     // committed receipt, and says what could not be established.
     let scope = req.scope.clone().unwrap_or(InventoryScope::RegisteredWorld);
-    let (from, to) = (receipts[0].parent, receipts[receipts.len() - 1].child);
-    let impact_value = match claim_source(&req.claims) {
-        Err(failure) => json!({
+    // Every committed edge of the run is reported, in commit order, each with
+    // its steps and Net (F6 648, F8 707-712).
+    let unknown_all = |value: Value| vec![value; applied.len()];
+    let impacts: Vec<Value> = match claim_source(&req.claims) {
+        Err(failure) => unknown_all(json!({
             "kind": "unknown",
             "reason": "claim_source_unavailable",
             "error": failure.error,
-        }),
-        Ok(claims) => match verify_delta(&store, from, to, &mut cx.meter) {
-            Err(e) => json!({"kind": "unknown", "reason": format!("{e:?}")}),
-            Ok(Run::Unfinished(stop)) => json!({"kind": "unfinished", "value": stop}),
-            Ok(Run::Finished(delta)) => match impact(
-                &store,
-                &Extractors::new(),
-                &delta,
-                &claims,
-                &scope,
-                &mut cx.meter,
-            ) {
-                Ok(Run::Finished(report)) => json!({
-                    "kind": "finished",
-                    "value": EdgeImpact {
-                        parent: from,
-                        child: Point::Published(to),
-                        sites: vec![SiteImpact { site: GateSite::Net, report }],
-                    }
-                }),
-                Ok(Run::Unfinished(stop)) => json!({"kind": "unfinished", "value": stop}),
-                Err(e) => json!({"kind": "unknown", "reason": format!("{e:?}")}),
-            },
+        })),
+        // Reopen at the actual children: the store opened before the commits
+        // cannot see them.
+        Ok(claims) => match open_world(cx.args) {
+            Err(f) => unknown_all(
+                json!({"kind": "unknown", "reason": "world_unavailable", "error": f.error}),
+            ),
+            Ok((_, store, _)) => applied
+                .iter()
+                .map(|r| committed_edge_impact(cx, &root, &store, &claims, &scope, &r.edge))
+                .collect(),
         },
     };
-    let mut body = json!({"receipt": applied[applied.len() - 1], "impact": impact_value});
+    committed_out(&req, plan_ref, applied, &completion, impacts)
+}
+
+fn committed_edge_impact(
+    cx: &mut Cx,
+    root: &Path,
+    store: &PinnedStore,
+    claims: &FileClaims,
+    scope: &InventoryScope,
+    edge: &PubEdge,
+) -> Value {
+    let edge_impact =
+        published_edge_impact(store, root, edge, claims, scope, cx.budget, &mut cx.meter);
+    match edge_impact {
+        Err(reason) => json!({"kind": "unknown", "reason": reason}),
+        Ok(Run::Unfinished(stop)) => json!({
+            "kind": "unfinished",
+            "value": name_unexamined(
+                stop,
+                edge.parent,
+                edge.request,
+                "impact:step_replay_and_inventory"
+            ),
+        }),
+        Ok(Run::Finished(report)) => json!({"kind": "finished", "value": report}),
+    }
+}
+
+fn committed_out(
+    req: &ExecReq,
+    plan_ref: Ref,
+    applied: Vec<ApplyReceipt>,
+    completion: &Option<Completion>,
+    impacts: Vec<Value>,
+) -> Result<Out, Fail> {
+    let mut body = json!({
+        "receipt": applied[applied.len() - 1],
+        "impact": impacts[impacts.len() - 1],
+    });
     if req.continue_units > 0 {
         body["receipts"] = json!(applied);
-        if let Some(c) = &completion {
+        // One entry per committed edge, in commit order, aligned with `receipts`.
+        body["impacts"] = json!(impacts);
+        if let Some(c) = completion {
             body["completion"] = embedded(c).map_err(|mut failure| {
                 failure.committed = applied.clone();
                 failure
@@ -1072,9 +1243,16 @@ fn cmd_verify_completion(cx: &mut Cx) -> Result<Out, Fail> {
         &completion,
         &mut cx.meter
     )?);
-    Ok(Out::finished(&json!({"kind": "verified", "check": check}))
-        .input("goal", req.intent.goal.clone())
-        .pin(req.target))
+    // The finish record at the target says which goal (if any) it is bound to.
+    let binding = brix_kb::world::transition_preview::proof_publication::v2::finish_binding(
+        &root, req.target,
+    )
+    .map_err(Fail::preview)?;
+    Ok(
+        Out::finished(&json!({"kind": "verified", "check": check, "finish": binding}))
+            .input("goal", req.intent.goal.clone())
+            .pin(req.target),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1138,15 +1316,38 @@ fn cmd_verify_plan(cx: &mut Cx) -> Result<Out, Fail> {
 #[serde(deny_unknown_fields)]
 struct VerifyLogReq {
     goal: Value,
-    spec: Value,
+    /// Read-only log: the spec the goal names.
+    #[serde(default)]
+    spec: Option<Value>,
+    /// Migration log: the exact bound intent and the expected target.
+    #[serde(default)]
+    intent: Option<BoundIntent>,
+    #[serde(default)]
+    target: Option<Pin>,
+    /// Migration log: the intent's adoption documents (verified by replay).
+    #[serde(default)]
+    adoption_docs: Vec<Value>,
     artifact: Ref,
 }
 
 fn cmd_verify_log(cx: &mut Cx) -> Result<Out, Fail> {
     let req: VerifyLogReq = request(cx.args)?;
+    // Dispatch by artifact kind.
+    if req.artifact.format == <MigrateLog as WireDoc>::FORMAT {
+        return verify_migration_log_cmd(cx, req);
+    }
+    if req.intent.is_some() || req.target.is_some() || !req.adoption_docs.is_empty() {
+        return Err(Fail::usage(
+            "intent and target apply only to a migration log (brix.world.chase-log@1)",
+        ));
+    }
+    let spec_value = req
+        .spec
+        .clone()
+        .ok_or_else(|| Fail::usage("a read-only log needs `spec`"))?;
     let (_root, store, _ids) = open_world(cx.args)?;
     let goal: ReadOnlyGoal = doc(&req.goal)?;
-    let spec: ReadOnlySpec = doc(&req.spec)?;
+    let spec: ReadOnlySpec = doc(&spec_value)?;
     let log: ReadOnlyLog = artifact_doc(cx.args, &req.artifact)?;
     let spec_ref = doc_ref(&spec)?;
     if goal.spec != spec_ref {
@@ -1183,6 +1384,40 @@ fn cmd_verify_log(cx: &mut Cx) -> Result<Out, Fail> {
         Out::finished(&json!({"artifact": req.artifact, "verified_at": goal.pin}))
             .input("spec", spec_ref)
             .pin(goal.pin),
+    )
+}
+
+fn verify_migration_log_cmd(cx: &mut Cx, req: VerifyLogReq) -> Result<Out, Fail> {
+    let intent = req
+        .intent
+        .ok_or_else(|| Fail::usage("a migration log needs `intent`"))?;
+    let target = req
+        .target
+        .ok_or_else(|| Fail::usage("a migration log needs `target`"))?;
+    if req.spec.is_some() {
+        return Err(Fail::usage("`spec` applies only to a read-only log"));
+    }
+    let root = world_root(cx.args)?.to_path_buf();
+    let goal: Goal = doc(&req.goal)?;
+    let log: MigrateLog = artifact_doc(cx.args, &req.artifact)?;
+    let docs: Vec<AdoptionDoc> = req
+        .adoption_docs
+        .iter()
+        .map(doc::<AdoptionDoc>)
+        .collect::<Result<_, _>>()?;
+    finished!(verify_migration_log(
+        &root,
+        &goal,
+        &intent,
+        target,
+        &log,
+        &docs,
+        &mut cx.meter
+    )?);
+    Ok(
+        Out::finished(&json!({"artifact": req.artifact, "verified_at": target}))
+            .input("goal", intent.goal.clone())
+            .pin(target),
     )
 }
 
@@ -1361,8 +1596,14 @@ fn cmd_verify_view(cx: &mut Cx) -> Result<Out, Fail> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ImpactReq {
-    from: Pin,
-    to: Pin,
+    /// Two pins, or ...
+    #[serde(default)]
+    from: Option<Pin>,
+    #[serde(default)]
+    to: Option<Pin>,
+    /// ... one published edge (F8 707-712): every step and the net.
+    #[serde(default)]
+    edge: Option<PubEdge>,
     #[serde(default)]
     claims: Option<PathBuf>,
     scope: InventoryScope,
@@ -1370,9 +1611,44 @@ struct ImpactReq {
 
 fn cmd_impact(cx: &mut Cx) -> Result<Out, Fail> {
     let req: ImpactReq = request(cx.args)?;
-    let (_root, store, _ids) = open_world(cx.args)?;
+    let (root, store, _ids) = open_world(cx.args)?;
     let claims = claim_source(&req.claims)?;
-    let delta = finished!(verify_delta(&store, req.from, req.to, &mut cx.meter)?);
+    if let Some(edge) = &req.edge {
+        if req.from.is_some() || req.to.is_some() {
+            return Err(Fail::usage(
+                "name either `edge` or `from` and `to`, not both",
+            ));
+        }
+        // The edge verifies (every gate report and batch replayed) before its
+        // retained step maps are used.
+        let report = finished!(published_edge_impact(
+            &store,
+            &root,
+            edge,
+            &claims,
+            &req.scope,
+            cx.budget,
+            &mut cx.meter
+        )
+        .map_err(|e| Fail::refused("invalid_edge", e))?);
+        let complete = report
+            .sites
+            .iter()
+            .all(|s| s.report.before_inventory.complete && s.report.after_inventory.complete);
+        let exit = if complete {
+            EXIT_SUCCESS
+        } else {
+            EXIT_REJECTED_OR_UNKNOWN
+        };
+        let body = json!({"edge": embedded(&report)?});
+        return Ok(Out::raw(json!({"kind": "finished", "value": body}), exit)
+            .pin(edge.parent)
+            .pin(edge.child));
+    }
+    let (Some(from), Some(to)) = (req.from, req.to) else {
+        return Err(Fail::usage("impact needs `edge`, or both `from` and `to`"));
+    };
+    let delta = finished!(verify_delta(&store, from, to, &mut cx.meter)?);
     let report = finished!(impact(
         &store,
         &Extractors::new(),
@@ -1390,8 +1666,8 @@ fn cmd_impact(cx: &mut Cx) -> Result<Out, Fail> {
     };
     let body = json!({"report": embedded(&report)?, "summary": summary});
     Ok(Out::raw(json!({"kind": "finished", "value": body}), exit)
-        .pin(req.from)
-        .pin(req.to))
+        .pin(from)
+        .pin(to))
 }
 
 #[derive(Deserialize)]
@@ -1411,9 +1687,57 @@ struct RetainedViolation {
     evidence: Ref,
 }
 
+/// Replay a retained read-finish dual: the exact finish intent plus the
+/// `brix.world.gate-violation@1` reference a ReadFinish recheck returned.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetainedFinishViolation {
+    #[allow(dead_code)]
+    kind: String,
+    intent: v2::FinishIntent,
+    evidence: Ref,
+}
+
 fn cmd_recheck(cx: &mut Cx) -> Result<Out, Fail> {
     let req: RecheckReq = request(cx.args)?;
     let (root, store, _ids) = open_world(cx.args)?;
+    if req.target.get("kind").and_then(Value::as_str) == Some("retained_finish_violation") {
+        let rv: RetainedFinishViolation =
+            serde_json::from_value(req.target).map_err(|e| Fail::input(format!("target: {e}")))?;
+        let mut budget = cx.budget;
+        return match v2::verify_finish_violation(&root, &rv.intent, &rv.evidence, &mut budget) {
+            Ok(v) => Ok(Out::raw(
+                json!({"kind": "finished", "value": {
+                    "kind": "violated",
+                    "grade": null,
+                    "gate": v.gate(),
+                    "site": v.site(),
+                    "subject": v.subject(),
+                    "evidence": v.evidence(),
+                }}),
+                EXIT_REJECTED_OR_UNKNOWN,
+            )),
+            Err(PreviewError::World(brix_kb::world::WorldError::Io(e)))
+                if e.kind() == std::io::ErrorKind::NotFound =>
+            {
+                Err(Fail::refused(
+                    "missing_target",
+                    "the retained violation is not present in the world",
+                )
+                .residual(Residual::Recheck {
+                    state: "missing_target".into(),
+                }))
+            }
+            Err(PreviewError::BudgetExceeded) => Err(Fail::refused(
+                "interrupted",
+                "the replay budget was exhausted before the dual was verified",
+            )
+            .residual(Residual::Recheck {
+                state: "interrupted".into(),
+            })),
+            Err(e) => Err(Fail::preview(e)),
+        };
+    }
     if req.target.get("kind").and_then(Value::as_str) == Some("retained_violation") {
         let rv: RetainedViolation =
             serde_json::from_value(req.target).map_err(|e| Fail::input(format!("target: {e}")))?;

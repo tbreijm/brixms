@@ -703,12 +703,12 @@ pub fn fresh_key(
 // Decoding (strict)
 // ---------------------------------------------------------------------------
 
-fn child(path: &str, k: &str) -> String {
+pub(crate) fn child(path: &str, k: &str) -> String {
     format!("{path}.{k}")
 }
 
 /// Require an object with exactly `keys`; return values in `keys` order.
-fn exact<'a>(j: &'a J, path: &str, keys: &[&str]) -> Result<Vec<&'a J>, OErr> {
+pub(crate) fn exact<'a>(j: &'a J, path: &str, keys: &[&str]) -> Result<Vec<&'a J>, OErr> {
     let J::Obj(m) = j else {
         return Err(OErr::new(path, "expected an object"));
     };
@@ -725,7 +725,7 @@ fn exact<'a>(j: &'a J, path: &str, keys: &[&str]) -> Result<Vec<&'a J>, OErr> {
         .collect()
 }
 
-fn string(j: &J, path: &str) -> Result<String, OErr> {
+pub(crate) fn string(j: &J, path: &str) -> Result<String, OErr> {
     match j {
         J::Str(s) => Ok(s.clone()),
         _ => Err(OErr::new(path, "expected a string")),
@@ -739,7 +739,7 @@ fn array<'a>(j: &'a J, path: &str) -> Result<&'a [J], OErr> {
     }
 }
 
-fn digest(j: &J, path: &str) -> Result<Digest32, OErr> {
+pub(crate) fn digest(j: &J, path: &str) -> Result<Digest32, OErr> {
     let s = string(j, path)?;
     let b = s.as_bytes();
     if b.len() != 64 {
@@ -768,7 +768,11 @@ fn digest(j: &J, path: &str) -> Result<Digest32, OErr> {
     Ok(out)
 }
 
-fn map_of<T>(j: &J, path: &str, f: impl Fn(&J, &str) -> Result<T, OErr>) -> Result<Map<T>, OErr> {
+pub(crate) fn map_of<T>(
+    j: &J,
+    path: &str,
+    f: impl Fn(&J, &str) -> Result<T, OErr>,
+) -> Result<Map<T>, OErr> {
     let J::Obj(m) = j else {
         return Err(OErr::new(path, "expected an object"));
     };

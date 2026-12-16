@@ -43,6 +43,7 @@ use brix_kb::world::transition_preview::{
     current_base, AttrType, GateSource, Relation, RowId, Rows, Rule, Schema,
 };
 use brix_kb::world::TupleRecord;
+mod oracle_ops_support;
 use brix_kernel::Budget;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -1091,7 +1092,12 @@ fn studio_chase_plan_execute_verify() {
     let rec1 = record_of(&root, r1.child.revision_seq);
     let fcheck = rec1.finish.as_ref().expect("finish check recorded");
     assert_eq!(fcheck.outcome, "satisfied");
-    let dec = reports(&rec1, GATE);
+    // The authorization report is at the step; the net site now also owes the
+    // same row trigger from the full net diff (F2 l.372, B01).
+    let dec: Vec<_> = reports(&rec1, GATE)
+        .into_iter()
+        .filter(|(site, _)| matches!(site, Site::Step { .. }))
+        .collect();
     assert_eq!(dec.len(), 1);
     let (_, report) = dec[0];
     assert!(report.is_positive());
@@ -1111,7 +1117,11 @@ fn studio_chase_plan_execute_verify() {
         ("retire_motif_empty_incoming", id("motif", OLD)),
         ("directive_removal_guard", id("cons", "cons-1")),
     ] {
-        let rs = reports(&rec1, gate);
+        // Step-site judgment; the net site owes the same trigger (F2 l.372).
+        let rs: Vec<_> = reports(&rec1, gate)
+            .into_iter()
+            .filter(|(site, _)| matches!(site, Site::Step { .. }))
+            .collect();
         assert_eq!(rs.len(), 1, "{gate}");
         let (_, r) = rs[0];
         assert!(r.is_positive(), "{gate}");
@@ -1325,7 +1335,10 @@ fn intervening_foreign_use_needs_explicit_enrollment_and_replays() {
     let last = rep.committed.last().unwrap().clone();
     let rec = record_of(&root, last.child.revision_seq);
     assert_eq!(rec.finish.as_ref().unwrap().outcome, "satisfied");
-    let dec = reports(&rec, GATE);
+    let dec: Vec<_> = reports(&rec, GATE)
+        .into_iter()
+        .filter(|(site, _)| matches!(site, Site::Step { .. }))
+        .collect();
     assert_eq!(dec.len(), 1);
     assert!(dec[0].1.is_positive());
     assert_eq!(
@@ -3633,5 +3646,417 @@ fn review_aggregate_unmapped_member() {
     assert!(
         reasons.contains("unaccounted_member:catalogue::motif_uses"),
         "{reasons:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Oracle `goal` versus production `check_goal` on the Studio migration
+// ---------------------------------------------------------------------------
+
+fn oracle_goal_doc(
+    goal: &Goal,
+    frame: &Rows,
+    obs: &[brix_kb::world::categorical::plot::Obligation],
+) -> serde_json::Value {
+    use serde_json::json;
+    let rid = |r: &RowId| json!({"relation": r.relation, "key": r.key});
+    json!({
+        "schema": serde_json::to_value(schema()).unwrap(),
+        "frame": frame.iter().map(|(i, f)| json!({"id": rid(i), "fields": f})).collect::<Vec<_>>(),
+        "victims": goal.spec.rewires.iter().map(|r| rid(&r.victim)).collect::<Vec<_>>(),
+        "retire": goal.spec.retire.iter().map(|r| json!({
+            "relation": r.relation, "arrow": r.arrow, "victim": rid(&r.victim)})).collect::<Vec<_>>(),
+        "obligations": obs.iter().map(|o| json!({
+            "source": rid(&o.source), "successor": rid(&o.successor),
+            "successor_fields": o.successor_fields})).collect::<Vec<_>>(),
+    })
+}
+
+#[test]
+fn oracle_goal_agrees_with_check_goal_on_the_studio_migration() {
+    use oracle_ops_support::{oracle, result_of, rows_json};
+    let s = studio(&[("use-a1-old", "song-a"), ("use-a2-old", "song-a")]);
+    let root = s.root();
+    let goal = &s.goal;
+    let frame = fin(rows_at(&root, goal.dest_origin, &mut big()).unwrap());
+    let obs = brix_kb::world::categorical::plot::obligations(
+        &schema(),
+        goal,
+        &[(goal.origin, frame.clone())],
+        &mut big(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(obs.len(), 2);
+    let prefixes = [
+        "frame",
+        "retired:",
+        "retired-directive:",
+        "successor:",
+        "source-released:",
+        "no-reference-to-victim",
+    ];
+    let check = |pin: Pin| -> (BTreeMap<String, bool>, bool) {
+        let now = fin(rows_at(&root, pin, &mut big()).unwrap());
+        let production = fin(check_goal(&root, goal, pin, &[], &mut big()).unwrap());
+        let (a, code) = oracle(
+            "goal",
+            &[
+                (
+                    "goal",
+                    "brix.oracle.goal@1",
+                    oracle_goal_doc(goal, &frame, &obs),
+                ),
+                ("rows", "brix.oracle.rows@1", rows_json(&now)),
+            ],
+        );
+        assert_eq!(code, 0, "{a}");
+        let r = result_of(&a);
+        let got: BTreeMap<String, bool> = r["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| {
+                (
+                    i["item"].as_str().unwrap().to_owned(),
+                    i["satisfied"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        match production {
+            Finish::Satisfied(_) => assert!(got.values().all(|b| *b), "{got:?}"),
+            Finish::Remaining(items) => {
+                for i in &items {
+                    if prefixes.iter().any(|p| i.item.starts_with(p)) {
+                        assert_eq!(got.get(&i.item), Some(&i.satisfied), "{}", i.item);
+                    }
+                }
+                let oracle_names: Vec<_> = got.keys().cloned().collect();
+                for n in &oracle_names {
+                    assert!(items.iter().any(|i| &i.item == n), "oracle-only item {n}");
+                }
+                assert!(got.values().any(|b| !*b));
+            }
+        }
+        let all = got.values().all(|b| *b);
+        (got, all)
+    };
+    // Seeded: nothing is done yet.
+    let (before, all) = check(goal.origin);
+    assert!(!all);
+    assert!(!before[&format!("retired:motif/{OLD}")]);
+    assert!(before["frame"]);
+    // Driven to completion: every item holds on both sides.
+    let rep = drive(&root, goal, &intent(goal), &mut big(), budget(), 8).unwrap();
+    assert!(matches!(rep.outcome, DriveOutcome::Satisfied(_)));
+    let (done, all) = check(current_base(&root).unwrap());
+    assert!(all, "{done:?}");
+    assert!(done[&format!("retired:motif/{OLD}")]);
+    // A dangling reference to the victim at the target is caught by both:
+    // re-seed the victim's referrer in a copy of the final rows is not
+    // expressible through the checked path, so compare the oracle directly.
+    let mut tampered = fin(rows_at(&root, current_base(&root).unwrap(), &mut big()).unwrap());
+    tampered.insert(id("use", "stray"), use_row(OLD, "song-a"));
+    // A successor present but with the wrong content is not satisfied.
+    tampered.insert(obs[0].successor.clone(), use_row(OLD, "song-wrong"));
+    let (a, _) = oracle(
+        "goal",
+        &[
+            (
+                "goal",
+                "brix.oracle.goal@1",
+                oracle_goal_doc(goal, &frame, &obs),
+            ),
+            ("rows", "brix.oracle.rows@1", rows_json(&tampered)),
+        ],
+    );
+    let r = result_of(&a);
+    let by: BTreeMap<String, bool> = r["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| {
+            (
+                i["item"].as_str().unwrap().to_owned(),
+                i["satisfied"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert!(!by["no-reference-to-victim"], "{by:?}");
+    let succ0 = format!(
+        "successor:{}/{}",
+        obs[0].successor.relation, obs[0].successor.key
+    );
+    assert!(!by[&succ0], "{by:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Oracle plot / verify_plan (B30)
+// ---------------------------------------------------------------------------
+
+/// The Studio policy's formula gates in the oracle's wire shape. The decision
+/// gate is the kernel check `retire_motif_empty_incoming` (equal by
+/// construction, see `studio_policy`), so it is not listed twice.
+fn oracle_gates() -> serde_json::Value {
+    use serde_json::json;
+    let empty_incoming = forall(
+        "u",
+        "use",
+        cmp(PropOp::Ne, bound("u", &["motif"], "id"), subject(&[], "id")),
+    );
+    let directive_guard = forall(
+        "u",
+        "use",
+        cmp(
+            PropOp::Ne,
+            bound("u", &["motif"], "id"),
+            subject(&["from"], "id"),
+        ),
+    );
+    let successor_guard = forall(
+        "u",
+        "use",
+        cmp(PropOp::Ne, bound("u", &["motif"], "id"), lit(OLD)),
+    );
+    json!([
+        {"name": "retire_motif_empty_incoming", "role": "authorization",
+         "on": {"relation": "motif", "change": "remove"},
+         "formula": serde_json::to_value(&empty_incoming).unwrap()},
+        {"name": "directive_removal_guard", "role": "authorization",
+         "on": {"relation": "cons", "change": "remove"},
+         "formula": serde_json::to_value(&directive_guard).unwrap()},
+        {"name": "successor_guard", "role": "integrity", "on": "finish",
+         "formula": serde_json::to_value(&successor_guard).unwrap()},
+    ])
+}
+
+fn oracle_plan_call(
+    op: &str,
+    goal: &Goal,
+    now_pin: Pin,
+    frame: &Rows,
+    now: &Rows,
+    gates: serde_json::Value,
+    plan: Option<serde_json::Value>,
+) -> (serde_json::Value, i32) {
+    use oracle_ops_support::{oracle, rows_json};
+    use serde_json::json;
+    let arr = |r: &Rows| rows_json(r)["rows"].clone();
+    let mut inputs: Vec<(&str, &str, serde_json::Value)> = vec![
+        (
+            "goal",
+            "brix.world.migration-goal@1",
+            serde_json::to_value(goal).unwrap(),
+        ),
+        (
+            "intent",
+            "brix.oracle.intent@1",
+            json!({"bindings": [], "adoption_refs": [], "adoptions": [],
+                   "target": serde_json::to_value(now_pin).unwrap()}),
+        ),
+        (
+            "schema",
+            "brix.oracle.schema@1",
+            serde_json::to_value(schema()).unwrap(),
+        ),
+        (
+            "plan_inputs",
+            "brix.oracle.plan@1",
+            json!({"sources": [{"seq": goal.origin.revision_seq, "rows": arr(frame)}],
+                   "frame": arr(frame), "now": arr(now), "gates": gates}),
+        ),
+    ];
+    if let Some(p) = plan {
+        inputs.push(("plan", "brix.world.migration-plan@1", p));
+    }
+    oracle(op, &inputs)
+}
+
+#[test]
+fn oracle_plot_and_verify_plan_agree_with_production_on_the_studio_plan() {
+    use oracle_ops_support::result_of;
+    let s = studio(&[("use-a1-old", "song-a"), ("use-a2-old", "song-a")]);
+    let root = s.root();
+    let goal = &s.goal;
+    let now = goal.origin;
+    let prod = ready(&root, goal, now);
+    let rows = fin(rows_at(&root, now, &mut big()).unwrap());
+    assert_eq!(
+        prod.units.len(),
+        2,
+        "the original Studio fixture needs two units"
+    );
+    // plot: the oracle derives the same steps, edges and ordered units.
+    let (a, code) = oracle_plan_call("plot", goal, now, &rows, &rows, oracle_gates(), None);
+    assert_eq!(code, 0, "{a}");
+    let r = result_of(&a);
+    assert_eq!(r["outcome"], "ready", "{r}");
+    assert_eq!(r["steps"], serde_json::to_value(&prod.steps).unwrap());
+    assert_eq!(r["edges"], serde_json::to_value(&prod.edges).unwrap());
+    assert_eq!(r["units"], serde_json::to_value(&prod.units).unwrap());
+    // An Integrity gate at the finish that the final rows cannot satisfy leaves
+    // no feasible schedule; so does an Authorization gate on a row action that
+    // no parent permits.
+    let mut impossible = oracle_gates();
+    impossible.as_array_mut().unwrap().push(serde_json::json!({
+        "name": "no_use_survives", "role": "integrity", "on": "finish",
+        "formula": serde_json::to_value(forall(
+            "u", "use", cmp(PropOp::Eq, bound("u", &["motif"], "id"), lit("nowhere")))).unwrap()}));
+    let (a, code) = oracle_plan_call("plot", goal, now, &rows, &rows, impossible, None);
+    assert_eq!(code, 0, "{a}");
+    assert_eq!(result_of(&a)["outcome"], "blocked", "{a}");
+    // (A universal over an empty extent holds, so the denying gate is an
+    // existential that no parent satisfies.)
+    let mut never = serde_json::to_value(forall(
+        "u",
+        "use",
+        cmp(PropOp::Eq, bound("u", &["motif"], "id"), lit("nowhere")),
+    ))
+    .unwrap();
+    never["kind"] = serde_json::json!("exists");
+    let mut denied = oracle_gates();
+    denied.as_array_mut().unwrap().push(serde_json::json!({
+        "name": "no_use_added", "role": "authorization",
+        "on": {"relation": "use", "change": "add"}, "formula": never}));
+    let (a, _) = oracle_plan_call("plot", goal, now, &rows, &rows, denied, None);
+    assert_eq!(result_of(&a)["outcome"], "blocked", "{a}");
+    // Without its gates the diff collapses to one unit: the gates decide.
+    let (a, _) = oracle_plan_call("plot", goal, now, &rows, &rows, serde_json::json!([]), None);
+    assert_eq!(result_of(&a)["units"].as_array().unwrap().len(), 1);
+
+    // verify_plan accepts the production plan.
+    let plan_json = serde_json::to_value(&prod).unwrap();
+    let verify = |plan: serde_json::Value, gates: serde_json::Value| {
+        oracle_plan_call("verify_plan", goal, now, &rows, &rows, gates, Some(plan))
+    };
+    let (a, code) = verify(plan_json.clone(), oracle_gates());
+    assert_eq!(code, 0, "{a}");
+    assert_eq!(result_of(&a)["verified"], true, "{a}");
+    // The refusal body is only carried by reference, so each case compares the
+    // witness digest with the exact expected `brix.oracle.refusal@1` body.
+    let refusal = |plan: serde_json::Value,
+                   gates: serde_json::Value,
+                   why: &str,
+                   detail: serde_json::Value| {
+        let (a, code) = verify(plan, gates);
+        assert_eq!(code, 0, "{a}");
+        assert_eq!(a["status"], "refused", "{a}");
+        let want = brix_csets_oracle::model::hex(&brix_csets_oracle::model::doc_digest(
+            "brix.oracle.refusal@1",
+            &oracle_ops_support::oj(&serde_json::json!({"refusal": why, "detail": detail})),
+        ));
+        assert_eq!(a["witness"]["digest"], want, "expected {why}: {a}");
+    };
+    let null = serde_json::Value::Null;
+    let hexid = |i: usize| plan_json["steps"][i]["id"].clone();
+    // A dropped step.
+    let mut t = plan_json.clone();
+    t["steps"].as_array_mut().unwrap().remove(0);
+    refusal(
+        t,
+        oracle_gates(),
+        "steps_missing",
+        serde_json::json!([hexid(0)]),
+    );
+    // An extra step (a valid body under its own digest).
+    let mut t = plan_json.clone();
+    let mut extra = prod.steps[0].body.clone();
+    extra.origins.insert(99);
+    let extra = Step {
+        id: brix_kb::world::transition_contract::doc_digest(&extra.clone()).unwrap(),
+        body: extra,
+    };
+    t["steps"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::to_value(&extra).unwrap());
+    refusal(
+        t,
+        oracle_gates(),
+        "steps_extra",
+        serde_json::json!([extra.id.to_hex()]),
+    );
+    // A step whose id is not the digest of its body.
+    let mut t = plan_json.clone();
+    t["steps"][0]["body"]["origins"] = serde_json::json!([7]);
+    refusal(
+        t,
+        oracle_gates(),
+        "step_id_is_not_its_body_digest",
+        hexid(0),
+    );
+    // Misordered steps.
+    let mut t = plan_json.clone();
+    t["steps"].as_array_mut().unwrap().swap(0, 1);
+    refusal(t, oracle_gates(), "steps_misordered", null.clone());
+    // A dropped, a re-kinded and an extra edge.
+    let mut t = plan_json.clone();
+    t["edges"].as_array_mut().unwrap().remove(0);
+    refusal(t, oracle_gates(), "edges_missing", null.clone());
+    let mut t = plan_json.clone();
+    t["edges"][0]["kind"] = serde_json::json!("because");
+    refusal(t, oracle_gates(), "edges_missing", null.clone());
+    let mut t = plan_json.clone();
+    let mut e = t["edges"][0].clone();
+    e["kind"] = serde_json::json!("key_reuse");
+    t["edges"].as_array_mut().unwrap().push(e);
+    refusal(t, oracle_gates(), "edges_extra", null.clone());
+    // Swapped units: the first now needs steps the second establishes.
+    let mut t = plan_json.clone();
+    t["units"].as_array_mut().unwrap().swap(0, 1);
+    refusal(
+        t,
+        oracle_gates(),
+        "unit_order_violates_an_edge",
+        serde_json::json!(0),
+    );
+    // One unit with every digest consistent: the parent still has uses of the
+    // motif, so the first guard on a changed row (the directive removal) is
+    // violated at the unit's parent.
+    let mut t = plan_json.clone();
+    let all: Vec<_> = prod.units.iter().flat_map(|u| u.steps.clone()).collect();
+    t["units"] = serde_json::json!([{
+        "steps": all.iter().map(|d| d.0.to_hex()).collect::<Vec<_>>(),
+        "before": prod.units[0].before.0.to_hex(),
+        "after": prod.units[1].after.0.to_hex(),
+    }]);
+    refusal(
+        t,
+        oracle_gates(),
+        "unit_gate_or_application_fails",
+        serde_json::json!({"unit": 0, "reason": "gate `directive_removal_guard` is violated"}),
+    );
+    // A wrong result digest.
+    let mut t = plan_json.clone();
+    t["units"][1]["after"] = t["units"][0]["after"].clone();
+    refusal(
+        t,
+        oracle_gates(),
+        "unit_digest_mismatch",
+        serde_json::json!(1),
+    );
+    // Another intent and another parent.
+    let mut t = plan_json.clone();
+    t["bindings"] = serde_json::json!([{"x": 1}]);
+    refusal(
+        t,
+        oracle_gates(),
+        "plan_is_for_another_intent",
+        null.clone(),
+    );
+    let mut t = plan_json.clone();
+    t["current"]["revision_seq"] = serde_json::json!(99);
+    refusal(
+        t,
+        oracle_gates(),
+        "plan_is_bound_to_another_parent",
+        null.clone(),
+    );
+    // A valid schedule that is not the fewest-units winner (no gates given).
+    refusal(
+        plan_json.clone(),
+        serde_json::json!([]),
+        "not_the_canonical_schedule",
+        null.clone(),
     );
 }
