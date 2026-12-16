@@ -615,6 +615,7 @@ fn run(studio: &Path, scratch: &Path) {
                 victim: row(MOTIFS, OLD),
                 into: row(MOTIFS, NEW),
             }],
+            ..Default::default()
         },
     };
     let intent = BoundIntent {

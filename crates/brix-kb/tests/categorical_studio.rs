@@ -354,6 +354,7 @@ fn goal_at(p: Pin) -> Goal {
                 victim: id("motif", OLD),
                 into: id("motif", NEW),
             }],
+            ..Default::default()
         },
     }
 }
@@ -1658,6 +1659,7 @@ fn same_successor_key_with_two_rigid_motifs_is_a_named_contradiction() {
         spec: MigrationSpec {
             rewires: vec![],
             st: vec![tgd.clone()],
+            ..Default::default()
         },
     };
     let rule = tgd.id().unwrap();
