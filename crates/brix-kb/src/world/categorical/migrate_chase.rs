@@ -28,6 +28,9 @@
 //!   fire).
 
 use super::execute::Bind;
+use super::migrate_constraints::{
+    atom_row, match_indexed, match_scan, resolve, Constraints, Env, Fields, PTerm,
+};
 use crate::world::transition_contract::{
     digest_hex, doc_digest, doc_ref, Const, InputError, Limit, Meter, Pin, Ref, Sort, Value,
     WireDoc, D,
@@ -55,6 +58,10 @@ pub enum KeyPolicy {
     Skolem { prefix: String },
     /// No key until the operator binds the class.
     Operator,
+    /// F3 `SuccessorKey::Source`: the key is the source row's key (`None`)
+    /// or one of its fields. The head atom is fully ground (no existential),
+    /// so the rule is existential-free and never owns a null class.
+    Source { field: Option<String> },
 }
 
 /// `source_relation(s) -> exists key. head_relation(key, fields(s))`.
@@ -76,6 +83,10 @@ impl WireDoc for StTgd {
 impl StTgd {
     pub fn id(&self) -> Result<D, InputError> {
         doc_digest(self)
+    }
+    /// Existential-free rules (a ground head key) fire before existential ones.
+    pub fn is_existential(&self) -> bool {
+        !matches!(self.key, KeyPolicy::Source { .. })
     }
     /// Ground head fields for one source row.
     pub fn head_fields(
@@ -176,12 +187,106 @@ impl AdoptionDoc {
 pub enum Mode {
     Generated,
     Bound,
+    /// The key is a ground term of the source row (`KeyPolicy::Source`).
+    Source,
 }
 
-/// One event per trigger, in trigger order.
+/// Where a staged row (or a clash side) comes from: the source directive, an
+/// operator binding or adoption, a retained destination row, or a constraint
+/// firing. A contradiction carries every origin of both clashing sides.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Origin {
+    Source {
+        #[serde(with = "digest_hex")]
+        rule: D,
+        source: RowId,
+    },
+    Binding {
+        #[serde(with = "digest_hex")]
+        birth: D,
+    },
+    Destination {
+        row: RowId,
+    },
+    Derived {
+        #[serde(with = "digest_hex")]
+        constraint: D,
+        event: u64,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ClashCause {
+    /// Key-induced equality (C-5): one row, one field, two rigid values.
+    KeyFd {
+        relation: String,
+        key: String,
+        field: String,
+    },
+    /// A declared target EGD equates two distinct rigid values.
+    Egd {
+        #[serde(with = "digest_hex")]
+        constraint: D,
+        witness: Env,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProducedRow {
+    pub id: RowId,
+    pub fields: Fields,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetBirth {
+    pub slot: String,
+    #[serde(with = "digest_hex")]
+    pub birth: D,
+    pub key: String,
+}
+
+/// One event per ST trigger, plus the constraint events of slice 5a, in the
+/// C-6 order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MEvent {
+    /// A declared EGD identified a generated null key with another key (the
+    /// least full key when both are nulls); every use is substituted.
+    Equate {
+        #[serde(with = "digest_hex")]
+        constraint: D,
+        witness: Env,
+        a: String,
+        b: String,
+        representative: String,
+    },
+    /// One restricted firing of a declared target TGD.
+    TgdFire {
+        #[serde(with = "digest_hex")]
+        constraint: D,
+        witness: Env,
+        produced: Vec<ProducedRow>,
+        births: Vec<TargetBirth>,
+    },
+    /// A declared denial has a match in the saturated target.
+    Denied {
+        #[serde(with = "digest_hex")]
+        constraint: D,
+        witness: Env,
+    },
+    /// Two distinct rigid values are forced equal. Terminal: the chase stops
+    /// at the first clash; `origins` names both sides.
+    Clash {
+        cause: ClashCause,
+        a: String,
+        b: String,
+        origins: Vec<Origin>,
+        under_inputs: bool,
+    },
     /// No witness: a new row under a physical key.
     Fire {
         #[serde(with = "digest_hex")]
@@ -281,12 +386,43 @@ pub struct MigrateOut {
     pub classes: Vec<NullClass>,
     /// Adopted atoms that must be present at every pin.
     pub adopted: Vec<(RowId, BTreeMap<String, String>)>,
+    /// Declared denials with a match in the saturated target.
+    pub denied: Vec<Denied>,
+    /// A genuine contradiction (terminal clash), if the chase found one.
+    pub contradiction: Option<Contradiction>,
+}
+
+/// A denial that matches the saturated target.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Denied {
+    pub constraint: D,
+    pub name: String,
+    pub witness: Env,
+}
+
+/// A terminal clash with the honest remainder: the ST triggers never reached
+/// and whether declared constraints were left unexamined.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Contradiction {
+    /// Index of the `Clash` event in the log.
+    pub event: u64,
+    pub clash: MEvent,
+    pub unexamined: Vec<RowId>,
+    pub constraints_unexamined: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MigrateError {
     Input(String),
     Limit(Limit),
+    /// A meter stop inside the constraint phase: the last consistent
+    /// checkpoint (the log so far) and the constraint left unexamined.
+    Stopped {
+        limit: Limit,
+        phase: crate::world::transition_contract::Phase,
+        constraint: Option<D>,
+        partial: Box<MigrateLog>,
+    },
 }
 impl From<InputError> for MigrateError {
     fn from(e: InputError) -> Self {
@@ -300,6 +436,8 @@ pub struct Trigger {
     pub source: RowId,
     pub head: BTreeMap<String, String>,
     pub birth: D,
+    /// The ground key of an existential-free rule (`KeyPolicy::Source`).
+    pub key: Option<String>,
 }
 
 /// Triggers in canonical `(rule digest, source RowId)` order.
@@ -314,12 +452,25 @@ pub fn triggers(st: &[StTgd], origin_rows: &Rows) -> Result<Vec<Trigger>, Migrat
             let head = tgd
                 .head_fields(id, fields)
                 .map_err(|e| MigrateError::Input(format!("rule `{}`: {e}", tgd.name)))?;
+            let key = match &tgd.key {
+                KeyPolicy::Source { field: None } => Some(id.key.clone()),
+                KeyPolicy::Source { field: Some(f) } => {
+                    Some(fields.get(f).cloned().ok_or_else(|| {
+                        MigrateError::Input(format!(
+                            "rule `{}`: source row lacks key field `{f}`",
+                            tgd.name
+                        ))
+                    })?)
+                }
+                _ => None,
+            };
             out.push(Trigger {
                 rule,
                 tgd: i,
                 source: id.clone(),
                 head,
                 birth: birth_of(rule, &tgd.slot, id)?,
+                key,
             });
         }
     }
@@ -355,6 +506,8 @@ pub struct ChaseInput<'a> {
     pub goal: Ref,
     pub current: Pin,
     pub adoption_refs: &'a [Ref],
+    /// Declared target constraints (slice 5a); `Constraints::NONE` for none.
+    pub constraints: Constraints<'a>,
 }
 
 fn bind_map(b: &[Bind]) -> BTreeMap<D, String> {
@@ -411,121 +564,564 @@ pub fn check_assignment(
 }
 
 pub fn class_tables(st: &[StTgd], trigs: &[Trigger]) -> (BTreeSet<D>, BTreeMap<D, String>) {
+    // A ground-keyed rule owns no null class: nothing to bind or adopt.
+    let classed = || trigs.iter().filter(|t| st[t.tgd].is_existential());
     (
-        trigs.iter().map(|t| t.birth).collect(),
-        trigs
-            .iter()
+        classed().map(|t| t.birth).collect(),
+        classed()
             .map(|t| (t.birth, st[t.tgd].head_relation.clone()))
             .collect(),
     )
 }
 
-/// Production chase: one pass over the canonical trigger list with indexed
-/// maps for produced rows. The verifier re-derives independently.
-pub fn migrate_chase(inp: &ChaseInput, m: &mut Meter) -> Result<MigrateOut, MigrateError> {
-    let trigs = triggers(inp.st, inp.origin)?;
-    let (classes, rels) = class_tables(inp.st, &trigs);
-    check_assignment(&classes, &rels, inp.bindings, inp.adoptions).map_err(MigrateError::Input)?;
-    let bound = bind_map(inp.bindings);
-    let adopted: BTreeMap<D, &Resolved> = inp.adoptions.iter().map(|a| (a.birth, a)).collect();
-    let mut produced: BTreeMap<RowId, Demanded> = BTreeMap::new();
-    let mut events: Vec<MEvent> = Vec::new();
-    let mut open = Vec::new();
-    let mut conflicts = BTreeSet::new();
-    let mut adopted_atoms = Vec::new();
-    for t in &trigs {
-        m.charge(Limit::Work, 1 + inp.dest.len() as u64 / 8)
-            .map_err(MigrateError::Limit)?;
-        let tgd = &inp.st[t.tgd];
-        let ev_idx = events.len() as u64;
-        let (rule, source, birth) = (t.rule, t.source.clone(), t.birth);
-        let rel = tgd.head_relation.clone();
-        let lookup = |row: &RowId,
-                      produced: &BTreeMap<RowId, Demanded>|
-         -> Option<BTreeMap<String, String>> {
-            produced
-                .get(row)
-                .map(|d| d.fields.clone())
-                .or_else(|| inp.dest.get(row).cloned())
-        };
-        let witness = |produced: &BTreeMap<RowId, Demanded>| -> Option<RowId> {
-            let a = produced
-                .iter()
-                .find(|(id, d)| id.relation == rel && contains(&d.fields, &t.head))
-                .map(|(id, _)| id.clone());
-            let b = inp
-                .dest
-                .iter()
-                .find(|(id, f)| id.relation == rel && contains(f, &t.head))
-                .map(|(id, _)| id.clone());
-            match (a, b) {
-                (Some(x), Some(y)) => Some(x.min(y)),
-                (x, y) => x.or(y),
+// ---------------------------------------------------------------------------
+// Shared pure helpers (data transforms; no selection or enumeration logic)
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize)]
+struct TargetNullDoc {
+    frontier: Env,
+    #[serde(with = "digest_hex")]
+    rule: D,
+    slot: String,
+}
+impl WireDoc for TargetNullDoc {
+    const FORMAT: &'static str = "brix.world.migrate-target-null@1";
+}
+
+/// Goal-stable birth of a target-TGD existential: rule, slot and the frontier
+/// (the body variables that reach the head). Never a pin or a counter.
+pub fn target_birth(rule: D, slot: &str, frontier: &Env) -> Result<D, InputError> {
+    doc_digest(&TargetNullDoc {
+        frontier: frontier.clone(),
+        rule,
+        slot: slot.to_owned(),
+    })
+}
+
+fn order_pair(x: String, y: String) -> (String, String) {
+    if x <= y {
+        (x, y)
+    } else {
+        (y, x)
+    }
+}
+
+/// The least field both rows define with different values: `(field, a, b)`
+/// with `a <= b` (F1 value order). Absent fields are not a difference.
+fn first_difference(existing: &Fields, required: &Fields) -> Option<(String, String, String)> {
+    required.iter().find_map(|(k, v)| {
+        existing.get(k).filter(|e| *e != v).map(|e| {
+            let (a, b) = order_pair(e.clone(), v.clone());
+            (k.clone(), a, b)
+        })
+    })
+}
+
+fn under_inputs(origins: &BTreeSet<Origin>) -> bool {
+    origins
+        .iter()
+        .any(|o| matches!(o, Origin::Destination { .. } | Origin::Binding { .. }))
+}
+
+/// A staged (demanded) row with its causal record.
+#[derive(Clone, Debug)]
+struct Staged {
+    id: RowId,
+    fields: Fields,
+    producers: BTreeSet<u64>,
+    origins: BTreeSet<Origin>,
+}
+
+struct Collision {
+    cause: ClashCause,
+    a: String,
+    b: String,
+    origins: BTreeSet<Origin>,
+}
+
+/// Substitute the null key `victim` by `rep` in every staged key and value,
+/// merging rows that collide; a collision of rigid values (or with a retained
+/// row) is a key-FD clash. The result is sorted by row id.
+fn substitute(
+    rows: Vec<Staged>,
+    victim: &str,
+    rep: &str,
+    dest: &Rows,
+) -> (Vec<Staged>, Option<Collision>) {
+    let mut out: BTreeMap<RowId, Staged> = BTreeMap::new();
+    let mut renamed: BTreeSet<RowId> = BTreeSet::new();
+    for mut row in rows {
+        let moved = row.id.key == victim;
+        if moved {
+            row.id.key = rep.to_owned();
+            renamed.insert(row.id.clone());
+        }
+        for v in row.fields.values_mut() {
+            if v == victim {
+                *v = rep.to_owned();
             }
+        }
+        match out.get_mut(&row.id) {
+            None => {
+                out.insert(row.id.clone(), row);
+            }
+            Some(have) => {
+                if let Some((field, a, b)) = first_difference(&have.fields, &row.fields) {
+                    let mut origins = have.origins.clone();
+                    origins.extend(row.origins.iter().cloned());
+                    return (
+                        out.into_values().collect(),
+                        Some(Collision {
+                            cause: ClashCause::KeyFd {
+                                relation: row.id.relation.clone(),
+                                key: row.id.key.clone(),
+                                field,
+                            },
+                            a,
+                            b,
+                            origins,
+                        }),
+                    );
+                }
+                have.fields.extend(row.fields);
+                have.producers.extend(row.producers);
+                have.origins.extend(row.origins);
+            }
+        }
+    }
+    for id in &renamed {
+        let (Some(row), Some(d)) = (out.get(id), dest.get(id)) else {
+            continue;
         };
-        let produce = |produced: &mut BTreeMap<RowId, Demanded>, row: RowId| {
-            produced
-                .entry(row.clone())
-                .and_modify(|d| {
-                    d.producers.insert(ev_idx);
-                })
-                .or_insert(Demanded {
-                    id: row,
-                    fields: t.head.clone(),
-                    producers: BTreeSet::from([ev_idx]),
-                });
+        if let Some((field, a, b)) = first_difference(d, &row.fields) {
+            let mut origins = row.origins.clone();
+            origins.insert(Origin::Destination { row: id.clone() });
+            return (
+                out.into_values().collect(),
+                Some(Collision {
+                    cause: ClashCause::KeyFd {
+                        relation: id.relation.clone(),
+                        key: id.key.clone(),
+                        field,
+                    },
+                    a,
+                    b,
+                    origins,
+                }),
+            );
+        }
+    }
+    (out.into_values().collect(), None)
+}
+
+fn st_origin(t: &Trigger) -> Origin {
+    Origin::Source {
+        rule: t.rule,
+        source: t.source.clone(),
+    }
+}
+
+/// The body variables that reach the head: a TGD's frontier.
+fn frontier_of(tgd: &super::migrate_constraints::TargetTgd, env: &Env) -> Env {
+    let mut head_vars: BTreeSet<&str> = BTreeSet::new();
+    for a in &tgd.head {
+        for t in std::iter::once(&a.key).chain(a.fields.values()) {
+            if let PTerm::Var { name } = t {
+                head_vars.insert(name.as_str());
+            }
+        }
+    }
+    env.iter()
+        .filter(|(k, _)| head_vars.contains(k.as_str()))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+/// The head rows of a TGD firing under a complete `env` (existentials
+/// included), merged per row id; two atoms of one head must agree.
+fn head_rows(
+    tgd: &super::migrate_constraints::TargetTgd,
+    env: &Env,
+) -> Result<Vec<ProducedRow>, MigrateError> {
+    let mut out: BTreeMap<RowId, Fields> = BTreeMap::new();
+    for atom in &tgd.head {
+        let bad = || MigrateError::Input(format!("target tgd `{}`: unbound head term", tgd.name));
+        let id = atom_row(atom, env).ok_or_else(bad)?;
+        let mut fields = Fields::new();
+        for (f, term) in &atom.fields {
+            fields.insert(f.clone(), resolve(term, env).ok_or_else(bad)?);
+        }
+        let row = out.entry(id).or_default();
+        for (f, v) in fields {
+            if row.get(&f).is_some_and(|have| *have != v) {
+                return Err(MigrateError::Input(format!(
+                    "target tgd `{}`: head atoms disagree on field `{f}`",
+                    tgd.name
+                )));
+            }
+            row.insert(f, v);
+        }
+    }
+    Ok(out
+        .into_iter()
+        .map(|(id, fields)| ProducedRow { id, fields })
+        .collect())
+}
+
+/// A pending constraint step (selection key: existential class, rule, tie).
+enum Cand {
+    St(usize),
+    Tgd(usize, Env),
+}
+
+type CandKey = (bool, D, Vec<String>);
+
+// ---------------------------------------------------------------------------
+// Production chase
+// ---------------------------------------------------------------------------
+
+struct Engine<'a, 'b> {
+    inp: &'b ChaseInput<'a>,
+    trigs: Vec<Trigger>,
+    done: Vec<bool>,
+    produced: BTreeMap<RowId, Demanded>,
+    origins: BTreeMap<RowId, BTreeSet<Origin>>,
+    nulls: BTreeSet<String>,
+    events: Vec<MEvent>,
+    open: Vec<NullClass>,
+    conflicts: BTreeSet<MConflict>,
+    adopted_atoms: Vec<(RowId, Fields)>,
+    denied: Vec<Denied>,
+    contradiction: Option<Contradiction>,
+    bound: BTreeMap<D, String>,
+    adopted: BTreeMap<D, &'b Resolved>,
+    /// Constraint ids, in canonical (id) order.
+    tgd_ids: Vec<(D, usize)>,
+    egd_ids: Vec<(D, usize)>,
+    denial_ids: Vec<(D, usize)>,
+}
+
+impl<'a, 'b> Engine<'a, 'b> {
+    fn new(inp: &'b ChaseInput<'a>) -> Result<Self, MigrateError> {
+        inp.constraints.admit().map_err(MigrateError::Input)?;
+        let trigs = triggers(inp.st, inp.origin)?;
+        let (classes, rels) = class_tables(inp.st, &trigs);
+        check_assignment(&classes, &rels, inp.bindings, inp.adoptions)
+            .map_err(MigrateError::Input)?;
+        let ids = |f: &mut dyn FnMut() -> Result<Vec<(D, usize)>, InputError>| {
+            let mut v = f()?;
+            v.sort();
+            Ok::<_, InputError>(v)
         };
-        if let Some(a) = adopted.get(&birth) {
+        let c = inp.constraints;
+        let tgd_ids = ids(&mut || {
+            c.tgds
+                .iter()
+                .enumerate()
+                .map(|(i, t)| Ok((t.id()?, i)))
+                .collect()
+        })?;
+        let egd_ids = ids(&mut || {
+            c.egds
+                .iter()
+                .enumerate()
+                .map(|(i, t)| Ok((t.id()?, i)))
+                .collect()
+        })?;
+        let denial_ids = ids(&mut || {
+            c.denials
+                .iter()
+                .enumerate()
+                .map(|(i, t)| Ok((t.id()?, i)))
+                .collect()
+        })?;
+        Ok(Self {
+            inp,
+            done: vec![false; trigs.len()],
+            trigs,
+            produced: BTreeMap::new(),
+            origins: BTreeMap::new(),
+            nulls: BTreeSet::new(),
+            events: Vec::new(),
+            open: Vec::new(),
+            conflicts: BTreeSet::new(),
+            adopted_atoms: Vec::new(),
+            denied: Vec::new(),
+            contradiction: None,
+            bound: bind_map(inp.bindings),
+            adopted: inp.adoptions.iter().map(|a| (a.birth, a)).collect(),
+            tgd_ids,
+            egd_ids,
+            denial_ids,
+        })
+    }
+
+    fn log(&self) -> MigrateLog {
+        MigrateLog {
+            goal: self.inp.goal.clone(),
+            current: self.inp.current,
+            bindings: self.inp.bindings.to_vec(),
+            adoptions: self.inp.adoption_refs.to_vec(),
+            events: self.events.clone(),
+        }
+    }
+
+    fn stopped(
+        &self,
+        limit: Limit,
+        phase: crate::world::transition_contract::Phase,
+        constraint: Option<D>,
+    ) -> MigrateError {
+        MigrateError::Stopped {
+            limit,
+            phase,
+            constraint,
+            partial: Box::new(self.log()),
+        }
+    }
+
+    fn lookup(&self, row: &RowId) -> Option<Fields> {
+        self.produced
+            .get(row)
+            .map(|d| d.fields.clone())
+            .or_else(|| self.inp.dest.get(row).cloned())
+    }
+
+    fn origins_of(&self, row: &RowId) -> BTreeSet<Origin> {
+        let mut o = self.origins.get(row).cloned().unwrap_or_default();
+        if self.inp.dest.contains_key(row) {
+            o.insert(Origin::Destination { row: row.clone() });
+        }
+        o
+    }
+
+    fn view(&self) -> BTreeMap<RowId, Fields> {
+        let mut v: BTreeMap<RowId, Fields> = self.inp.dest.clone();
+        for (id, d) in &self.produced {
+            v.entry(id.clone()).or_insert_with(|| d.fields.clone());
+        }
+        v
+    }
+
+    fn stage(
+        &mut self,
+        row: RowId,
+        fields: &Fields,
+        ev: u64,
+        org: impl IntoIterator<Item = Origin>,
+    ) {
+        self.produced
+            .entry(row.clone())
+            .and_modify(|d| {
+                d.producers.insert(ev);
+                for (k, v) in fields {
+                    d.fields.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+            })
+            .or_insert(Demanded {
+                id: row.clone(),
+                fields: fields.clone(),
+                producers: BTreeSet::from([ev]),
+            });
+        self.origins.entry(row).or_default().extend(org);
+    }
+
+    fn witness(&self, rel: &str, head: &Fields) -> Option<RowId> {
+        let a = self
+            .produced
+            .iter()
+            .find(|(id, d)| id.relation == rel && contains(&d.fields, head))
+            .map(|(id, _)| id.clone());
+        let b = self
+            .inp
+            .dest
+            .iter()
+            .find(|(id, f)| id.relation == rel && contains(f, head))
+            .map(|(id, _)| id.clone());
+        match (a, b) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            (x, y) => x.or(y),
+        }
+    }
+
+    fn emit_clash(&mut self, cause: ClashCause, a: String, b: String, origins: BTreeSet<Origin>) {
+        let event = MEvent::Clash {
+            cause,
+            a,
+            b,
+            under_inputs: under_inputs(&origins),
+            origins: origins.into_iter().collect(),
+        };
+        let idx = self.events.len() as u64;
+        self.events.push(event.clone());
+        let unexamined = self
+            .trigs
+            .iter()
+            .zip(&self.done)
+            .filter(|(_, d)| !**d)
+            .map(|(t, _)| t.source.clone())
+            .collect();
+        self.contradiction = Some(Contradiction {
+            event: idx,
+            clash: event,
+            unexamined,
+            constraints_unexamined: !self.inp.constraints.is_empty(),
+        });
+    }
+
+    /// The ST-trigger event (the slice-4 semantics, one trigger at a time).
+    fn st_event(&mut self, ti: usize, m: &mut Meter) -> Result<(), MigrateError> {
+        m.charge(Limit::Work, 1 + self.inp.dest.len() as u64 / 8)
+            .map_err(MigrateError::Limit)?;
+        self.done[ti] = true;
+        let (rule, source, birth, head, key_term, tgd_i) = {
+            let t = &self.trigs[ti];
+            (
+                t.rule,
+                t.source.clone(),
+                t.birth,
+                t.head.clone(),
+                t.key.clone(),
+                t.tgd,
+            )
+        };
+        let inp = self.inp;
+        let tgd = &inp.st[tgd_i];
+        let ev_idx = self.events.len() as u64;
+        let rel = tgd.head_relation.clone();
+        let src_origin = Origin::Source {
+            rule,
+            source: source.clone(),
+        };
+        if let Some(key) = key_term {
+            // Existential-free: the head row is fully ground.
+            let row = RowId {
+                relation: rel.clone(),
+                key,
+            };
+            match self.lookup(&row) {
+                None => {
+                    self.stage(row.clone(), &head, ev_idx, [src_origin]);
+                    self.events.push(MEvent::Fire {
+                        rule,
+                        source,
+                        birth,
+                        row,
+                        mode: Mode::Source,
+                    });
+                }
+                Some(f) if contains(&f, &head) => {
+                    if self.produced.contains_key(&row) {
+                        self.stage(row.clone(), &head, ev_idx, [src_origin]);
+                    }
+                    self.events.push(MEvent::Satisfied {
+                        rule,
+                        source,
+                        birth,
+                        witness: row,
+                    });
+                }
+                Some(f) => {
+                    let clash =
+                        first_difference(&f, &head).filter(|_| self.produced.contains_key(&row));
+                    if let Some((field, a, b)) = clash {
+                        let mut origins = self.origins_of(&row);
+                        origins.insert(src_origin);
+                        self.emit_clash(
+                            ClashCause::KeyFd {
+                                relation: row.relation.clone(),
+                                key: row.key.clone(),
+                                field,
+                            },
+                            a,
+                            b,
+                            origins,
+                        );
+                    } else {
+                        self.conflicts.insert(MConflict {
+                            row: row.clone(),
+                            reason: "ground key is occupied by an incompatible row".into(),
+                        });
+                        self.events.push(MEvent::Conflict {
+                            rule,
+                            source,
+                            birth,
+                            row,
+                            existing: f,
+                            required: head,
+                        });
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if let Some(a) = self.adopted.get(&birth).copied() {
             m.charge(Limit::Nulls, 1).map_err(MigrateError::Limit)?;
             let row = RowId {
                 relation: rel.clone(),
                 key: a.value.clone(),
             };
-            match lookup(&row, &produced) {
-                Some(f) if !contains(&f, &t.head) => {
-                    conflicts.insert(MConflict {
+            match self.lookup(&row) {
+                Some(f) if !contains(&f, &head) => {
+                    self.conflicts.insert(MConflict {
                         row: row.clone(),
                         reason: "adopted key is occupied by an incompatible row".into(),
                     });
-                    events.push(MEvent::Conflict {
+                    self.events.push(MEvent::Conflict {
                         rule,
                         source,
                         birth,
                         row,
                         existing: f,
-                        required: t.head.clone(),
+                        required: head,
                     });
-                    continue;
+                    return Ok(());
                 }
                 Some(_) => {
-                    if produced.contains_key(&row) {
-                        produce(&mut produced, row.clone());
+                    if self.produced.contains_key(&row) {
+                        self.stage(
+                            row.clone(),
+                            &head,
+                            ev_idx,
+                            [src_origin, Origin::Binding { birth }],
+                        );
                     }
                 }
-                None => produce(&mut produced, row.clone()),
+                None => self.stage(
+                    row.clone(),
+                    &head,
+                    ev_idx,
+                    [src_origin, Origin::Binding { birth }],
+                ),
             }
-            adopted_atoms.push((row.clone(), t.head.clone()));
-            events.push(MEvent::Adopted {
+            self.adopted_atoms.push((row.clone(), head));
+            self.events.push(MEvent::Adopted {
                 rule,
                 source,
                 birth,
                 row,
                 adoption: a.adoption.clone(),
             });
-            continue;
+            return Ok(());
         }
-        if let Some(value) = bound.get(&birth) {
+        if let Some(value) = self.bound.get(&birth).cloned() {
             m.charge(Limit::Nulls, 1).map_err(MigrateError::Limit)?;
             let row = RowId {
                 relation: rel.clone(),
-                key: value.clone(),
+                key: value,
             };
-            match lookup(&row, &produced) {
-                Some(f) if contains(&f, &t.head) => {
-                    if produced.contains_key(&row) {
-                        produce(&mut produced, row.clone());
+            match self.lookup(&row) {
+                Some(f) if contains(&f, &head) => {
+                    if self.produced.contains_key(&row) {
+                        self.stage(
+                            row.clone(),
+                            &head,
+                            ev_idx,
+                            [src_origin, Origin::Binding { birth }],
+                        );
                     }
-                    events.push(MEvent::Merge {
+                    self.events.push(MEvent::Merge {
                         rule,
                         source,
                         birth,
@@ -533,28 +1129,33 @@ pub fn migrate_chase(inp: &ChaseInput, m: &mut Meter) -> Result<MigrateOut, Migr
                     });
                 }
                 Some(f) => {
-                    conflicts.insert(MConflict {
+                    self.conflicts.insert(MConflict {
                         row: row.clone(),
                         reason: "bound key is occupied by an incompatible row".into(),
                     });
-                    events.push(MEvent::Conflict {
+                    self.events.push(MEvent::Conflict {
                         rule,
                         source,
                         birth,
                         row,
                         existing: f,
-                        required: t.head.clone(),
+                        required: head,
                     });
                 }
                 None => {
-                    if witness(&produced).is_some() {
+                    if self.witness(&rel, &head).is_some() {
                         return Err(MigrateError::Input(
                             "binding names a null class that did not fire (its head has a witness)"
                                 .into(),
                         ));
                     }
-                    produce(&mut produced, row.clone());
-                    events.push(MEvent::Fire {
+                    self.stage(
+                        row.clone(),
+                        &head,
+                        ev_idx,
+                        [src_origin, Origin::Binding { birth }],
+                    );
+                    self.events.push(MEvent::Fire {
                         rule,
                         source,
                         birth,
@@ -563,24 +1164,24 @@ pub fn migrate_chase(inp: &ChaseInput, m: &mut Meter) -> Result<MigrateOut, Migr
                     });
                 }
             }
-            continue;
+            return Ok(());
         }
-        if let Some(w) = witness(&produced) {
-            if produced.contains_key(&w) {
-                produce(&mut produced, w.clone());
+        if let Some(w) = self.witness(&rel, &head) {
+            if self.produced.contains_key(&w) {
+                self.stage(w.clone(), &head, ev_idx, [src_origin]);
             }
-            events.push(MEvent::Satisfied {
+            self.events.push(MEvent::Satisfied {
                 rule,
                 source,
                 birth,
                 witness: w,
             });
-            continue;
+            return Ok(());
         }
         match &tgd.key {
             KeyPolicy::Operator => {
-                open.push(class_of(inp.st, t));
-                events.push(MEvent::Open {
+                self.open.push(class_of(self.inp.st, &self.trigs[ti]));
+                self.events.push(MEvent::Open {
                     rule,
                     source,
                     birth,
@@ -592,22 +1193,23 @@ pub fn migrate_chase(inp: &ChaseInput, m: &mut Meter) -> Result<MigrateOut, Migr
                     relation: rel.clone(),
                     key: generated_key(prefix, &birth),
                 };
-                if let Some(f) = lookup(&row, &produced) {
-                    conflicts.insert(MConflict {
+                if let Some(f) = self.lookup(&row) {
+                    self.conflicts.insert(MConflict {
                         row: row.clone(),
                         reason: "generated key is occupied by an incompatible row".into(),
                     });
-                    events.push(MEvent::Conflict {
+                    self.events.push(MEvent::Conflict {
                         rule,
                         source,
                         birth,
                         row,
                         existing: f,
-                        required: t.head.clone(),
+                        required: head,
                     });
                 } else {
-                    produce(&mut produced, row.clone());
-                    events.push(MEvent::Fire {
+                    self.nulls.insert(row.key.clone());
+                    self.stage(row.clone(), &head, ev_idx, [src_origin]);
+                    self.events.push(MEvent::Fire {
                         rule,
                         source,
                         birth,
@@ -616,33 +1218,850 @@ pub fn migrate_chase(inp: &ChaseInput, m: &mut Meter) -> Result<MigrateOut, Migr
                     });
                 }
             }
+            KeyPolicy::Source { .. } => unreachable!("ground-keyed rules return above"),
+        }
+        Ok(())
+    }
+
+    /// Declared EGDs: the least violated one (constraint id, witness bytes).
+    fn next_egd(
+        &self,
+        view: &BTreeMap<RowId, Fields>,
+        m: &mut Meter,
+    ) -> Result<Option<(usize, Env, String, String)>, MigrateError> {
+        use crate::world::transition_contract::Phase;
+        for (id, i) in &self.egd_ids {
+            let e = &self.inp.constraints.egds[*i];
+            let envs = match_indexed(&e.body, view, &Env::new(), m)
+                .map_err(|l| self.stopped(l, Phase::Equality, Some(*id)))?;
+            for env in envs {
+                let (Some(a), Some(b)) = (resolve(&e.a, &env), resolve(&e.b, &env)) else {
+                    continue;
+                };
+                if a != b {
+                    return Ok(Some((*i, env, a, b)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn apply_egd(
+        &mut self,
+        i: usize,
+        env: Env,
+        a: String,
+        b: String,
+        m: &mut Meter,
+    ) -> Result<(), MigrateError> {
+        use crate::world::transition_contract::Phase;
+        let inp = self.inp;
+        let egd = &inp.constraints.egds[i];
+        let id = egd.id()?;
+        let (an, bn) = (self.nulls.contains(&a), self.nulls.contains(&b));
+        let (x, y) = order_pair(a, b);
+        if !an && !bn {
+            let mut origins = BTreeSet::new();
+            for atom in &egd.body {
+                if let Some(r) = atom_row(atom, &env) {
+                    origins.extend(self.origins_of(&r));
+                }
+            }
+            self.emit_clash(
+                ClashCause::Egd {
+                    constraint: id,
+                    witness: env,
+                },
+                x,
+                y,
+                origins,
+            );
+            return Ok(());
+        }
+        // Prefer a rigid representative; between two nulls, the least key.
+        let rep = match (self.nulls.contains(&x), self.nulls.contains(&y)) {
+            (true, false) => y.clone(),
+            _ => x.clone(),
+        };
+        let victim = if rep == x { y.clone() } else { x.clone() };
+        m.charge(Limit::Unions, 1)
+            .map_err(|l| self.stopped(l, Phase::Rebuild, Some(id)))?;
+        self.events.push(MEvent::Equate {
+            constraint: id,
+            witness: env,
+            a: x,
+            b: y,
+            representative: rep.clone(),
+        });
+        self.nulls.remove(&victim);
+        let staged: Vec<Staged> = std::mem::take(&mut self.produced)
+            .into_values()
+            .map(|d| Staged {
+                origins: self.origins.get(&d.id).cloned().unwrap_or_default(),
+                id: d.id,
+                fields: d.fields,
+                producers: d.producers,
+            })
+            .collect();
+        self.origins.clear();
+        let (rows, collision) = substitute(staged, &victim, &rep, self.inp.dest);
+        for r in rows {
+            self.origins.insert(r.id.clone(), r.origins);
+            self.produced.insert(
+                r.id.clone(),
+                Demanded {
+                    id: r.id,
+                    fields: r.fields,
+                    producers: r.producers,
+                },
+            );
+        }
+        if let Some(c) = collision {
+            self.emit_clash(c.cause, c.a, c.b, c.origins);
+        }
+        Ok(())
+    }
+
+    /// One firing of the constraint/ST scheduler; false when saturated.
+    fn step(&mut self, m: &mut Meter) -> Result<bool, MigrateError> {
+        use crate::world::transition_contract::Phase;
+        let cons = self.inp.constraints;
+        let mut view: Option<BTreeMap<RowId, Fields>> = None;
+        if !cons.egds.is_empty() || !cons.tgds.is_empty() {
+            let v = self.view();
+            m.charge(Limit::Work, 1 + v.len() as u64 / 8)
+                .map_err(|l| self.stopped(l, Phase::Equality, None))?;
+            view = Some(v);
+        }
+        if !cons.egds.is_empty() {
+            let v = view.as_ref().expect("view built");
+            if let Some((i, env, a, b)) = self.next_egd(v, m)? {
+                self.apply_egd(i, env, a, b, m)?;
+                return Ok(true);
+            }
+        }
+        // Least active existential-free TGD, else least active existential.
+        let mut best: Option<(CandKey, Cand)> = None;
+        let mut consider = |key: CandKey, cand: Cand| {
+            if best.as_ref().is_none_or(|(k, _)| key < *k) {
+                best = Some((key, cand));
+            }
+        };
+        for existential in [false, true] {
+            if let Some(ti) = (0..self.trigs.len()).find(|ti| {
+                !self.done[*ti] && self.inp.st[self.trigs[*ti].tgd].is_existential() == existential
+            }) {
+                let t = &self.trigs[ti];
+                consider(
+                    (
+                        existential,
+                        t.rule,
+                        vec![t.source.relation.clone(), t.source.key.clone()],
+                    ),
+                    Cand::St(ti),
+                );
+            }
+        }
+        if let Some(v) = &view {
+            for (id, i) in &self.tgd_ids {
+                let tgd = &cons.tgds[*i];
+                let envs = match_indexed(&tgd.body, v, &Env::new(), m)
+                    .map_err(|l| self.stopped(l, Phase::TargetBody, Some(*id)))?;
+                for env in envs {
+                    let ext = match_indexed(&tgd.head, v, &env, m)
+                        .map_err(|l| self.stopped(l, Phase::HeadExtension, Some(*id)))?;
+                    if ext.is_empty() {
+                        consider(
+                            (!tgd.exists.is_empty(), *id, env.values().cloned().collect()),
+                            Cand::Tgd(*i, env),
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+        match best {
+            None => Ok(false),
+            Some((_, Cand::St(ti))) => {
+                self.st_event(ti, m)?;
+                Ok(true)
+            }
+            Some((_, Cand::Tgd(i, env))) => {
+                self.fire_tgd(i, env, m)?;
+                Ok(true)
+            }
         }
     }
+
+    fn fire_tgd(&mut self, i: usize, env: Env, m: &mut Meter) -> Result<(), MigrateError> {
+        use crate::world::transition_contract::Phase;
+        let inp = self.inp;
+        let tgd = &inp.constraints.tgds[i];
+        let id = tgd.id()?;
+        m.charge(Limit::Firings, 1)
+            .map_err(|l| self.stopped(l, Phase::TargetBody, Some(id)))?;
+        let frontier = frontier_of(tgd, &env);
+        let mut full = env.clone();
+        let mut births = Vec::new();
+        for (slot, prefix) in &tgd.exists {
+            m.charge(Limit::Nulls, 1)
+                .map_err(|l| self.stopped(l, Phase::TargetBody, Some(id)))?;
+            let birth = target_birth(id, slot, &frontier)?;
+            let key = generated_key(prefix, &birth);
+            full.insert(slot.clone(), key.clone());
+            births.push(TargetBirth {
+                slot: slot.clone(),
+                birth,
+                key,
+            });
+        }
+        let rows = head_rows(tgd, &full)?;
+        let ev_idx = self.events.len() as u64;
+        let mut support: BTreeSet<Origin> = BTreeSet::from([Origin::Derived {
+            constraint: id,
+            event: ev_idx,
+        }]);
+        for atom in &tgd.body {
+            if let Some(r) = atom_row(atom, &env) {
+                support.extend(self.origins_of(&r));
+            }
+        }
+        for r in &rows {
+            if let Some(existing) = self.lookup(&r.id) {
+                if let Some((field, a, b)) = first_difference(&existing, &r.fields) {
+                    let mut origins = self.origins_of(&r.id);
+                    origins.extend(support.iter().cloned());
+                    self.emit_clash(
+                        ClashCause::KeyFd {
+                            relation: r.id.relation.clone(),
+                            key: r.id.key.clone(),
+                            field,
+                        },
+                        a,
+                        b,
+                        origins,
+                    );
+                    return Ok(());
+                }
+            }
+        }
+        for b in &births {
+            self.nulls.insert(b.key.clone());
+        }
+        for r in &rows {
+            self.stage(r.id.clone(), &r.fields, ev_idx, support.iter().cloned());
+        }
+        self.events.push(MEvent::TgdFire {
+            constraint: id,
+            witness: env,
+            produced: rows,
+            births,
+        });
+        Ok(())
+    }
+
+    /// Denials, once the target is saturated: every match, in canonical order.
+    fn deny(&mut self, m: &mut Meter) -> Result<(), MigrateError> {
+        use crate::world::transition_contract::Phase;
+        if self.inp.constraints.denials.is_empty() {
+            return Ok(());
+        }
+        let v = self.view();
+        for (id, i) in self.denial_ids.clone() {
+            let d = &self.inp.constraints.denials[i];
+            let envs = match_indexed(&d.body, &v, &Env::new(), m)
+                .map_err(|l| self.stopped(l, Phase::TargetBody, Some(id)))?;
+            for env in envs {
+                self.denied.push(Denied {
+                    constraint: id,
+                    name: d.name.clone(),
+                    witness: env.clone(),
+                });
+                self.events.push(MEvent::Denied {
+                    constraint: id,
+                    witness: env,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Production chase: C-6 scheduling, one event at a time, indexed matching.
+/// The verifier re-derives every event independently.
+pub fn migrate_chase(inp: &ChaseInput, m: &mut Meter) -> Result<MigrateOut, MigrateError> {
+    let mut eng = Engine::new(inp)?;
+    while eng.contradiction.is_none() && eng.step(m)? {}
+    if eng.contradiction.is_none() {
+        eng.deny(m)?;
+    }
+    let log = eng.log();
+    let classes = eng
+        .trigs
+        .iter()
+        .filter(|t| inp.st[t.tgd].is_existential())
+        .map(|t| class_of(inp.st, t))
+        .collect();
     Ok(MigrateOut {
-        log: MigrateLog {
-            goal: inp.goal.clone(),
-            current: inp.current,
-            bindings: inp.bindings.to_vec(),
-            adoptions: inp.adoption_refs.to_vec(),
-            events,
-        },
-        demanded: produced.into_values().collect(),
-        open,
-        conflicts: conflicts.into_iter().collect(),
-        classes: trigs.iter().map(|t| class_of(inp.st, t)).collect(),
-        adopted: adopted_atoms,
+        log,
+        demanded: eng.produced.into_values().collect(),
+        open: eng.open,
+        conflicts: eng.conflicts.into_iter().collect(),
+        classes,
+        adopted: eng.adopted_atoms,
+        denied: eng.denied,
+        contradiction: eng.contradiction,
     })
 }
 
-/// Independent verification of a log: the next event is re-derived from the
-/// prefix with linear scans (no index, no shared decision code), compared
-/// with the log, and the log must end exactly when the triggers do. Returns
-/// the demanded rows computed from the *derived* events.
-pub fn verify_migrate_log(
+// ---------------------------------------------------------------------------
+// Independent verifier
+// ---------------------------------------------------------------------------
+
+/// The state a replay derives from a log, and what it concluded.
+#[derive(Clone, Debug)]
+pub struct Replayed {
+    pub demanded: Vec<Demanded>,
+    pub denied: Vec<Denied>,
+    /// The terminal clash, if the log ends in one.
+    pub clash: Option<MEvent>,
+}
+
+struct Replay<'a, 'b> {
+    inp: &'b ChaseInput<'a>,
+    trigs: Vec<Trigger>,
+    done: Vec<bool>,
+    staged: Vec<Staged>,
+    nulls: BTreeSet<String>,
+    next_idx: u64,
+    denied_emitted: usize,
+    pending_clash: Option<Collision>,
+    clash: Option<MEvent>,
+}
+
+impl<'a, 'b> Replay<'a, 'b> {
+    fn find_row(&self, id: &RowId) -> Option<Fields> {
+        for d in &self.staged {
+            if d.id == *id {
+                return Some(d.fields.clone());
+            }
+        }
+        self.inp
+            .dest
+            .iter()
+            .find(|(i, _)| *i == id)
+            .map(|(_, f)| f.clone())
+    }
+
+    fn find_witness(&self, rel: &str, head: &Fields) -> Option<RowId> {
+        let mut best: Option<RowId> = None;
+        for d in &self.staged {
+            if d.id.relation == rel && contains(&d.fields, head) {
+                best = Some(best.map_or(d.id.clone(), |b| b.min(d.id.clone())));
+            }
+        }
+        for (i, f) in self.inp.dest.iter() {
+            if i.relation == rel && contains(f, head) {
+                best = Some(best.map_or(i.clone(), |b| b.min(i.clone())));
+            }
+        }
+        best
+    }
+
+    fn origins_of(&self, row: &RowId) -> BTreeSet<Origin> {
+        let mut o: BTreeSet<Origin> = self
+            .staged
+            .iter()
+            .filter(|s| s.id == *row)
+            .flat_map(|s| s.origins.iter().cloned())
+            .collect();
+        if self.inp.dest.iter().any(|(i, _)| i == row) {
+            o.insert(Origin::Destination { row: row.clone() });
+        }
+        o
+    }
+
+    fn rows(&self) -> Vec<(RowId, Fields)> {
+        let mut out: Vec<(RowId, Fields)> = self
+            .inp
+            .dest
+            .iter()
+            .map(|(i, f)| (i.clone(), f.clone()))
+            .collect();
+        for s in &self.staged {
+            if !out.iter().any(|(i, _)| *i == s.id) {
+                out.push((s.id.clone(), s.fields.clone()));
+            }
+        }
+        out
+    }
+
+    fn add(&mut self, id: &RowId, fields: &Fields, ev: u64, org: Vec<Origin>) {
+        if let Some(d) = self.staged.iter_mut().find(|d| d.id == *id) {
+            d.producers.insert(ev);
+            for (k, v) in fields {
+                d.fields.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+            d.origins.extend(org);
+        } else {
+            self.staged.push(Staged {
+                id: id.clone(),
+                fields: fields.clone(),
+                producers: BTreeSet::from([ev]),
+                origins: org.into_iter().collect(),
+            });
+        }
+    }
+
+    fn clash_event(
+        &mut self,
+        cause: ClashCause,
+        a: String,
+        b: String,
+        origins: BTreeSet<Origin>,
+    ) -> MEvent {
+        let ev = MEvent::Clash {
+            cause,
+            a,
+            b,
+            under_inputs: under_inputs(&origins),
+            origins: origins.into_iter().collect(),
+        };
+        self.clash = Some(ev.clone());
+        ev
+    }
+
+    /// Derive (and apply) the unique next event, or `None` at saturation.
+    fn next(&mut self, m: &mut Meter) -> Result<Option<MEvent>, MigrateError> {
+        if self.clash.is_some() {
+            return Ok(None);
+        }
+        let k = self.next_idx;
+        if let Some(c) = self.pending_clash.take() {
+            let ev = self.clash_event(c.cause, c.a, c.b, c.origins);
+            self.next_idx += 1;
+            return Ok(Some(ev));
+        }
+        let cons = self.inp.constraints;
+        let mut rows: Option<Vec<(RowId, Fields)>> = None;
+        if !cons.egds.is_empty() || !cons.tgds.is_empty() {
+            let r = self.rows();
+            m.charge(Limit::Work, 1 + r.len() as u64 / 8)
+                .map_err(MigrateError::Limit)?;
+            rows = Some(r);
+        }
+        // Constraint ids in canonical order (recomputed, not shared state).
+        let sorted = |ids: Vec<D>| {
+            let mut v: Vec<(D, usize)> = ids.into_iter().enumerate().map(|(i, d)| (d, i)).collect();
+            v.sort();
+            v
+        };
+        let egd_ids = sorted(cons.egds.iter().map(|e| e.id()).collect::<Result<_, _>>()?);
+        let tgd_ids = sorted(cons.tgds.iter().map(|e| e.id()).collect::<Result<_, _>>()?);
+        // (3) violated declared EGDs.
+        if let Some(r) = &rows {
+            for (id, i) in &egd_ids {
+                let e = &cons.egds[*i];
+                for env in match_scan(&e.body, r, &Env::new(), m).map_err(MigrateError::Limit)? {
+                    let (Some(a), Some(b)) = (resolve(&e.a, &env), resolve(&e.b, &env)) else {
+                        continue;
+                    };
+                    if a == b {
+                        continue;
+                    }
+                    self.next_idx += 1;
+                    return Ok(Some(self.egd_event(*id, *i, env, a, b)));
+                }
+            }
+        }
+        // Least active existential-free TGD, then least active existential.
+        let mut cands: Vec<(CandKey, Cand)> = Vec::new();
+        for existential in [false, true] {
+            for ti in 0..self.trigs.len() {
+                let t = &self.trigs[ti];
+                if !self.done[ti] && self.inp.st[t.tgd].is_existential() == existential {
+                    cands.push((
+                        (
+                            existential,
+                            t.rule,
+                            vec![t.source.relation.clone(), t.source.key.clone()],
+                        ),
+                        Cand::St(ti),
+                    ));
+                    break;
+                }
+            }
+        }
+        if let Some(r) = &rows {
+            for (id, i) in &tgd_ids {
+                let tgd = &cons.tgds[*i];
+                for env in match_scan(&tgd.body, r, &Env::new(), m).map_err(MigrateError::Limit)? {
+                    if match_scan(&tgd.head, r, &env, m)
+                        .map_err(MigrateError::Limit)?
+                        .is_empty()
+                    {
+                        cands.push((
+                            (!tgd.exists.is_empty(), *id, env.values().cloned().collect()),
+                            Cand::Tgd(*i, env),
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+        cands.sort_by(|a, b| a.0.cmp(&b.0));
+        match cands.into_iter().next() {
+            Some((_, Cand::St(ti))) => {
+                let ev = self.st_derive(ti, k, m)?;
+                self.next_idx += 1;
+                Ok(Some(ev))
+            }
+            Some((_, Cand::Tgd(i, env))) => {
+                let ev = self.tgd_derive(i, env, k)?;
+                self.next_idx += 1;
+                Ok(Some(ev))
+            }
+            None => {
+                // Saturated: denials, in (constraint id, witness) order.
+                let mut all: Vec<(D, Env)> = Vec::new();
+                if !cons.denials.is_empty() {
+                    let r = self.rows();
+                    for (id, i) in sorted(
+                        cons.denials
+                            .iter()
+                            .map(|d| d.id())
+                            .collect::<Result<_, _>>()?,
+                    ) {
+                        for env in match_scan(&cons.denials[i].body, &r, &Env::new(), m)
+                            .map_err(MigrateError::Limit)?
+                        {
+                            all.push((id, env));
+                        }
+                    }
+                }
+                if let Some((id, env)) = all.get(self.denied_emitted) {
+                    self.denied_emitted += 1;
+                    self.next_idx += 1;
+                    return Ok(Some(MEvent::Denied {
+                        constraint: *id,
+                        witness: env.clone(),
+                    }));
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    fn egd_event(&mut self, id: D, i: usize, env: Env, a: String, b: String) -> MEvent {
+        let inp = self.inp;
+        let egd = &inp.constraints.egds[i];
+        let (an, bn) = (self.nulls.contains(&a), self.nulls.contains(&b));
+        let (x, y) = order_pair(a, b);
+        if !an && !bn {
+            let mut origins = BTreeSet::new();
+            for atom in &egd.body {
+                if let Some(r) = atom_row(atom, &env) {
+                    origins.extend(self.origins_of(&r));
+                }
+            }
+            return self.clash_event(
+                ClashCause::Egd {
+                    constraint: id,
+                    witness: env,
+                },
+                x,
+                y,
+                origins,
+            );
+        }
+        let rep = if self.nulls.contains(&x) && !self.nulls.contains(&y) {
+            y.clone()
+        } else {
+            x.clone()
+        };
+        let victim = if rep == x { y.clone() } else { x.clone() };
+        self.nulls.remove(&victim);
+        let (rows, collision) = substitute(
+            std::mem::take(&mut self.staged),
+            &victim,
+            &rep,
+            self.inp.dest,
+        );
+        self.staged = rows;
+        self.pending_clash = collision;
+        MEvent::Equate {
+            constraint: id,
+            witness: env,
+            a: x,
+            b: y,
+            representative: rep,
+        }
+    }
+
+    fn tgd_derive(&mut self, i: usize, env: Env, k: u64) -> Result<MEvent, MigrateError> {
+        let inp = self.inp;
+        let tgd = &inp.constraints.tgds[i];
+        let id = tgd.id()?;
+        let frontier = frontier_of(tgd, &env);
+        let mut full = env.clone();
+        let mut births = Vec::new();
+        for (slot, prefix) in &tgd.exists {
+            let birth = target_birth(id, slot, &frontier)?;
+            let key = generated_key(prefix, &birth);
+            full.insert(slot.clone(), key.clone());
+            births.push(TargetBirth {
+                slot: slot.clone(),
+                birth,
+                key,
+            });
+        }
+        let rows = head_rows(tgd, &full)?;
+        let mut support: BTreeSet<Origin> = BTreeSet::from([Origin::Derived {
+            constraint: id,
+            event: k,
+        }]);
+        for atom in &tgd.body {
+            if let Some(r) = atom_row(atom, &env) {
+                support.extend(self.origins_of(&r));
+            }
+        }
+        for r in &rows {
+            if let Some(existing) = self.find_row(&r.id) {
+                if let Some((field, a, b)) = first_difference(&existing, &r.fields) {
+                    let mut origins = self.origins_of(&r.id);
+                    origins.extend(support.iter().cloned());
+                    return Ok(self.clash_event(
+                        ClashCause::KeyFd {
+                            relation: r.id.relation.clone(),
+                            key: r.id.key.clone(),
+                            field,
+                        },
+                        a,
+                        b,
+                        origins,
+                    ));
+                }
+            }
+        }
+        for b in &births {
+            self.nulls.insert(b.key.clone());
+        }
+        for r in &rows {
+            self.add(&r.id, &r.fields, k, support.iter().cloned().collect());
+        }
+        Ok(MEvent::TgdFire {
+            constraint: id,
+            witness: env,
+            produced: rows,
+            births,
+        })
+    }
+
+    fn st_derive(&mut self, ti: usize, k: u64, m: &mut Meter) -> Result<MEvent, MigrateError> {
+        m.charge(Limit::Work, 1 + self.inp.dest.len() as u64 / 8)
+            .map_err(MigrateError::Limit)?;
+        self.done[ti] = true;
+        let inp = self.inp;
+        let t = &self.trigs[ti];
+        let tgd = &inp.st[t.tgd];
+        let rel = tgd.head_relation.clone();
+        let head = t.head.clone();
+        let (rule, source, birth) = (t.rule, t.source.clone(), t.birth);
+        let src_origin = st_origin(t);
+        let bind_origin = Origin::Binding { birth };
+        let t_key = t.key.clone();
+        if let Some(key) = t_key {
+            let row = RowId { relation: rel, key };
+            return Ok(match self.find_row(&row) {
+                None => {
+                    self.add(&row, &head, k, vec![src_origin]);
+                    MEvent::Fire {
+                        rule,
+                        source,
+                        birth,
+                        row,
+                        mode: Mode::Source,
+                    }
+                }
+                Some(f) if contains(&f, &head) => {
+                    if self.staged.iter().any(|d| d.id == row) {
+                        self.add(&row, &head, k, vec![src_origin]);
+                    }
+                    MEvent::Satisfied {
+                        rule,
+                        source,
+                        birth,
+                        witness: row,
+                    }
+                }
+                Some(f) => {
+                    let staged = self.staged.iter().any(|d| d.id == row);
+                    match first_difference(&f, &head).filter(|_| staged) {
+                        Some((field, a, b)) => {
+                            let mut origins = self.origins_of(&row);
+                            origins.insert(src_origin);
+                            self.clash_event(
+                                ClashCause::KeyFd {
+                                    relation: row.relation.clone(),
+                                    key: row.key.clone(),
+                                    field,
+                                },
+                                a,
+                                b,
+                                origins,
+                            )
+                        }
+                        None => MEvent::Conflict {
+                            rule,
+                            source,
+                            birth,
+                            row,
+                            existing: f,
+                            required: head,
+                        },
+                    }
+                }
+            });
+        }
+        Ok(
+            if let Some(a) = self.inp.adoptions.iter().find(|a| a.birth == birth) {
+                let row = RowId {
+                    relation: rel,
+                    key: a.value.clone(),
+                };
+                match self.find_row(&row) {
+                    Some(f) if !contains(&f, &head) => MEvent::Conflict {
+                        rule,
+                        source,
+                        birth,
+                        row,
+                        existing: f,
+                        required: head,
+                    },
+                    Some(_) => {
+                        if self.staged.iter().any(|d| d.id == row) {
+                            self.add(&row, &head, k, vec![src_origin, bind_origin]);
+                        }
+                        MEvent::Adopted {
+                            rule,
+                            source,
+                            birth,
+                            row,
+                            adoption: a.adoption.clone(),
+                        }
+                    }
+                    None => {
+                        self.add(&row, &head, k, vec![src_origin, bind_origin]);
+                        MEvent::Adopted {
+                            rule,
+                            source,
+                            birth,
+                            row,
+                            adoption: a.adoption.clone(),
+                        }
+                    }
+                }
+            } else if let Some(b) = self.inp.bindings.iter().find(|b| b.null.birth == birth) {
+                let row = RowId {
+                    relation: rel.clone(),
+                    key: b.value.text.clone(),
+                };
+                match self.find_row(&row) {
+                    Some(f) if contains(&f, &head) => {
+                        if self.staged.iter().any(|d| d.id == row) {
+                            self.add(&row, &head, k, vec![src_origin, bind_origin]);
+                        }
+                        MEvent::Merge {
+                            rule,
+                            source,
+                            birth,
+                            row,
+                        }
+                    }
+                    Some(f) => MEvent::Conflict {
+                        rule,
+                        source,
+                        birth,
+                        row,
+                        existing: f,
+                        required: head,
+                    },
+                    None => {
+                        if self.find_witness(&rel, &head).is_some() {
+                            return Err(MigrateError::Input(
+                                "binding names a null class that did not fire".into(),
+                            ));
+                        }
+                        self.add(&row, &head, k, vec![src_origin, bind_origin]);
+                        MEvent::Fire {
+                            rule,
+                            source,
+                            birth,
+                            row,
+                            mode: Mode::Bound,
+                        }
+                    }
+                }
+            } else if let Some(w) = self.find_witness(&rel, &head) {
+                if self.staged.iter().any(|d| d.id == w) {
+                    self.add(&w, &head, k, vec![src_origin]);
+                }
+                MEvent::Satisfied {
+                    rule,
+                    source,
+                    birth,
+                    witness: w,
+                }
+            } else {
+                match &tgd.key {
+                    KeyPolicy::Operator => MEvent::Open {
+                        rule,
+                        source,
+                        birth,
+                    },
+                    KeyPolicy::Skolem { prefix } => {
+                        let row = RowId {
+                            relation: rel,
+                            key: generated_key(prefix, &birth),
+                        };
+                        match self.find_row(&row) {
+                            Some(f) => MEvent::Conflict {
+                                rule,
+                                source,
+                                birth,
+                                row,
+                                existing: f,
+                                required: head,
+                            },
+                            None => {
+                                self.nulls.insert(row.key.clone());
+                                self.add(&row, &head, k, vec![src_origin]);
+                                MEvent::Fire {
+                                    rule,
+                                    source,
+                                    birth,
+                                    row,
+                                    mode: Mode::Generated,
+                                }
+                            }
+                        }
+                    }
+                    KeyPolicy::Source { .. } => unreachable!("ground-keyed rules return above"),
+                }
+            },
+        )
+    }
+}
+
+/// Independent verification of a log: the unique next event is re-derived
+/// from the replayed prefix with linear scans (no index, no shared selection
+/// or enumeration code), compared with the log, and the log must end exactly
+/// at saturation (or at its terminal clash). Returns what the replay derived.
+pub fn verify_migrate_run(
     inp: &ChaseInput,
     log: &MigrateLog,
     m: &mut Meter,
-) -> Result<Vec<Demanded>, MigrateError> {
+) -> Result<Replayed, MigrateError> {
     if log.goal != inp.goal
         || log.current != inp.current
         || log.bindings != inp.bindings
@@ -650,194 +2069,79 @@ pub fn verify_migrate_log(
     {
         return Err(MigrateError::Input("log is for another intent".into()));
     }
+    inp.constraints.admit().map_err(MigrateError::Input)?;
     let trigs = triggers(inp.st, inp.origin)?;
     let (classes, rels) = class_tables(inp.st, &trigs);
     check_assignment(&classes, &rels, inp.bindings, inp.adoptions).map_err(MigrateError::Input)?;
-    // State rebuilt from derived events only.
-    let mut rows: Vec<Demanded> = Vec::new();
+    let mut rep = Replay {
+        inp,
+        done: vec![false; trigs.len()],
+        trigs,
+        staged: Vec::new(),
+        nulls: BTreeSet::new(),
+        next_idx: 0,
+        denied_emitted: 0,
+        pending_clash: None,
+        clash: None,
+    };
+    let mut denied = Vec::new();
     for (k, ev) in log.events.iter().enumerate() {
-        m.charge(Limit::Work, 1 + inp.dest.len() as u64 / 8)
-            .map_err(MigrateError::Limit)?;
-        // The k-th trigger in canonical order is the unique next event's
-        // subject: every earlier trigger already has its event.
-        let Some(t) = trigs.get(k) else {
+        let Some(expected) = rep.next(m)? else {
             return Err(MigrateError::Input("log has events past saturation".into()));
-        };
-        let tgd = &inp.st[t.tgd];
-        let rel = &tgd.head_relation;
-        let find_row = |rows: &[Demanded], id: &RowId| -> Option<BTreeMap<String, String>> {
-            for d in rows {
-                if d.id == *id {
-                    return Some(d.fields.clone());
-                }
-            }
-            inp.dest
-                .iter()
-                .find(|(i, _)| *i == id)
-                .map(|(_, f)| f.clone())
-        };
-        let find_witness = |rows: &[Demanded]| -> Option<RowId> {
-            let mut best: Option<RowId> = None;
-            for d in rows {
-                if d.id.relation == *rel && contains(&d.fields, &t.head) {
-                    best = Some(best.map_or(d.id.clone(), |b| b.min(d.id.clone())));
-                }
-            }
-            for (i, f) in inp.dest.iter() {
-                if i.relation == *rel && contains(f, &t.head) {
-                    best = Some(best.map_or(i.clone(), |b| b.min(i.clone())));
-                }
-            }
-            best
-        };
-        let add = |rows: &mut Vec<Demanded>, id: &RowId| {
-            if let Some(d) = rows.iter_mut().find(|d| d.id == *id) {
-                d.producers.insert(k as u64);
-            } else {
-                rows.push(Demanded {
-                    id: id.clone(),
-                    fields: t.head.clone(),
-                    producers: BTreeSet::from([k as u64]),
-                });
-            }
-        };
-        let (rule, source, birth) = (t.rule, t.source.clone(), t.birth);
-        let expected = if let Some(a) = inp.adoptions.iter().find(|a| a.birth == birth) {
-            let row = RowId {
-                relation: rel.clone(),
-                key: a.value.clone(),
-            };
-            match find_row(&rows, &row) {
-                Some(f) if !contains(&f, &t.head) => MEvent::Conflict {
-                    rule,
-                    source,
-                    birth,
-                    row,
-                    existing: f,
-                    required: t.head.clone(),
-                },
-                Some(_) => {
-                    if rows.iter().any(|d| d.id == row) {
-                        add(&mut rows, &row);
-                    }
-                    MEvent::Adopted {
-                        rule,
-                        source,
-                        birth,
-                        row,
-                        adoption: a.adoption.clone(),
-                    }
-                }
-                None => {
-                    add(&mut rows, &row);
-                    MEvent::Adopted {
-                        rule,
-                        source,
-                        birth,
-                        row,
-                        adoption: a.adoption.clone(),
-                    }
-                }
-            }
-        } else if let Some(b) = inp.bindings.iter().find(|b| b.null.birth == birth) {
-            let row = RowId {
-                relation: rel.clone(),
-                key: b.value.text.clone(),
-            };
-            match find_row(&rows, &row) {
-                Some(f) if contains(&f, &t.head) => {
-                    if rows.iter().any(|d| d.id == row) {
-                        add(&mut rows, &row);
-                    }
-                    MEvent::Merge {
-                        rule,
-                        source,
-                        birth,
-                        row,
-                    }
-                }
-                Some(f) => MEvent::Conflict {
-                    rule,
-                    source,
-                    birth,
-                    row,
-                    existing: f,
-                    required: t.head.clone(),
-                },
-                None => {
-                    if find_witness(&rows).is_some() {
-                        return Err(MigrateError::Input(
-                            "binding names a null class that did not fire".into(),
-                        ));
-                    }
-                    add(&mut rows, &row);
-                    MEvent::Fire {
-                        rule,
-                        source,
-                        birth,
-                        row,
-                        mode: Mode::Bound,
-                    }
-                }
-            }
-        } else if let Some(w) = find_witness(&rows) {
-            if rows.iter().any(|d| d.id == w) {
-                add(&mut rows, &w);
-            }
-            MEvent::Satisfied {
-                rule,
-                source,
-                birth,
-                witness: w,
-            }
-        } else {
-            match &tgd.key {
-                KeyPolicy::Operator => MEvent::Open {
-                    rule,
-                    source,
-                    birth,
-                },
-                KeyPolicy::Skolem { prefix } => {
-                    let row = RowId {
-                        relation: rel.clone(),
-                        key: generated_key(prefix, &birth),
-                    };
-                    match find_row(&rows, &row) {
-                        Some(f) => MEvent::Conflict {
-                            rule,
-                            source,
-                            birth,
-                            row,
-                            existing: f,
-                            required: t.head.clone(),
-                        },
-                        None => {
-                            add(&mut rows, &row);
-                            MEvent::Fire {
-                                rule,
-                                source,
-                                birth,
-                                row,
-                                mode: Mode::Generated,
-                            }
-                        }
-                    }
-                }
-            }
         };
         if &expected != ev {
             return Err(MigrateError::Input(format!(
                 "log event {k} is not the canonical next event"
             )));
         }
+        if let MEvent::Denied {
+            constraint,
+            witness,
+        } = &expected
+        {
+            let name = inp
+                .constraints
+                .denials
+                .iter()
+                .find(|d| d.id().ok() == Some(*constraint))
+                .map(|d| d.name.clone())
+                .unwrap_or_default();
+            denied.push(Denied {
+                constraint: *constraint,
+                name,
+                witness: witness.clone(),
+            });
+        }
     }
-    if log.events.len() != trigs.len() {
+    if rep.next(m)?.is_some() {
         return Err(MigrateError::Input(
             "log stops before every trigger has fired or been satisfied".into(),
         ));
     }
-    rows.sort_by(|a, b| a.id.cmp(&b.id));
-    Ok(rows)
+    let mut demanded: Vec<Demanded> = rep
+        .staged
+        .into_iter()
+        .map(|s| Demanded {
+            id: s.id,
+            fields: s.fields,
+            producers: s.producers,
+        })
+        .collect();
+    demanded.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(Replayed {
+        demanded,
+        denied,
+        clash: rep.clash,
+    })
+}
+
+/// [`verify_migrate_run`], returning only the demanded rows.
+pub fn verify_migrate_log(
+    inp: &ChaseInput,
+    log: &MigrateLog,
+    m: &mut Meter,
+) -> Result<Vec<Demanded>, MigrateError> {
+    verify_migrate_run(inp, log, m).map(|r| r.demanded)
 }
 
 /// Canonical text of a null class for residual reports.

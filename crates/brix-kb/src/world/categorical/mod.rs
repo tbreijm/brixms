@@ -19,6 +19,7 @@ pub mod execute;
 pub mod independence;
 pub mod match_search;
 pub mod migrate_chase;
+pub mod migrate_constraints;
 pub mod migration;
 pub mod morphism;
 pub mod pattern;

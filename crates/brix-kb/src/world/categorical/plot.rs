@@ -9,6 +9,8 @@
 use super::super::transition_contract::{
     doc_digest, InputError, Limit, Meter, Pin, Ref, WireDoc, D,
 };
+use super::super::transition_contract::{Row, Rule2};
+use super::super::transition_preview::proof_publication::v2::StepDto;
 use super::super::transition_preview::{RowId, Rows, Rule, Schema};
 use brix_canon::{CanonWriter, Domain};
 use serde::{Deserialize, Serialize};
@@ -543,6 +545,52 @@ pub fn lower(step: &Step) -> Vec<Rule> {
     ]
 }
 
+/// Lower one step to the concrete policy-@2 step forms. Add and Delete are the
+/// legacy rule form (unchanged wire bytes). A same-key `Update` is ONE real
+/// in-place `Rule2` (F3): `L` = old row + closure, `K` = the row with exactly
+/// its changed attributes removed (every arrow stays, so incoming references
+/// survive), `R` = new row + the same closure. It is judged as an Update.
+pub fn lower2(step: &Step) -> Vec<StepDto> {
+    if step.body.kind != StepKind::Update {
+        return vec![StepDto::Rule(step.body.rule.clone())];
+    }
+    let rule = &step.body.rule;
+    let ctx = &rule.interface;
+    let to_row = |id: &RowId, f: &BTreeMap<String, String>| Row {
+        id: id.clone(),
+        fields: f.clone(),
+    };
+    let mut left = Vec::new();
+    let mut interface = Vec::new();
+    let mut right = Vec::new();
+    for (id, f) in &rule.left {
+        left.push(to_row(id, f));
+        match (ctx.contains_key(id), rule.right.get(id)) {
+            (true, _) => interface.push(to_row(id, f)),
+            (false, Some(new)) => {
+                let kept: BTreeMap<String, String> = f
+                    .iter()
+                    .filter(|(k, v)| new.get(*k) == Some(*v))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                interface.push(Row {
+                    id: id.clone(),
+                    fields: kept,
+                });
+            }
+            (false, None) => {}
+        }
+    }
+    for (id, f) in &rule.right {
+        right.push(to_row(id, f));
+    }
+    vec![StepDto::Rule2(Rule2 {
+        left,
+        interface,
+        right,
+    })]
+}
+
 /// Canonical digest of a logical row set.
 pub fn rows_digest(rows: &Rows) -> D {
     let mut w = CanonWriter::new();
@@ -583,7 +631,7 @@ pub trait Simulator {
     fn trial(
         &mut self,
         parent: &Self::Node,
-        unit: &[Rule],
+        unit: &[StepDto],
         last: bool,
     ) -> Result<Trial<Self::Node>, SimError>;
 }
@@ -723,9 +771,9 @@ pub fn schedule<S: Simulator>(graph: &StepGraph, sim: &mut S, meter: &mut Meter)
                 .charge(Limit::Work, 1 + chosen.len() as u64)
                 .map_err(SimError::Limit)?;
             self.nodes += 1;
-            let rules: Vec<Rule> = chosen
+            let rules: Vec<StepDto> = chosen
                 .iter()
-                .flat_map(|i| lower(&self.graph.steps[*i]))
+                .flat_map(|i| lower2(&self.graph.steps[*i]))
                 .collect();
             let last = units_left == 1;
             match self.sim.trial(node, &rules, last)? {
@@ -792,14 +840,77 @@ pub struct Rewire {
     pub into: RowId,
 }
 
+/// A same-key revision: the destination-origin row `row` keeps its key and
+/// every arrow and takes the attribute values in `set` (F3 `SuccessorKey::Same`).
+/// The planner emits it as one in-place `Update` step (`Rule2`), never as
+/// delete + add, so rows that reference it survive.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Revision {
+    pub row: RowId,
+    pub set: BTreeMap<String, String>,
+}
+
+/// Spec vectors are sets (F0): identity must not depend on declaration order.
+fn sorted<T: Ord + Clone + Serialize, S: serde::Serializer>(
+    v: &[T],
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    let mut v = v.to_vec();
+    v.sort();
+    v.serialize(s)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MigrationSpec {
+    #[serde(serialize_with = "sorted")]
     pub rewires: Vec<Rewire>,
+    /// Same-key attribute revisions. Absent in every earlier goal.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "sorted"
+    )]
+    pub revise: Vec<Revision>,
     /// Source-to-target TGDs with existential heads (F3 migration chase).
     /// Absent in every earlier goal, so earlier goal identities are unchanged.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "sorted"
+    )]
     pub st: Vec<super::migrate_chase::StTgd>,
+    /// Declared target constraints chased with the s-t rules (slice 5a).
+    /// Absent in every earlier goal, so earlier goal identities are unchanged.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "sorted"
+    )]
+    pub target_tgds: Vec<super::migrate_constraints::TargetTgd>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "sorted"
+    )]
+    pub egds: Vec<super::migrate_constraints::TargetEgd>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "sorted"
+    )]
+    pub denials: Vec<super::migrate_constraints::Denial>,
+}
+
+impl MigrationSpec {
+    pub fn constraints(&self) -> super::migrate_constraints::Constraints<'_> {
+        super::migrate_constraints::Constraints {
+            tgds: &self.target_tgds,
+            egds: &self.egds,
+            denials: &self.denials,
+        }
+    }
 }
 
 /// The goal: original pins, enrolled later source pins and the spec.
@@ -840,8 +951,25 @@ impl Goal {
             }
             last = pin.revision_seq;
         }
-        if self.spec.rewires.is_empty() && self.spec.st.is_empty() {
-            return bad("spec has no rewires and no source-target rules");
+        if self.spec.rewires.is_empty() && self.spec.st.is_empty() && self.spec.revise.is_empty() {
+            return bad("spec has no rewires, revisions or source-target rules");
+        }
+        let revised: BTreeSet<&RowId> = self.spec.revise.iter().map(|r| &r.row).collect();
+        if revised.len() != self.spec.revise.len()
+            || self.spec.revise.iter().any(|r| r.set.is_empty())
+            || self
+                .spec
+                .rewires
+                .iter()
+                .any(|w| revised.contains(&w.victim))
+        {
+            return bad("revisions must be distinct, non-empty and not victims");
+        }
+        if !self.spec.constraints().is_empty() && self.spec.st.is_empty() {
+            return bad("target constraints need at least one source-target rule");
+        }
+        if let Err(why) = self.spec.constraints().admit() {
+            return bad(&why);
         }
         let names: BTreeSet<&str> = self.spec.st.iter().map(|t| t.name.as_str()).collect();
         if names.len() != self.spec.st.len() {
@@ -872,6 +1000,16 @@ pub enum Blocker {
         source: RowId,
         arrow: String,
         target: RowId,
+    },
+    /// A declared denial matches the saturated target.
+    Denied {
+        constraint: String,
+        witness: BTreeMap<String, String>,
+    },
+    /// A revision names a key or arrow field, or an undeclared field.
+    BadRevision {
+        row: RowId,
+        field: String,
     },
     /// A frame row changed or disappeared at the destination after dest_origin.
     ForeignEdit {
@@ -1026,6 +1164,7 @@ pub fn derive_target_with(
 ) -> Result<Derived, Limit> {
     let victims: BTreeSet<&RowId> = goal.spec.rewires.iter().map(|r| &r.victim).collect();
     let sources: BTreeSet<&RowId> = obligations.iter().map(|o| &o.source).collect();
+    let revised: BTreeSet<&RowId> = goal.spec.revise.iter().map(|r| &r.row).collect();
     let mut blockers: BTreeSet<Blocker> = BTreeSet::new();
     let mut target = now.clone();
     let mut producers: BTreeMap<RowId, BTreeSet<u64>> = BTreeMap::new();
@@ -1034,7 +1173,7 @@ pub fn derive_target_with(
     // preserved unchanged.
     for (id, fields) in frame {
         meter.charge(Limit::Work, 1)?;
-        if sources.contains(id) || victims.contains(id) {
+        if sources.contains(id) || victims.contains(id) || revised.contains(id) {
             continue;
         }
         if now.get(id) != Some(fields) {
@@ -1118,6 +1257,47 @@ pub fn derive_target_with(
                 });
             }
             target.remove(*victim);
+        }
+    }
+    // Same-key revisions: the row keeps its key and arrows; only the named
+    // attributes change. Planned as one in-place Update.
+    for rev in &goal.spec.revise {
+        meter.charge(Limit::Work, 1 + rev.set.len() as u64)?;
+        let Some(rel) = schema.relations.get(&rev.row.relation) else {
+            blockers.insert(Blocker::TargetMissing {
+                row: rev.row.clone(),
+            });
+            continue;
+        };
+        let mut bad = false;
+        for field in rev.set.keys() {
+            if !rel.attributes.contains_key(field) {
+                blockers.insert(Blocker::BadRevision {
+                    row: rev.row.clone(),
+                    field: field.clone(),
+                });
+                bad = true;
+            }
+        }
+        let (Some(original), Some(current)) = (frame.get(&rev.row), now.get(&rev.row)) else {
+            blockers.insert(Blocker::TargetMissing {
+                row: rev.row.clone(),
+            });
+            continue;
+        };
+        if bad {
+            continue;
+        }
+        let mut revised_fields = original.clone();
+        revised_fields.extend(rev.set.iter().map(|(k, v)| (k.clone(), v.clone())));
+        if *current == revised_fields {
+            // A committed prefix already published the revision.
+        } else if current == original {
+            target.insert(rev.row.clone(), revised_fields);
+        } else {
+            blockers.insert(Blocker::ForeignEdit {
+                row: rev.row.clone(),
+            });
         }
     }
     for rewire in &goal.spec.rewires {

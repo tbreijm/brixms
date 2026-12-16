@@ -245,6 +245,10 @@ fn seeded(policy: &ProofPolicyV2, uses: &[(&str, &str, &str)]) -> World {
         dest_origin: p,
         enrolled: vec![],
         spec: MigrationSpec {
+            revise: vec![],
+            target_tgds: vec![],
+            egds: vec![],
+            denials: vec![],
             st: vec![],
             rewires: vec![Rewire {
                 victim: id("motif", "draft"),
@@ -384,6 +388,10 @@ fn substituted_valid_plan_cannot_choose_other_operator_key() {
     };
     let b = Goal {
         spec: MigrationSpec {
+            revise: vec![],
+            target_tgds: vec![],
+            egds: vec![],
+            denials: vec![],
             st: vec![],
             rewires: vec![Rewire {
                 victim: id("motif", "draft"),
@@ -883,7 +891,12 @@ struct AcceptAll;
 impl Simulator for AcceptAll {
     type Node = ();
     fn root(&mut self) {}
-    fn trial(&mut self, _: &(), _: &[Rule], _: bool) -> Result<Trial<()>, SimError> {
+    fn trial(
+        &mut self,
+        _: &(),
+        _: &[brix_kb::world::transition_preview::proof_publication::v2::StepDto],
+        _: bool,
+    ) -> Result<Trial<()>, SimError> {
         Ok(Trial::Accept(Some(())))
     }
 }
@@ -1398,6 +1411,141 @@ fn same_key_update_with_surviving_incoming_reference_needs_rule2() {
     );
 }
 
+/// Policy over `pc_schema` where parents may ONLY be updated in place:
+/// add and remove are denied, so a delete+add lowering is judged and refused.
+fn pc_update_only(update: Grant) -> ProofPolicyV2 {
+    let a = |add, remove, update| RelationActions {
+        add,
+        remove,
+        update,
+    };
+    ProofPolicyV2::new(
+        pc_schema(),
+        BTreeMap::from([
+            ("parent".into(), a(Grant::Deny, Grant::Deny, update)),
+            (
+                "child".into(),
+                a(Grant::Permit, Grant::Permit, Grant::Permit),
+            ),
+        ]),
+        BTreeMap::new(),
+        vec![],
+    )
+}
+
+fn scan_rows(root: &std::path::Path, pin: Pin) -> Rows {
+    fin(brix_kb::world::categorical::execute::rows_at(root, pin, &mut big()).unwrap())
+}
+
+fn pc_world(update: Grant) -> (Fx, Goal, Pin) {
+    let fx = Fx::new();
+    let root = fx.root();
+    // Seed through a permissive policy-free genesis: parents are added by the
+    // seed unit under a seeding policy, then the world is re-opened is not
+    // possible, so the seed policy itself allows the first add via Permit and
+    // the update-only policy is the one in force afterwards.
+    let seed_policy = {
+        let mut p = pc_update_only(update);
+        p.actions.get_mut("parent").unwrap().add = Grant::Permit;
+        p
+    };
+    let g = v2::init(&root, "w", &seed_policy).unwrap();
+    let p = publish(
+        &root,
+        g,
+        vec![add_rule(&[
+            (id("parent", "p"), fields(&[("label", "old")])),
+            (id("parent", "q"), fields(&[("label", "keep")])),
+            (id("child", "c"), fields(&[("parent", "p")])),
+            (id("child", "d"), fields(&[("parent", "q")])),
+        ])],
+        "seed",
+    );
+    let goal = Goal {
+        origin: p,
+        dest_origin: p,
+        enrolled: vec![],
+        spec: MigrationSpec {
+            target_tgds: vec![],
+            egds: vec![],
+            denials: vec![],
+            revise: vec![brix_kb::world::categorical::plot::Revision {
+                row: id("parent", "p"),
+                set: fields(&[("label", "new")]),
+            }],
+            st: vec![],
+            rewires: vec![],
+        },
+    };
+    (fx, goal, p)
+}
+
+#[test]
+fn same_key_update_end_to_end_keeps_the_referencing_row() {
+    // The planner emits ONE real Update step; policy @2 judges it under the
+    // Update grant (add/remove on parent are denied), the referencing child
+    // survives, and the whole chain verifies independently.
+    let (fx, goal, p) = pc_world(Grant::Permit);
+    let root = fx.root();
+    let plan = match fin(plot(&root, &goal, p, &[], &mut big(), budget()).unwrap()) {
+        Plot::Ready(plan) => plan,
+        other => panic!("expected Ready, got {other:?}"),
+    };
+    assert_eq!(plan.steps.len(), 1);
+    assert_eq!(plan.steps[0].body.kind, StepKind::Update);
+    assert_eq!(plan.units.len(), 1);
+    let lowered = brix_kb::world::categorical::plot::lower2(&plan.steps[0]);
+    assert!(matches!(
+        lowered.as_slice(),
+        [v2::StepDto::Rule2(r)] if r.interface.iter().any(|row| row.id == id("parent", "p") && row.fields.is_empty())
+    ));
+    let before_child = fin(check_goal(&root, &goal, p, &[], &mut big()).unwrap());
+    assert!(matches!(before_child, Finish::Remaining(_)));
+    let receipt =
+        fin(execute_next(&root, &goal, &intent(&goal), p, &plan, &mut big(), budget()).unwrap());
+    brix_kb::world::transition_preview::proof_publication::verify(&root, &receipt, budget())
+        .unwrap();
+    // The retained record carries the Rule2 step, judged as an Update.
+    let bytes = fs::read(
+        root.join("revisions")
+            .join(format!("{}.transition", receipt.child.revision_seq)),
+    )
+    .unwrap();
+    let record = v2::RecordV2::from_json(&bytes).unwrap();
+    assert!(matches!(record.request.steps[0], v2::StepDto::Rule2(_)));
+    let head = current_base(&root).unwrap();
+    let Finish::Satisfied(check) = fin(check_goal(&root, &goal, head, &[], &mut big()).unwrap())
+    else {
+        panic!("goal must be satisfied at the published pin")
+    };
+    let completion = brix_kb::world::categorical::execute::Completion {
+        target: head,
+        check,
+        adoption_docs: vec![],
+    };
+    fin(verify_completion(&root, &goal, &intent(&goal), head, &completion, &mut big()).unwrap());
+    // The referencing row survived, the unrelated parent is untouched.
+    let rows = scan_rows(&root, head);
+    assert_eq!(rows[&id("parent", "p")], fields(&[("label", "new")]));
+    assert_eq!(rows[&id("child", "c")], fields(&[("parent", "p")]));
+    assert_eq!(rows[&id("parent", "q")], fields(&[("label", "keep")]));
+    // A replot at the published pin is already satisfied (zero steps).
+    let again = fin(plot(&root, &goal, head, &[], &mut big(), budget()).unwrap());
+    assert!(matches!(again, Plot::Satisfied(_)), "{again:?}");
+}
+
+#[test]
+fn same_key_update_is_judged_under_the_update_grant() {
+    // Same goal, Update denied: the only route is refused by the policy (the
+    // delete+add lowering is not attempted and would be denied anyway), and
+    // HEAD stays unchanged.
+    let (fx, goal, p) = pc_world(Grant::Deny);
+    let root = fx.root();
+    let out = fin(plot(&root, &goal, p, &[], &mut big(), budget()).unwrap());
+    assert!(matches!(out, Plot::Blocked { .. }), "{out:?}");
+    assert_eq!(current_base(&root).unwrap(), p);
+}
+
 // ---------------------------------------------------------------------------
 // Slice 3: chase record in the plan (F3 Plan.chase / deps), wrong priority
 // ---------------------------------------------------------------------------
@@ -1828,6 +1976,10 @@ fn mgoal(w: &MWorld, st: Vec<StTgd>) -> Goal {
         dest_origin: w.p0,
         enrolled: vec![],
         spec: MigrationSpec {
+            revise: vec![],
+            target_tgds: vec![],
+            egds: vec![],
+            denials: vec![],
             rewires: vec![],
             st,
         },
@@ -3129,6 +3281,7 @@ fn vml_fixture(
         adoptions: &[],
         goal: gref.clone(),
         current: w.p0,
+        constraints: brix_kb::world::categorical::migrate_constraints::Constraints::NONE,
         adoption_refs: &[],
     };
     let log = migrate_chase(&input, &mut big()).unwrap().log;
@@ -3153,6 +3306,7 @@ fn vml(
         adoptions: &[],
         goal: gref.clone(),
         current: cur,
+        constraints: brix_kb::world::categorical::migrate_constraints::Constraints::NONE,
         adoption_refs: adopt,
     };
     verify_migrate_log(&input, log, &mut big()).is_ok()

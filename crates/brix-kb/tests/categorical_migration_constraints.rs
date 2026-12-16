@@ -1,0 +1,1400 @@
+//! Slice 5a: target constraints in the F3 migration chase (target EGDs, TGDs,
+//! denials), the C-6 firing order, `Plot::Contradicted` with both origins,
+//! honest frontiers on budget, and independent replay of every new event kind.
+use brix_kb::world::categorical::execute::{
+    check_goal, drive, plot, BoundIntent, DriveOutcome, Finish, Plot,
+};
+use brix_kb::world::categorical::migrate_chase::{
+    migrate_chase, verify_migrate_log, verify_migrate_run, ChaseInput, ClashCause, HeadVal,
+    KeyPolicy, MEvent, MigrateError, MigrateLog, Mode, Origin, StTgd,
+};
+use brix_kb::world::categorical::migrate_constraints::{
+    Constraints, Denial, PAtom, PTerm, TargetEgd, TargetTgd,
+};
+use brix_kb::world::categorical::plot::{Blocker, Goal, MigrationSpec};
+use brix_kb::world::transition_contract::{doc_ref, Limit, Meter, MeterLimits, Pin, Run};
+use brix_kb::world::transition_preview::proof_publication::v2::{
+    self, Grant, ProofPolicyV2, Purpose, RelationActions,
+};
+use brix_kb::world::transition_preview::{
+    current_base, AttrType, Relation, RowId, Rows, Rule, Schema,
+};
+use brix_kernel::Budget;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+struct Fx(PathBuf);
+impl Fx {
+    fn new() -> Self {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let p = std::env::temp_dir().join(format!(
+            "brix-cat-cons-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+    fn root(&self) -> PathBuf {
+        self.0.join("world")
+    }
+}
+impl Drop for Fx {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn budget() -> Budget {
+    Budget::new(5_000_000, 64)
+}
+fn meter_with(work: u64, nulls: u64) -> Meter {
+    Meter::new(MeterLimits {
+        work,
+        bytes: 10_000_000,
+        firings: 100_000,
+        unions: 100_000,
+        rows: 100_000,
+        nulls,
+        depth: 256,
+        matches: 10_000_000,
+        attempts: 100_000,
+    })
+}
+fn big() -> Meter {
+    meter_with(10_000_000, 1000)
+}
+fn fin<T>(r: Run<T>) -> T {
+    match r {
+        Run::Finished(v) => v,
+        Run::Unfinished(s) => panic!("unfinished: {s:?}"),
+    }
+}
+fn id(r: &str, k: &str) -> RowId {
+    RowId {
+        relation: r.into(),
+        key: k.into(),
+    }
+}
+fn fields(f: &[(&str, &str)]) -> BTreeMap<String, String> {
+    f.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect()
+}
+fn rel(attrs: &[&str]) -> Relation {
+    Relation {
+        key_field: "id".into(),
+        attributes: attrs
+            .iter()
+            .map(|a| ((*a).to_owned(), AttrType::Str))
+            .collect(),
+        arrows: BTreeMap::new(),
+    }
+}
+fn schema() -> Schema {
+    Schema {
+        relations: BTreeMap::from([
+            ("dir".into(), rel(&["target", "value", "group", "x", "y"])),
+            ("succ".into(), rel(&["value"])),
+            ("gsucc".into(), rel(&["group", "value"])),
+            ("msucc".into(), rel(&["group", "x", "y"])),
+            ("mirror".into(), rel(&["value"])),
+            ("link".into(), rel(&["to"])),
+            ("node".into(), rel(&["parent"])),
+        ]),
+        equations: Vec::new(),
+        gates: BTreeMap::new(),
+    }
+}
+fn policy() -> ProofPolicyV2 {
+    let a = || RelationActions {
+        add: Grant::Permit,
+        remove: Grant::Permit,
+        update: Grant::Permit,
+    };
+    ProofPolicyV2::new(
+        schema(),
+        schema()
+            .relations
+            .keys()
+            .map(|k| (k.clone(), a()))
+            .collect(),
+        BTreeMap::new(),
+        vec![],
+    )
+}
+fn add_rule(rows: &[(RowId, BTreeMap<String, String>)]) -> Rule {
+    Rule {
+        left: Rows::new(),
+        interface: Rows::new(),
+        right: rows.iter().cloned().collect(),
+    }
+}
+/// A directive row `(key, target, value, group, x, y)`; unused fields are "-".
+fn dir(k: &str, target: &str, value: &str, group: &str, x: &str, y: &str) -> (RowId, Rows1) {
+    (
+        id("dir", k),
+        fields(&[
+            ("target", target),
+            ("value", value),
+            ("group", group),
+            ("x", x),
+            ("y", y),
+        ]),
+    )
+}
+type Rows1 = BTreeMap<String, String>;
+fn dir_simple(k: &str, target: &str, value: &str) -> (RowId, Rows1) {
+    dir(k, target, value, "-", "-", "-")
+}
+
+struct W {
+    fx: Fx,
+    p: Pin,
+    rows: Rows,
+}
+fn world(rows: Vec<(RowId, Rows1)>) -> W {
+    let fx = Fx::new();
+    let root = fx.root();
+    let g = v2::init(&root, "w", &policy()).unwrap();
+    let req = v2::preview_unit(
+        &root,
+        g,
+        vec![add_rule(&rows)],
+        "seed",
+        Purpose::Direct,
+        budget(),
+    )
+    .unwrap();
+    let p = v2::apply_unit(&root, &req, budget()).unwrap().child;
+    W {
+        fx,
+        p,
+        rows: rows.into_iter().collect(),
+    }
+}
+fn goal_of(
+    w: &W,
+    st: Vec<StTgd>,
+    tgds: Vec<TargetTgd>,
+    egds: Vec<TargetEgd>,
+    denials: Vec<Denial>,
+) -> Goal {
+    Goal {
+        origin: w.p,
+        dest_origin: w.p,
+        enrolled: vec![],
+        spec: MigrationSpec {
+            revise: vec![],
+            target_tgds: tgds,
+            egds,
+            denials,
+            rewires: vec![],
+            st,
+        },
+    }
+}
+fn intent(goal: &Goal) -> BoundIntent {
+    BoundIntent {
+        goal: doc_ref(goal).unwrap(),
+        bindings: vec![],
+        adoptions: vec![],
+    }
+}
+
+fn st_rule(name: &str, head: &str, key: KeyPolicy, fields: &[(&str, HeadVal)]) -> StTgd {
+    StTgd {
+        name: name.into(),
+        source_relation: "dir".into(),
+        head_relation: head.into(),
+        slot: "k".into(),
+        key,
+        fields: fields
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), v.clone()))
+            .collect(),
+    }
+}
+fn from(field: &str) -> HeadVal {
+    HeadVal::SourceField {
+        field: field.into(),
+    }
+}
+/// dir -> succ(key = dir.target, value = dir.value): the Studio shape.
+fn studio() -> StTgd {
+    st_rule(
+        "studio",
+        "succ",
+        KeyPolicy::Source {
+            field: Some("target".into()),
+        },
+        &[("value", from("value"))],
+    )
+}
+fn v(name: &str) -> PTerm {
+    PTerm::Var { name: name.into() }
+}
+fn c(value: &str) -> PTerm {
+    PTerm::Const {
+        value: value.into(),
+    }
+}
+fn atom(relation: &str, key: PTerm, fields: &[(&str, PTerm)]) -> PAtom {
+    PAtom {
+        relation: relation.into(),
+        key,
+        fields: fields
+            .iter()
+            .map(|(k, t)| ((*k).to_owned(), t.clone()))
+            .collect(),
+    }
+}
+
+fn plot_at(w: &W, goal: &Goal) -> Plot {
+    fin(plot(&w.fx.root(), goal, w.p, &[], &mut big(), budget()).unwrap())
+}
+fn source(rule: &StTgd, key: &str) -> Origin {
+    Origin::Source {
+        rule: rule.id().unwrap(),
+        source: id("dir", key),
+    }
+}
+fn chase_input<'a>(
+    goal: &'a Goal,
+    w: &'a W,
+    gref: &'a brix_kb::world::transition_contract::Ref,
+) -> ChaseInput<'a> {
+    ChaseInput {
+        st: &goal.spec.st,
+        origin: &w.rows,
+        dest: &w.rows,
+        bindings: &[],
+        adoptions: &[],
+        goal: gref.clone(),
+        current: w.p,
+        adoption_refs: &[],
+        constraints: goal.spec.constraints(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Contradiction with both origins (the Studio case)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn studio_same_key_two_rigid_values_is_contradicted_with_both_origins() {
+    // d1 and d2 force successor `s` to two distinct rigid values; d3 is never reached.
+    for swap in [false, true] {
+        let (a, b) = if swap { ("B", "A") } else { ("A", "B") };
+        let w = world(vec![
+            dir_simple("d1", "s", a),
+            dir_simple("d2", "s", b),
+            dir_simple("d3", "t", "C"),
+        ]);
+        let goal = goal_of(&w, vec![studio()], vec![], vec![], vec![]);
+        let root = w.fx.root();
+        let head = current_base(&root).unwrap();
+        let Plot::Contradicted { log, contradiction } = plot_at(&w, &goal) else {
+            panic!("expected Contradicted")
+        };
+        let MEvent::Clash {
+            cause,
+            a: x,
+            b: y,
+            origins,
+            under_inputs,
+        } = &contradiction.clash
+        else {
+            panic!("terminal event is a clash")
+        };
+        // The values are ordered (F1 value order) whichever directive came first.
+        assert_eq!((x.as_str(), y.as_str()), ("A", "B"));
+        assert_eq!(
+            *cause,
+            ClashCause::KeyFd {
+                relation: "succ".into(),
+                key: "s".into(),
+                field: "value".into()
+            }
+        );
+        // BOTH source directives are origins; nothing else.
+        let mut want = vec![source(&studio(), "d1"), source(&studio(), "d2")];
+        want.sort();
+        assert_eq!(*origins, want);
+        assert!(!under_inputs, "derived only from the original goal");
+        // The unexamined remainder names the trigger never reached.
+        assert_eq!(contradiction.unexamined, vec![id("dir", "d3")]);
+        assert!(!contradiction.constraints_unexamined);
+        assert_eq!(log.events.len(), 2);
+        assert!(matches!(
+            log.events[0],
+            MEvent::Fire {
+                mode: Mode::Source,
+                ..
+            }
+        ));
+        assert_eq!(contradiction.event, 1);
+        // The independent verifier re-derives the same terminal clash.
+        let gref = doc_ref(&goal).unwrap();
+        let replay = verify_migrate_run(&chase_input(&goal, &w, &gref), &log, &mut big()).unwrap();
+        assert_eq!(replay.clash.as_ref(), Some(&contradiction.clash));
+        // Nothing is published for a contradiction; the driver reports it too.
+        assert_eq!(current_base(&root).unwrap(), head);
+        let rep = drive(&root, &goal, &intent(&goal), &mut big(), budget(), 4).unwrap();
+        assert!(rep.committed.is_empty());
+        assert!(matches!(rep.outcome, DriveOutcome::Contradicted { .. }));
+        assert_eq!(current_base(&root).unwrap(), head);
+    }
+}
+
+#[test]
+fn compatible_same_key_directives_coalesce_and_execute() {
+    let w = world(vec![dir_simple("d1", "s", "A"), dir_simple("d2", "s", "A")]);
+    let goal = goal_of(&w, vec![studio()], vec![], vec![], vec![]);
+    let root = w.fx.root();
+    let Plot::Ready(plan) = plot_at(&w, &goal) else {
+        panic!("compatible directives are not a contradiction")
+    };
+    let evs = &plan.migration.as_ref().unwrap().log.events;
+    assert!(matches!(evs[0], MEvent::Fire { .. }));
+    assert!(matches!(evs[1], MEvent::Satisfied { .. }));
+    let rep = drive(&root, &goal, &intent(&goal), &mut big(), budget(), 4).unwrap();
+    assert!(matches!(rep.outcome, DriveOutcome::Satisfied(_)));
+    let head = current_base(&root).unwrap();
+    assert!(matches!(
+        fin(check_goal(&root, &goal, head, &[], &mut big()).unwrap()),
+        Finish::Satisfied(_)
+    ));
+}
+
+#[test]
+fn clash_through_a_binding_or_a_retained_row_is_scoped_to_inputs() {
+    // An operator binds the class of `op` to key `bk`; the mirror TGD then
+    // derives mirror/bk = Q, which collides with a retained destination row
+    // mirror/bk = Z. The clash exists only under the binding and the retained
+    // foreign row, so it is NOT a refutation of the original goal.
+    let w = world(vec![
+        dir("d1", "-", "-", "-", "Q", "-"),
+        (id("mirror", "bk"), fields(&[("value", "Z")])),
+    ]);
+    let op = StTgd {
+        name: "op".into(),
+        source_relation: "dir".into(),
+        head_relation: "succ".into(),
+        slot: "k".into(),
+        key: KeyPolicy::Operator,
+        fields: BTreeMap::from([("value".into(), from("x"))]),
+    };
+    let goal = goal_of(&w, vec![op.clone()], vec![mirror_tgd()], vec![], vec![]);
+    let root = w.fx.root();
+    // Unbound: the operator-key class is still open.
+    assert!(matches!(plot_at(&w, &goal), Plot::NeedsBindings { .. }));
+    let birth = brix_kb::world::categorical::migrate_chase::birth_of(
+        op.id().unwrap(),
+        "k",
+        &id("dir", "d1"),
+    )
+    .unwrap();
+    let sort = brix_kb::world::transition_contract::Sort::Key {
+        relation: "succ".into(),
+    };
+    let bind = brix_kb::world::categorical::execute::Bind {
+        null: brix_kb::world::transition_contract::Null {
+            sort: sort.clone(),
+            birth,
+        },
+        value: brix_kb::world::transition_contract::Const::new(sort, "bk".to_owned()).unwrap(),
+    };
+    let out = fin(plot(
+        &root,
+        &goal,
+        w.p,
+        std::slice::from_ref(&bind),
+        &mut big(),
+        budget(),
+    )
+    .unwrap());
+    let Plot::Contradicted { contradiction, .. } = out else {
+        panic!("expected a clash under the binding: {out:?}")
+    };
+    let MEvent::Clash {
+        origins,
+        under_inputs,
+        a,
+        b,
+        ..
+    } = &contradiction.clash
+    else {
+        panic!()
+    };
+    assert!(
+        under_inputs,
+        "depends on the operator binding and a foreign row"
+    );
+    assert_eq!((a.as_str(), b.as_str()), ("Q", "Z"));
+    assert!(origins.contains(&Origin::Binding { birth }));
+    assert!(origins.contains(&Origin::Destination {
+        row: id("mirror", "bk")
+    }));
+    assert!(origins.contains(&source(&op, "d1")));
+    assert_eq!(current_base(&root).unwrap(), w.p);
+}
+
+// ---------------------------------------------------------------------------
+// Declared EGDs
+// ---------------------------------------------------------------------------
+
+fn gsucc_rule() -> StTgd {
+    st_rule(
+        "gsucc",
+        "gsucc",
+        KeyPolicy::Source { field: None },
+        &[("group", from("group")), ("value", from("value"))],
+    )
+}
+fn same_group_same_value() -> TargetEgd {
+    TargetEgd {
+        name: "one-value-per-group".into(),
+        body: vec![
+            atom("gsucc", v("k1"), &[("group", v("g")), ("value", v("v1"))]),
+            atom("gsucc", v("k2"), &[("group", v("g")), ("value", v("v2"))]),
+        ],
+        a: v("v1"),
+        b: v("v2"),
+    }
+}
+
+#[test]
+fn declared_egd_rigid_values_clash_with_both_origins() {
+    let w = world(vec![
+        dir("d1", "-", "A", "g", "-", "-"),
+        dir("d2", "-", "B", "g", "-", "-"),
+        dir("d3", "-", "Z", "h", "-", "-"),
+    ]);
+    let goal = goal_of(
+        &w,
+        vec![gsucc_rule()],
+        vec![],
+        vec![same_group_same_value()],
+        vec![],
+    );
+    let Plot::Contradicted { log, contradiction } = plot_at(&w, &goal) else {
+        panic!("rigid values A and B in one group are a contradiction")
+    };
+    let MEvent::Clash {
+        cause,
+        a,
+        b,
+        origins,
+        under_inputs,
+    } = &contradiction.clash
+    else {
+        panic!()
+    };
+    assert!(matches!(cause, ClashCause::Egd { .. }));
+    assert_eq!((a.as_str(), b.as_str()), ("A", "B"));
+    let mut want = vec![source(&gsucc_rule(), "d1"), source(&gsucc_rule(), "d2")];
+    want.sort();
+    assert_eq!(
+        *origins, want,
+        "both source directives, not the unrelated group"
+    );
+    assert!(!under_inputs);
+    // The clash came after all three ST events: the EGD ran at the first moment
+    // it was violated (after d2 fired), so d3 was left unexamined.
+    assert_eq!(contradiction.unexamined, vec![id("dir", "d3")]);
+    assert!(contradiction.constraints_unexamined);
+    let gref = doc_ref(&goal).unwrap();
+    let replay = verify_migrate_run(&chase_input(&goal, &w, &gref), &log, &mut big()).unwrap();
+    assert_eq!(replay.clash.as_ref(), Some(&contradiction.clash));
+}
+
+fn merge_a() -> StTgd {
+    st_rule(
+        "ma",
+        "msucc",
+        KeyPolicy::Skolem {
+            prefix: "ma-".into(),
+        },
+        &[("group", from("group")), ("x", from("x"))],
+    )
+}
+fn merge_b_skolem() -> StTgd {
+    st_rule(
+        "mb",
+        "msucc",
+        KeyPolicy::Skolem {
+            prefix: "mb-".into(),
+        },
+        &[("group", from("group")), ("y", from("y"))],
+    )
+}
+fn merge_b_ground() -> StTgd {
+    st_rule(
+        "mg",
+        "msucc",
+        KeyPolicy::Source {
+            field: Some("target".into()),
+        },
+        &[("group", from("group")), ("y", from("y"))],
+    )
+}
+fn one_row_per_group() -> TargetEgd {
+    TargetEgd {
+        name: "one-row-per-group".into(),
+        body: vec![
+            atom("msucc", v("k1"), &[("group", v("g"))]),
+            atom("msucc", v("k2"), &[("group", v("g"))]),
+        ],
+        a: v("k1"),
+        b: v("k2"),
+    }
+}
+
+#[test]
+fn declared_egd_identifies_two_null_keys_and_the_plan_executes() {
+    let w = world(vec![dir("d1", "-", "-", "g", "1", "2")]);
+    let goal = goal_of(
+        &w,
+        vec![merge_a(), merge_b_skolem()],
+        vec![],
+        vec![one_row_per_group()],
+        vec![],
+    );
+    let root = w.fx.root();
+    let Plot::Ready(plan) = plot_at(&w, &goal) else {
+        panic!("two compatible partial rows merge")
+    };
+    let log = &plan.migration.as_ref().unwrap().log;
+    assert_eq!(log.events.len(), 3);
+    assert!(matches!(log.events[0], MEvent::Fire { .. }));
+    assert!(matches!(log.events[1], MEvent::Fire { .. }));
+    let MEvent::Equate {
+        a,
+        b,
+        representative,
+        ..
+    } = &log.events[2]
+    else {
+        panic!("third event identifies the two nulls")
+    };
+    // Two nulls: the least full key survives.
+    assert!(a < b);
+    assert_eq!(representative, a);
+    assert!(a.starts_with("ma-") && b.starts_with("mb-"));
+    // One merged row carries both partial contributions; both producers recorded.
+    assert_eq!(plan.steps.len(), 1);
+    let rep = drive(&root, &goal, &intent(&goal), &mut big(), budget(), 4).unwrap();
+    assert!(matches!(rep.outcome, DriveOutcome::Satisfied(_)));
+    let head = current_base(&root).unwrap();
+    let rows = fin(brix_kb::world::categorical::execute::rows_at(&root, head, &mut big()).unwrap());
+    let merged: Vec<_> = rows.iter().filter(|(i, _)| i.relation == "msucc").collect();
+    assert_eq!(merged.len(), 1);
+    assert_eq!(
+        *merged[0].1,
+        fields(&[("group", "g"), ("x", "1"), ("y", "2")])
+    );
+    assert_eq!(merged[0].0.key, *representative);
+}
+
+#[test]
+fn declared_egd_prefers_the_rigid_key_over_a_null() {
+    // The ground-keyed row lives at key "zzz" which sorts AFTER the null's key;
+    // the representative is still the rigid one.
+    let w = world(vec![dir("d1", "zzz", "-", "g", "1", "2")]);
+    let goal = goal_of(
+        &w,
+        vec![merge_a(), merge_b_ground()],
+        vec![],
+        vec![one_row_per_group()],
+        vec![],
+    );
+    let Plot::Ready(plan) = plot_at(&w, &goal) else {
+        panic!()
+    };
+    let log = &plan.migration.as_ref().unwrap().log;
+    let eq = log
+        .events
+        .iter()
+        .find_map(|e| match e {
+            MEvent::Equate {
+                a,
+                b,
+                representative,
+                ..
+            } => Some((a.clone(), b.clone(), representative.clone())),
+            _ => None,
+        })
+        .expect("an Equate event");
+    assert_eq!(eq.2, "zzz");
+    assert!(eq.0 < eq.1 && eq.1 == "zzz" && eq.0.starts_with("ma-"));
+    // The independent replay derives the same rigid representative.
+    let gref = doc_ref(&goal).unwrap();
+    verify_migrate_run(&chase_input(&goal, &w, &gref), log, &mut big())
+        .expect("replay accepts the genuine log");
+    let mut forged = log.clone();
+    for e in &mut forged.events {
+        if let MEvent::Equate {
+            representative, a, ..
+        } = e
+        {
+            *representative = a.clone();
+        }
+    }
+    assert!(verify_migrate_run(&chase_input(&goal, &w, &gref), &forged, &mut big()).is_err());
+}
+
+#[test]
+fn check_goal_rechecks_declared_constraints_at_the_published_pin() {
+    let w = world(vec![dir("d1", "s1", "A", "g", "1", "2")]);
+    let denial = Denial {
+        name: "no-zz".into(),
+        body: vec![atom("succ", v("k"), &[("value", c("zz"))])],
+    };
+    let goal = goal_of(
+        &w,
+        vec![studio(), merge_a(), merge_b_skolem()],
+        vec![mirror_tgd()],
+        vec![one_row_per_group()],
+        vec![denial],
+    );
+    let root = w.fx.root();
+    let rep = drive(&root, &goal, &intent(&goal), &mut big(), budget(), 6).unwrap();
+    assert!(matches!(rep.outcome, DriveOutcome::Satisfied(_)));
+    let head = current_base(&root).unwrap();
+    assert!(matches!(
+        fin(check_goal(&root, &goal, head, &[], &mut big()).unwrap()),
+        Finish::Satisfied(_)
+    ));
+    // A foreign publication then breaks, in turn, the EGD, the TGD and the denial.
+    let items_after = |rows: Vec<(RowId, Rows1)>, key: &str, head: Pin| {
+        let req = v2::preview_unit(
+            &root,
+            head,
+            vec![add_rule(&rows)],
+            key,
+            Purpose::Direct,
+            budget(),
+        )
+        .unwrap();
+        let child = v2::apply_unit(&root, &req, budget()).unwrap().child;
+        let Finish::Remaining(items) =
+            fin(check_goal(&root, &goal, child, &[], &mut big()).unwrap())
+        else {
+            panic!("must be unsatisfied at {key}")
+        };
+        (
+            child,
+            items
+                .into_iter()
+                .filter(|i| !i.satisfied)
+                .map(|i| i.item)
+                .collect::<Vec<_>>(),
+        )
+    };
+    let (p1, bad) = items_after(
+        vec![(
+            id("msucc", "extra"),
+            fields(&[("group", "g"), ("x", "7"), ("y", "8")]),
+        )],
+        "egd",
+        head,
+    );
+    assert_eq!(bad, vec!["egd:one-row-per-group".to_owned()]);
+    let (p2, bad) = items_after(
+        vec![(id("succ", "t9"), fields(&[("value", "B")]))],
+        "tgd",
+        p1,
+    );
+    assert!(bad.contains(&"tgd:mirror".to_owned()), "{bad:?}");
+    let (_, bad) = items_after(
+        vec![(id("succ", "t10"), fields(&[("value", "zz")]))],
+        "denial",
+        p2,
+    );
+    assert!(bad.contains(&"denial:no-zz".to_owned()), "{bad:?}");
+}
+
+#[test]
+fn secondary_fd_collision_after_rekeying_is_a_clash() {
+    // Rows from `ma` and `mb` both define `x`/`y` differently once merged:
+    // two directives, same group, rule ma gives x=1 and x=9 on the two nulls.
+    let w = world(vec![
+        dir("d1", "-", "-", "g", "1", "2"),
+        dir("d2", "-", "-", "g", "9", "2"),
+    ]);
+    let goal = goal_of(
+        &w,
+        vec![merge_a()],
+        vec![],
+        vec![one_row_per_group()],
+        vec![],
+    );
+    let Plot::Contradicted { contradiction, .. } = plot_at(&w, &goal) else {
+        panic!("x=1 and x=9 cannot share one merged row")
+    };
+    let MEvent::Clash {
+        cause,
+        a,
+        b,
+        origins,
+        ..
+    } = &contradiction.clash
+    else {
+        panic!()
+    };
+    assert!(matches!(cause, ClashCause::KeyFd { field, .. } if field == "x"));
+    assert_eq!((a.as_str(), b.as_str()), ("1", "9"));
+    assert_eq!(origins.len(), 2, "both directives are origins: {origins:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Target TGDs and the C-6 order, denials
+// ---------------------------------------------------------------------------
+
+fn mirror_tgd() -> TargetTgd {
+    TargetTgd {
+        name: "mirror".into(),
+        body: vec![atom("succ", v("k"), &[("value", v("v"))])],
+        head: vec![atom("mirror", v("k"), &[("value", v("v"))])],
+        exists: BTreeMap::new(),
+    }
+}
+fn link_tgd() -> TargetTgd {
+    TargetTgd {
+        name: "link".into(),
+        body: vec![atom("succ", v("k"), &[])],
+        head: vec![atom("link", v("n"), &[("to", v("k"))])],
+        exists: BTreeMap::from([("n".into(), "link-".into())]),
+    }
+}
+fn node_rule() -> StTgd {
+    st_rule(
+        "node",
+        "node",
+        KeyPolicy::Skolem {
+            prefix: "nd-".into(),
+        },
+        &[("parent", HeadVal::SourceKey)],
+    )
+}
+
+#[test]
+fn existential_free_rules_fire_before_every_existential_rule() {
+    let w = world(vec![
+        dir_simple("d1", "s1", "A"),
+        dir_simple("d2", "s2", "B"),
+    ]);
+    // ST: studio (free), node (existential); TGDs: mirror (free), link (existential).
+    let goal = goal_of(
+        &w,
+        vec![studio(), node_rule()],
+        vec![mirror_tgd(), link_tgd()],
+        vec![],
+        vec![],
+    );
+    let Plot::Ready(plan) = plot_at(&w, &goal) else {
+        panic!()
+    };
+    let evs = &plan.migration.as_ref().unwrap().log.events;
+    let mirror = mirror_tgd().id().unwrap();
+    let link = link_tgd().id().unwrap();
+    let free = |e: &MEvent| match e {
+        MEvent::TgdFire { constraint, .. } => *constraint == mirror,
+        MEvent::Fire { mode, .. } => *mode == Mode::Source,
+        MEvent::Satisfied { .. } => true,
+        _ => false,
+    };
+    let existential = |e: &MEvent| match e {
+        MEvent::TgdFire { constraint, .. } => *constraint == link,
+        MEvent::Fire { mode, .. } => *mode == Mode::Generated,
+        _ => false,
+    };
+    let last_free = evs.iter().rposition(free).unwrap();
+    let first_ex = evs.iter().position(existential).unwrap();
+    assert!(
+        last_free < first_ex,
+        "all existential-free events precede every existential one: {evs:#?}"
+    );
+    // 2 studio + 2 mirror + 2 node + 2 link firings, restricted (no repeats).
+    assert_eq!(evs.len(), 8);
+    // It saturates, executes, and the independent finish check agrees.
+    let root = w.fx.root();
+    let rep = drive(&root, &goal, &intent(&goal), &mut big(), budget(), 6).unwrap();
+    assert!(matches!(rep.outcome, DriveOutcome::Satisfied(_)));
+    let head = current_base(&root).unwrap();
+    assert!(matches!(
+        fin(check_goal(&root, &goal, head, &[], &mut big()).unwrap()),
+        Finish::Satisfied(_)
+    ));
+    let rows = fin(brix_kb::world::categorical::execute::rows_at(&root, head, &mut big()).unwrap());
+    assert_eq!(rows.keys().filter(|i| i.relation == "mirror").count(), 2);
+    assert_eq!(rows.keys().filter(|i| i.relation == "link").count(), 2);
+}
+
+#[test]
+fn restricted_target_tgd_does_not_fire_when_its_head_already_holds() {
+    // A retained destination row already witnesses mirror(s1): only s2 fires.
+    let fx_rows = vec![
+        dir_simple("d1", "s1", "A"),
+        dir_simple("d2", "s2", "B"),
+        (id("mirror", "s1"), fields(&[("value", "A")])),
+    ];
+    let w = world(fx_rows);
+    let goal = goal_of(&w, vec![studio()], vec![mirror_tgd()], vec![], vec![]);
+    let Plot::Ready(plan) = plot_at(&w, &goal) else {
+        panic!()
+    };
+    let fires: Vec<_> = plan
+        .migration
+        .as_ref()
+        .unwrap()
+        .log
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            MEvent::TgdFire { produced, .. } => Some(produced[0].id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fires, vec![id("mirror", "s2")]);
+}
+
+#[test]
+fn denial_match_in_the_saturated_target_blocks_with_a_named_witness() {
+    let w = world(vec![
+        dir_simple("d1", "s1", "ok"),
+        dir_simple("d2", "s2", "bad"),
+    ]);
+    let denial = Denial {
+        name: "no-bad".into(),
+        body: vec![atom("succ", v("k"), &[("value", c("bad"))])],
+    };
+    let goal = goal_of(&w, vec![studio()], vec![], vec![], vec![denial]);
+    let root = w.fx.root();
+    let head = current_base(&root).unwrap();
+    let Plot::Blocked { residual } = plot_at(&w, &goal) else {
+        panic!("a violated denial blocks")
+    };
+    assert_eq!(
+        residual,
+        vec![Blocker::Denied {
+            constraint: "no-bad".into(),
+            witness: BTreeMap::from([("k".into(), "s2".into())]),
+        }]
+    );
+    assert_eq!(current_base(&root).unwrap(), head);
+}
+
+#[test]
+fn unbounded_existential_chain_is_unfinished_with_a_checkpoint_and_cursor() {
+    // node(k) -> exists n. node(n, parent = k): every new node starts a new firing.
+    let w = world(vec![dir_simple("d1", "r", "-")]);
+    let root_rule = st_rule(
+        "root",
+        "node",
+        KeyPolicy::Source { field: None },
+        &[(
+            "parent",
+            HeadVal::Const {
+                value: "top".into(),
+            },
+        )],
+    );
+    let chain = TargetTgd {
+        name: "chain".into(),
+        body: vec![atom("node", v("k"), &[])],
+        head: vec![atom("node", v("n"), &[("parent", v("k"))])],
+        exists: BTreeMap::from([("n".into(), "n-".into())]),
+    };
+    let goal = goal_of(&w, vec![root_rule], vec![chain.clone()], vec![], vec![]);
+    let root = w.fx.root();
+    let stop = match plot(
+        &root,
+        &goal,
+        w.p,
+        &[],
+        &mut meter_with(10_000_000, 4),
+        budget(),
+    )
+    .unwrap()
+    {
+        Run::Unfinished(s) => s,
+        Run::Finished(_) => panic!("an unbounded chain must not finish under a finite meter"),
+    };
+    assert_eq!(stop.limit, Limit::Nulls);
+    assert!(
+        stop.checkpoint.is_some(),
+        "last consistent checkpoint is named"
+    );
+    assert!(
+        stop.unsearched.iter().any(|c| matches!(
+            &c.scope,
+            brix_kb::world::transition_contract::WorkScope::Subtree { constraint, .. }
+                if *constraint == chain.id().unwrap()
+        )),
+        "the unexamined constraint is named: {:?}",
+        stop.unsearched
+    );
+    // The meter bounds the work: the partial log is a verifiable prefix.
+    let gref = doc_ref(&goal).unwrap();
+    let input = chase_input(&goal, &w, &gref);
+    let partial = match migrate_chase(&input, &mut meter_with(10_000_000, 4)) {
+        Err(MigrateError::Stopped { partial, .. }) => partial,
+        other => panic!("expected a stop, got {other:?}"),
+    };
+    assert_eq!(
+        doc_ref(&*partial).unwrap(),
+        stop.checkpoint.clone().unwrap()
+    );
+    let firings = partial
+        .events
+        .iter()
+        .filter(|e| matches!(e, MEvent::TgdFire { .. }))
+        .count();
+    assert_eq!(firings, 4);
+    // A bigger meter does not make it finish either (still honest), and the
+    // plan was never published.
+    assert!(matches!(
+        plot(
+            &root,
+            &goal,
+            w.p,
+            &[],
+            &mut meter_with(10_000_000, 12),
+            budget()
+        )
+        .unwrap(),
+        Run::Unfinished(_)
+    ));
+    assert_eq!(current_base(&root).unwrap(), w.p);
+}
+
+// ---------------------------------------------------------------------------
+// Direct replay of every new event kind
+// ---------------------------------------------------------------------------
+
+/// A goal whose chase exercises Equate, TgdFire (free and existential) and Denied.
+fn replay_fixture() -> (Goal, W, MigrateLog) {
+    let w = world(vec![dir("d1", "s1", "A", "g", "1", "2")]);
+    let denial = Denial {
+        name: "no-mirror-a".into(),
+        body: vec![atom("mirror", v("k"), &[("value", c("A"))])],
+    };
+    let st = vec![studio(), merge_a(), merge_b_skolem()];
+    let goal = goal_of(
+        &w,
+        st,
+        vec![mirror_tgd(), link_tgd()],
+        vec![one_row_per_group()],
+        vec![denial],
+    );
+    let gref = doc_ref(&goal).unwrap();
+    let out = migrate_chase(&chase_input(&goal, &w, &gref), &mut big()).unwrap();
+    (goal, w, out.log)
+}
+
+fn accepts(goal: &Goal, w: &W, log: &MigrateLog) -> bool {
+    let gref = doc_ref(goal).unwrap();
+    verify_migrate_log(&chase_input(goal, w, &gref), log, &mut big()).is_ok()
+}
+
+#[test]
+fn verify_migrate_log_replays_every_new_event_kind_and_rejects_every_tamper() {
+    let (goal, w, log) = replay_fixture();
+    assert!(accepts(&goal, &w, &log), "genuine log");
+    let kinds: Vec<&str> = log
+        .events
+        .iter()
+        .map(|e| match e {
+            MEvent::Equate { .. } => "equate",
+            MEvent::TgdFire { constraint, .. } if *constraint == mirror_tgd().id().unwrap() => {
+                "tgd-free"
+            }
+            MEvent::TgdFire { .. } => "tgd-existential",
+            MEvent::Denied { .. } => "denied",
+            MEvent::Fire {
+                mode: Mode::Source, ..
+            } => "fire-source",
+            _ => "st",
+        })
+        .collect();
+    for k in [
+        "equate",
+        "tgd-free",
+        "tgd-existential",
+        "denied",
+        "fire-source",
+    ] {
+        assert!(kinds.contains(&k), "fixture lacks {k}: {kinds:?}");
+    }
+    let find = |pred: &dyn Fn(&MEvent) -> bool| log.events.iter().position(pred).unwrap();
+    let equate = find(&|e| matches!(e, MEvent::Equate { .. }));
+    let tgd_free = find(
+        &|e| matches!(e, MEvent::TgdFire { constraint, .. } if *constraint == mirror_tgd().id().unwrap()),
+    );
+    let tgd_ex = find(
+        &|e| matches!(e, MEvent::TgdFire { constraint, .. } if *constraint == link_tgd().id().unwrap()),
+    );
+    let denied = find(&|e| matches!(e, MEvent::Denied { .. }));
+    let reject = |name: &str, l: MigrateLog| assert!(!accepts(&goal, &w, &l), "{name}");
+
+    // Equate: representative, operands, dropped, duplicated.
+    let mut l = log.clone();
+    if let MEvent::Equate {
+        representative,
+        a,
+        b,
+        ..
+    } = &mut l.events[equate]
+    {
+        *representative = if representative == a {
+            b.clone()
+        } else {
+            a.clone()
+        };
+    }
+    reject("equate representative", l);
+    let mut l = log.clone();
+    if let MEvent::Equate { a, b, .. } = &mut l.events[equate] {
+        std::mem::swap(a, b);
+    }
+    reject("equate operand order", l);
+    let mut l = log.clone();
+    l.events.remove(equate);
+    reject("equate dropped", l);
+    let mut l = log.clone();
+    l.events.insert(equate, log.events[equate].clone());
+    reject("equate duplicated", l);
+    let mut l = log.clone();
+    if let MEvent::Equate { witness, .. } = &mut l.events[equate] {
+        witness.insert("g".into(), "other".into());
+    }
+    reject("equate witness", l);
+
+    // TgdFire: produced key, produced fields, births, witness, constraint, order.
+    for idx in [tgd_free, tgd_ex] {
+        let mut l = log.clone();
+        if let MEvent::TgdFire { produced, .. } = &mut l.events[idx] {
+            produced[0].id.key = "forged".into();
+        }
+        reject("tgd produced key", l);
+        let mut l = log.clone();
+        if let MEvent::TgdFire { produced, .. } = &mut l.events[idx] {
+            produced[0].fields.insert("extra".into(), "1".into());
+        }
+        reject("tgd produced fields", l);
+        let mut l = log.clone();
+        if let MEvent::TgdFire { witness, .. } = &mut l.events[idx] {
+            witness.insert("k".into(), "forged".into());
+        }
+        reject("tgd witness", l);
+        let mut l = log.clone();
+        l.events.remove(idx);
+        reject("tgd dropped", l);
+    }
+    let mut l = log.clone();
+    if let MEvent::TgdFire { births, .. } = &mut l.events[tgd_ex] {
+        births[0].key = "link-forged".into();
+    }
+    reject("tgd birth key", l);
+    let mut l = log.clone();
+    if let MEvent::TgdFire { births, .. } = &mut l.events[tgd_ex] {
+        births.clear();
+    }
+    reject("tgd births dropped", l);
+    let mut l = log.clone();
+    l.events.swap(tgd_free, tgd_ex);
+    reject("free and existential firing swapped (C-6 order)", l);
+    let mut l = log.clone();
+    if let MEvent::TgdFire { constraint, .. } = &mut l.events[tgd_free] {
+        *constraint = link_tgd().id().unwrap();
+    }
+    reject("tgd constraint", l);
+
+    // Denied: dropped (stops early), extra, witness, constraint.
+    let mut l = log.clone();
+    l.events.remove(denied);
+    reject("denied dropped", l);
+    let mut l = log.clone();
+    l.events.push(log.events[denied].clone());
+    reject("denied duplicated", l);
+    let mut l = log.clone();
+    if let MEvent::Denied { witness, .. } = &mut l.events[denied] {
+        witness.insert("k".into(), "forged".into());
+    }
+    reject("denied witness", l);
+
+    // Intent fields and truncation.
+    let mut l = log.clone();
+    l.events.pop();
+    reject("truncated", l);
+    let mut l = log.clone();
+    l.current.revision_seq += 1;
+    reject("current", l);
+}
+
+#[test]
+fn verify_migrate_log_replays_the_terminal_clash_and_rejects_every_tamper() {
+    let w = world(vec![
+        dir_simple("d1", "s", "A"),
+        dir_simple("d2", "s", "B"),
+        dir_simple("d3", "t", "C"),
+    ]);
+    let goal = goal_of(&w, vec![studio()], vec![], vec![], vec![]);
+    let gref = doc_ref(&goal).unwrap();
+    let out = migrate_chase(&chase_input(&goal, &w, &gref), &mut big()).unwrap();
+    let log = out.log.clone();
+    assert!(accepts(&goal, &w, &log));
+    let clash = log.events.len() - 1;
+    assert!(matches!(log.events[clash], MEvent::Clash { .. }));
+    let reject = |name: &str, l: MigrateLog| assert!(!accepts(&goal, &w, &l), "{name}");
+    let mut l = log.clone();
+    if let MEvent::Clash { origins, .. } = &mut l.events[clash] {
+        origins.pop();
+    }
+    reject("one origin dropped", l);
+    let mut l = log.clone();
+    if let MEvent::Clash { under_inputs, .. } = &mut l.events[clash] {
+        *under_inputs = true;
+    }
+    reject("scope flag", l);
+    let mut l = log.clone();
+    if let MEvent::Clash { a, .. } = &mut l.events[clash] {
+        *a = "Z".into();
+    }
+    reject("clash value", l);
+    let mut l = log.clone();
+    if let MEvent::Clash { cause, .. } = &mut l.events[clash] {
+        *cause = ClashCause::KeyFd {
+            relation: "succ".into(),
+            key: "s".into(),
+            field: "other".into(),
+        };
+    }
+    reject("clash cause", l);
+    let mut l = log.clone();
+    l.events.pop();
+    reject("clash withheld", l);
+    let mut l = log.clone();
+    let third = log.events[0].clone();
+    l.events.push(third);
+    reject("events after the terminal clash", l);
+    // A saturated-looking continuation instead of the clash is refused.
+    let mut l = log.clone();
+    l.events[clash] = MEvent::Satisfied {
+        rule: studio().id().unwrap(),
+        source: id("dir", "d2"),
+        birth: brix_kb::world::categorical::migrate_chase::birth_of(
+            studio().id().unwrap(),
+            "k",
+            &id("dir", "d2"),
+        )
+        .unwrap(),
+        witness: id("succ", "s"),
+    };
+    reject("clash replaced by satisfied", l);
+}
+
+#[test]
+fn constraints_need_a_source_target_rule_and_a_catalogue_relation() {
+    let w = world(vec![dir_simple("d1", "s", "A")]);
+    // Constraint alone: no ST rule -> the goal itself is invalid.
+    let mut goal = goal_of(&w, vec![], vec![mirror_tgd()], vec![], vec![]);
+    goal.spec.revise = vec![brix_kb::world::categorical::plot::Revision {
+        row: id("dir", "d1"),
+        set: fields(&[("value", "Q")]),
+    }];
+    assert!(goal.validate().is_err());
+    // A constraint naming a relation outside the catalogue is refused.
+    let bad = TargetTgd {
+        name: "bad".into(),
+        body: vec![atom("nosuch", v("k"), &[])],
+        head: vec![atom("mirror", v("k"), &[("value", c("x"))])],
+        exists: BTreeMap::new(),
+    };
+    let goal = goal_of(&w, vec![studio()], vec![bad], vec![], vec![]);
+    let root = w.fx.root();
+    assert!(plot(&root, &goal, w.p, &[], &mut big(), budget()).is_err());
+    // Unsafe head variable: structural admission.
+    let unsafe_tgd = TargetTgd {
+        name: "unsafe".into(),
+        body: vec![atom("succ", v("k"), &[])],
+        head: vec![atom("mirror", v("k"), &[("value", v("free"))])],
+        exists: BTreeMap::new(),
+    };
+    assert!(Constraints {
+        tgds: &[unsafe_tgd],
+        egds: &[],
+        denials: &[]
+    }
+    .admit()
+    .is_err());
+    // Execute path is untouched by a refusal.
+    assert_eq!(current_base(&root).unwrap(), w.p);
+}
+
+// ---------------------------------------------------------------------------
+// Golden plan bytes across declaration orders, budgets and engines (item 3)
+// ---------------------------------------------------------------------------
+use brix_kb::world::categorical::execute::{verify_plan, Plan};
+use brix_kb::world::transition_contract::{doc_digest, Pin as P};
+
+fn golden_rows() -> Vec<(RowId, Rows1)> {
+    vec![
+        dir("d1", "s1", "A", "g", "1", "2"),
+        dir("d2", "s2", "B", "h", "3", "4"),
+    ]
+}
+fn golden_goal(w: &W, perm: usize) -> Goal {
+    let mut st = vec![studio(), merge_a(), merge_b_skolem()];
+    let mut tgds = vec![mirror_tgd(), link_tgd()];
+    // Deterministic permutations of every declaration vector.
+    st.rotate_left(perm % 3);
+    if perm % 2 == 1 {
+        st.reverse();
+        tgds.reverse();
+    }
+    goal_of(w, st, tgds, vec![one_row_per_group()], vec![])
+}
+fn golden_plan(w: &W, goal: &Goal, work: u64) -> Plan {
+    match fin(plot(
+        &w.fx.root(),
+        goal,
+        w.p,
+        &[],
+        &mut meter_with(work, 1000),
+        budget(),
+    )
+    .unwrap())
+    {
+        Plot::Ready(p) => p,
+        other => panic!("expected Ready, got {other:?}"),
+    }
+}
+
+fn pin_text(p: &P) -> String {
+    format!(
+        "{}:{}:{}",
+        p.manifest_digest.to_hex(),
+        p.revision_seq,
+        p.revision_digest.to_hex()
+    )
+}
+
+#[test]
+fn plan_bytes_are_identical_across_declaration_order_budget_and_engine() {
+    let w = world(golden_rows());
+    let root = w.fx.root();
+    let base_goal = golden_goal(&w, 0);
+    let base = golden_plan(&w, &base_goal, 50_000_000);
+    let base_bytes = base.canonical_bytes().unwrap();
+    for perm in 0..6 {
+        let goal = golden_goal(&w, perm);
+        // Declaration order never reaches goal identity.
+        assert_eq!(
+            doc_ref(&goal).unwrap(),
+            doc_ref(&base_goal).unwrap(),
+            "perm {perm}"
+        );
+        for work in [3_000_000u64, 10_000_000, 50_000_000, 200_000_000] {
+            let plan = golden_plan(&w, &goal, work);
+            assert_eq!(
+                plan.canonical_bytes().unwrap(),
+                base_bytes,
+                "perm {perm} work {work}"
+            );
+            assert_eq!(plan.id().unwrap(), base.id().unwrap());
+            // The Scan engines (the independent migration-log replay and the
+            // scan read-only chase) reproduce exactly these logs: verify_plan
+            // accepts only a plan whose logs equal their independent derivation.
+            fin(verify_plan(
+                &root,
+                &goal,
+                &intent(&goal),
+                w.p,
+                &plan,
+                &mut big(),
+                budget(),
+            )
+            .unwrap());
+        }
+    }
+    // The indexed production chase and the scan replay agree event by event.
+    let gref = doc_ref(&base_goal).unwrap();
+    let input = chase_input(&base_goal, &w, &gref);
+    let produced = migrate_chase(&input, &mut big()).unwrap();
+    let replay = verify_migrate_run(&input, &produced.log, &mut big()).unwrap();
+    assert_eq!(replay.demanded, produced.demanded);
+    assert_eq!(base.migration.as_ref().unwrap().log, produced.log);
+    // Inputs inserted in another order land in another pin, but every
+    // pin-free artifact (step identities, edges, units, chase events) is equal.
+    let mut reversed = golden_rows();
+    reversed.reverse();
+    let w2 = {
+        // Seed one row per unit, in reverse order: a different journal.
+        let fx = Fx::new();
+        let r = fx.root();
+        let mut head = v2::init(&r, "w", &policy()).unwrap();
+        for (i, row) in reversed.iter().enumerate() {
+            let req = v2::preview_unit(
+                &r,
+                head,
+                vec![add_rule(std::slice::from_ref(row))],
+                &format!("seed{i}"),
+                Purpose::Direct,
+                budget(),
+            )
+            .unwrap();
+            head = v2::apply_unit(&r, &req, budget()).unwrap().child;
+        }
+        W {
+            fx,
+            p: head,
+            rows: golden_rows().into_iter().collect(),
+        }
+    };
+    let plan2 = golden_plan(&w2, &golden_goal(&w2, 3), 10_000_000);
+    assert_ne!(plan2.current, base.current);
+    assert_eq!(
+        serde_json::to_value(&plan2.steps).unwrap(),
+        serde_json::to_value(&base.steps).unwrap()
+    );
+    assert_eq!(plan2.edges, base.edges);
+    assert_eq!(
+        serde_json::to_value(&plan2.units).unwrap(),
+        serde_json::to_value(&base.units).unwrap()
+    );
+    assert_eq!(
+        plan2.migration.as_ref().unwrap().log.events,
+        base.migration.as_ref().unwrap().log.events
+    );
+}
+
+#[test]
+fn golden_constraint_plan_digest_is_checked_in() {
+    let w = world(golden_rows());
+    let plan = golden_plan(&w, &golden_goal(&w, 0), 50_000_000);
+    let log = &plan.migration.as_ref().unwrap().log;
+    let actual = serde_json::json!({
+        "format": "brix.test.migration-constraints-golden@1",
+        "fixture": "studio + merge_a + merge_b_skolem + mirror + link + one-row-per-group, rows d1/d2",
+        "step_ids": plan.steps.iter().map(|s| s.id.to_hex()).collect::<Vec<_>>(),
+        "log_events": log.events.len(),
+        "migration_log_digest": doc_digest(log).unwrap().to_hex(),
+        "plan_id": plan.id().unwrap().to_hex(),
+        "plan_bytes": plan.canonical_bytes().unwrap().len(),
+    });
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../vectors/migration_constraints_plan_v1.json");
+    if std::env::var("BRIX_PRINT_GOLDEN").is_ok() {
+        println!("PIN {}", pin_text(&plan.current));
+        println!("{}", serde_json::to_string_pretty(&actual).unwrap());
+    }
+    let expected: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("vector file is checked in")).unwrap();
+    assert_eq!(
+        actual, expected,
+        "plan bytes changed: never edit a vector to pass"
+    );
+}

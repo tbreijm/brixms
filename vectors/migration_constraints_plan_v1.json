@@ -1,0 +1,18 @@
+{
+  "fixture": "studio + merge_a + merge_b_skolem + mirror + link + one-row-per-group, rows d1/d2",
+  "format": "brix.test.migration-constraints-golden@1",
+  "log_events": 12,
+  "migration_log_digest": "1985f6cdd6e828d2c455e4d3564d2927e6f787bd5863545b6fd077c1feb8de5b",
+  "plan_bytes": 9028,
+  "plan_id": "664657dd796299cad6d3a8573abbea4163e8edad0db85aaaec414b701b14ba02",
+  "step_ids": [
+    "06a246ea6d880d2919777b7e30bb48810aea8ffe17d05994ce6f0a6785bac83f",
+    "20dbae5da6c8fbc46a8ce466d4198805acd1d7aa6887b5faf9d6ed26d5f22d2d",
+    "364c3d6bd715f0eb8ec434e5bfbf78c4ce3c1a66e9b4fe1860e712a47a730657",
+    "3c205aca992f4b4a2990069bf30b0e8b40d2fdba8f1dc0d808f9d9cece3b5d9e",
+    "593e5069ba594ac85963fe948fa382372b5c780b23335980678de93ae1ab8ef7",
+    "ccd2e67e16cdc5830a2278d23427408838ed355d45d6a2cf2260912e3115907f",
+    "e814a8aa3ec6b90156f08fdfefa302dc41c56acc38e8380aa75a9c04a1e49b02",
+    "fb4a1aab89c6794e55990ff2850db6bb75ff070c4d2099a34866e8f162f2fff7"
+  ]
+}

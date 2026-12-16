@@ -11,13 +11,13 @@ use super::chase::{
 };
 use super::migrate_chase::{
     check_assignment, class_tables, migrate_chase, triggers, verify_migrate_log, AdoptionDoc,
-    ChaseInput, Demanded, MConflict, MEvent, MigrateError, MigrateLog, MigrateOut, NullClass,
-    Resolved, ADOPTION_FORMAT,
+    ChaseInput, Contradiction, Demanded, MConflict, MEvent, MigrateError, MigrateLog, MigrateOut,
+    NullClass, Resolved, ADOPTION_FORMAT,
 };
 use super::pattern::stop_with;
 use super::plot::{
-    derive_target_with, diff_steps, lower, obligations, rows_digest, schedule, Blocker, Derived,
-    Goal, GroundTarget, PlotError, Schedule, SimError, Simulator, Step, StepEdge, Trial,
+    derive_target_with, diff_steps, lower, lower2, obligations, rows_digest, schedule, Blocker,
+    Derived, Goal, GroundTarget, PlotError, Schedule, SimError, Simulator, Step, StepEdge, Trial,
 };
 use super::{scan_at, PinnedStore};
 use crate::world::transition_contract::{
@@ -25,7 +25,7 @@ use crate::world::transition_contract::{
     Pin, Ref, Run, Stop, Term, WireDoc, WorkScope, WorldIds, D,
 };
 use crate::world::transition_preview::proof_publication::{
-    v2::{self, Purpose},
+    v2::{self, Purpose, StepDto},
     ProofPublicationReceipt,
 };
 use crate::world::transition_preview::{current_base, Base, PreviewError, RowId, Rows, Rule};
@@ -225,6 +225,13 @@ pub enum Plot {
     NeedsBindings {
         open: Vec<NullClass>,
     },
+    /// A genuine contradiction: the chase stopped at its first clash. The
+    /// verified log carries the clash event with BOTH origins and whether it
+    /// depends on operator inputs or retained foreign rows (`under_inputs`).
+    Contradicted {
+        log: MigrateLog,
+        contradiction: Contradiction,
+    },
 }
 
 /// Chase the origin-pin source obligations (`source -> successor` TGDs). With
@@ -372,6 +379,20 @@ fn scan(ctx: &Ctx, pin: Pin, meter: &mut Meter) -> Result<Run<Rows>, ExecError> 
     }
 }
 
+/// The authenticated rows of the proof world at the exact `pin` (read-only).
+pub fn rows_at(root: &Path, pin: Pin, meter: &mut Meter) -> Result<Run<Rows>, ExecError> {
+    let (store, ids) = PinnedStore::open_proof_world(root)?;
+    let ctx = Ctx {
+        store,
+        ids,
+        goal_ref: Ref {
+            format: "brix.world.rows-at@1".into(),
+            digest: rows_digest(&Rows::new()),
+        },
+    };
+    scan(&ctx, pin, meter)
+}
+
 macro_rules! finished {
     ($run:expr) => {
         match $run {
@@ -409,9 +430,48 @@ fn refused<T>(why: impl Into<String>) -> Result<T, ExecError> {
     Err(ExecError::Refused(why.into()))
 }
 
+/// The honest frontier of a stop inside the constraint phase: the last
+/// consistent checkpoint (the partial log, content addressed) and the
+/// constraint (with its rule) that was left unexamined.
+fn constraint_stop(
+    limit: Limit,
+    phase: Phase,
+    constraint: Option<D>,
+    partial: &MigrateLog,
+    goal: &Ref,
+) -> Result<Stop, ExecError> {
+    let mut stop = stop_at(limit, phase, goal);
+    stop.checkpoint = Some(doc_ref(partial)?);
+    if let Some(constraint) = constraint {
+        stop.unsearched.push(Cursor {
+            phase,
+            scope: WorkScope::Subtree {
+                at: crate::world::transition_contract::Point::Published(partial.current),
+                constraint,
+                prefix: Default::default(),
+                label: format!("after-event-{}", partial.events.len()),
+                first_key: None,
+            },
+        });
+    }
+    Ok(stop)
+}
+
 fn mig_unfinished<T>(e: MigrateError, ctx: &Ctx, phase: Phase) -> Result<Run<T>, ExecError> {
     match e {
         MigrateError::Limit(limit) => Ok(Run::Unfinished(stop_at(limit, phase, &ctx.goal_ref))),
+        MigrateError::Stopped {
+            limit,
+            phase,
+            constraint,
+            partial,
+        } => Ok(Run::Unfinished(constraint_stop(
+            limit,
+            phase,
+            constraint,
+            &partial,
+            &ctx.goal_ref,
+        )?)),
         MigrateError::Input(why) => refused(why),
     }
 }
@@ -477,6 +537,7 @@ fn resolve_adoptions(
             goal: ctx.goal_ref.clone(),
             current: doc.base,
             adoption_refs: &doc.prior_adoptions,
+            constraints: goal.spec.constraints(),
         };
         let replay = match migrate_chase(&input, meter) {
             Ok(o) => o,
@@ -594,6 +655,13 @@ fn read_inputs(
             &origin,
             meter
         )?);
+        if let Err(why) = goal
+            .spec
+            .constraints()
+            .check_relations(&|r| ctx.store.catalogue().schema().relations.contains_key(r))
+        {
+            return refused(why);
+        }
         let trigs = match triggers(&goal.spec.st, &origin) {
             Ok(t) => t,
             Err(e) => return mig_unfinished(e, ctx, Phase::SourceBody),
@@ -612,6 +680,7 @@ fn read_inputs(
                 goal: ctx.goal_ref.clone(),
                 current: now,
                 adoption_refs: assign.adoptions,
+                constraints: goal.spec.constraints(),
             };
             migration = Some(match migrate_chase(&input, meter) {
                 Ok(o) => o,
@@ -718,6 +787,27 @@ fn build_finish_spec(ctx: &Ctx, goal: &Goal, inputs: &Inputs) -> Result<ReadOnly
                 );
                 p.vars.insert("k".into(), cat.key_sort(rel_name));
                 denials.push(p);
+            }
+        }
+    }
+    for rev in &goal.spec.revise {
+        // The old value of every revised attribute must be gone from the row.
+        let Some(original) = inputs.frame.get(&rev.row) else {
+            return Err(ExecError::Refused("revised row is absent".into()));
+        };
+        for (field, new) in &rev.set {
+            if original.get(field) == Some(new) {
+                continue;
+            }
+            if let Some(old) = original.get(field) {
+                denials.push(one_row(
+                    "stale",
+                    const_atom(
+                        cat,
+                        &rev.row,
+                        &std::collections::BTreeMap::from([(field.clone(), old.clone())]),
+                    )?,
+                ));
             }
         }
     }
@@ -861,12 +951,12 @@ impl Simulator for WorldSim {
     fn trial(
         &mut self,
         parent: &SimNode,
-        unit: &[Rule],
+        unit: &[StepDto],
         last: bool,
     ) -> Result<Trial<SimNode>, SimError> {
         self.counter += 1;
         let key = format!("sim/{}", self.counter);
-        let request = match v2::preview_unit(
+        let request = match v2::preview_steps(
             &parent.root,
             parent.base,
             unit.to_vec(),
@@ -965,6 +1055,26 @@ pub fn plot_with(
             Some(m) => (&m.demanded, &m.open, &m.conflicts),
             None => (&[], &[], &[]),
         };
+    if let Some(mig) = &inputs.migration {
+        if let Some(contradiction) = &mig.contradiction {
+            return Ok(Run::Finished(Plot::Contradicted {
+                log: mig.log.clone(),
+                contradiction: contradiction.clone(),
+            }));
+        }
+        if !mig.denied.is_empty() {
+            return Ok(Run::Finished(Plot::Blocked {
+                residual: mig
+                    .denied
+                    .iter()
+                    .map(|d| Blocker::Denied {
+                        constraint: d.name.clone(),
+                        witness: d.witness.clone(),
+                    })
+                    .collect(),
+            }));
+        }
+    }
     if !open_classes.is_empty() {
         return Ok(Run::Finished(Plot::NeedsBindings {
             open: open_classes.to_vec(),
@@ -1181,6 +1291,7 @@ pub fn check_goal_with(
         .iter()
         .map(|o| o.source.clone())
         .collect();
+    let revised: BTreeSet<_> = goal.spec.revise.iter().map(|r| r.row.clone()).collect();
     let mut items: Vec<CheckItem> = Vec::new();
     let mut charge = |n: u64| meter.charge(Limit::Work, n);
     let mut frame_ok = true;
@@ -1192,7 +1303,11 @@ pub fn check_goal_with(
                 &ctx.goal_ref,
             )));
         }
-        if !sources.contains(id) && !victims.contains(id) && inputs.now.get(id) != Some(fields) {
+        if !sources.contains(id)
+            && !victims.contains(id)
+            && !revised.contains(id)
+            && inputs.now.get(id) != Some(fields)
+        {
             frame_ok = false;
         }
     }
@@ -1200,6 +1315,22 @@ pub fn check_goal_with(
         item: "frame".into(),
         satisfied: frame_ok,
     });
+    for rev in &goal.spec.revise {
+        // Independent of the planner: the revised row keeps every frame field
+        // except the named attributes, which hold exactly the revised values.
+        let satisfied = match (inputs.frame.get(&rev.row), inputs.now.get(&rev.row)) {
+            (Some(original), Some(current)) => {
+                let mut want = original.clone();
+                want.extend(rev.set.iter().map(|(k, v)| (k.clone(), v.clone())));
+                *current == want
+            }
+            _ => false,
+        };
+        items.push(CheckItem {
+            item: format!("revised:{}/{}", rev.row.relation, rev.row.key),
+            satisfied,
+        });
+    }
     for victim in &victims {
         items.push(CheckItem {
             item: format!("retired:{}/{}", victim.relation, victim.key),
@@ -1286,6 +1417,58 @@ pub fn check_goal_with(
                         .any(|(id, f)| id.relation == tgd.head_relation && has(f)),
                 });
             }
+        }
+    }
+    // Declared target constraints, checked independently on the actual rows:
+    // no EGD pair with distinct values, every TGD body match extended by its
+    // head, no denial match.
+    let cons = goal.spec.constraints();
+    if !cons.is_empty() {
+        use super::migrate_constraints::{match_scan, resolve, Env};
+        let rows: Vec<(RowId, std::collections::BTreeMap<String, String>)> = inputs
+            .now
+            .iter()
+            .map(|(i, f)| (i.clone(), f.clone()))
+            .collect();
+        let stop = |limit| Run::Unfinished(stop_at(limit, Phase::Finish, &ctx.goal_ref));
+        for e in cons.egds {
+            let envs = match match_scan(&e.body, &rows, &Env::new(), meter) {
+                Ok(v) => v,
+                Err(limit) => return Ok(stop(limit)),
+            };
+            items.push(CheckItem {
+                item: format!("egd:{}", e.name),
+                satisfied: envs
+                    .iter()
+                    .all(|env| resolve(&e.a, env) == resolve(&e.b, env)),
+            });
+        }
+        for t in cons.tgds {
+            let envs = match match_scan(&t.body, &rows, &Env::new(), meter) {
+                Ok(v) => v,
+                Err(limit) => return Ok(stop(limit)),
+            };
+            let mut ok = true;
+            for env in envs {
+                match match_scan(&t.head, &rows, &env, meter) {
+                    Ok(ext) => ok &= !ext.is_empty(),
+                    Err(limit) => return Ok(stop(limit)),
+                }
+            }
+            items.push(CheckItem {
+                item: format!("tgd:{}", t.name),
+                satisfied: ok,
+            });
+        }
+        for d in cons.denials {
+            let envs = match match_scan(&d.body, &rows, &Env::new(), meter) {
+                Ok(v) => v,
+                Err(limit) => return Ok(stop(limit)),
+            };
+            items.push(CheckItem {
+                item: format!("denial:{}", d.name),
+                satisfied: envs.is_empty(),
+            });
         }
     }
     items.sort_by(|a, b| a.item.cmp(&b.item));
@@ -1403,6 +1586,7 @@ pub fn verify_plan(
                 goal: expected.goal.clone(),
                 current: expected_target,
                 adoption_refs: &expected.adoptions,
+                constraints: goal.spec.constraints(),
             };
             match verify_migrate_log(&input, &rec.log, meter) {
                 Ok(_) => {}
@@ -1412,6 +1596,20 @@ pub fn verify_plan(
                         Phase::TargetBody,
                         &expected.goal,
                     )))
+                }
+                Err(MigrateError::Stopped {
+                    limit,
+                    phase,
+                    constraint,
+                    partial,
+                }) => {
+                    return Ok(Run::Unfinished(constraint_stop(
+                        limit,
+                        phase,
+                        constraint,
+                        &partial,
+                        &expected.goal,
+                    )?))
                 }
                 Err(MigrateError::Input(_)) => {
                     return refused("migration log rejected by replay");
@@ -1488,7 +1686,7 @@ pub fn execute_next(
     for id in &first.steps {
         let step =
             by_id(id).ok_or_else(|| ExecError::Refused("unit names an unknown step".into()))?;
-        rules.extend(lower(step));
+        rules.extend(lower2(step));
     }
     let key = unit_request_key(&verified.id());
     // For a fresh request the live HEAD is rechecked under the writer lock by
@@ -1518,7 +1716,7 @@ pub fn execute_next(
     } else {
         Purpose::Direct
     };
-    let request = v2::preview_unit(root, plan.current, rules, &key, purpose, budget).map_err(
+    let request = v2::preview_steps(root, plan.current, rules, &key, purpose, budget).map_err(
         |e| match e {
             PreviewError::BudgetExceeded => ExecError::Preview(PreviewError::BudgetExceeded),
             other => ExecError::Preview(other),
@@ -1552,6 +1750,12 @@ pub enum DriveOutcome {
     Satisfied(Completion),
     NeedsBindings(Vec<NullClass>),
     Blocked(Vec<Blocker>),
+    /// A genuine contradiction with its verified log (nothing was published
+    /// for it; any earlier committed prefix stays in `DriveReport.committed`).
+    Contradicted {
+        log: MigrateLog,
+        contradiction: Contradiction,
+    },
     Unfinished(Stop),
 }
 
@@ -1598,6 +1802,9 @@ pub fn drive_with(
             Run::Finished(Plot::NeedsBindings { open }) => DriveOutcome::NeedsBindings(open),
             Run::Finished(Plot::Satisfied(c)) => DriveOutcome::Satisfied(c),
             Run::Finished(Plot::Blocked { residual }) => DriveOutcome::Blocked(residual),
+            Run::Finished(Plot::Contradicted { log, contradiction }) => {
+                DriveOutcome::Contradicted { log, contradiction }
+            }
             Run::Finished(Plot::Ready(plan)) => {
                 if committed.len() >= max_units {
                     return Err(ExecError::Refused("unit limit reached".into()));
