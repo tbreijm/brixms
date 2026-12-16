@@ -412,7 +412,7 @@ pub fn diff_steps(
         };
         steps.push((Step { id, body }, p));
     }
-    steps.sort_by(|a, b| (a.0.body.kind.rank(), a.0.id).cmp(&(b.0.body.kind.rank(), b.0.id)));
+    steps.sort_by_key(|a| (a.0.body.kind.rank(), a.0.id));
     for pair in steps.windows(2) {
         if pair[0].0.id == pair[1].0.id {
             return Ok(Err(PlotError::Invalid("duplicate step id".into())));
@@ -796,6 +796,10 @@ pub struct Rewire {
 #[serde(deny_unknown_fields)]
 pub struct MigrationSpec {
     pub rewires: Vec<Rewire>,
+    /// Source-to-target TGDs with existential heads (F3 migration chase).
+    /// Absent in every earlier goal, so earlier goal identities are unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub st: Vec<super::migrate_chase::StTgd>,
 }
 
 /// The goal: original pins, enrolled later source pins and the spec.
@@ -836,8 +840,12 @@ impl Goal {
             }
             last = pin.revision_seq;
         }
-        if self.spec.rewires.is_empty() {
-            return bad("spec has no rewires");
+        if self.spec.rewires.is_empty() && self.spec.st.is_empty() {
+            return bad("spec has no rewires and no source-target rules");
+        }
+        let names: BTreeSet<&str> = self.spec.st.iter().map(|t| t.name.as_str()).collect();
+        if names.len() != self.spec.st.len() {
+            return bad("two source-target rules share a name");
         }
         let victims: BTreeSet<&RowId> = self.spec.rewires.iter().map(|r| &r.victim).collect();
         if victims.len() != self.spec.rewires.len() {
@@ -880,6 +888,12 @@ pub enum Blocker {
         row: RowId,
     },
     Unit {
+        reason: String,
+    },
+    /// A migration null's key collides with an incompatible row, or an
+    /// adopted materialization's key is occupied (named, with the row).
+    NullConflict {
+        row: RowId,
         reason: String,
     },
 }
@@ -996,6 +1010,20 @@ pub fn derive_target(
     now: &Rows,
     meter: &mut Meter,
 ) -> Result<Derived, Limit> {
+    derive_target_with(schema, goal, obligations, &[], frame, now, meter)
+}
+
+/// `derive_target` plus the rows the migration chase demands. Chase events
+/// are numbered after the rewire obligation events.
+pub fn derive_target_with(
+    schema: &Schema,
+    goal: &Goal,
+    obligations: &[Obligation],
+    demanded: &[super::migrate_chase::Demanded],
+    frame: &Rows,
+    now: &Rows,
+    meter: &mut Meter,
+) -> Result<Derived, Limit> {
     let victims: BTreeSet<&RowId> = goal.spec.rewires.iter().map(|r| &r.victim).collect();
     let sources: BTreeSet<&RowId> = obligations.iter().map(|o| &o.source).collect();
     let mut blockers: BTreeSet<Blocker> = BTreeSet::new();
@@ -1058,6 +1086,26 @@ pub fn derive_target(
                     .entry(ob.successor.clone())
                     .or_default()
                     .insert(event as u64);
+            }
+        }
+    }
+    let offset = obligations.len() as u64;
+    for d in demanded {
+        meter.charge(Limit::Work, 1 + d.fields.len() as u64)?;
+        match now.get(&d.id) {
+            None => {
+                target.insert(d.id.clone(), d.fields.clone());
+                producers
+                    .entry(d.id.clone())
+                    .or_default()
+                    .extend(d.producers.iter().map(|e| offset + e));
+            }
+            Some(f) if d.fields.iter().all(|(k, v)| f.get(k) == Some(v)) => {}
+            Some(_) => {
+                blockers.insert(Blocker::NullConflict {
+                    row: d.id.clone(),
+                    reason: "demanded row key is occupied by an incompatible row".into(),
+                });
             }
         }
     }

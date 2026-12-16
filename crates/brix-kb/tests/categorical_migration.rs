@@ -245,6 +245,7 @@ fn seeded(policy: &ProofPolicyV2, uses: &[(&str, &str, &str)]) -> World {
         dest_origin: p,
         enrolled: vec![],
         spec: MigrationSpec {
+            st: vec![],
             rewires: vec![Rewire {
                 victim: id("motif", "draft"),
                 into: id("motif", "canonical"),
@@ -383,6 +384,7 @@ fn substituted_valid_plan_cannot_choose_other_operator_key() {
     };
     let b = Goal {
         spec: MigrationSpec {
+            st: vec![],
             rewires: vec![Rewire {
                 victim: id("motif", "draft"),
                 into: id("motif", "alternate"),
@@ -1710,4 +1712,1539 @@ fn admission_and_two_plan_trials_share_final_credit() {
         plot(&root, &w.goal, p, &[], &mut meter(0), budget()).unwrap(),
         Run::Unfinished(_)
     ));
+}
+
+// ===========================================================================
+// Slice 4: F3 migration chase (nulls, adoption) -- source-target TGDs with
+// existential heads, goal-stable births, restricted firing, key-induced
+// equalities and the adoption rule (AR-9).
+// ===========================================================================
+use brix_kb::world::categorical::execute::{
+    check_goal_with, drive_with, execute_next as exec_next, plot_with, Bind as MBind, Completion,
+    MigrationRecord,
+};
+use brix_kb::world::categorical::migrate_chase::{
+    birth_of, AdoptionDoc, HeadVal, KeyPolicy, MEvent, Mode, StTgd,
+};
+use brix_kb::world::transition_contract::{Const, Null, Ref, Sort};
+
+fn mc_schema() -> Schema {
+    Schema {
+        relations: BTreeMap::from([
+            ("track".into(), rel(&[])),
+            ("credit".into(), {
+                let mut r = rel(&[("track", "track")]);
+                r.attributes.insert("role".into(), AttrType::Str);
+                r
+            }),
+            ("label".into(), {
+                let mut r = rel(&[]);
+                r.attributes.insert("name".into(), AttrType::Str);
+                r
+            }),
+        ]),
+        equations: Vec::new(),
+        gates: BTreeMap::new(),
+    }
+}
+fn mc_policy() -> ProofPolicyV2 {
+    let a = || RelationActions {
+        add: Grant::Permit,
+        remove: Grant::Permit,
+        update: Grant::Permit,
+    };
+    ProofPolicyV2::new(
+        mc_schema(),
+        BTreeMap::from([
+            ("track".into(), a()),
+            ("credit".into(), a()),
+            ("label".into(), a()),
+        ]),
+        BTreeMap::new(),
+        vec![],
+    )
+}
+fn credit_tgd(key: KeyPolicy) -> StTgd {
+    StTgd {
+        name: "credit".into(),
+        source_relation: "track".into(),
+        head_relation: "credit".into(),
+        slot: "k".into(),
+        key,
+        fields: BTreeMap::from([
+            (
+                "role".into(),
+                HeadVal::Const {
+                    value: "mix".into(),
+                },
+            ),
+            ("track".into(), HeadVal::SourceKey),
+        ]),
+    }
+}
+fn label_tgd(key: KeyPolicy) -> StTgd {
+    StTgd {
+        name: "label".into(),
+        source_relation: "track".into(),
+        head_relation: "label".into(),
+        slot: "k".into(),
+        key,
+        fields: BTreeMap::from([("name".into(), HeadVal::Const { value: "x".into() })]),
+    }
+}
+fn track_row(k: &str) -> (RowId, BTreeMap<String, String>) {
+    (id("track", k), fields(&[]))
+}
+fn add_credit(key: &str, track: &str, role: &str) -> Rule {
+    let c = Rows::from([track_row(track)]);
+    let mut r = c.clone();
+    r.insert(
+        id("credit", key),
+        fields(&[("role", role), ("track", track)]),
+    );
+    Rule {
+        left: c.clone(),
+        interface: c,
+        right: r,
+    }
+}
+fn del_credit(key: &str, track: &str, role: &str) -> Rule {
+    let c = Rows::from([track_row(track)]);
+    let mut l = c.clone();
+    l.insert(
+        id("credit", key),
+        fields(&[("role", role), ("track", track)]),
+    );
+    Rule {
+        left: l,
+        interface: c.clone(),
+        right: c,
+    }
+}
+fn add_label(key: &str, name: &str) -> Rule {
+    add_rule(&[(id("label", key), fields(&[("name", name)]))])
+}
+struct MWorld {
+    fx: Fx,
+    p0: Pin,
+}
+fn mworld(tracks: &[&str]) -> MWorld {
+    let fx = Fx::new();
+    let root = fx.root();
+    let g = v2::init(&root, "w", &mc_policy()).unwrap();
+    let rows: Vec<_> = tracks.iter().map(|t| track_row(t)).collect();
+    let p0 = publish(&root, g, vec![add_rule(&rows)], "seed");
+    MWorld { fx, p0 }
+}
+fn mgoal(w: &MWorld, st: Vec<StTgd>) -> Goal {
+    Goal {
+        origin: w.p0,
+        dest_origin: w.p0,
+        enrolled: vec![],
+        spec: MigrationSpec {
+            rewires: vec![],
+            st,
+        },
+    }
+}
+fn credit_null(birth: brix_kb::world::transition_contract::D) -> Null {
+    Null {
+        sort: Sort::Key {
+            relation: "credit".into(),
+        },
+        birth,
+    }
+}
+fn bind_to(rel: &str, birth: brix_kb::world::transition_contract::D, v: &str) -> MBind {
+    MBind {
+        null: Null {
+            sort: Sort::Key {
+                relation: rel.into(),
+            },
+            birth,
+        },
+        value: Const::new(
+            Sort::Key {
+                relation: rel.into(),
+            },
+            v.to_owned(),
+        )
+        .unwrap(),
+    }
+}
+fn mintent(goal: &Goal, bindings: Vec<MBind>, adoptions: Vec<Ref>) -> BoundIntent {
+    BoundIntent {
+        goal: doc_ref(goal).unwrap(),
+        bindings,
+        adoptions,
+    }
+}
+fn mplan(
+    root: &std::path::Path,
+    goal: &Goal,
+    now: Pin,
+    it: &BoundIntent,
+    docs: &[AdoptionDoc],
+) -> Plot {
+    fin(plot_with(root, goal, now, it, docs, &mut big(), budget()).unwrap())
+}
+fn rule_of(
+    goal: &Goal,
+    track: &str,
+) -> (
+    brix_kb::world::transition_contract::D,
+    brix_kb::world::transition_contract::D,
+) {
+    let tgd = &goal.spec.st[0];
+    let rule = tgd.id().unwrap();
+    (
+        rule,
+        birth_of(rule, &tgd.slot, &id("track", track)).unwrap(),
+    )
+}
+
+#[test]
+fn migration_chase_births_are_goal_stable_and_keys_are_skolem() {
+    let w = mworld(&["t1", "t2"]);
+    let root = w.fx.root();
+    let goal = mgoal(
+        &w,
+        vec![credit_tgd(KeyPolicy::Skolem {
+            prefix: "credit/".into(),
+        })],
+    );
+    let it = mintent(&goal, vec![], vec![]);
+    let Plot::Ready(plan) = mplan(&root, &goal, w.p0, &it, &[]) else {
+        panic!("expected Ready")
+    };
+    let rec = plan.migration.clone().expect("migration record");
+    assert_eq!(rec.log.events.len(), 2);
+    for (ev, t) in rec.log.events.iter().zip(["t1", "t2"]) {
+        let (rule, birth) = rule_of(&goal, t);
+        let want = id("credit", &format!("credit/{}", birth.to_hex()));
+        match ev {
+            MEvent::Fire {
+                rule: r,
+                birth: b,
+                row,
+                mode,
+                ..
+            } => {
+                assert_eq!((*r, *b, row, *mode), (rule, birth, &want, Mode::Generated));
+            }
+            other => panic!("expected Fire, got {other:?}"),
+        }
+    }
+    // A later, unrelated publication does not change any birth or key.
+    let p1 = publish(
+        &root,
+        w.p0,
+        vec![add_rule(&[(id("track", "other"), fields(&[]))])],
+        "unrelated",
+    );
+    let Plot::Ready(later) = mplan(&root, &goal, p1, &it, &[]) else {
+        panic!()
+    };
+    let events =
+        |p: &brix_kb::world::categorical::execute::Plan| p.migration.clone().unwrap().log.events;
+    assert_eq!(events(&later), events(&plan));
+    // Production drive: keys materialize, then the replot is zero-step
+    // satisfied (the engine's own rows are witnesses).
+    let rep = drive(&root, &goal, &it, &mut big(), budget(), 4).unwrap();
+    assert!(matches!(rep.outcome, DriveOutcome::Satisfied(_)));
+    assert_eq!(rep.committed.len(), 1);
+}
+
+#[test]
+fn migration_log_is_replayed_and_a_tampered_log_is_refused_with_unchanged_head() {
+    let w = mworld(&["t1", "t2"]);
+    let root = w.fx.root();
+    let goal = mgoal(
+        &w,
+        vec![credit_tgd(KeyPolicy::Skolem {
+            prefix: "credit/".into(),
+        })],
+    );
+    let it = mintent(&goal, vec![], vec![]);
+    let Plot::Ready(plan) = mplan(&root, &goal, w.p0, &it, &[]) else {
+        panic!()
+    };
+    // Genuine plan verifies.
+    fin(verify_plan(&root, &goal, &it, w.p0, &plan, &mut big(), budget()).unwrap());
+    let refuse = |bad: brix_kb::world::categorical::execute::Plan, why: &str| {
+        let e = verify_plan(&root, &goal, &it, w.p0, &bad, &mut big(), budget()).unwrap_err();
+        assert!(format!("{e}").contains(why), "{e} should mention {why}");
+        let e2 = exec_next(&root, &goal, &it, w.p0, &bad, &mut big(), budget());
+        assert!(e2.is_err());
+        assert_eq!(current_base(&root).unwrap(), w.p0, "HEAD unchanged");
+    };
+    // Swapped priority (individually valid events, wrong order).
+    let mut swapped = plan.clone();
+    swapped.migration.as_mut().unwrap().log.events.swap(0, 1);
+    refuse(swapped, "migration log rejected by replay");
+    // Truncated: a trigger never accounted for.
+    let mut cut = plan.clone();
+    cut.migration.as_mut().unwrap().log.events.pop();
+    refuse(cut, "migration log rejected by replay");
+    // A forged physical key (not prefix+hex(birth)).
+    let mut forged = plan.clone();
+    if let MEvent::Fire { row, .. } = &mut forged.migration.as_mut().unwrap().log.events[0] {
+        row.key = "credit/forged".into();
+    }
+    refuse(forged, "migration log rejected by replay");
+    // Dropping the record entirely for a goal with s-t rules.
+    let mut none = plan.clone();
+    none.migration = None;
+    refuse(none, "does not match the goal");
+}
+
+#[test]
+fn operator_key_class_needs_a_binding_and_bad_bindings_are_refused() {
+    let w = mworld(&["t1"]);
+    let root = w.fx.root();
+    let goal = mgoal(&w, vec![credit_tgd(KeyPolicy::Operator)]);
+    let (_, birth) = rule_of(&goal, "t1");
+    let it = mintent(&goal, vec![], vec![]);
+    match mplan(&root, &goal, w.p0, &it, &[]) {
+        Plot::NeedsBindings { open } => {
+            assert_eq!(open.len(), 1);
+            assert_eq!(open[0].birth, birth);
+        }
+        other => panic!("expected NeedsBindings, got {other:?}"),
+    }
+    let rep = drive(&root, &goal, &it, &mut big(), budget(), 4).unwrap();
+    assert!(matches!(rep.outcome, DriveOutcome::NeedsBindings(_)));
+    assert!(rep.committed.is_empty());
+    // A binding produces the row under the operator's key.
+    let bound = mintent(&goal, vec![bind_to("credit", birth, "c-1")], vec![]);
+    let Plot::Ready(plan) = mplan(&root, &goal, w.p0, &bound, &[]) else {
+        panic!()
+    };
+    assert!(matches!(
+        plan.migration.as_ref().unwrap().log.events[0],
+        MEvent::Fire {
+            mode: Mode::Bound,
+            ..
+        }
+    ));
+    fin(verify_plan(&root, &goal, &bound, w.p0, &plan, &mut big(), budget()).unwrap());
+    // A binding for a class the goal does not have, or a wrong-sort binding.
+    let ghost = mintent(
+        &goal,
+        vec![bind_to(
+            "credit",
+            birth_of(rule_of(&goal, "t1").0, "k", &id("track", "nope")).unwrap(),
+            "x",
+        )],
+        vec![],
+    );
+    assert!(plot_with(&root, &goal, w.p0, &ghost, &[], &mut big(), budget()).is_err());
+    let wrong_sort = mintent(&goal, vec![bind_to("track", birth, "c-1")], vec![]);
+    assert!(plot_with(&root, &goal, w.p0, &wrong_sort, &[], &mut big(), budget()).is_err());
+    // Another operator key is a different plan (ID), not the same plan.
+    let other = mintent(&goal, vec![bind_to("credit", birth, "c-2")], vec![]);
+    let Plot::Ready(plan2) = mplan(&root, &goal, w.p0, &other, &[]) else {
+        panic!()
+    };
+    assert_ne!(plan.id().unwrap(), plan2.id().unwrap());
+    assert!(exec_next(&root, &goal, &other, w.p0, &plan, &mut big(), budget()).is_err());
+    assert_eq!(current_base(&root).unwrap(), w.p0);
+}
+
+#[test]
+fn migration_two_firings_one_quotient_row_has_one_step_owner() {
+    // Two source rows fire the same head (a label with no source-specific
+    // field). Restricted: the second trigger is satisfied by the first's row,
+    // so one row is added, owned by the least event, supported by both.
+    let w = mworld(&["t1", "t2"]);
+    let root = w.fx.root();
+    let goal = mgoal(
+        &w,
+        vec![label_tgd(KeyPolicy::Skolem {
+            prefix: "label/".into(),
+        })],
+    );
+    let it = mintent(&goal, vec![], vec![]);
+    let Plot::Ready(plan) = mplan(&root, &goal, w.p0, &it, &[]) else {
+        panic!()
+    };
+    let ev = &plan.migration.as_ref().unwrap().log.events;
+    assert!(matches!(ev[0], MEvent::Fire { .. }));
+    assert!(matches!(ev[1], MEvent::Satisfied { .. }));
+    assert_eq!(plan.steps.len(), 1);
+    let step = &plan.steps[0];
+    // No rewire obligations: chase event indices start at 0.
+    assert_eq!(
+        step.body.owner,
+        brix_kb::world::categorical::plot::StepOwner::Event(0)
+    );
+    assert_eq!(step.body.origins, std::collections::BTreeSet::from([0, 1]));
+    // The same quotient with the key bound by the operator: both nulls are
+    // bound to one key; the second is identified with the first (Merge).
+    let goal2 = mgoal(&w, vec![label_tgd(KeyPolicy::Operator)]);
+    let tgd = &goal2.spec.st[0];
+    let r = tgd.id().unwrap();
+    let b1 = birth_of(r, "k", &id("track", "t1")).unwrap();
+    let b2 = birth_of(r, "k", &id("track", "t2")).unwrap();
+    let mut binds = vec![bind_to("label", b1, "q"), bind_to("label", b2, "q")];
+    binds.sort();
+    let it2 = mintent(&goal2, binds, vec![]);
+    let Plot::Ready(plan2) = mplan(&root, &goal2, w.p0, &it2, &[]) else {
+        panic!()
+    };
+    let ev2 = &plan2.migration.as_ref().unwrap().log.events;
+    assert!(ev2.iter().any(|e| matches!(e, MEvent::Merge { .. })));
+    assert_eq!(plan2.steps.len(), 1);
+    assert_eq!(
+        plan2.steps[0].body.origins,
+        std::collections::BTreeSet::from([0, 1])
+    );
+    // Two different keys for one head would be a second row for an already
+    // satisfied head: the second binding names a class that did not fire.
+    let split = mintent(
+        &goal2,
+        {
+            let mut v = vec![bind_to("label", b1, "q1"), bind_to("label", b2, "q2")];
+            v.sort();
+            v
+        },
+        vec![],
+    );
+    assert!(plot_with(&root, &goal2, w.p0, &split, &[], &mut big(), budget()).is_err());
+    // A bound key colliding with an incompatible row is a named conflict.
+    let p1 = publish(&root, w.p0, vec![add_label("q", "different")], "occupy");
+    match mplan(&root, &goal2, p1, &it2, &[]) {
+        Plot::Blocked { residual } => assert!(residual.iter().any(|b| matches!(
+            b,
+            Blocker::NullConflict { row, .. } if *row == id("label", "q")
+        ))),
+        other => panic!("expected Blocked, got {other:?}"),
+    }
+    assert_eq!(current_base(&root).unwrap(), p1);
+    // Executing the quotient publishes exactly one label row.
+    let rep = drive(&root, &goal, &it, &mut big(), budget(), 4).unwrap();
+    assert!(matches!(rep.outcome, DriveOutcome::Satisfied(_)));
+}
+
+fn adoption_doc(
+    goal: &Goal,
+    base: Pin,
+    log: Ref,
+    birth: brix_kb::world::transition_contract::D,
+    value: &str,
+) -> (AdoptionDoc, Ref) {
+    let doc = AdoptionDoc {
+        goal: doc_ref(goal).unwrap(),
+        base,
+        prior_bindings: vec![],
+        prior_adoptions: vec![],
+        log,
+        birth,
+        requested_value: value.into(),
+    };
+    let r = doc_ref(&doc).unwrap();
+    (doc, r)
+}
+
+#[test]
+fn foreign_existential_witness_cannot_erase_adopted_materialization() {
+    let w = mworld(&["t1"]);
+    let root = w.fx.root();
+    let goal = mgoal(
+        &w,
+        vec![credit_tgd(KeyPolicy::Skolem {
+            prefix: "credit/".into(),
+        })],
+    );
+    let (_, birth) = rule_of(&goal, "t1");
+    // The birth is observed at p1, after dest_origin (p0).
+    let p1 = publish(
+        &root,
+        w.p0,
+        vec![add_rule(&[(id("track", "other"), fields(&[]))])],
+        "after-dest-origin",
+    );
+    let plain = mintent(&goal, vec![], vec![]);
+    let Plot::Ready(at_p1) = mplan(&root, &goal, p1, &plain, &[]) else {
+        panic!()
+    };
+    let log_ref = doc_ref(&at_p1.migration.as_ref().unwrap().log).unwrap();
+    // Adopt "c-a" as the class's materialization at p1.
+    let (doc, aref) = adoption_doc(&goal, p1, log_ref.clone(), birth, "c-a");
+    let adopt = mintent(&goal, vec![], vec![aref.clone()]);
+    let docs = [doc.clone()];
+    let Plot::Ready(plan_a) = mplan(&root, &goal, p1, &adopt, &docs) else {
+        panic!("adopted plot must be Ready")
+    };
+    assert!(matches!(
+        plan_a.migration.as_ref().unwrap().log.events[0],
+        MEvent::Adopted { .. }
+    ));
+    assert_eq!(plan_a.adoptions, vec![aref.clone()]);
+    // The adopted key, not the generated one, is the planned row.
+    assert!(plan_a
+        .steps
+        .iter()
+        .any(|s| s.body.rule.right.contains_key(&id("credit", "c-a"))));
+    // A foreign party inserts witness b at q before a is executed.
+    let q = publish(&root, p1, vec![add_credit("c-b", "t1", "mix")], "foreign-b");
+    // The generic check is satisfied by b: that is the trap.
+    let generic = fin(check_goal(&root, &goal, q, &[], &mut big()).unwrap());
+    let Finish::Satisfied(generic_check) = generic else {
+        panic!("generic witness b satisfies the plain existential")
+    };
+    // ...but the adopted intent is not satisfied: a named residual for a.
+    let Finish::Remaining(items) =
+        fin(check_goal_with(&root, &goal, q, &adopt, &docs, &mut big()).unwrap())
+    else {
+        panic!("adopted materialization is missing: must not be Satisfied")
+    };
+    assert!(items
+        .iter()
+        .any(|i| i.item == "adopted:credit/c-a" && !i.satisfied));
+    // The generic zero-step completion cannot be replayed against the adopted
+    // intent.
+    let forged = Completion {
+        target: q,
+        check: generic_check,
+        adoption_docs: vec![],
+    };
+    assert!(verify_completion(&root, &goal, &adopt, q, &forged, &mut big()).is_err());
+    // Plotting under the adopted intent does not stop at the foreign witness:
+    // it plans the adoption's row (correct subsequent execution).
+    let Plot::Ready(plan_q) = mplan(&root, &goal, q, &adopt, &docs) else {
+        panic!("a foreign witness must not erase the adopted materialization")
+    };
+    assert_eq!(plan_q.steps.len(), 1);
+    // Tampering: the same plan with the adoption doc dropped is refused.
+    let mut no_docs = plan_q.clone();
+    no_docs.migration.as_mut().unwrap().adoption_docs.clear();
+    assert!(verify_plan(&root, &goal, &adopt, q, &no_docs, &mut big(), budget()).is_err());
+    fin(verify_plan(&root, &goal, &adopt, q, &plan_q, &mut big(), budget()).unwrap());
+    // Tamper the historical binding base.
+    //  (a) a base where the class did not fire (p0 predates the world's
+    //      second revision but the unbound replay fires there too, so use q,
+    //      where the foreign witness satisfies and nothing fires);
+    let (bad_base, bad_ref) = adoption_doc(&goal, q, log_ref.clone(), birth, "c-a");
+    let it_bad = mintent(&goal, vec![], vec![bad_ref]);
+    let e = plot_with(
+        &root,
+        &goal,
+        q,
+        &it_bad,
+        &[bad_base.clone()],
+        &mut big(),
+        budget(),
+    );
+    assert!(e.is_err(), "class did not fire at that base");
+    //  (b) a base after the target is not an ancestor of it;
+    let (late, late_ref) = adoption_doc(&goal, q, log_ref.clone(), birth, "c-a");
+    let it_late = mintent(&goal, vec![], vec![late_ref]);
+    assert!(plot_with(&root, &goal, p1, &it_late, &[late], &mut big(), budget()).is_err());
+    //  (c) a doc whose retained ref does not match the intent's ref;
+    let mut edited = doc.clone();
+    edited.requested_value = "c-evil".into();
+    assert!(plot_with(&root, &goal, q, &adopt, &[edited], &mut big(), budget()).is_err());
+    //  (d) a base outside the admitted history;
+    let mut fake_pin = p1;
+    fake_pin.revision_seq = 99;
+    let (fake, fake_ref) = adoption_doc(&goal, fake_pin, log_ref.clone(), birth, "c-a");
+    let it_fake = mintent(&goal, vec![], vec![fake_ref]);
+    assert!(plot_with(&root, &goal, q, &it_fake, &[fake], &mut big(), budget()).is_err());
+    //  (e) a historical log that does not replay.
+    let mut other_log = log_ref.clone();
+    other_log.digest = doc_ref(&goal).unwrap().digest;
+    let (wrong_log, wrong_ref) = adoption_doc(&goal, p1, other_log, birth, "c-a");
+    let it_wrong = mintent(&goal, vec![], vec![wrong_ref]);
+    assert!(plot_with(
+        &root,
+        &goal,
+        q,
+        &it_wrong,
+        &[wrong_log],
+        &mut big(),
+        budget()
+    )
+    .is_err());
+    assert_eq!(current_base(&root).unwrap(), q, "refusals leave HEAD");
+    // Execute the adopted plan, then complete freshly with `a` present.
+    let receipt = fin(exec_next(&root, &goal, &adopt, q, &plan_q, &mut big(), budget()).unwrap());
+    let done = receipt.child;
+    let Plot::Satisfied(c) = mplan(&root, &goal, done, &adopt, &docs) else {
+        panic!("a is present: adopted intent is satisfied")
+    };
+    assert_eq!(c.check.adoptions, vec![aref.clone()]);
+    fin(verify_completion(&root, &goal, &adopt, done, &c, &mut big()).unwrap());
+    // The completion is not valid for the plain intent either.
+    assert!(verify_completion(&root, &goal, &plain, done, &c, &mut big()).is_err());
+    // Explicit blocker: the adopted key occupied by an incompatible row.
+    let w2 = mworld(&["t1"]);
+    let root2 = w2.fx.root();
+    let goal2 = mgoal(
+        &w2,
+        vec![credit_tgd(KeyPolicy::Skolem {
+            prefix: "credit/".into(),
+        })],
+    );
+    let (_, birth2) = rule_of(&goal2, "t1");
+    let Plot::Ready(base_plan) =
+        mplan(&root2, &goal2, w2.p0, &mintent(&goal2, vec![], vec![]), &[])
+    else {
+        panic!()
+    };
+    let (d2, r2) = adoption_doc(
+        &goal2,
+        w2.p0,
+        doc_ref(&base_plan.migration.as_ref().unwrap().log).unwrap(),
+        birth2,
+        "c-a",
+    );
+    let occupied = publish(
+        &root2,
+        w2.p0,
+        vec![add_credit("c-a", "t1", "other")],
+        "squat",
+    );
+    match mplan(
+        &root2,
+        &goal2,
+        occupied,
+        &mintent(&goal2, vec![], vec![r2]),
+        &[d2],
+    ) {
+        Plot::Blocked { residual } => assert!(residual.iter().any(|b| matches!(
+            b,
+            Blocker::NullConflict { row, .. } if *row == id("credit", "c-a")
+        ))),
+        other => panic!("expected an explicit blocker, got {other:?}"),
+    }
+    let _ = (drive_with as usize, std::mem::size_of::<MigrationRecord>());
+}
+
+// ---------------------------------------------------------------------------
+// AR-14: template Fresh keys derive from the exact current parent only.
+// ---------------------------------------------------------------------------
+use brix_canon::Digest;
+use brix_kb::world::categorical::template_plot::{
+    expected_fresh_key, plot_templates, verify_template_plan, ExpansionOrder, TemplateObligation,
+    TemplateOp, TemplatePlot,
+};
+use brix_kb::world::categorical::{check_template, find, Catalogue, Instance};
+use brix_kb::world::transition_contract as tcx;
+
+fn fr_schema() -> Schema {
+    let mut s = Schema {
+        relations: BTreeMap::from([
+            ("a".into(), rel(&[])),
+            ("flag".into(), rel(&[("of", "a")])),
+            ("b".into(), rel(&[("about", "flag")])),
+            ("item".into(), {
+                let mut r = rel(&[]);
+                r.attributes.insert("v".into(), AttrType::Str);
+                r
+            }),
+            ("cfg".into(), {
+                let mut r = rel(&[]);
+                r.attributes.insert("val".into(), AttrType::Str);
+                r
+            }),
+            ("note".into(), rel(&[("on", "item")])),
+        ]),
+        equations: Vec::new(),
+        gates: BTreeMap::new(),
+    };
+    s.gates = BTreeMap::new();
+    s
+}
+fn fr_policy() -> ProofPolicyV2 {
+    let a = || RelationActions {
+        add: Grant::Permit,
+        remove: Grant::Permit,
+        update: Grant::Permit,
+    };
+    ProofPolicyV2::new(
+        fr_schema(),
+        ["a", "flag", "b", "item", "cfg", "note"]
+            .iter()
+            .map(|r| ((*r).to_owned(), a()))
+            .collect(),
+        BTreeMap::new(),
+        vec![],
+    )
+}
+fn tatom(relation: &str, key: tcx::Term, f: &[(&str, tcx::Term)]) -> tcx::Atom {
+    tcx::Atom {
+        relation: relation.into(),
+        key,
+        fields: f
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), v.clone()))
+            .collect(),
+    }
+}
+fn tvar(v: &str) -> tcx::Term {
+    tcx::Term::Var(v.into())
+}
+fn key_sort(r: &str) -> tcx::Sort {
+    tcx::Sort::Key { relation: r.into() }
+}
+fn admit(c: &Catalogue, t: tcx::Template) -> brix_kb::world::categorical::CheckedTemplate {
+    match check_template(c, t, &mut big()).unwrap() {
+        Run::Finished(t) => t,
+        _ => panic!("admission interrupted"),
+    }
+}
+fn all_q() -> tcx::Query {
+    tcx::Query {
+        mode: tcx::Mode::Monic,
+        require: tcx::Require::All,
+        seed: BTreeMap::new(),
+    }
+}
+fn op(t: brix_kb::world::categorical::CheckedTemplate, order: ExpansionOrder) -> TemplateOp {
+    TemplateOp {
+        template: t,
+        query: all_q(),
+        selection: tcx::Selection::ForEach,
+        order,
+    }
+}
+fn scoped_at(c: &Catalogue, pin: Pin, rows: &Rows) -> tcx::Scoped {
+    let d = Digest::from_bytes([0x5a; 32]);
+    tcx::Scoped {
+        at: tcx::At {
+            pin,
+            logical: brix_kb::world::categorical::plot::rows_digest(rows),
+        },
+        ids: tcx::WorldIds {
+            schema: c.digest(),
+            policy: d,
+            program: d,
+            profile: d,
+        },
+    }
+}
+fn to_rule(r: &tcx::Rule2) -> Rule {
+    let m = |v: &Vec<tcx::Row>| -> Rows {
+        v.iter().map(|x| (x.id.clone(), x.fields.clone())).collect()
+    };
+    Rule {
+        left: m(&r.left),
+        interface: m(&r.interface),
+        right: m(&r.right),
+    }
+}
+fn enabler() -> tcx::Template {
+    tcx::Template {
+        left: tcx::Pattern {
+            vars: BTreeMap::from([("k".into(), key_sort("a"))]),
+            rows: BTreeMap::from([("x".into(), tatom("a", tvar("k"), &[]))]),
+            tests: Default::default(),
+        },
+        keep: ["x".to_owned()].into(),
+        set_attrs: BTreeMap::new(),
+        add: BTreeMap::from([(
+            "f".into(),
+            tcx::NewRow {
+                relation: "flag".into(),
+                key: tcx::KeyExpr::Fresh { slot: "s0".into() },
+                fields: BTreeMap::from([("of".into(), tvar("k"))]),
+            },
+        )]),
+        preserved_alias_groups: vec![],
+    }
+}
+fn gated() -> tcx::Template {
+    tcx::Template {
+        left: tcx::Pattern {
+            vars: BTreeMap::from([("fk".into(), key_sort("flag"))]),
+            rows: BTreeMap::from([("f".into(), tatom("flag", tvar("fk"), &[]))]),
+            tests: Default::default(),
+        },
+        keep: ["f".to_owned()].into(),
+        set_attrs: BTreeMap::new(),
+        add: BTreeMap::from([(
+            "n".into(),
+            tcx::NewRow {
+                relation: "b".into(),
+                key: tcx::KeyExpr::Fresh { slot: "s1".into() },
+                fields: BTreeMap::from([("about".into(), tvar("fk"))]),
+            },
+        )]),
+        preserved_alias_groups: vec![],
+    }
+}
+fn matches_on(
+    c: &Catalogue,
+    rows: &Rows,
+    t: &brix_kb::world::categorical::CheckedTemplate,
+) -> Vec<tcx::Match> {
+    let inst = Instance::from_rows(c, rows).unwrap();
+    match find(&inst, t.left(), &all_q(), tcx::Engine::Indexed, &mut big())
+        .unwrap()
+        .result
+    {
+        Run::Finished(tcx::Matches::Exhaustive(v)) => v,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn future_template_fresh_never_hashes_a_predicted_parent() {
+    let fx = Fx::new();
+    let root = fx.root();
+    let g = v2::init(&root, "w", &fr_policy()).unwrap();
+    let a1 = (id("a", "a1"), fields(&[]));
+    let p0 = publish(&root, g, vec![add_rule(&[a1.clone()])], "seed");
+    let c = Catalogue::new(fr_schema()).unwrap();
+    let rows0: Rows = Rows::from([a1]);
+    let e = admit(&c, enabler());
+    let t2 = admit(&c, gated());
+    let at0 = scoped_at(&c, p0, &rows0);
+    let ops = [
+        op(e.clone(), ExpansionOrder::Canonical),
+        op(t2.clone(), ExpansionOrder::Canonical),
+    ];
+    // (1) A current-parent guarded Fresh passes, hashing exactly p0.
+    let TemplatePlot::Ready(only_e) = plot_templates(&at0, &rows0, &ops[..1], &mut big()).unwrap()
+    else {
+        panic!("the enabler alone is derivable from the actual parent")
+    };
+    let m_e = matches_on(&c, &rows0, &e);
+    assert_eq!(m_e.len(), 1);
+    let want_e = expected_fresh_key(p0, &m_e[0], "flag", "s0", e.digest()).unwrap();
+    assert_eq!(only_e.fresh.len(), 1);
+    assert_eq!(only_e.fresh[0].key, want_e);
+    assert_eq!(only_e.fresh[0].base, p0);
+    // (2) The later gated Fresh needs the pin of a publication that has not
+    // happened: an exact scoped blocker, no publication, no invented pin.
+    let before = current_base(&root).unwrap();
+    let blocked = plot_templates(&at0, &rows0, &ops, &mut big()).unwrap();
+    let TemplatePlot::Blocked(res) = blocked else {
+        panic!("a Fresh key that needs a future pin must be a blocker, got {blocked:?}")
+    };
+    assert_eq!(
+        res,
+        vec![TemplateObligation::FutureParent {
+            template: Ref {
+                format: tcx::FORMAT_TEMPLATE.into(),
+                digest: t2.digest()
+            },
+            prerequisite_steps: vec![tcx::doc_digest(&only_e.rules[0]).unwrap()],
+            slot: "s1".into(),
+        }]
+    );
+    assert_eq!(current_base(&root).unwrap(), before, "nothing published");
+    // (3) Separately execute the enabler; then a valid parent-bound replot.
+    let p1 = publish(
+        &root,
+        p0,
+        only_e.rules.iter().map(to_rule).collect(),
+        "enabler",
+    );
+    let rows1 = {
+        let mut r = rows0.clone();
+        for rule in &only_e.rules {
+            r = brix_kb::world::categorical::apply_rule2(c.schema(), &r, rule).unwrap();
+        }
+        r
+    };
+    let at1 = scoped_at(&c, p1, &rows1);
+    let TemplatePlot::Ready(second) = plot_templates(&at1, &rows1, &ops[1..], &mut big()).unwrap()
+    else {
+        panic!("after the enabler the gated op is derivable at the actual child")
+    };
+    let m_t = matches_on(&c, &rows1, &t2);
+    assert_eq!(m_t.len(), 1);
+    let key1 = expected_fresh_key(p1, &m_t[0], "b", "s1", t2.digest()).unwrap();
+    assert_eq!(second.fresh[0].key, key1);
+    assert_eq!(second.fresh[0].base, p1);
+    // The key is not the one a prediction from the old parent would give.
+    let predicted = expected_fresh_key(p0, &m_t[0], "b", "s1", t2.digest()).unwrap();
+    assert_ne!(second.fresh[0].key, predicted);
+    // The earlier plan (bound to p0) is not valid at p1; the new one is.
+    assert!(verify_template_plan(&at1, &rows1, &ops[..1], &only_e, &mut big()).is_err());
+    fin(verify_template_plan(&at1, &rows1, &ops[1..], &second, &mut big()).unwrap());
+    // It publishes through the checked path, and the row carries the key.
+    let p2 = publish(
+        &root,
+        p1,
+        second.rules.iter().map(to_rule).collect(),
+        "gated",
+    );
+    assert_ne!(p2, p1);
+    // (4) The ordinary two-unit Studio plan stays Ready and replayable.
+    let s = seeded(
+        &gate_motif_removal(needs_successor_at_parent()),
+        &[("a", "draft", "one"), ("b", "draft", "two")],
+    );
+    let plan = ready(&s, s.genesis_seeded);
+    assert_eq!(plan.units.len(), 2);
+    fin(verify_plan(
+        &s.fx.root(),
+        &s.goal,
+        &intent(&s.goal),
+        s.genesis_seeded,
+        &plan,
+        &mut big(),
+        budget(),
+    )
+    .unwrap());
+    let rep = drive(
+        &s.fx.root(),
+        &s.goal,
+        &intent(&s.goal),
+        &mut big(),
+        budget(),
+        8,
+    )
+    .unwrap();
+    assert_eq!(rep.committed.len(), 2);
+}
+
+fn foreach_notes() -> tcx::Template {
+    tcx::Template {
+        left: tcx::Pattern {
+            vars: BTreeMap::from([("ik".into(), key_sort("item"))]),
+            rows: BTreeMap::from([("i".into(), tatom("item", tvar("ik"), &[]))]),
+            tests: Default::default(),
+        },
+        keep: ["i".to_owned()].into(),
+        set_attrs: BTreeMap::new(),
+        add: BTreeMap::from([(
+            "n".into(),
+            tcx::NewRow {
+                relation: "note".into(),
+                key: tcx::KeyExpr::Fresh { slot: "sn".into() },
+                fields: BTreeMap::from([("on".into(), tvar("ik"))]),
+            },
+        )]),
+        preserved_alias_groups: vec![],
+    }
+}
+fn foreach_cfg() -> tcx::Template {
+    tcx::Template {
+        left: tcx::Pattern {
+            vars: BTreeMap::from([
+                ("ik".into(), key_sort("item")),
+                ("iv".into(), tcx::Sort::Attr { ty: tcx::Attr::Str }),
+                ("ck".into(), key_sort("cfg")),
+            ]),
+            rows: BTreeMap::from([
+                ("i".into(), tatom("item", tvar("ik"), &[("v", tvar("iv"))])),
+                ("c".into(), tatom("cfg", tvar("ck"), &[])),
+            ]),
+            tests: Default::default(),
+        },
+        keep: ["i".to_owned(), "c".to_owned()].into(),
+        set_attrs: BTreeMap::from([("c".into(), BTreeMap::from([("val".into(), tvar("iv"))]))]),
+        add: BTreeMap::new(),
+        preserved_alias_groups: vec![],
+    }
+}
+fn item_rows(n: usize) -> Rows {
+    let mut rows = Rows::new();
+    for k in 0..n {
+        rows.insert(
+            id("item", &format!("i{k}")),
+            fields(&[("v", &format!("v{k}"))]),
+        );
+    }
+    rows.insert(id("cfg", "c"), fields(&[("val", "init")]));
+    rows
+}
+
+#[test]
+fn foreach_expansion_keeps_canonical_order_unless_the_whole_sequence_qualifies() {
+    let c = Catalogue::new(fr_schema()).unwrap();
+    let pin = Pin {
+        revision_seq: 1,
+        revision_digest: Digest::from_bytes([1; 32]),
+        manifest_digest: Digest::from_bytes([2; 32]),
+    };
+    // Independent expansions: any requested order is a fully checked sequence
+    // reaching the canonical result, so the reorder is applied.
+    let mut reordered = false;
+    for n in 3..9 {
+        let rows = item_rows(n);
+        let at = scoped_at(&c, pin, &rows);
+        let o = op(admit(&c, foreach_notes()), ExpansionOrder::ByRuleDigest);
+        let TemplatePlot::Ready(plan) = plot_templates(&at, &rows, &[o], &mut big()).unwrap()
+        else {
+            panic!()
+        };
+        let (_, used, verdict) = plan.orders[0].clone();
+        if let Some(v) = verdict {
+            assert_eq!(v, brix_kb::world::categorical::SequenceVerdict::Reorderable);
+            assert_ne!(used, (0..used.len()).collect::<Vec<_>>());
+            reordered = true;
+            // The reordered sequence replays to the same rows as canonical.
+            let canon = plot_templates(
+                &at,
+                &rows,
+                &[op(admit(&c, foreach_notes()), ExpansionOrder::Canonical)],
+                &mut big(),
+            );
+            let TemplatePlot::Ready(canon) = canon.unwrap() else {
+                panic!()
+            };
+            let run = |p: &brix_kb::world::categorical::template_plot::TemplatePlan| {
+                p.rules.iter().fold(rows.clone(), |r, rule| {
+                    brix_kb::world::categorical::apply_rule2(c.schema(), &r, rule).unwrap()
+                })
+            };
+            assert_eq!(run(&plan), run(&canon));
+            break;
+        }
+    }
+    assert!(
+        reordered,
+        "some size must request a non-identity independent order"
+    );
+    // Order-dependent expansions (every rule rewrites one shared cell): the
+    // requested order does not qualify, so the canonical order is kept.
+    let mut kept = false;
+    for n in 3..9 {
+        let rows = item_rows(n);
+        let at = scoped_at(&c, pin, &rows);
+        let o = op(admit(&c, foreach_cfg()), ExpansionOrder::ByRuleDigest);
+        let TemplatePlot::Ready(plan) = plot_templates(&at, &rows, &[o], &mut big()).unwrap()
+        else {
+            panic!()
+        };
+        let (_, used, verdict) = plan.orders[0].clone();
+        if let Some(v) = verdict {
+            assert!(matches!(
+                v,
+                brix_kb::world::categorical::SequenceVerdict::CanonicalOnly { .. }
+            ));
+            assert_eq!(
+                used,
+                (0..used.len()).collect::<Vec<_>>(),
+                "canonical order kept"
+            );
+            let last = plan.rules.iter().fold(rows.clone(), |r, rule| {
+                brix_kb::world::categorical::apply_rule2(c.schema(), &r, rule).unwrap()
+            });
+            assert_eq!(
+                last.get(&id("cfg", "c")).unwrap().get("val").unwrap(),
+                &format!("v{}", n - 1),
+                "canonical order: the last item wins"
+            );
+            kept = true;
+            break;
+        }
+    }
+    assert!(kept);
+}
+
+#[test]
+fn wire_fanout_boundary_has_one_profile_id() {
+    use brix_kb::world::transition_contract::{parse_strict, ReplayProfile, WireLimits};
+    // One number: the parser's fan-out bound IS the profile's bound.
+    assert_eq!(
+        WireLimits::V1.max_fan_out,
+        ReplayProfile::BETA1.json_fan_out as usize
+    );
+    let fan = ReplayProfile::BETA1.json_fan_out as usize;
+    let array = |n: usize| format!("[{}]", vec!["0"; n].join(",")).into_bytes();
+    // Inclusive at the bound, refused at bound + 1, same error path form.
+    assert!(parse_strict(&array(fan), &WireLimits::V1).is_ok());
+    let e = parse_strict(&array(fan + 1), &WireLimits::V1).unwrap_err();
+    assert!(
+        format!("{e}").contains("fan-out"),
+        "bound+1 is refused as fan-out, not as another limit: {e}"
+    );
+    // The profile's identity commits to that same number.
+    let id_of = |p: &ReplayProfile| doc_ref(p).unwrap().digest;
+    let base = id_of(&ReplayProfile::BETA1);
+    let mut moved = ReplayProfile::BETA1;
+    moved.json_fan_out += 1;
+    assert_ne!(id_of(&moved), base, "profile ID binds the fan-out bound");
+    let mut nodes = ReplayProfile::BETA1;
+    nodes.json_nodes += 1;
+    assert_ne!(id_of(&nodes), base, "and the node bound");
+    // Every WireLimits::V1 bound comes from the one profile.
+    assert_eq!(
+        WireLimits::V1.max_nodes,
+        ReplayProfile::BETA1.json_nodes as usize
+    );
+    assert_eq!(
+        WireLimits::V1.max_depth,
+        ReplayProfile::BETA1.json_depth as usize
+    );
+    assert_eq!(
+        WireLimits::V1.max_bytes,
+        ReplayProfile::BETA1.document_bytes as usize
+    );
+    // A nested array at the boundary: node bound, not fan-out, trips first
+    // only when the totals exceed it; at fan-out exactly the whole doc parses.
+    let nested = format!("{{\"a\":{}}}", String::from_utf8(array(fan)).unwrap());
+    assert!(parse_strict(nested.as_bytes(), &WireLimits::V1).is_ok());
+}
+
+// ---------------------------------------------------------------------------
+// AR-15 sub-cases of admission_and_two_plan_trials_share_final_credit: an
+// interrupted nested traversal, crash/reopen after reservation, and a
+// consumed meter that cannot be cloned. (The inclusive/+1/sibling/zero-
+// admission cases are in `admission_and_two_plan_trials_share_final_credit`.)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn admission_and_two_plan_trials_share_final_credit_nested_and_reopen() {
+    // Nested traversal: the migration chase nests triggers inside a scan of
+    // the destination inside the plot. Interrupt at every allowance.
+    let w = mworld(&["t1", "t2", "t3"]);
+    let root = w.fx.root();
+    let goal = mgoal(
+        &w,
+        vec![credit_tgd(KeyPolicy::Skolem {
+            prefix: "credit/".into(),
+        })],
+    );
+    let it = mintent(&goal, vec![], vec![]);
+    let mut probe = big();
+    let Plot::Ready(full) =
+        fin(plot_with(&root, &goal, w.p0, &it, &[], &mut probe, budget()).unwrap())
+    else {
+        panic!()
+    };
+    let cost = probe.used().work;
+    let want = full.canonical_bytes().unwrap();
+    let mut first_done = None;
+    for work in (0..=cost + 1).step_by(1.max(cost as usize / 60)) {
+        match plot_with(&root, &goal, w.p0, &it, &[], &mut meter(work), budget()).unwrap() {
+            Run::Unfinished(s) => {
+                assert!(
+                    first_done.is_none(),
+                    "monotone: no Unfinished after a finish"
+                );
+                assert!(!s.unsearched.is_empty(), "frontier at work={work}");
+            }
+            Run::Finished(Plot::Ready(p)) => {
+                first_done.get_or_insert(work);
+                assert_eq!(
+                    p.canonical_bytes().unwrap(),
+                    want,
+                    "bytes ignore the budget"
+                );
+            }
+            Run::Finished(other) => panic!("unexpected {other:?}"),
+        }
+    }
+    assert!(first_done.is_some());
+    assert_eq!(
+        current_base(&root).unwrap(),
+        w.p0,
+        "interruptions publish nothing"
+    );
+    // The nested birth reservation (Limit::Nulls) interrupts inside the chase.
+    let mut tiny = MeterLimits {
+        work: 10_000_000,
+        bytes: 10_000_000,
+        firings: 100_000,
+        unions: 100_000,
+        rows: 100_000,
+        nulls: 2,
+        depth: 256,
+        matches: 100_000,
+        attempts: 100_000,
+    };
+    match plot_with(
+        &root,
+        &goal,
+        w.p0,
+        &it,
+        &[],
+        &mut Meter::new(tiny),
+        budget(),
+    )
+    .unwrap()
+    {
+        Run::Unfinished(s) => assert_eq!(s.limit, Limit::Nulls),
+        other => panic!("three births under a 2-null meter must stop: {other:?}"),
+    }
+    tiny.nulls = 3;
+    assert!(matches!(
+        plot_with(
+            &root,
+            &goal,
+            w.p0,
+            &it,
+            &[],
+            &mut Meter::new(tiny),
+            budget()
+        )
+        .unwrap(),
+        Run::Finished(Plot::Ready(_))
+    ));
+    // Crash after reservation: a plot interrupted while holding row leases
+    // gives them back, so the SAME meter's later run is not poisoned by it.
+    let mut m = MeterLimits {
+        work: 10_000_000,
+        rows: 100,
+        ..tiny
+    };
+    m.work = cost; // enough for one plot, not two
+    let mut shared = Meter::new(m);
+    let _ = plot_with(&root, &goal, w.p0, &it, &[], &mut shared, budget()).unwrap();
+    match plot_with(&root, &goal, w.p0, &it, &[], &mut shared, budget()).unwrap() {
+        Run::Unfinished(s) => assert_eq!(s.limit, Limit::Work, "work credit, not leaked rows"),
+        other => panic!("second trial shares the first's credit: {other:?}"),
+    }
+    // Reopen after a crash that left a durable committed prefix: drive until
+    // exactly one unit is committed, drop everything, reopen from disk.
+    let ww = seeded(
+        &gate_motif_removal(needs_successor_at_parent()),
+        &[("a", "draft", "one"), ("b", "draft", "two")],
+    );
+    let mut stopped = None;
+    for work in (200..40_000u64).step_by(200) {
+        let w2 = seeded(
+            &gate_motif_removal(needs_successor_at_parent()),
+            &[("a", "draft", "one"), ("b", "draft", "two")],
+        );
+        let rep = drive(
+            &w2.fx.root(),
+            &w2.goal,
+            &intent(&w2.goal),
+            &mut meter(work),
+            budget(),
+            8,
+        )
+        .unwrap();
+        if rep.committed.len() == 1 && matches!(rep.outcome, DriveOutcome::Unfinished(_)) {
+            stopped = Some((w2, rep.committed[0].child));
+            break;
+        }
+    }
+    let (w2, child) = stopped.expect("a budget stops after exactly one unit");
+    drop(ww);
+    // "Reopen": nothing in memory survives; HEAD is the committed child and a
+    // fresh meter finishes the job with exactly one more unit.
+    assert_eq!(current_base(&w2.fx.root()).unwrap(), child);
+    let more = drive(
+        &w2.fx.root(),
+        &w2.goal,
+        &intent(&w2.goal),
+        &mut big(),
+        budget(),
+        8,
+    )
+    .unwrap();
+    assert_eq!(more.committed.len(), 1);
+    assert!(matches!(more.outcome, DriveOutcome::Satisfied(_)));
+}
+
+/// A consumed meter cannot be cloned: `Meter` has no `Clone`. Detected with
+/// the inherent-vs-trait method probe (a negative bound does not compile).
+#[test]
+fn a_consumed_meter_cannot_be_cloned() {
+    use std::marker::PhantomData;
+    struct Probe<T>(PhantomData<T>);
+    trait No {
+        fn is_clone(&self) -> bool {
+            false
+        }
+    }
+    impl<T> No for Probe<T> {}
+    impl<T: Clone> Probe<T> {
+        fn is_clone(&self) -> bool {
+            true
+        }
+    }
+    assert!(
+        Probe::<String>(PhantomData).is_clone(),
+        "probe sees Clone types"
+    );
+    assert!(
+        !Probe::<Meter>(PhantomData).is_clone(),
+        "Meter is not Clone"
+    );
+}
+
+#[test]
+fn adoption_of_a_class_that_did_not_fire_at_its_base_is_refused() {
+    // Two sources; at the base a foreign row already witnesses t2's head, so
+    // only t1's class fires there. The historical log is genuine, but it does
+    // not show t2's birth firing: adopting t2's class from it is refused.
+    let w = mworld(&["t1", "t2"]);
+    let root = w.fx.root();
+    let goal = mgoal(
+        &w,
+        vec![credit_tgd(KeyPolicy::Skolem {
+            prefix: "credit/".into(),
+        })],
+    );
+    let p1 = publish(
+        &root,
+        w.p0,
+        vec![add_credit("c-w", "t2", "mix")],
+        "witness-t2",
+    );
+    let plain = mintent(&goal, vec![], vec![]);
+    let Plot::Ready(at_p1) = mplan(&root, &goal, p1, &plain, &[]) else {
+        panic!()
+    };
+    let log = doc_ref(&at_p1.migration.as_ref().unwrap().log).unwrap();
+    let (_, b1) = rule_of(&goal, "t1");
+    let (_, b2) = rule_of(&goal, "t2");
+    let (ok, ok_ref) = adoption_doc(&goal, p1, log.clone(), b1, "c-1");
+    let it = mintent(&goal, vec![], vec![ok_ref]);
+    assert!(matches!(
+        mplan(&root, &goal, p1, &it, &[ok]),
+        Plot::Ready(_)
+    ));
+    let (bad, bad_ref) = adoption_doc(&goal, p1, log, b2, "c-2");
+    let it_bad = mintent(&goal, vec![], vec![bad_ref]);
+    let e = plot_with(&root, &goal, p1, &it_bad, &[bad], &mut big(), budget()).unwrap_err();
+    assert!(format!("{e}").contains("did not fire"), "{e}");
+}
+
+// ---------------------------------------------------------------------------
+// (with O) migration chase vs the independent restricted-chase oracle.
+// The oracle's model is arrow-free with identical heads; its null identities
+// are hashed over its own constraint document, so firing structure (not
+// null digests) is compared.
+// ---------------------------------------------------------------------------
+mod oracle_cmp {
+    use brix_csets_oracle::{
+        chase::{self as oc, Rule},
+        matcher::Inst,
+        model as om,
+    };
+    pub fn k(rel: &str) -> om::Sort {
+        om::Sort::Key(rel.into())
+    }
+    pub fn tracks(n: usize) -> Inst {
+        Inst {
+            rows: (1..=n)
+                .map(|i| om::SymRow {
+                    id: om::RowKey {
+                        relation: "track".into(),
+                        key: om::Value::Const(om::Const {
+                            sort: k("track"),
+                            text: format!("t{i}"),
+                        }),
+                    },
+                    fields: Default::default(),
+                })
+                .collect(),
+        }
+    }
+    pub fn label_rule() -> Rule {
+        let body = om::Pattern {
+            vars: [("t".to_owned(), k("track"))].into(),
+            rows: [(
+                "track".to_owned(),
+                om::Atom {
+                    relation: "track".into(),
+                    key: om::Term::Var("t".into()),
+                    fields: Default::default(),
+                },
+            )]
+            .into(),
+            tests: vec![],
+        };
+        let head = om::Pattern {
+            vars: [("n".to_owned(), k("label"))].into(),
+            rows: [(
+                "label".to_owned(),
+                om::Atom {
+                    relation: "label".into(),
+                    key: om::Term::Var("n".into()),
+                    fields: [(
+                        "name".to_owned(),
+                        om::Term::Const(om::Const {
+                            sort: om::Sort::Attr(om::Attr::Str),
+                            text: "x".into(),
+                        }),
+                    )]
+                    .into(),
+                },
+            )]
+            .into(),
+            tests: vec![],
+        };
+        Rule::new(body, head, [("n".to_owned(), k("label"))].into())
+    }
+    pub fn run(n: usize) -> (usize, usize) {
+        let oc::Run::Saturated(t) = oc::chase(&tracks(n), &[label_rule()], 100) else {
+            panic!("oracle exhausted")
+        };
+        let labels = t
+            .target
+            .rows
+            .iter()
+            .filter(|r| r.id.relation == "label")
+            .count();
+        (t.events.len(), labels)
+    }
+}
+
+#[test]
+fn oracle_agrees_on_migration_chase_firing_structure() {
+    for n in 1..=4usize {
+        let names: Vec<String> = (1..=n).map(|i| format!("t{i}")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let w = mworld(&refs);
+        let goal = mgoal(
+            &w,
+            vec![label_tgd(KeyPolicy::Skolem {
+                prefix: "label/".into(),
+            })],
+        );
+        let it = mintent(&goal, vec![], vec![]);
+        let Plot::Ready(plan) = mplan(&w.fx.root(), &goal, w.p0, &it, &[]) else {
+            panic!()
+        };
+        let ev = &plan.migration.as_ref().unwrap().log.events;
+        let fires = ev
+            .iter()
+            .filter(|e| matches!(e, MEvent::Fire { .. }))
+            .count();
+        let sat = ev
+            .iter()
+            .filter(|e| matches!(e, MEvent::Satisfied { .. }))
+            .count();
+        let (o_fires, o_labels) = oracle_cmp::run(n);
+        // Restricted chase: exactly the oracle's firings; every other trigger
+        // is satisfied by the null row.
+        assert_eq!(fires, o_fires, "firings for {n} sources");
+        assert_eq!(fires + sat, n, "one event per trigger");
+        // Production target: one added row per oracle label row.
+        let added: usize = plan
+            .steps
+            .iter()
+            .map(|s| {
+                s.body
+                    .rule
+                    .right
+                    .keys()
+                    .filter(|i| i.relation == "label")
+                    .count()
+            })
+            .sum();
+        assert_eq!(added, o_labels, "label rows for {n} sources");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Direct tests of the standalone migration-log verifier.
+// ---------------------------------------------------------------------------
+use brix_kb::world::categorical::migrate_chase::{
+    migrate_chase, verify_migrate_log, ChaseInput, MigrateLog,
+};
+
+fn vml_fixture(
+    st: Vec<StTgd>,
+    binds: Vec<MBind>,
+) -> (Goal, Rows, Pin, Vec<MBind>, MigrateLog, Ref, MWorld) {
+    let w = mworld(&["t1", "t2"]);
+    let goal = mgoal(&w, st);
+    let rows: Rows = ["t1", "t2"].iter().map(|t| track_row(t)).collect();
+    let gref = doc_ref(&goal).unwrap();
+    let input = ChaseInput {
+        st: &goal.spec.st,
+        origin: &rows,
+        dest: &rows,
+        bindings: &binds,
+        adoptions: &[],
+        goal: gref.clone(),
+        current: w.p0,
+        adoption_refs: &[],
+    };
+    let log = migrate_chase(&input, &mut big()).unwrap().log;
+    let cur = w.p0;
+    (goal, rows, cur, binds, log, gref, w)
+}
+
+fn vml(
+    goal: &Goal,
+    rows: &Rows,
+    cur: Pin,
+    binds: &[MBind],
+    adopt: &[Ref],
+    gref: &Ref,
+    log: &MigrateLog,
+) -> bool {
+    let input = ChaseInput {
+        st: &goal.spec.st,
+        origin: rows,
+        dest: rows,
+        bindings: binds,
+        adoptions: &[],
+        goal: gref.clone(),
+        current: cur,
+        adoption_refs: adopt,
+    };
+    verify_migrate_log(&input, log, &mut big()).is_ok()
+}
+
+#[test]
+fn verify_migrate_log_directly_accepts_genuine_and_rejects_every_tamper() {
+    let skolem = credit_tgd(KeyPolicy::Skolem {
+        prefix: "credit/".into(),
+    });
+    let (goal, rows, cur, binds, log, gref, _world) = vml_fixture(vec![skolem], vec![]);
+    let ok = |l: &MigrateLog| vml(&goal, &rows, cur, &binds, &[], &gref, l);
+    assert!(ok(&log), "genuine log is accepted");
+    // Intent mismatches with otherwise identical events.
+    let mut l = log.clone();
+    l.goal = doc_ref(&goal.spec.st[0]).unwrap();
+    assert!(!ok(&l), "goal");
+    let mut l = log.clone();
+    l.current.revision_seq += 1;
+    assert!(!ok(&l), "current");
+    let mut l = log.clone();
+    l.adoptions = vec![gref.clone()];
+    assert!(!ok(&l), "adoptions");
+    // Padded, truncated, swapped.
+    let mut l = log.clone();
+    l.events.push(log.events[0].clone());
+    assert!(!ok(&l), "padded past saturation");
+    let mut l = log.clone();
+    l.events.pop();
+    assert!(!ok(&l), "truncated");
+    let mut l = log.clone();
+    l.events.swap(0, 1);
+    assert!(!ok(&l), "swapped");
+    // Kind and row tampered.
+    let mut l = log.clone();
+    if let MEvent::Fire { row, .. } = &mut l.events[0] {
+        row.key = "credit/forged".into();
+    }
+    assert!(!ok(&l), "row");
+    let mut l = log.clone();
+    if let MEvent::Fire {
+        rule,
+        source,
+        birth,
+        row,
+        ..
+    } = l.events[0].clone()
+    {
+        l.events[0] = MEvent::Satisfied {
+            rule,
+            source,
+            birth,
+            witness: row,
+        };
+    }
+    assert!(!ok(&l), "kind");
+    // Bindings: same events, bindings listed in another order than the intent.
+    let label = label_tgd(KeyPolicy::Operator);
+    let r = label.id().unwrap();
+    let b1 = bind_to("label", birth_of(r, "k", &id("track", "t1")).unwrap(), "q");
+    let b2 = bind_to("label", birth_of(r, "k", &id("track", "t2")).unwrap(), "q");
+    let mut sorted = vec![b1, b2];
+    sorted.sort();
+    let (g2, rows2, cur2, bs, log2, gref2, _world2) = vml_fixture(vec![label], sorted.clone());
+    assert!(vml(&g2, &rows2, cur2, &bs, &[], &gref2, &log2));
+    let mut swapped = sorted;
+    swapped.reverse();
+    assert!(
+        !vml(&g2, &rows2, cur2, &swapped, &[], &gref2, &log2),
+        "bindings"
+    );
 }

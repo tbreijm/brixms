@@ -18,6 +18,7 @@ pub mod dpo;
 pub mod execute;
 pub mod independence;
 pub mod match_search;
+pub mod migrate_chase;
 pub mod migration;
 pub mod morphism;
 pub mod pattern;
@@ -25,6 +26,7 @@ pub mod pi;
 pub mod plot;
 pub mod sigma;
 pub mod template;
+pub mod template_plot;
 
 pub use compose::{compose_sequence, Composition, Guard};
 pub use dpo::{apply_rule2, DpoRefusal, DpoStage};

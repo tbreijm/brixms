@@ -9,10 +9,15 @@ use super::chase::{
     admit_read_only_spec, read_only_chase, verify_read_only_log, ReadOnlyFinish, ReadOnlyGoal,
     ReadOnlyLog, ReadOnlySpec, ReadOnlyTgd,
 };
+use super::migrate_chase::{
+    check_assignment, class_tables, migrate_chase, triggers, verify_migrate_log, AdoptionDoc,
+    ChaseInput, Demanded, MConflict, MEvent, MigrateError, MigrateLog, MigrateOut, NullClass,
+    Resolved, ADOPTION_FORMAT,
+};
 use super::pattern::stop_with;
 use super::plot::{
-    derive_target, diff_steps, lower, obligations, rows_digest, schedule, Blocker, Derived, Goal,
-    GroundTarget, PlotError, Schedule, SimError, Simulator, Step, StepEdge, Trial,
+    derive_target_with, diff_steps, lower, obligations, rows_digest, schedule, Blocker, Derived,
+    Goal, GroundTarget, PlotError, Schedule, SimError, Simulator, Step, StepEdge, Trial,
 };
 use super::{scan_at, PinnedStore};
 use crate::world::transition_contract::{
@@ -23,7 +28,7 @@ use crate::world::transition_preview::proof_publication::{
     v2::{self, Purpose},
     ProofPublicationReceipt,
 };
-use crate::world::transition_preview::{current_base, Base, PreviewError, Rows, Rule};
+use crate::world::transition_preview::{current_base, Base, PreviewError, RowId, Rows, Rule};
 use brix_canon::{CanonWriter, Domain};
 use brix_kernel::Budget;
 use serde::{Deserialize, Serialize};
@@ -136,6 +141,17 @@ pub struct Plan {
     pub chase: ChaseRecord,
     /// Content addresses the plan depends on: spec and chase log.
     pub deps: Vec<Ref>,
+    /// F3 migration chase log with its retained adoption documents; absent
+    /// for goals without source-target rules (earlier plan bytes unchanged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migration: Option<MigrationRecord>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MigrationRecord {
+    pub log: MigrateLog,
+    pub adoption_docs: Vec<AdoptionDoc>,
 }
 
 impl WireDoc for Plan {
@@ -190,6 +206,9 @@ pub enum Finish {
 pub struct Completion {
     pub target: Pin,
     pub check: FinishCheck,
+    /// Retained adoption documents named by `check.adoptions`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub adoption_docs: Vec<AdoptionDoc>,
 }
 impl WireDoc for Completion {
     const FORMAT: &'static str = "brix.world.completion@1";
@@ -199,7 +218,13 @@ impl WireDoc for Completion {
 pub enum Plot {
     Ready(Plan),
     Satisfied(Completion),
-    Blocked { residual: Vec<Blocker> },
+    Blocked {
+        residual: Vec<Blocker>,
+    },
+    /// Operator-key null classes with no binding (F3 `Plot::NeedsBindings`).
+    NeedsBindings {
+        open: Vec<NullClass>,
+    },
 }
 
 /// Chase the origin-pin source obligations (`source -> successor` TGDs). With
@@ -360,14 +385,146 @@ struct Inputs {
     obligations: Vec<super::plot::Obligation>,
     frame: Rows,
     now: Rows,
+    origin: Rows,
+    resolved: Vec<Resolved>,
+    migration: Option<MigrateOut>,
+}
+
+/// The intent half of the inputs: bindings, adoption refs and the retained
+/// adoption documents those refs address.
+#[derive(Clone, Copy)]
+struct Assign<'a> {
+    bindings: &'a [Bind],
+    adoptions: &'a [Ref],
+    docs: &'a [AdoptionDoc],
+}
+
+fn sorted_docs(docs: &[AdoptionDoc]) -> Vec<AdoptionDoc> {
+    let mut v = docs.to_vec();
+    v.sort_by_key(|d| doc_ref(d).map(|r| r.digest).ok());
+    v
+}
+
+fn refused<T>(why: impl Into<String>) -> Result<T, ExecError> {
+    Err(ExecError::Refused(why.into()))
+}
+
+fn mig_unfinished<T>(e: MigrateError, ctx: &Ctx, phase: Phase) -> Result<Run<T>, ExecError> {
+    match e {
+        MigrateError::Limit(limit) => Ok(Run::Unfinished(stop_at(limit, phase, &ctx.goal_ref))),
+        MigrateError::Input(why) => refused(why),
+    }
+}
+
+/// Verify the adoption chain independently (AR-9): canonical ref list, each
+/// document hashes to its ref, the goal is ours, `base` is an ancestor of
+/// `target` on the admitted branch and not before `dest_origin`, the prior
+/// adoption list is strictly shorter and itself verified, and replaying the
+/// chase at `base` under the *prior* assignments reproduces the document's
+/// log and fires exactly the adopted birth class.
+fn resolve_adoptions(
+    ctx: &Ctx,
+    goal: &Goal,
+    refs: &[Ref],
+    docs: &[AdoptionDoc],
+    target: Pin,
+    origin_rows: &Rows,
+    meter: &mut Meter,
+) -> Result<Run<Vec<Resolved>>, ExecError> {
+    if refs.windows(2).any(|w| w[0].digest >= w[1].digest) {
+        return refused("adoptions must be unique and in canonical digest order");
+    }
+    let mut out: Vec<Resolved> = Vec::new();
+    for r in refs {
+        if r.format != ADOPTION_FORMAT {
+            return refused("adoption ref has the wrong format");
+        }
+        let mut hit = docs.iter().filter(|d| doc_ref(*d).ok().as_ref() == Some(r));
+        let (Some(doc), None) = (hit.next(), hit.next()) else {
+            return refused("adoption document is missing or ambiguous");
+        };
+        if doc.goal != ctx.goal_ref {
+            return refused("adoption belongs to another goal");
+        }
+        if doc.prior_adoptions.len() >= refs.len() {
+            return refused("adoption chain is not strictly shorter");
+        }
+        for (lo, hi) in [(goal.dest_origin, doc.base), (doc.base, target)] {
+            if let Run::Unfinished(stop) = ctx.store.verify_proof_history(lo, hi, meter)? {
+                return Ok(Run::Unfinished(with_cursor(
+                    stop,
+                    Phase::Scan,
+                    &ctx.goal_ref,
+                )));
+            }
+        }
+        let prior = finished!(resolve_adoptions(
+            ctx,
+            goal,
+            &doc.prior_adoptions,
+            docs,
+            doc.base,
+            origin_rows,
+            meter
+        )?);
+        let base_rows = finished!(scan(ctx, doc.base, meter)?);
+        let input = ChaseInput {
+            st: &goal.spec.st,
+            origin: origin_rows,
+            dest: &base_rows,
+            bindings: &doc.prior_bindings,
+            adoptions: &prior,
+            goal: ctx.goal_ref.clone(),
+            current: doc.base,
+            adoption_refs: &doc.prior_adoptions,
+        };
+        let replay = match migrate_chase(&input, meter) {
+            Ok(o) => o,
+            Err(e) => return mig_unfinished(e, ctx, Phase::TargetBody),
+        };
+        if doc_ref(&replay.log)? != doc.log {
+            return refused("adoption's historical log does not replay at its base");
+        }
+        let fired = replay
+            .log
+            .events
+            .iter()
+            .any(|e| matches!(e, MEvent::Fire { birth, .. } if *birth == doc.birth));
+        if !fired || doc.requested_value.is_empty() {
+            return refused("adoption's birth class did not fire at its base");
+        }
+        out.push(Resolved {
+            birth: doc.birth,
+            value: doc.requested_value.clone(),
+            adoption: r.clone(),
+        });
+    }
+    out.sort_by_key(|r| r.birth);
+    Ok(Run::Finished(out))
+}
+
+fn reachable_docs(refs: &[Ref], docs: &[AdoptionDoc]) -> usize {
+    let mut seen: BTreeSet<D> = BTreeSet::new();
+    let mut work: Vec<Ref> = refs.to_vec();
+    while let Some(r) = work.pop() {
+        if let Some(d) = docs.iter().find(|d| doc_ref(*d).ok().as_ref() == Some(&r)) {
+            if seen.insert(r.digest) {
+                work.extend(d.prior_adoptions.iter().cloned());
+            }
+        }
+    }
+    seen.len()
 }
 
 /// Read every retained snapshot: each source pin, the destination frame and
-/// the current pin, each exactly once.
+/// the current pin, each exactly once. With `chase`, run the migration chase
+/// at `now` as well.
 fn read_inputs(
     ctx: &Ctx,
     goal: &Goal,
     now: Pin,
+    assign: Assign,
+    chase: bool,
     meter: &mut Meter,
 ) -> Result<Run<Inputs>, ExecError> {
     // The journal must contain origin and dest_origin as ancestors of `now`.
@@ -415,10 +572,60 @@ fn read_inputs(
             )))
         }
     };
+    let origin = rows_of(goal.origin);
+    let now_rows = rows_of(now);
+    let mut resolved = Vec::new();
+    let mut migration = None;
+    if goal.spec.st.is_empty() {
+        reject_bindings(assign.bindings)?;
+        if !assign.adoptions.is_empty() {
+            return refused("adoption names a null class this goal does not have");
+        }
+    } else {
+        if reachable_docs(assign.adoptions, assign.docs) != assign.docs.len() {
+            return refused("unreferenced adoption document");
+        }
+        resolved = finished!(resolve_adoptions(
+            ctx,
+            goal,
+            assign.adoptions,
+            assign.docs,
+            now,
+            &origin,
+            meter
+        )?);
+        let trigs = match triggers(&goal.spec.st, &origin) {
+            Ok(t) => t,
+            Err(e) => return mig_unfinished(e, ctx, Phase::SourceBody),
+        };
+        let (classes, rels) = class_tables(&goal.spec.st, &trigs);
+        if let Err(why) = check_assignment(&classes, &rels, assign.bindings, &resolved) {
+            return refused(why);
+        }
+        if chase {
+            let input = ChaseInput {
+                st: &goal.spec.st,
+                origin: &origin,
+                dest: &now_rows,
+                bindings: assign.bindings,
+                adoptions: &resolved,
+                goal: ctx.goal_ref.clone(),
+                current: now,
+                adoption_refs: assign.adoptions,
+            };
+            migration = Some(match migrate_chase(&input, meter) {
+                Ok(o) => o,
+                Err(e) => return mig_unfinished(e, ctx, Phase::TargetBody),
+            });
+        }
+    }
     Ok(Run::Finished(Inputs {
         obligations: obs,
         frame: rows_of(goal.dest_origin),
-        now: rows_of(now),
+        now: now_rows,
+        origin,
+        resolved,
+        migration,
     }))
 }
 
@@ -514,7 +721,31 @@ fn build_finish_spec(ctx: &Ctx, goal: &Goal, inputs: &Inputs) -> Result<ReadOnly
             }
         }
     }
+    if let Some(mig) = &inputs.migration {
+        // Every demanded atom (fired, merged or adopted) follows from its
+        // retained source row. A satisfied-by-witness trigger is left to
+        // `check_goal`'s generic witness item.
+        let demanded: std::collections::BTreeMap<&RowId, &Demanded> =
+            mig.demanded.iter().map(|d| (&d.id, d)).collect();
+        for ev in &mig.log.events {
+            let (source, row) = match ev {
+                MEvent::Fire { source, row, .. }
+                | MEvent::Adopted { source, row, .. }
+                | MEvent::Merge { source, row, .. } => (source, row),
+                _ => continue,
+            };
+            let (Some(d), Some(src_fields)) = (demanded.get(row), inputs.origin.get(source)) else {
+                continue;
+            };
+            target.push(ReadOnlyTgd {
+                body: one_row("body", const_atom(cat, source, src_fields)?),
+                head: one_row("head", const_atom(cat, &d.id, &d.fields)?),
+                exists: Default::default(),
+            });
+        }
+    }
     target.sort_by_key(|t| doc_digest(&t.head).ok());
+    target.dedup_by_key(|t| doc_digest(&t.head).ok().zip(doc_digest(&t.body).ok()));
     Ok(ReadOnlySpec {
         target,
         denials,
@@ -529,8 +760,23 @@ pub fn finish_spec(
     now: Pin,
     meter: &mut Meter,
 ) -> Result<Run<ReadOnlySpec>, ExecError> {
+    let none = Assign {
+        bindings: &[],
+        adoptions: &[],
+        docs: &[],
+    };
+    finish_spec_assigned(root, goal, now, none, meter)
+}
+
+fn finish_spec_assigned(
+    root: &Path,
+    goal: &Goal,
+    now: Pin,
+    assign: Assign,
+    meter: &mut Meter,
+) -> Result<Run<ReadOnlySpec>, ExecError> {
     let ctx = open(root, goal)?;
-    let inputs = finished!(read_inputs(&ctx, goal, now, meter)?);
+    let inputs = finished!(read_inputs(&ctx, goal, now, assign, true, meter)?);
     Ok(Run::Finished(build_finish_spec(&ctx, goal, &inputs)?))
 }
 
@@ -681,17 +927,65 @@ pub fn plot(
     meter: &mut Meter,
     budget: Budget,
 ) -> Result<Run<Plot>, ExecError> {
-    reject_bindings(binds)?;
+    let intent = BoundIntent {
+        goal: goal.goal_ref()?,
+        bindings: binds.to_vec(),
+        adoptions: Vec::new(),
+    };
+    plot_with(root, goal, now, &intent, &[], meter, budget)
+}
+
+/// `plot` under a full bound intent and its retained adoption documents.
+pub fn plot_with(
+    root: &Path,
+    goal: &Goal,
+    now: Pin,
+    intent: &BoundIntent,
+    docs: &[AdoptionDoc],
+    meter: &mut Meter,
+    budget: Budget,
+) -> Result<Run<Plot>, ExecError> {
+    if intent.goal != goal.goal_ref()? {
+        return refused("intent names another goal");
+    }
+    let binds = &intent.bindings;
+    let assign = Assign {
+        bindings: binds,
+        adoptions: &intent.adoptions,
+        docs,
+    };
     let ctx = open(root, goal)?;
     if let Err(limit) = meter.charge(Limit::Work, 1) {
         return Ok(Run::Unfinished(stop_at(limit, Phase::Plot, &ctx.goal_ref)));
     }
-    let inputs = finished!(read_inputs(&ctx, goal, now, meter)?);
+    let inputs = finished!(read_inputs(&ctx, goal, now, assign, true, meter)?);
     let schema = ctx.store.catalogue().schema();
-    let derived = match derive_target(
+    let (demanded, open_classes, mig_conflicts): (&[Demanded], &[NullClass], &[MConflict]) =
+        match &inputs.migration {
+            Some(m) => (&m.demanded, &m.open, &m.conflicts),
+            None => (&[], &[], &[]),
+        };
+    if !open_classes.is_empty() {
+        return Ok(Run::Finished(Plot::NeedsBindings {
+            open: open_classes.to_vec(),
+        }));
+    }
+    if !mig_conflicts.is_empty() {
+        return Ok(Run::Finished(Plot::Blocked {
+            residual: mig_conflicts
+                .iter()
+                .map(|c| Blocker::NullConflict {
+                    row: c.row.clone(),
+                    reason: c.reason.clone(),
+                })
+                .collect(),
+        }));
+    }
+    let derived = match derive_target_with(
         schema,
         goal,
         &inputs.obligations,
+        demanded,
         &inputs.frame,
         &inputs.now,
         meter,
@@ -711,8 +1005,12 @@ pub fn plot(
     if graph.steps.is_empty() {
         // A zero-step body still needs the full satisfaction check at `now`.
         return Ok(Run::Finished(
-            match finished!(check_goal(root, goal, now, binds, meter)?) {
-                Finish::Satisfied(check) => Plot::Satisfied(Completion { target: now, check }),
+            match finished!(check_goal_with(root, goal, now, intent, docs, meter)?) {
+                Finish::Satisfied(check) => Plot::Satisfied(Completion {
+                    target: now,
+                    check,
+                    adoption_docs: sorted_docs(docs),
+                }),
                 Finish::Remaining(items) => Plot::Blocked {
                     residual: items
                         .into_iter()
@@ -786,19 +1084,29 @@ pub fn plot(
     let plan = Plan {
         goal: ctx.goal_ref.clone(),
         current: now,
-        bindings: Vec::new(),
-        adoptions: Vec::new(),
+        bindings: binds.clone(),
+        adoptions: intent.adoptions.clone(),
         steps: graph.steps,
         edges: graph.edges,
         units,
         chase: chase.clone(),
-        deps: vec![
-            Ref {
-                format: ReadOnlySpec::FORMAT.into(),
-                digest: doc_digest(&chase.spec)?,
-            },
-            doc_ref(&chase.log)?,
-        ],
+        deps: {
+            let mut deps = vec![
+                Ref {
+                    format: ReadOnlySpec::FORMAT.into(),
+                    digest: doc_digest(&chase.spec)?,
+                },
+                doc_ref(&chase.log)?,
+            ];
+            if let Some(m) = &inputs.migration {
+                deps.push(doc_ref(&m.log)?);
+            }
+            deps
+        },
+        migration: inputs.migration.as_ref().map(|m| MigrationRecord {
+            log: m.log.clone(),
+            adoption_docs: sorted_docs(docs),
+        }),
     };
     if let Err(limit) = meter.charge(Limit::Bytes, plan.canonical_bytes()?.len() as u64) {
         return Ok(Run::Unfinished(stop_at(limit, Phase::Plot, &ctx.goal_ref)));
@@ -831,7 +1139,32 @@ pub fn check_goal(
     binds: &[Bind],
     meter: &mut Meter,
 ) -> Result<Run<Finish>, ExecError> {
-    reject_bindings(binds)?;
+    let intent = BoundIntent {
+        goal: goal.goal_ref()?,
+        bindings: binds.to_vec(),
+        adoptions: Vec::new(),
+    };
+    check_goal_with(root, goal, target, &intent, &[], meter)
+}
+
+/// `check_goal` under a full bound intent. Adopted atoms are checked exactly,
+/// even when a different witness satisfies the generic existential.
+pub fn check_goal_with(
+    root: &Path,
+    goal: &Goal,
+    target: Pin,
+    intent: &BoundIntent,
+    docs: &[AdoptionDoc],
+    meter: &mut Meter,
+) -> Result<Run<Finish>, ExecError> {
+    if intent.goal != goal.goal_ref()? {
+        return refused("intent names another goal");
+    }
+    let assign = Assign {
+        bindings: &intent.bindings,
+        adoptions: &intent.adoptions,
+        docs,
+    };
     let ctx = open(root, goal)?;
     if let Err(limit) = meter.charge(Limit::Work, 1) {
         return Ok(Run::Unfinished(stop_at(
@@ -840,7 +1173,7 @@ pub fn check_goal(
             &ctx.goal_ref,
         )));
     }
-    let inputs = finished!(read_inputs(&ctx, goal, target, meter)?);
+    let inputs = finished!(read_inputs(&ctx, goal, target, assign, false, meter)?);
     let schema = ctx.store.catalogue().schema();
     let victims: BTreeSet<_> = goal.spec.rewires.iter().map(|r| r.victim.clone()).collect();
     let sources: BTreeSet<_> = inputs
@@ -918,6 +1251,43 @@ pub fn check_goal(
         item: "no-reference-to-victim".into(),
         satisfied: dangling.is_empty(),
     });
+    if !goal.spec.st.is_empty() {
+        let trigs = match triggers(&goal.spec.st, &inputs.origin) {
+            Ok(t) => t,
+            Err(e) => return mig_unfinished(e, &ctx, Phase::Finish),
+        };
+        for t in &trigs {
+            if let Err(limit) = charge(1 + inputs.now.len() as u64 / 8) {
+                return Ok(Run::Unfinished(stop_at(
+                    limit,
+                    Phase::Finish,
+                    &ctx.goal_ref,
+                )));
+            }
+            let tgd = &goal.spec.st[t.tgd];
+            let has = |f: &std::collections::BTreeMap<String, String>| {
+                t.head.iter().all(|(k, v)| f.get(k) == Some(v))
+            };
+            if let Some(a) = inputs.resolved.iter().find(|a| a.birth == t.birth) {
+                let row = RowId {
+                    relation: tgd.head_relation.clone(),
+                    key: a.value.clone(),
+                };
+                items.push(CheckItem {
+                    item: format!("adopted:{}/{}", row.relation, row.key),
+                    satisfied: inputs.now.get(&row).is_some_and(has),
+                });
+            } else {
+                items.push(CheckItem {
+                    item: format!("st:{}/{}/{}", tgd.name, t.source.relation, t.source.key),
+                    satisfied: inputs
+                        .now
+                        .iter()
+                        .any(|(id, f)| id.relation == tgd.head_relation && has(f)),
+                });
+            }
+        }
+    }
     items.sort_by(|a, b| a.item.cmp(&b.item));
     if items.iter().any(|i| !i.satisfied) {
         return Ok(Run::Finished(Finish::Remaining(items)));
@@ -928,8 +1298,8 @@ pub fn check_goal(
         origin: goal.origin,
         enrolled: goal.enrolled.clone(),
         target_content: rows_digest(&inputs.now),
-        bindings: Vec::new(),
-        adoptions: Vec::new(),
+        bindings: intent.bindings.clone(),
+        adoptions: intent.adoptions.clone(),
         checks,
     })))
 }
@@ -953,11 +1323,12 @@ pub fn verify_completion(
             "completion differs from the expected intent".into(),
         ));
     }
-    match finished!(check_goal(
+    match finished!(check_goal_with(
         root,
         goal,
         expected_target,
-        &expected.bindings,
+        expected,
+        &completion.adoption_docs,
         meter
     )?) {
         Finish::Satisfied(check) if check == completion.check => Ok(Run::Finished(check)),
@@ -998,21 +1369,67 @@ pub fn verify_plan(
             "plan is bound to a different parent pin".into(),
         ));
     }
+    let docs: Vec<AdoptionDoc> = plan
+        .migration
+        .as_ref()
+        .map(|m| m.adoption_docs.clone())
+        .unwrap_or_default();
     {
-        // The supplied chase log is replayed independently first.
+        // The supplied chase logs are replayed independently first.
         let ctx = open(root, goal)?;
-        let inputs = finished!(read_inputs(&ctx, goal, expected_target, meter)?);
+        let assign = Assign {
+            bindings: &expected.bindings,
+            adoptions: &expected.adoptions,
+            docs: &docs,
+        };
+        let inputs = finished!(read_inputs(
+            &ctx,
+            goal,
+            expected_target,
+            assign,
+            false,
+            meter
+        )?);
+        if goal.spec.st.is_empty() != plan.migration.is_none() {
+            return refused("plan's migration record does not match the goal");
+        }
+        if let Some(rec) = &plan.migration {
+            let input = ChaseInput {
+                st: &goal.spec.st,
+                origin: &inputs.origin,
+                dest: &inputs.now,
+                bindings: &expected.bindings,
+                adoptions: &inputs.resolved,
+                goal: expected.goal.clone(),
+                current: expected_target,
+                adoption_refs: &expected.adoptions,
+            };
+            match verify_migrate_log(&input, &rec.log, meter) {
+                Ok(_) => {}
+                Err(MigrateError::Limit(limit)) => {
+                    return Ok(Run::Unfinished(stop_at(
+                        limit,
+                        Phase::TargetBody,
+                        &expected.goal,
+                    )))
+                }
+                Err(MigrateError::Input(_)) => {
+                    return refused("migration log rejected by replay");
+                }
+            }
+        }
         match origin_chase(&ctx, goal, &inputs, Some(&plan.chase.log), meter) {
             Ok(Run::Finished(rec)) if rec.log == plan.chase.log => {}
             Ok(Run::Unfinished(stop)) => return Ok(Run::Unfinished(stop)),
             _ => return Err(ExecError::Refused("chase log rejected by replay".into())),
         }
     }
-    let derived = match finished!(plot(
+    let derived = match finished!(plot_with(
         root,
         goal,
         expected_target,
-        &expected.bindings,
+        expected,
+        &docs,
         meter,
         budget
     )?) {
@@ -1079,8 +1496,24 @@ pub fn execute_next(
     // A claimed final unit requests Finish: the publisher recomputes the goal
     // check on the staged rows before HEAD advances, and the verifier again.
     let purpose = if plan.units.len() == 1 {
+        let docs: Vec<AdoptionDoc> = plan
+            .migration
+            .as_ref()
+            .map(|m| m.adoption_docs.clone())
+            .unwrap_or_default();
+        let assign = Assign {
+            bindings: &expected.bindings,
+            adoptions: &expected.adoptions,
+            docs: &docs,
+        };
         Purpose::Finish {
-            spec: finished!(finish_spec(root, goal, plan.current, meter)?),
+            spec: finished!(finish_spec_assigned(
+                root,
+                goal,
+                plan.current,
+                assign,
+                meter
+            )?),
         }
     } else {
         Purpose::Direct
@@ -1117,6 +1550,7 @@ pub fn execute_next(
 #[derive(Debug)]
 pub enum DriveOutcome {
     Satisfied(Completion),
+    NeedsBindings(Vec<NullClass>),
     Blocked(Vec<Blocker>),
     Unfinished(Stop),
 }
@@ -1141,13 +1575,27 @@ pub fn drive(
     budget: Budget,
     max_units: usize,
 ) -> Result<DriveReport, ExecError> {
+    drive_with(root, goal, expected, &[], meter, budget, max_units)
+}
+
+/// `drive` with the retained adoption documents of the intent.
+pub fn drive_with(
+    root: &Path,
+    goal: &Goal,
+    expected: &BoundIntent,
+    docs: &[AdoptionDoc],
+    meter: &mut Meter,
+    budget: Budget,
+    max_units: usize,
+) -> Result<DriveReport, ExecError> {
     let mut committed = Vec::new();
     let mut allowance = Vec::new();
     loop {
         let head = current_base(root)?;
         allowance.push(meter.limits().work.saturating_sub(meter.used().work));
-        let outcome = match plot(root, goal, head, &expected.bindings, meter, budget)? {
+        let outcome = match plot_with(root, goal, head, expected, docs, meter, budget)? {
             Run::Unfinished(stop) => DriveOutcome::Unfinished(stop),
+            Run::Finished(Plot::NeedsBindings { open }) => DriveOutcome::NeedsBindings(open),
             Run::Finished(Plot::Satisfied(c)) => DriveOutcome::Satisfied(c),
             Run::Finished(Plot::Blocked { residual }) => DriveOutcome::Blocked(residual),
             Run::Finished(Plot::Ready(plan)) => {
