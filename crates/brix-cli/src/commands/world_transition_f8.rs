@@ -22,6 +22,7 @@ use brix_kb::world::categorical::execute::{
     check_goal, execute_next, plot, verify_completion, verify_plan, Bind, BoundIntent, Completion,
     Finish, Plan, Plot,
 };
+use brix_kb::world::categorical::migrate_chase::MEvent;
 use brix_kb::world::categorical::morphism::{
     check_morphism, CheckedMorphism, MapCheck, MapResult, MappingKind, Morphism, RetainedArtifacts,
     VerifyContext,
@@ -796,6 +797,7 @@ fn cmd_plot(cx: &mut Cx) -> Result<Out, Fail> {
         }
         Plot::Blocked { residual } => Err(Fail::refused("blocked", "no plan is derivable")
             .residual(Residual::Blocked { blockers: residual })),
+        other => Err(plot_failure(other, "no plan is derivable")),
     }
 }
 
@@ -915,6 +917,38 @@ fn cmd_execute_next(cx: &mut Cx) -> Result<Out, Fail> {
     Ok(out)
 }
 
+/// The non-success plot outcomes without a plan: still exit 1, with the
+/// open null classes or the contradiction (both origins, scope, remainder).
+fn plot_failure(plot: Plot, why: &str) -> Fail {
+    match plot {
+        Plot::NeedsBindings { open } => {
+            Fail::refused("needs_bindings", why).residual(Residual::NeedsBindings { open })
+        }
+        Plot::Contradicted { contradiction, .. } => {
+            let (origins, under_inputs) = match &contradiction.clash {
+                MEvent::Clash {
+                    origins,
+                    under_inputs,
+                    ..
+                } => (origins.clone(), *under_inputs),
+                _ => (Vec::new(), false),
+            };
+            Fail::refused("contradicted", why).residual(Residual::Contradicted {
+                event: contradiction.event,
+                clash: contradiction.clash,
+                origins,
+                under_inputs,
+                unexamined: contradiction.unexamined,
+                constraints_unexamined: contradiction.constraints_unexamined,
+            })
+        }
+        Plot::Blocked { residual } => {
+            Fail::refused("blocked", why).residual(Residual::Blocked { blockers: residual })
+        }
+        Plot::Ready(_) | Plot::Satisfied(_) => Fail::refused("blocked", why),
+    }
+}
+
 enum Step {
     Committed(brix_kb::world::transition_preview::proof_publication::ProofPublicationReceipt),
     Satisfied(Completion),
@@ -957,6 +991,12 @@ fn continue_one(
             ))
         }
         Run::Finished(Plot::Ready(plan)) => plan,
+        Run::Finished(other) => {
+            return Err(with_prefix(plot_failure(
+                other,
+                "no plan is derivable after the committed prefix",
+            )))
+        }
     };
     let obligation: Vec<String> = plan
         .units
@@ -1001,6 +1041,7 @@ fn cmd_finish(cx: &mut Cx) -> Result<Out, Fail> {
             let completion = Completion {
                 target: req.target,
                 check,
+                adoption_docs: Vec::new(),
             };
             let body = json!({"kind": "satisfied", "completion": embedded(&completion)?});
             Ok(Out::finished(&body).input("goal", goal_ref).pin(req.target))

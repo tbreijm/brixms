@@ -363,7 +363,10 @@ fn world(policy: ProofPolicyV2, uses: &[(&str, &str, &str)], victims: &[&str], r
         origin: seeded,
         dest_origin: seeded,
         enrolled: vec![],
-        spec: MigrationSpec { rewires },
+        spec: MigrationSpec {
+            rewires,
+            ..Default::default()
+        },
     };
     W {
         dir,

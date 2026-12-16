@@ -861,7 +861,7 @@ fn sorted<T: Ord + Clone + Serialize, S: serde::Serializer>(
     v.serialize(s)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MigrationSpec {
     #[serde(serialize_with = "sorted")]

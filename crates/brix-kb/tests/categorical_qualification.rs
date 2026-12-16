@@ -215,7 +215,10 @@ fn qualification_child() {
         origin: pin,
         dest_origin: pin,
         enrolled: vec![],
-        spec: MigrationSpec { rewires },
+        spec: MigrationSpec {
+            rewires,
+            ..Default::default()
+        },
     };
     let mut m = meter(work, 1_000_000);
     let Run::Finished(Plot::Ready(plan)) =

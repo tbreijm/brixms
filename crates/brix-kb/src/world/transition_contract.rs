@@ -1572,6 +1572,22 @@ pub enum Residual {
     Recheck {
         state: String,
     },
+    /// Operator-key null classes that still need a binding (`Plot::NeedsBindings`).
+    NeedsBindings {
+        open: Vec<super::categorical::migrate_chase::NullClass>,
+    },
+    /// A genuine contradiction: the chase stopped at its first clash. `origins`
+    /// names every source of both clashing sides, `under_inputs` says whether
+    /// it depends on operator bindings or retained foreign rows, and
+    /// `unexamined` is the honest remainder of the chase.
+    Contradicted {
+        event: u64,
+        clash: super::categorical::migrate_chase::MEvent,
+        origins: Vec<super::categorical::migrate_chase::Origin>,
+        under_inputs: bool,
+        unexamined: Vec<RowId>,
+        constraints_unexamined: bool,
+    },
 }
 
 /// F8 `RunFailure`: the body of `brix.cli.transition-error@2`.
