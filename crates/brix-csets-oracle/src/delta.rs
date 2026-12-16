@@ -40,6 +40,23 @@ pub struct View {
     pub uncovered: BTreeSet<String>,
 }
 
+/// Rows of a walk, the start row first and the final row last (DISAGREEMENT 1: production's
+/// `Walk.visited` includes the start row, so the identity path has `visited == [start]`).
+fn start_and_walk(
+    j: &Instance,
+    obj: &str,
+    key: &str,
+    t: &Schema,
+    path: &[String],
+) -> Result<Vec<(String, String)>, Stop> {
+    let mut v = vec![(obj.to_owned(), key.to_owned())];
+    v.extend(
+        j.walk(obj, key, t, path)
+            .ok_or_else(|| bad("$.instance", "walk failed on a valid instance"))?,
+    );
+    Ok(v)
+}
+
 pub fn delta_view(
     f: &CheckedMorphism,
     j: &Instance,
@@ -67,9 +84,8 @@ pub fn delta_view(
                     continue;
                 }
                 let path = &f.morphism.arrows[&(s.clone(), a.clone())];
-                let visited = j
-                    .walk(&dobj, &key, &f.target, path)
-                    .ok_or_else(|| bad("$.instance", "walk failed on a valid instance"))?;
+                let visited = start_and_walk(j, &dobj, &key, &f.target, path)?;
+                scans.extend(visited.iter().map(|v| v.0.clone()));
                 let end = visited
                     .last()
                     .cloned()
@@ -91,9 +107,8 @@ pub fn delta_view(
                     continue;
                 }
                 let am = &f.morphism.attributes[&(s.clone(), a.clone())];
-                let visited = j
-                    .walk(&dobj, &key, &f.target, &am.path)
-                    .ok_or_else(|| bad("$.instance", "walk failed on a valid instance"))?;
+                let visited = start_and_walk(j, &dobj, &key, &f.target, &am.path)?;
+                scans.extend(visited.iter().map(|v| v.0.clone()));
                 let end = visited
                     .last()
                     .cloned()
@@ -129,14 +144,17 @@ pub fn delta_view(
     validate_instance(&f.source, &inst, "$.view")
         .map_err(|e| bad("$.view", format!("oracle self-check failed: {e}")))?;
     rows.sort_by(|a, b| (&a.relation, &a.key).cmp(&(&b.relation, &b.key)));
-    // Coverage gaps (core 4.3): relation outside the image with an arrow into it.
+    // Coverage gaps: every target relation outside the image of F (the contract's "uncovered
+    // inverse relation" is not restricted to those with an arrow into the image; fail-closed,
+    // DISAGREEMENT 2).
     let image: BTreeSet<&String> = f.morphism.objects.values().collect();
-    let mut uncovered = BTreeSet::new();
-    for ((s, _), t) in &f.target.arrows {
-        if !image.contains(s) && image.contains(t) {
-            uncovered.insert(s.clone());
-        }
-    }
+    let uncovered: BTreeSet<String> = f
+        .target
+        .objects
+        .iter()
+        .filter(|o| !image.contains(o))
+        .cloned()
+        .collect();
     Ok(MapOutcome::Computed(View {
         instance: inst,
         rows,

@@ -490,7 +490,7 @@ fn delta_walks_paths_with_complete_ordered_lineage() {
     assert_eq!(view.instance.keys("G"), v(&["o1", "o2"]));
     assert_eq!(view.instance.row("E", "e1").unwrap().arrows["o"], "o1");
     assert_eq!(view.instance.row("G", "o2").unwrap().attrs["nm"], "Zed");
-    // Lineage: intermediate row d1 and the final row, in walk order.
+    // Lineage: the start row, the intermediate row d1 and the final row, in walk order.
     let r = view
         .rows
         .iter()
@@ -502,16 +502,21 @@ fn delta_walks_paths_with_complete_ordered_lineage() {
     assert_eq!(w.arrows, v(&["dept", "org"]));
     assert_eq!(
         w.visited,
-        vec![("Dept".into(), "d1".into()), ("Org".into(), "o1".into())]
+        vec![
+            ("Emp".into(), "e2".into()),
+            ("Dept".into(), "d1".into()),
+            ("Org".into(), "o1".into())
+        ]
     );
-    // Attribute lineage: empty walk, with the terminal attribute named.
+    // Attribute lineage: empty walk (visited is just the start row), with the terminal attribute named.
     let g = view
         .rows
         .iter()
         .find(|r| r.relation == "G" && r.key == "o1")
         .unwrap();
     let wa = &g.lineage["nm"][0];
-    assert!(wa.arrows.is_empty() && wa.visited.is_empty());
+    assert!(wa.arrows.is_empty());
+    assert_eq!(wa.visited, vec![("Org".to_string(), "o1".to_string())]);
     assert_eq!(wa.field.as_deref(), Some("name"));
     // Every output field carries a walk.
     for r in &view.rows {
@@ -519,11 +524,14 @@ fn delta_walks_paths_with_complete_ordered_lineage() {
             cm.source.arrows_from(&r.relation).count() + cm.source.attrs_of(&r.relation).count();
         assert_eq!(r.lineage.len(), want);
     }
-    // Scans: one per image relation; Dept is outside the image with an arrow
-    // into it, hence an uncovered coverage gap.
+    // Scans: every relation read, including the traversed Dept; Dept is outside the image,
+    // hence an uncovered coverage gap.
     assert_eq!(
         view.scans,
-        ["Emp", "Org"].iter().map(|s| s.to_string()).collect()
+        ["Dept", "Emp", "Org"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
     );
     assert!(view.uncovered.contains("Dept") && !view.uncovered.contains("Emp"));
 }
@@ -592,9 +600,9 @@ fn sigma_key_rule_is_exact_for_hand_built_preimages() {
         doc_hex(
             F_PATH_CLASS,
             &J::obj(vec![
-                ("path", J::Arr(path.iter().map(|x| J::s(x)).collect())),
-                ("source", J::s(s)),
-                ("target", J::s(t)),
+                ("from", J::s(s)),
+                ("to", J::s(t)),
+                ("arrows", J::Arr(path.iter().map(|x| J::s(x)).collect())),
             ]),
         )
     };
@@ -663,10 +671,13 @@ fn sigma_is_free_extension_with_path_images_and_empty_source() {
     let cm = checked(&c, &d, &f);
     let r = sig_ok(&cm, &inst(&[("A", "a", &[], &[])]));
     assert_eq!(r.instance.keys("A2"), v(&["a"]));
-    // The generated B2 element exists, with the single origin key "a"
-    // reserved because it is unclaimed in B2.
-    assert_eq!(r.instance.keys("B2"), v(&["a"]));
-    assert_eq!(r.instance.row("A2", "a").unwrap().arrows["p"], "a");
+    // The generated B2 element exists. It has no identity-path member (no source row of B lands
+    // in it), so it has no candidate key and gets a class-digest key, never `a`.
+    let b2 = r.instance.keys("B2");
+    assert_eq!(b2.len(), 1);
+    assert_ne!(b2[0], "a");
+    assert_eq!(b2[0].len(), 64);
+    assert_eq!(r.instance.row("A2", "a").unwrap().arrows["p"], b2[0]);
     // Empty source: empty target.
     let r = sig_ok(&cm, &Instance::default());
     assert_eq!(r.instance.total_rows(), 0);
@@ -932,9 +943,9 @@ fn pi_two_component_families_have_exact_physical_keys() {
         doc_hex(
             F_PATH_CLASS,
             &J::obj(vec![
-                ("path", J::Arr(vec![J::s(p)])),
-                ("source", J::s("Z")),
-                ("target", J::s(t)),
+                ("from", J::s("Z")),
+                ("to", J::s(t)),
+                ("arrows", J::Arr(vec![J::s(p)])),
             ]),
         )
     };

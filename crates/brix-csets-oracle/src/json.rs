@@ -26,6 +26,12 @@ pub enum J {
     Obj(Vec<(String, J)>),
 }
 
+impl From<&str> for J {
+    fn from(text: &str) -> J {
+        J::Str(text.to_owned())
+    }
+}
+
 impl J {
     pub fn s(text: &str) -> J {
         J::Str(text.to_owned())

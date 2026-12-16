@@ -29,6 +29,9 @@ use crate::json::{canon, parse, Limits, OErr, J};
 // ---------------------------------------------------------------------------
 
 pub const F_PATH_CLASS: &str = "brix.world.path-class@1";
+/// Digest of all path classes (morphism-level `path_classes`). The contract names no tag; this
+/// is production's tag, adopted so the physical bytes compare (DISAGREEMENT 2).
+pub const F_PATH_CLASS_TABLE: &str = "brix.world.path-class-table@1";
 pub const F_SIGMA_CLASS_KEY: &str = "brix.world.sigma-class-key@1";
 pub const F_SIGMA_GENERATOR: &str = "brix.world.sigma-generator@1";
 pub const F_PI_FAMILY_KEY: &str = "brix.world.pi-family-key@1";
@@ -594,42 +597,42 @@ impl Paths {
         }
     }
 
-    /// Doc digest of a single path class: `{path, source, target}` of the
+    /// Doc digest of a single path class: `{from, to, arrows}` of the
     /// least representative.
     pub fn class_digest(&self, i: usize) -> String {
         let r = &self.list[self.rep(i)];
         doc_hex(
             F_PATH_CLASS,
             &J::obj(vec![
-                ("path", J::Arr(r.names.iter().map(|n| J::s(n)).collect())),
-                ("source", J::s(&r.src)),
-                ("target", J::s(&r.tgt)),
+                ("from", J::s(&r.src)),
+                ("to", J::s(&r.tgt)),
+                ("arrows", J::Arr(r.names.iter().map(|n| J::s(n)).collect())),
             ]),
         )
     }
 
     /// Digest of the whole congruence: the sorted list of class reps.
     pub fn congruence_digest(&self) -> String {
-        let mut reps: Vec<(String, Vec<String>, String)> = self
+        let mut reps: Vec<(String, String, Vec<String>)> = self
             .reps()
             .into_iter()
             .map(|i| {
                 let e = &self.list[i];
-                (e.src.clone(), e.names.clone(), e.tgt.clone())
+                (e.src.clone(), e.tgt.clone(), e.names.clone())
             })
             .collect();
         reps.sort();
         let arr = reps
             .into_iter()
-            .map(|(s, n, t)| {
+            .map(|(s, t, n)| {
                 J::obj(vec![
-                    ("path", J::Arr(n.iter().map(|x| J::s(x)).collect())),
-                    ("source", J::s(&s)),
-                    ("target", J::s(&t)),
+                    ("from", J::s(&s)),
+                    ("to", J::s(&t)),
+                    ("arrows", J::Arr(n.iter().map(|x| J::s(x)).collect())),
                 ])
             })
             .collect();
-        doc_hex(F_PATH_CLASS, &J::obj(vec![("classes", J::Arr(arr))]))
+        doc_hex(F_PATH_CLASS_TABLE, &J::obj(vec![("classes", J::Arr(arr))]))
     }
 }
 
@@ -1167,11 +1170,11 @@ fn dec_meter(j: Option<&J>) -> Result<Meter, OErr> {
 // Request runner
 // ---------------------------------------------------------------------------
 
-/// Context strings folded into Σ's physical keys. Opaque to the oracle.
+/// Context values folded verbatim into Σ's physical keys. Opaque JSON to the oracle.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Context {
-    pub origin: String,
-    pub morphism: String,
+    pub origin: J,
+    pub morphism: J,
 }
 
 fn invalid(e: &OErr) -> J {
@@ -1254,14 +1257,14 @@ fn run_inner(bytes: &[u8]) -> Result<J, Stop> {
     let inst = dec_instance(inst_j, "$.instance")?;
     let ctx = match j.get("context") {
         None => Context {
-            origin: String::new(),
-            morphism: String::new(),
+            origin: J::s(""),
+            morphism: J::s(""),
         },
         Some(x) => {
             obj_fields(x, "$.context", &["origin", "morphism"])?;
             Context {
-                origin: dstr(req(x, "origin", "$.context")?, "$.context.origin")?,
-                morphism: dstr(req(x, "morphism", "$.context")?, "$.context.morphism")?,
+                origin: req(x, "origin", "$.context")?.clone(),
+                morphism: req(x, "morphism", "$.context")?.clone(),
             }
         }
     };

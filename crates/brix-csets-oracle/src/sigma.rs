@@ -63,8 +63,8 @@ pub fn generator_name(ctx: &Context, source: &(String, String), into: &str) -> S
     doc_hex(
         F_SIGMA_GENERATOR,
         &J::obj(vec![
-            ("origin", J::s(&ctx.origin)),
-            ("morphism", J::s(&ctx.morphism)),
+            ("origin", ctx.origin.clone()),
+            ("morphism", ctx.morphism.clone()),
             ("source", enc_id(&source.0, &source.1)),
             ("into_relation", J::s(into)),
         ]),
@@ -88,8 +88,8 @@ pub fn class_key_digest(ctx: &Context, relation: &str, members: &[Member]) -> St
     doc_hex(
         F_SIGMA_CLASS_KEY,
         &J::obj(vec![
-            ("origin", J::s(&ctx.origin)),
-            ("morphism", J::s(&ctx.morphism)),
+            ("origin", ctx.origin.clone()),
+            ("morphism", ctx.morphism.clone()),
             ("relation", J::s(relation)),
             ("members", J::Arr(arr)),
         ]),
@@ -291,7 +291,17 @@ pub fn sigma(
     for (d, roots) in &by_rel {
         let cands: Vec<(usize, BTreeSet<String>)> = roots
             .iter()
-            .map(|r| (*r, classes[r].iter().map(|t| t.1.clone()).collect()))
+            .map(|r| {
+                // Candidate keys: the keys of the class's identity-path members, i.e. source rows
+                // that land in `d` themselves. Path images of other rows are not candidates
+                // (DISAGREEMENT 4).
+                let ids: BTreeSet<String> = classes[r]
+                    .iter()
+                    .filter(|t| ps.list[t.2].names.is_empty())
+                    .map(|t| t.1.clone())
+                    .collect();
+                (*r, ids)
+            })
             .collect();
         for (r, cs) in &cands {
             let mut members: Vec<Member> = classes[r]
