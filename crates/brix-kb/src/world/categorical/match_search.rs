@@ -732,6 +732,9 @@ pub struct PinnedStore {
     policy: Option<D>,
     /// Explicit caller-attested coordinates for controlled in-memory snapshots.
     trusted_memory_ids: Option<WorldIds>,
+    /// Directory of the managed world behind a proof-world store (lane P:
+    /// gate rechecks replay the retained records under it).
+    root: Option<std::path::PathBuf>,
 }
 
 impl std::fmt::Debug for PinnedStore {
@@ -747,6 +750,7 @@ impl PinnedStore {
             source: Source::Memory(pins),
             policy: None,
             trusted_memory_ids: None,
+            root: None,
         }
     }
 
@@ -768,6 +772,7 @@ impl PinnedStore {
             source: Source::Memory(pins),
             policy: None,
             trusted_memory_ids: Some(ids),
+            root: None,
         })
     }
 
@@ -787,6 +792,7 @@ impl PinnedStore {
             source: Source::World(Box::new(world)),
             policy: None,
             trusted_memory_ids: None,
+            root: None,
         }
     }
 
@@ -812,6 +818,7 @@ impl PinnedStore {
                 source: Source::ProofWorld(Box::new(world)),
                 policy: None,
                 trusted_memory_ids: None,
+                root: Some(root.to_path_buf()),
             },
             ids,
         ))
@@ -819,7 +826,7 @@ impl PinnedStore {
 
     /// Check both pins in the history named by the HEAD captured when this
     /// reader opened. Historical plans remain verifiable for exact retries.
-    pub(super) fn verify_proof_history(
+    pub(crate) fn verify_proof_history(
         &self,
         origin: Pin,
         target: Pin,
@@ -861,6 +868,16 @@ impl PinnedStore {
             next = revision.previous_revision_digest;
         }
         Ok(Run::Finished(()))
+    }
+
+    /// Directory of the managed world behind this store, when it has one.
+    pub(crate) fn world_root(&self) -> Option<&std::path::Path> {
+        self.root.as_deref()
+    }
+
+    /// Whether this store reads an authenticated proof-policy world.
+    pub(crate) fn is_proof_world(&self) -> bool {
+        matches!(&self.source, Source::ProofWorld(_))
     }
 
     /// Bind the policy identity this store attests for world-backed scans.

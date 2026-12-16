@@ -10,8 +10,8 @@
 //! pair. An unchanged-value decision is still reported with its exact-pin
 //! receipt expired and the destination `Pending`.
 use super::super::decision_deps::{
-    record_decision_deps, verify_decision_deps, DecisionDepError, DecisionDepRequest, DecisionDeps,
-    DecisionReadMode, VerifiedDecisionDeps,
+    record_decision_deps, static_footprint, verify_decision_deps, DecisionDepError,
+    DecisionDepRequest, DecisionDeps, DecisionReadMode, VerifiedDecisionDeps,
 };
 use super::super::transition_contract::{
     doc_ref, DepError, Extent, Id, Limit, Map, Meter, Pin, Point, ReadMode, Ref, Run, D,
@@ -26,6 +26,7 @@ use super::transport::{
     AtGrade, ClaimImpact, ClaimRef, Destination, EvidenceValidity, Membership, GRADE_REPLAYED,
 };
 use brix_canon::{CanonWriter, Domain};
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 fn map_err(e: DecisionDepError) -> DepError {
@@ -44,9 +45,28 @@ fn werr(e: WorldError) -> DepError {
     }
 }
 
-/// Adapt a VERIFIED I0 record into the F6 footprint at its pin.
+/// Adapt a VERIFIED I0 record into the F6 footprint at its pin (whole base).
 pub fn adapt(v: &VerifiedDecisionDeps) -> Deps {
+    adapt_with(v, None)
+}
+
+/// As [`adapt`], narrowed to the persisted relations the decision can read
+/// (`Precision::Relation`). `None` keeps the whole-base footprint.
+pub fn adapt_precise(
+    v: &VerifiedDecisionDeps,
+    footprint: Option<&std::collections::BTreeSet<String>>,
+) -> Deps {
+    adapt_with(v, footprint)
+}
+
+fn adapt_with(
+    v: &VerifiedDecisionDeps,
+    footprint: Option<&std::collections::BTreeSet<String>>,
+) -> Deps {
     let rec = v.record();
+    let keep = |relation: &str| {
+        footprint.is_none_or(|f| f.contains(relation)) || relation == "@decision-index"
+    };
     let at = Point::Published(rec.request.pin);
     let locus = Locus {
         side: ReadSide::Source,
@@ -65,6 +85,7 @@ pub fn adapt(v: &VerifiedDecisionDeps) -> Deps {
             .rows
             .iter()
             .chain(std::iter::once(&rec.decision_lookup))
+            .filter(|r| keep(&r.relation))
             .map(|r| ReadRow {
                 locus: locus.clone(),
                 row: Id {
@@ -76,6 +97,7 @@ pub fn adapt(v: &VerifiedDecisionDeps) -> Deps {
         scans: rec
             .scans
             .iter()
+            .filter(|s| keep(&s.relation))
             .map(|s| ScanRead {
                 locus: locus.clone(),
                 extent: Extent::All {
@@ -276,7 +298,15 @@ pub fn decision_impact(
                 None,
             ),
             Ok(Run::Unfinished(s)) => return Ok(Run::Unfinished(s)),
-            Ok(Run::Finished(v)) => (classify(&adapt(&v), &delta), Some(v)),
+            Ok(Run::Finished(v)) => {
+                // Narrow to the relations the decision can read when the
+                // lowered graph closes soundly; otherwise keep the whole base.
+                let precise = static_footprint(root, source).ok().flatten();
+                (
+                    classify(&adapt_precise(&v, precise.as_ref()), &delta),
+                    Some(v),
+                )
+            }
         },
     };
     // Independent recomputation at the destination decides Changed.
@@ -285,6 +315,14 @@ pub fn decision_impact(
         Run::Finished(r) => r,
     };
     let after_target = outcome_digest(&dest_rec);
+    // Safety net for the narrowed footprint: a `Stable` verdict contradicted
+    // by the independent destination recomputation means the static closure
+    // missed a read. Never report it.
+    if let (ValueImpact::Stable, Some(v)) = (&value_impact, &src_verified) {
+        if outcome_digest(v.record()) != after_target {
+            value_impact = ValueImpact::unknown("footprint_contradicted_by_recomputation");
+        }
+    }
     if let (ValueImpact::MayChange { .. }, Some(v)) = (&value_impact, &src_verified) {
         let before = outcome_digest(v.record());
         if before != after_target {
@@ -370,4 +408,139 @@ pub fn decision_impact(
         }),
         destination,
     }))
+}
+
+// ---------------------------------------------------------------------------
+// Lane P: how a program's decision targets moved between two exact pins
+// (Studio acceptance, step 3). Reads only; every pin is checked against the
+// world's own journal.
+// ---------------------------------------------------------------------------
+
+/// One decision claim named by the caller: `decide` over `entity`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionSubject {
+    pub decide: String,
+    pub entity: String,
+}
+
+/// What a decision settled to at one pin.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionSettlement {
+    pub candidate: String,
+    /// Rendered settled value (display only).
+    pub value: String,
+    /// Support count of the winning candidate.
+    pub supports: usize,
+    /// Contributing facts grouped by base relation.
+    pub support_groups: std::collections::BTreeMap<String, usize>,
+    /// The exact pin this settlement is evidence for. Evidence for it is
+    /// valid at this pin only.
+    #[serde(with = "super::super::transition_contract::pin_strict")]
+    pub evidence_pin: Pin,
+}
+
+/// The movement of one decision claim between two pins.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionChange {
+    pub subject: DecisionSubject,
+    pub before: Option<DecisionSettlement>,
+    pub after: Option<DecisionSettlement>,
+    /// `Disappeared`: an old target with no winner now. `Appeared`: a new
+    /// target. `PresentBoth`: settled at both pins.
+    pub membership: Membership,
+    pub candidate_changed: bool,
+    pub support_changed: bool,
+    /// The evidence pin differs between the two sides (always so for a
+    /// claim present at both: evidence never transfers).
+    pub evidence_pin_changed: bool,
+}
+
+fn settlement(
+    world: &WorldSession,
+    pin: Pin,
+    subject: &DecisionSubject,
+) -> Result<Option<DecisionSettlement>, DepError> {
+    let Some(e) = world
+        .historical_explain_decision_for(pin.revision_seq, &subject.decide, &subject.entity)
+        .map_err(werr)?
+    else {
+        return Ok(None);
+    };
+    let Some(candidate) = e.winning_candidate.clone() else {
+        return Ok(None);
+    };
+    let mut groups = std::collections::BTreeMap::new();
+    for (relation, _) in &e.contributing_facts {
+        *groups.entry(relation.clone()).or_insert(0usize) += 1;
+    }
+    let supports = e
+        .candidates
+        .iter()
+        .find(|c| c.winning)
+        .map_or(0, |c| c.supports_count);
+    Ok(Some(DecisionSettlement {
+        candidate,
+        value: format!("{:?}", e.value),
+        supports,
+        support_groups: groups,
+        evidence_pin: pin,
+    }))
+}
+
+/// Report how each named decision claim moved from `from` to `to` in the
+/// program world at `root`. Disappeared old membership targets, new targets,
+/// grouped support and evidence-pin changes are all surfaced per subject.
+pub fn decision_changes(
+    root: &Path,
+    from: Pin,
+    to: Pin,
+    subjects: &[DecisionSubject],
+    m: &mut Meter,
+) -> Result<Run<Vec<DecisionChange>>, DepError> {
+    let world = WorldSession::open_for_views(root).map_err(werr)?;
+    for pin in [&from, &to] {
+        if let Err(l) = super::super::projection::check_program_pin(&world, pin, m)? {
+            return unfinished(l);
+        }
+    }
+    if from.revision_seq >= to.revision_seq {
+        return Err(DepError::Invalid {
+            reason: "pins are not a forward pair".into(),
+        });
+    }
+    let mut out = Vec::new();
+    for s in subjects {
+        if let Err(l) = m.charge(Limit::Work, 1) {
+            return unfinished(l);
+        }
+        let before = settlement(&world, from, s)?;
+        let after = settlement(&world, to, s)?;
+        let membership = match (&before, &after) {
+            (Some(_), Some(_)) => Membership::PresentBoth,
+            (None, Some(_)) => Membership::Appeared,
+            (Some(_), None) => Membership::Disappeared,
+            (None, None) => Membership::Unknown,
+        };
+        let candidate_changed = match (&before, &after) {
+            (Some(b), Some(a)) => b.candidate != a.candidate || b.value != a.value,
+            _ => false,
+        };
+        let support_changed = match (&before, &after) {
+            (Some(b), Some(a)) => b.supports != a.supports || b.support_groups != a.support_groups,
+            _ => false,
+        };
+        out.push(DecisionChange {
+            subject: s.clone(),
+            evidence_pin_changed: before.is_some() && after.is_some(),
+            before,
+            after,
+            membership,
+            candidate_changed,
+            support_changed,
+        });
+    }
+    Ok(Run::Finished(out))
 }

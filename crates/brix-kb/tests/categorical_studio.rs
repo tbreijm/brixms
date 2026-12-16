@@ -13,9 +13,15 @@ use brix_kb::world::categorical::{Catalogue, PinnedStore};
 use brix_kb::world::impact::classify::{
     ClaimEvaluator, ClaimKey, ClaimKind, Evaluated, Extractors, ReadView, ValueImpact,
 };
-use brix_kb::world::impact::delta::VerifiedEdge;
+use brix_kb::world::impact::decision::{decision_changes, decision_impact, DecisionSubject};
+use brix_kb::world::impact::delta::{Edge, Edit, VerifiedEdge};
 use brix_kb::world::impact::transport::{
-    impact_edge, record_deps, ClaimRef, ClaimSource, Inventory, InventoryScope, Membership,
+    impact_edge, record_deps, ClaimRef, ClaimSource, Destination, Inventory, InventoryScope,
+    Membership,
+};
+use brix_kb::world::projection::{
+    build_projection_receipt, projected_impact, verify_projection, FootprintImpact, MemoryProgram,
+    ProjectionMap, ProjectionReceipt, ProjectionTarget, RelationMap, WorldProgram,
 };
 use brix_kb::world::transition_contract::{doc_ref, Limit, Meter, MeterLimits, Pin, Run};
 use brix_kb::world::transition_contract::{Point, ReadMode, Ref, WorldIds};
@@ -2508,15 +2514,6 @@ fn studio_sources(root: &Path) -> BTreeMap<String, String> {
     out
 }
 
-fn studio_relation(managed: &str) -> Option<&'static str> {
-    match managed {
-        "motif" => Some("catalogue::motifs"),
-        "use" => Some("catalogue::motif_uses"),
-        "song" => Some("identity::songs"),
-        _ => None, // the directive and managed-only attributes have no Studio form
-    }
-}
-
 fn studio_op(relation: &str, key: &str, tuple: Value) -> WorldBatchOp {
     WorldBatchOp::Upsert {
         relation: relation.into(),
@@ -2525,35 +2522,58 @@ fn studio_op(relation: &str, key: &str, tuple: Value) -> WorldBatchOp {
     }
 }
 
-/// Test-local row projection (NOT F8): mapped upserts/removals between two
-/// managed row maps. `status` has no Studio field.
-fn project(before: &Rows, after: &Rows) -> Vec<WorldBatchOp> {
-    let mut ops = Vec::new();
-    for (rid, f) in after {
-        if before.get(rid) == Some(f) {
-            continue;
-        }
-        let Some(rel) = studio_relation(&rid.relation) else {
-            continue;
-        };
-        let mut obj = serde_json::Map::new();
-        obj.insert("id".into(), Value::String(rid.key.clone()));
-        for (k, v) in f {
-            if k != "status" {
-                obj.insert(k.clone(), Value::String(v.clone()));
+/// CQ-S1, decided: the managed `status` attribute and the `cons` directive
+/// relation have no Studio form, and the map SAYS so (a declared drop and a
+/// declared exclusion), instead of a test helper silently skipping them.
+fn studio_map() -> ProjectionMap {
+    let rm = |source: &str, dest: &str, fields: &[&str], dropped: &[&str]| RelationMap {
+        source: source.into(),
+        dest: dest.into(),
+        key_field: "id".into(),
+        fields: fields.iter().map(|f| ((*f).into(), (*f).into())).collect(),
+        dropped_fields: dropped.iter().map(|f| (*f).into()).collect(),
+    };
+    ProjectionMap {
+        relations: vec![
+            rm("motif", "catalogue::motifs", &[], &["status"]),
+            rm("use", "catalogue::motif_uses", &["motif", "song"], &[]),
+            rm("song", "identity::songs", &[], &[]),
+        ],
+        excluded_relations: BTreeSet::from(["cons".to_string()]),
+    }
+}
+
+fn ops_of_edits(edits: &[Edit]) -> Vec<WorldBatchOp> {
+    edits
+        .iter()
+        .map(|e| match &e.new {
+            Some(fields) => {
+                let obj: serde_json::Map<String, Value> = fields
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+                    .collect();
+                studio_op(&e.id.relation, &e.id.key, Value::Object(obj))
             }
-        }
-        ops.push(studio_op(rel, &rid.key, Value::Object(obj)));
+            None => WorldBatchOp::Remove {
+                relation: e.id.relation.clone(),
+                key: WorldKey::from_str(&e.id.key),
+            },
+        })
+        .collect()
+}
+
+/// The mapped upserts/removals between two managed row maps, driven by the
+/// declared map (not by a test-local filter).
+fn project(map: &ProjectionMap, before: &Rows, after: &Rows) -> Vec<WorldBatchOp> {
+    ops_of_edits(&map.mapped_edits(before, after))
+}
+
+fn studio_pin(w: &brix_kb::world::WorldSession) -> Pin {
+    Pin {
+        manifest_digest: w.manifest().digest(),
+        revision_seq: w.current_revision(),
+        revision_digest: w.current_revision_digest().unwrap(),
     }
-    for rid in before.keys() {
-        if let (false, Some(rel)) = (after.contains_key(rid), studio_relation(&rid.relation)) {
-            ops.push(WorldBatchOp::Remove {
-                relation: rel.into(),
-                key: WorldKey::from_str(&rid.key),
-            });
-        }
-    }
-    ops
 }
 
 fn variant(nominal: &str, name: &str) -> Value {
@@ -2637,12 +2657,13 @@ fn studio_full_program_replay_member_on_canonical_and_pin_bound_evidence() {
         .apply_batch(WorldBatch::new(
             0,
             "seed",
-            project(&Rows::new(), &start)
+            project(&studio_map(), &Rows::new(), &start)
                 .into_iter()
                 .chain(occurrence_inputs())
                 .collect(),
         ))
         .unwrap();
+    let q_before = studio_pin(&world);
     assert_eq!(
         winner(
             &world,
@@ -2667,7 +2688,7 @@ fn studio_full_program_replay_member_on_canonical_and_pin_bound_evidence() {
         )
         .unwrap();
     // Wrong before-pin at the world layer: refused, nothing applied.
-    let ops = project(&start, &target);
+    let ops = project(&studio_map(), &start, &target);
     assert!(!ops.is_empty());
     assert!(world
         .apply_batch(WorldBatch::new(
@@ -2685,6 +2706,7 @@ fn studio_full_program_replay_member_on_canonical_and_pin_bound_evidence() {
     let after = world
         .apply_batch(WorldBatch::new(before.revision_seq, "cutover", ops))
         .unwrap();
+    let q_after = studio_pin(&world);
     for song in ["song-a", "song-b"] {
         assert_eq!(
             winner(&world, "catalogue::motif_membership", &dkey(song, NEW)).as_deref(),
@@ -2747,24 +2769,687 @@ fn studio_full_program_replay_member_on_canonical_and_pin_bound_evidence() {
         rep.committed.last().unwrap().child.manifest_digest,
         before_manifest(&reopened)
     );
+
+    // ---- G5: the typed F8 projection, recomputed from both worlds' rows at
+    // the exact pins (managed HEAD is revision 3, the Studio pins are 1 and 2:
+    // equal sequence numbers would mean nothing across worlds).
+    let m = studio_map();
+    let edge = Edge {
+        parent: s.goal.origin,
+        child: rep.committed.last().unwrap().child,
+    };
+    let (store, _) = PinnedStore::open_proof_world(&root).unwrap();
+    let programs = WorldProgram {
+        root: decision_root.clone(),
+    };
+    let receipt =
+        fin(
+            build_projection_receipt(&store, &programs, &m, edge, q_before, q_after, &mut big())
+                .unwrap(),
+        );
+    let expected = ProjectionTarget {
+        source: edge,
+        program_before: q_before,
+        program_after: q_after,
+        mapping: doc_ref(&m).unwrap(),
+        required_scope: InventoryScope::RegisteredWorld,
+    };
+    let vp =
+        fin(verify_projection(&store, &programs, &expected, &receipt, &m, &mut big()).unwrap());
+    assert!(
+        vp.excluded_relations().contains("cons"),
+        "declared, not silent"
+    );
+    assert!(vp.source_gaps().is_empty() && vp.destination_gaps().is_empty());
+    let removed: Vec<_> = vp
+        .mapped_delta()
+        .iter()
+        .filter(|e| e.new.is_none())
+        .map(|e| e.id.key.as_str())
+        .collect();
+    assert!(removed.contains(&"use-a-old") && removed.contains(&"use-b-old"));
+    // A wrong before-pin is refused by the projection too.
+    let mut wrong = expected.clone();
+    wrong.program_before = q_after;
+    assert!(verify_projection(&store, &programs, &wrong, &receipt, &m, &mut big()).is_err());
+
+    // ---- Step 3: decision and data claims, graded only at the Studio pins.
+    let subjects: Vec<DecisionSubject> = ["song-a", "song-b"]
+        .iter()
+        .flat_map(|song| {
+            [OLD, NEW].map(|motif| DecisionSubject {
+                decide: "catalogue::motif_membership".into(),
+                entity: dkey(song, motif),
+            })
+        })
+        .chain([DecisionSubject {
+            decide: "claims::standing".into(),
+            entity: "occurrence-review".into(),
+        }])
+        .collect();
+    let changes =
+        fin(decision_changes(&decision_root, q_before, q_after, &subjects, &mut big()).unwrap());
+    for song in ["song-a", "song-b"] {
+        let of = |motif: &str| {
+            changes
+                .iter()
+                .find(|c| c.subject.entity == dkey(song, motif))
+                .unwrap()
+        };
+        // The old membership target DISAPPEARED, the new one APPEARED.
+        assert_eq!(of(OLD).membership, Membership::Disappeared, "{song}");
+        assert_eq!(of(NEW).membership, Membership::Appeared, "{song}");
+        assert_eq!(of(OLD).before.as_ref().unwrap().candidate, "member");
+        assert_eq!(of(NEW).after.as_ref().unwrap().candidate, "member");
+        // Evidence for each side names its own pin only.
+        assert_eq!(of(OLD).before.as_ref().unwrap().evidence_pin, q_before);
+        assert_eq!(of(NEW).after.as_ref().unwrap().evidence_pin, q_after);
+    }
+    let review = changes
+        .iter()
+        .find(|c| c.subject.entity == "occurrence-review")
+        .unwrap();
+    assert_eq!(review.membership, Membership::PresentBoth);
+    assert_eq!(review.after.as_ref().unwrap().candidate, "established");
+    assert!(review.evidence_pin_changed, "evidence never transfers");
+    assert!(
+        review.after.as_ref().unwrap().evidence_pin != review.before.as_ref().unwrap().evidence_pin
+    );
+    // occurrence-review is a data claim: with no complete verified record its
+    // impact is Unknown (never Stable); the destination judgment is separate.
+    let req_at = |pin: Pin| {
+        let snap = reopened.pin_revision(pin.revision_seq).unwrap();
+        brix_kb::world::decision_deps::DecisionDepRequest {
+            pin,
+            program,
+            exec_profile: snap.revision.exec_profile_digest.unwrap().to_hex(),
+            decide: "claims::standing".into(),
+            entity: "occurrence-review".into(),
+        }
+    };
+    let (rq_before, rq_after) = (req_at(q_before), req_at(q_after));
+    let none =
+        fin(decision_impact(&decision_root, &rq_before, q_after, None, None, &mut big()).unwrap());
+    assert!(
+        matches!(none.value_impact, ValueImpact::Unknown { .. }),
+        "no verified record -> Unknown, got {:?}",
+        none.value_impact
+    );
+    assert!(matches!(none.destination, Destination::Pending { .. }));
+    // An actual fresh settlement at the destination is reported SEPARATELY and
+    // does not upgrade the source-side Unknown.
+    let fresh_rec = match brix_kb::world::decision_deps::record_decision_deps(
+        &decision_root,
+        &rq_after,
+        &mut big(),
+    )
+    .unwrap()
+    {
+        Run::Finished(r) => r,
+        _ => panic!("unfinished"),
+    };
+    let fresh = fin(decision_impact(
+        &decision_root,
+        &rq_before,
+        q_after,
+        None,
+        Some(&fresh_rec),
+        &mut big(),
+    )
+    .unwrap());
+    assert!(matches!(fresh.value_impact, ValueImpact::Unknown { .. }));
+    assert!(
+        matches!(fresh.destination, Destination::Established { ref grade } if grade.at == q_after),
+        "{:?}",
+        fresh.destination
+    );
 }
 
 fn before_manifest(w: &brix_kb::world::WorldSession) -> Digest {
     w.manifest().digest()
 }
-/// F8 is not in this tree (no `ProjectionReceipt`, no `verify_projection`): the
-/// named projection and membership acceptance tests are registered but cannot be
-/// written without faking the verifier. See LANE-REPORT gap G5.
-#[test]
-#[ignore = "F8 ProjectionReceipt/verify_projection absent from brix-kb"]
-fn studio_projection_cannot_substitute_empty_map_or_wrong_before_pin() {
-    unimplemented!("needs F8 ProjectionReceipt");
+// ---------------------------------------------------------------------------
+// F8 on the Studio fixture, with claims evaluated in the PROGRAM world
+// ---------------------------------------------------------------------------
+
+fn dpin(n: u64) -> Pin {
+    Pin {
+        manifest_digest: Digest::from_bytes([50; 32]),
+        revision_seq: n,
+        revision_digest: Digest::from_bytes([60 + n as u8; 32]),
+    }
+}
+fn dkind(kind: ClaimKind, name: &str, entity: &str) -> ClaimKey {
+    ClaimKey {
+        kind,
+        name: name.into(),
+        entity: entity.into(),
+        params: Digest::from_bytes([0; 32]),
+    }
+}
+fn count_digest(n: usize) -> Digest {
+    let mut w = CanonWriter::new();
+    w.write_tag("studio.count");
+    w.write_uint(n as u64);
+    w.digest(Domain::Value)
+}
+
+/// Studio `motif_membership(song, motif)`: exists while the song has a use of
+/// the motif; its value is the number of such uses.
+struct StudioMembership;
+impl ClaimEvaluator for StudioMembership {
+    fn kind(&self) -> ClaimKind {
+        ClaimKind::Decision
+    }
+    fn identity(&self) -> Digest {
+        Digest::from_bytes([88; 32])
+    }
+    fn enumerate(&self, rows: &Rows) -> Option<Vec<ClaimKey>> {
+        let keys: BTreeSet<String> = rows
+            .iter()
+            .filter(|(i, _)| i.relation == "catalogue::motif_uses")
+            .map(|(_, f)| dkey(&f["song"], &f["motif"]))
+            .collect();
+        Some(
+            keys.into_iter()
+                .map(|k| dkind(ClaimKind::Decision, "motif_membership", &k))
+                .collect(),
+        )
+    }
+    fn evaluate(&self, k: &ClaimKey, view: &mut ReadView<'_>) -> Evaluated {
+        let pair: Vec<String> = serde_json::from_str(&k.entity).unwrap();
+        let n = view
+            .incoming(
+                "catalogue::motif_uses",
+                "song",
+                &pair[0],
+                ReadMode::Aggregate,
+            )
+            .into_iter()
+            .filter(|(_, f)| f["motif"] == pair[1])
+            .count();
+        if n == 0 {
+            Evaluated::Absent
+        } else {
+            Evaluated::Value(count_digest(n))
+        }
+    }
+}
+
+/// Studio `uses_of(motif)`: an AGGREGATE that exists for every motif and is
+/// empty (count 0) until a use arrives. Its claim registry is a Studio row
+/// (`claims::registry/uses_of`); without it the claim space cannot be listed.
+struct UsesOf;
+impl ClaimEvaluator for UsesOf {
+    fn kind(&self) -> ClaimKind {
+        ClaimKind::DataClaim
+    }
+    fn identity(&self) -> Digest {
+        Digest::from_bytes([89; 32])
+    }
+    fn enumerate(&self, rows: &Rows) -> Option<Vec<ClaimKey>> {
+        if !rows.contains_key(&id("claims::registry", "uses_of")) {
+            return None;
+        }
+        Some(
+            rows.keys()
+                .filter(|i| i.relation == "catalogue::motifs")
+                .map(|i| dkind(ClaimKind::DataClaim, "uses_of", &i.key))
+                .collect(),
+        )
+    }
+    fn evaluate(&self, k: &ClaimKey, view: &mut ReadView<'_>) -> Evaluated {
+        if view.get("catalogue::motifs", &k.entity).is_none() {
+            return Evaluated::Absent;
+        }
+        let n = view
+            .incoming(
+                "catalogue::motif_uses",
+                "motif",
+                &k.entity,
+                ReadMode::Aggregate,
+            )
+            .len();
+        Evaluated::Value(count_digest(n))
+    }
+}
+fn studio_extractors() -> Extractors {
+    let mut e = Extractors::new();
+    e.register(Box::new(StudioMembership));
+    e.register(Box::new(UsesOf));
+    e
+}
+
+/// Retained dependency records for the program world's claims, per point.
+#[derive(Default)]
+struct ProgramHints {
+    blobs: BTreeMap<Ref, Vec<u8>>,
+    inv: BTreeMap<String, Inventory>,
+}
+impl ProgramHints {
+    fn retain(&mut self, ex: &Extractors, rows: &Rows, at: &Point) {
+        let mut claims = Vec::new();
+        for e in ex.all() {
+            for k in e.enumerate(rows).unwrap_or_default() {
+                if let Some(r) = record_deps(ex, &k, rows, at).unwrap() {
+                    self.blobs.insert(r.reference.clone(), r.bytes);
+                    claims.push(r.claim);
+                }
+            }
+        }
+        self.inv.insert(
+            serde_json::to_string(at).unwrap(),
+            Inventory {
+                scope: InventoryScope::RegisteredWorld,
+                claims,
+                complete: true,
+                missing_scopes: BTreeSet::new(),
+            },
+        );
+    }
+}
+impl ClaimSource for ProgramHints {
+    fn inventory(&self, at: &Point) -> Inventory {
+        self.inv
+            .get(&serde_json::to_string(at).unwrap())
+            .cloned()
+            .unwrap_or(Inventory {
+                scope: InventoryScope::RegisteredWorld,
+                claims: vec![],
+                complete: false,
+                missing_scopes: BTreeSet::new(),
+            })
+    }
+    fn retained_deps(&self, c: &ClaimRef) -> Option<Ref> {
+        c.evidence.clone()
+    }
+    fn blob(&self, r: &Ref) -> Option<Vec<u8>> {
+        self.blobs.get(r).cloned()
+    }
+}
+
+fn mrow(motif: &str, status: &str) -> (RowId, BTreeMap<String, String>) {
+    (id("motif", motif), fields(&[("status", status)]))
+}
+fn sref(song: &str) -> (RowId, BTreeMap<String, String>) {
+    (id("song", song), fields(&[]))
+}
+
+/// Managed before/after rows: song-a moves off the draft motif, song-keep is
+/// untouched, the draft motif stays (so its aggregate empties).
+fn managed_pair() -> (Rows, Rows) {
+    let common = [
+        mrow(OLD, "draft"),
+        mrow(NEW, "canonical"),
+        mrow("alt-motif", "canonical"),
+        (
+            id("cons", "cons-1"),
+            fields(&[("from", OLD), ("into", NEW)]),
+        ),
+        sref("song-a"),
+        sref("song-keep"),
+        (id("use", "use-keep"), use_row("alt-motif", "song-keep")),
+    ];
+    let mut before: Rows = common.iter().cloned().collect();
+    before.insert(id("use", "use-a-old"), use_row(OLD, "song-a"));
+    let mut after: Rows = common.iter().cloned().collect();
+    after.insert(id("use", "use-a-new"), use_row(NEW, "song-a"));
+    (before, after)
+}
+
+struct F8Fixture {
+    store: PinnedStore,
+    program: MemoryProgram,
+    edge: Edge,
+    q0: Pin,
+    q1: Pin,
+    p0_rows: Rows,
+    managed_before: Rows,
+    managed_after: Rows,
+}
+
+/// `registry_before`: whether the program's claim registry row exists at the
+/// before endpoint (it always exists at the after endpoint).
+fn f8_fixture(_verified_with: &ProjectionMap, registry_before: bool) -> F8Fixture {
+    // The program world holds what it holds; the map used to VERIFY may be
+    // narrower than the world's real correspondence.
+    let m = &studio_map();
+    let (mb, ma) = managed_pair();
+    let (s0, s1) = (dpin(10), dpin(11));
+    let store = memory_store((s0, &mb), (s1, &ma));
+    let extra = |registry: bool| -> Rows {
+        let mut x = Rows::from([(
+            id("claims::claims", "occurrence-review"),
+            fields(&[("id", "occurrence-review"), ("value", OLD)]),
+        )]);
+        if registry {
+            x.insert(
+                id("claims::registry", "uses_of"),
+                fields(&[("id", "uses_of")]),
+            );
+        }
+        x
+    };
+    let mut p0 = m.apply(&mb).rows;
+    p0.extend(extra(registry_before));
+    let mut p1 = m.apply(&ma).rows;
+    p1.extend(extra(true));
+    let (q0, q1) = (dpin(1), dpin(2));
+    F8Fixture {
+        store,
+        program: MemoryProgram(vec![(q0, p0.clone()), (q1, p1)]),
+        edge: Edge {
+            parent: s0,
+            child: s1,
+        },
+        q0,
+        q1,
+        p0_rows: p0,
+        managed_before: mb,
+        managed_after: ma,
+    }
+}
+
+fn f8_target(fx: &F8Fixture, m: &ProjectionMap) -> ProjectionTarget {
+    ProjectionTarget {
+        source: fx.edge,
+        program_before: fx.q0,
+        program_after: fx.q1,
+        mapping: doc_ref(m).unwrap(),
+        required_scope: InventoryScope::RegisteredWorld,
+    }
+}
+fn f8_receipt(fx: &F8Fixture, m: &ProjectionMap) -> ProjectionReceipt {
+    fin(
+        build_projection_receipt(&fx.store, &fx.program, m, fx.edge, fx.q0, fx.q1, &mut big())
+            .unwrap(),
+    )
 }
 
 #[test]
-#[ignore = "F8 ProjectionReceipt and wire-level membership for Studio decision claims absent"]
+fn studio_projection_cannot_substitute_empty_map_or_wrong_before_pin() {
+    let m = studio_map();
+    let fx = f8_fixture(&m, true);
+    let t = f8_target(&fx, &m);
+    let r = f8_receipt(&fx, &m);
+    let verify = |t: &ProjectionTarget, r: &ProjectionReceipt, m: &ProjectionMap| {
+        verify_projection(&fx.store, &fx.program, t, r, m, &mut big())
+            .map(fin)
+            .map_err(|e| format!("{e:?}"))
+    };
+    // (1) A mapped DELETION verifies: use-a-old is gone from the program too.
+    let vp = verify(&t, &r, &m).expect("the genuine receipt verifies");
+    let gone = vp
+        .mapped_delta()
+        .iter()
+        .find(|e| e.id == id("catalogue::motif_uses", "use-a-old"))
+        .expect("the deletion is in the verified delta");
+    assert!(gone.old.is_some() && gone.new.is_none());
+    assert!(vp.excluded_relations().contains("cons"));
+
+    // (2) Empty-map substitution: rejected, whether or not the consumer's
+    // expectation is talked into naming the empty map as well.
+    let empty = ProjectionMap {
+        relations: vec![],
+        excluded_relations: BTreeSet::new(),
+    };
+    let e = verify(&t, &r, &empty).unwrap_err();
+    assert!(e.contains("mapping_document_mismatch"), "{e}");
+    let (mut te, mut re) = (t.clone(), r.clone());
+    te.mapping = doc_ref(&empty).unwrap();
+    re.mapping = te.mapping.clone();
+    let e = verify(&te, &re, &empty).unwrap_err();
+    assert!(e.contains("empty_map"), "{e}");
+
+    // (3) Wrong before-pin substitution: the AFTER pin offered as the before
+    // pin (the deleted use is already gone there), against the expectation ...
+    let mut rw = r.clone();
+    rw.program_before = fx.q1;
+    let e = verify(&t, &rw, &m).unwrap_err();
+    assert!(e.contains("program_before_pin_mismatch"), "{e}");
+    // ... and, if the expectation is rewritten to match, on content: the
+    // program world at that pin is not the mapped source's before state.
+    // (A forward pair needs a later after-pin; add one that only differs by a
+    // program-only row.)
+    let mut later = fx.program.0[1].1.clone();
+    later.insert(id("claims::claims", "later"), fields(&[("id", "later")]));
+    let q2 = dpin(3);
+    let mut pairs = fx.program.0.clone();
+    pairs.push((q2, later));
+    let prog2 = MemoryProgram(pairs);
+    let mut tw = t.clone();
+    tw.program_before = fx.q1;
+    tw.program_after = q2;
+    let rw2 = fin(
+        build_projection_receipt(&fx.store, &prog2, &m, fx.edge, fx.q1, q2, &mut big()).unwrap(),
+    );
+    let e = verify_projection(&fx.store, &prog2, &tw, &rw2, &m, &mut big())
+        .map(fin)
+        .map_err(|e| format!("{e:?}"))
+        .unwrap_err();
+    assert!(
+        e.contains("program_before_differs_from_mapped_source"),
+        "{e}"
+    );
+
+    // (4) A claim outside an EXPLICITLY partial map is Unknown (V-2): the
+    // map covers motifs and songs, and declares motif uses excluded.
+    let mut partial = studio_map();
+    partial.relations.retain(|r| r.source != "use");
+    partial.excluded_relations.insert("use".into());
+    let fp = f8_fixture(&partial, true);
+    let pt = f8_target(&fp, &partial);
+    let pr = f8_receipt(&fp, &partial);
+    let pv =
+        fin(verify_projection(&fp.store, &fp.program, &pt, &pr, &partial, &mut big()).unwrap());
+    assert!(pv.excluded_relations().contains("use"));
+    let uses = BTreeSet::from(["catalogue::motif_uses".to_string()]);
+    assert!(matches!(
+        pv.footprint(&uses),
+        FootprintImpact::Unknown { .. }
+    ));
+    assert_eq!(
+        pv.footprint(&BTreeSet::from(["catalogue::motifs".to_string()])),
+        FootprintImpact::Stable
+    );
+    // The program world DID change inside that footprint, but the verified
+    // projection cannot see it: no claim reading it may be Stable. Its
+    // dependency records are verified, yet the verdict is Unknown, not Stable.
+    let ex = studio_extractors();
+    let mut hints = ProgramHints::default();
+    hints.retain(&ex, &fp.p0_rows, &Point::Published(fp.q0));
+    let rep = fin(projected_impact(&pv, &ex, &hints, &mut big()).unwrap());
+    let keep = rep
+        .claims
+        .iter()
+        .find(|c| c.key.entity == dkey("song-keep", "alt-motif"))
+        .expect("the survivor claim");
+    match &keep.value_impact {
+        ValueImpact::Unknown { reasons } => assert!(reasons
+            .iter()
+            .any(|r| r.starts_with("outside_projection:catalogue::motif_uses"))),
+        other => panic!("outside the map must be Unknown, got {other:?}"),
+    }
+    // Control: with the FULL map the same survivor is Stable.
+    let mut hints = ProgramHints::default();
+    hints.retain(&ex, &fx.p0_rows, &Point::Published(fx.q0));
+    let rep = fin(projected_impact(&vp, &ex, &hints, &mut big()).unwrap());
+    let keep = rep
+        .claims
+        .iter()
+        .find(|c| c.key.entity == dkey("song-keep", "alt-motif"))
+        .unwrap();
+    assert_eq!(keep.value_impact, ValueImpact::Stable, "{keep:?}");
+}
+
+#[test]
 fn deleted_claim_and_unrechecked_survivor_have_distinct_wire_membership() {
-    unimplemented!("needs F8 ProjectionReceipt and Studio claim inventories");
+    let m = studio_map();
+    let ex = studio_extractors();
+    let report_for = |registry_before: bool| {
+        let fx = f8_fixture(&m, registry_before);
+        let vp = fin(verify_projection(
+            &fx.store,
+            &fx.program,
+            &f8_target(&fx, &m),
+            &f8_receipt(&fx, &m),
+            &m,
+            &mut big(),
+        )
+        .unwrap());
+        let mut hints = ProgramHints::default();
+        hints.retain(&ex, &fx.p0_rows, &Point::Published(fx.q0));
+        let rep = fin(projected_impact(&vp, &ex, &hints, &mut big()).unwrap());
+        (fx, rep)
+    };
+    let wire = |rep: &brix_kb::world::impact::transport::ImpactReport| -> Value {
+        serde_json::to_value(rep).unwrap()
+    };
+    let claim = |w: &Value, name: &str, entity: &str| -> Value {
+        w["claims"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["key"]["name"] == name && c["key"]["entity"] == entity)
+            .unwrap_or_else(|| panic!("no claim {name}/{entity}"))
+            .clone()
+    };
+
+    // ---- Scenario A: both endpoint registries verified.
+    let (fx, rep) = report_for(true);
+    let w = wire(&rep);
+    // Independent endpoint inventories: the expected key sets come from the
+    // managed rows directly, not from the production inventory code.
+    let expect = |rows: &Rows| -> BTreeSet<(String, String)> {
+        let mut out = BTreeSet::new();
+        for (i, f) in rows {
+            if i.relation == "use" {
+                out.insert(("motif_membership".into(), dkey(&f["song"], &f["motif"])));
+            }
+            if i.relation == "motif" {
+                out.insert(("uses_of".into(), i.key.clone()));
+            }
+        }
+        out
+    };
+    let got = |inv: &Inventory| -> BTreeSet<(String, String)> {
+        inv.claims
+            .iter()
+            .map(|c| (c.key.name.clone(), c.key.entity.clone()))
+            .collect()
+    };
+    assert_eq!(got(&rep.before_inventory), expect(&fx.managed_before));
+    assert_eq!(got(&rep.after_inventory), expect(&fx.managed_after));
+    assert!(rep.before_inventory.complete && rep.after_inventory.complete);
+
+    let gone = claim(&w, "motif_membership", &dkey("song-a", OLD));
+    let appeared = claim(&w, "motif_membership", &dkey("song-a", NEW));
+    let survivor = claim(&w, "motif_membership", &dkey("song-keep", "alt-motif"));
+    // The DELETED claim, the APPEARED member and the UNRECHECKED survivor are
+    // three distinct wire statements.
+    assert_eq!(gone["membership"], "disappeared");
+    assert_eq!(appeared["membership"], "appeared");
+    assert_eq!(survivor["membership"], "present_both");
+    assert!(gone["after"].is_null() && !gone["before"].is_null());
+    assert!(appeared["before"].is_null() && !appeared["after"].is_null());
+    // The survivor's value is Stable, yet nothing is rechecked at the
+    // destination: its destination grade is Pending, not Rechecked.
+    assert_eq!(survivor["value_impact"]["kind"], "stable");
+    assert_eq!(survivor["destination"]["kind"], "pending");
+    assert_eq!(
+        survivor["destination"]["reason"],
+        "destination_check_required"
+    );
+    // The deleted claim's old receipt is exact-pin at q0, never at q1.
+    assert_eq!(gone["receipt_valid_at"]["kind"], "exact_pin");
+    assert_eq!(
+        gone["receipt_valid_at"]["value"]["revision_seq"],
+        fx.q0.revision_seq
+    );
+    assert_ne!(gone["destination"]["kind"], "rechecked");
+    // The projected EMPTY aggregate gains members: uses_of(NEW) was 0.
+    let agg = claim(&w, "uses_of", NEW);
+    assert_eq!(agg["membership"], "present_both");
+    assert_eq!(agg["value_impact"]["kind"], "changed", "{agg}");
+    assert_ne!(agg["before"]["target_id"], agg["after"]["target_id"]);
+    // A draft aggregate that LOSES its only member is also Changed.
+    assert_eq!(claim(&w, "uses_of", OLD)["value_impact"]["kind"], "changed");
+    // The untouched aggregate stays Stable.
+    assert_eq!(
+        claim(&w, "uses_of", "alt-motif")["value_impact"]["kind"],
+        "stable"
+    );
+    // The all-stable summary is SUPPRESSED, and says why in numbers.
+    let sum = rep.summary();
+    assert!(!sum.all_stable);
+    assert_eq!((sum.appeared, sum.disappeared), (1, 1));
+    assert!(sum.changed >= 2 && sum.stable >= 2);
+    assert!(sum.registry_wide);
+
+    // ---- Scenario B: the BEFORE endpoint's claim registry is missing. The
+    // after-only members cannot be called "appeared": membership is Unknown,
+    // the endpoint is named incomplete, and the summary is not registry-wide.
+    let (_, rep_b) = report_for(false);
+    let wb = wire(&rep_b);
+    assert!(!rep_b.before_inventory.complete && rep_b.after_inventory.complete);
+    assert!(rep_b
+        .before_inventory
+        .missing_scopes
+        .iter()
+        .any(|s| s.contains("kind_not_enumerable")));
+    for c in wb["claims"].as_array().unwrap() {
+        assert_ne!(c["membership"], "appeared", "{c}");
+    }
+    // A claim only the verified AFTER registry lacks is still Disappeared.
+    assert_eq!(
+        claim(&wb, "motif_membership", &dkey("song-a", OLD))["membership"],
+        "disappeared"
+    );
+    assert_eq!(
+        claim(&wb, "motif_membership", &dkey("song-a", NEW))["membership"],
+        "unknown"
+    );
+    let sum_b = rep_b.summary();
+    assert!(!sum_b.all_stable && !sum_b.registry_wide);
+    assert!(sum_b.membership_unknown >= 1 && !sum_b.before_complete);
+
+    // ---- Control: an unrelated edge (a new song only) with verified
+    // registries on both endpoints is genuinely all-stable, so the summary
+    // above is suppressed by the data, not by construction.
+    let mut mb = fx.managed_before.clone();
+    mb.insert(id("song", "song-z"), fields(&[]));
+    let (s0, s1) = (dpin(20), dpin(21));
+    let store = memory_store((s0, &fx.managed_before), (s1, &mb));
+    let prog = {
+        let extra = Rows::from([(
+            id("claims::registry", "uses_of"),
+            fields(&[("id", "uses_of")]),
+        )]);
+        let mut a = m.apply(&fx.managed_before).rows;
+        a.extend(extra.clone());
+        let mut b = m.apply(&mb).rows;
+        b.extend(extra);
+        MemoryProgram(vec![(dpin(3), a), (dpin(4), b)])
+    };
+    let edge = Edge {
+        parent: s0,
+        child: s1,
+    };
+    let t = ProjectionTarget {
+        source: edge,
+        program_before: dpin(3),
+        program_after: dpin(4),
+        mapping: doc_ref(&m).unwrap(),
+        required_scope: InventoryScope::RegisteredWorld,
+    };
+    let r = fin(
+        build_projection_receipt(&store, &prog, &m, edge, dpin(3), dpin(4), &mut big()).unwrap(),
+    );
+    let vp = fin(verify_projection(&store, &prog, &t, &r, &m, &mut big()).unwrap());
+    let mut hints = ProgramHints::default();
+    hints.retain(&ex, &prog.0[0].1, &Point::Published(dpin(3)));
+    let calm = fin(projected_impact(&vp, &ex, &hints, &mut big()).unwrap());
+    assert!(calm.summary().all_stable, "{:?}", calm.summary());
 }
 
 // ---------------------------------------------------------------------------

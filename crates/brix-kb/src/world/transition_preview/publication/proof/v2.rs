@@ -1671,6 +1671,165 @@ fn rebuild(request: &UnitRequest) -> Result<UnitRequest, PreviewError> {
     )
 }
 
+/// One gate's judgment as replayed from a unit (lane P: `recheck_at` gate
+/// targets). `positive` is false only for a verified dual.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GateJudgment {
+    pub gate: String,
+    pub site: Site,
+    pub subject: Option<RowId>,
+    pub role: ProofGateRole,
+    pub positive: bool,
+    /// `proven` for a kernel proof, `allowed` for an audited decision bundle.
+    pub grade: Option<String>,
+    pub issuer: Digest,
+    /// Digest of the gate binding that was judged.
+    pub binding: Digest,
+    /// Where the judgment was made (side plus exact parent pin).
+    pub judged_at: super::super::super::proof_gate::wire::Locus,
+    /// The retained record (published) or the violation blob (refused).
+    pub evidence: Ref,
+}
+
+fn judgment_of(report: &GateReport2, site: &Site, evidence: Ref) -> GateJudgment {
+    let (grade, issuer, binding) = match &report.evidence {
+        GateEvidence::Kernel { proof } => (proof.grade.clone(), proof.verifier, proof.binding),
+        GateEvidence::Decision { proof } => (
+            proof.allowed.then(|| "allowed".to_owned()),
+            proof.expected_program,
+            proof.binding,
+        ),
+    };
+    GateJudgment {
+        gate: report.target.gate.clone(),
+        site: site.clone(),
+        subject: report.target.subject.clone(),
+        role: report.target.role,
+        positive: report.is_positive(),
+        grade,
+        issuer,
+        binding,
+        judged_at: report.judged_at.clone(),
+        evidence,
+    }
+}
+
+fn select_report<'a>(
+    reports: impl Iterator<Item = &'a GateReport2>,
+    gate: &str,
+    subject: Option<&RowId>,
+) -> Result<Option<&'a GateReport2>, PreviewError> {
+    let mut hits = reports.filter(|r| {
+        r.target.gate == gate && subject.is_none_or(|s| r.target.subject.as_ref() == Some(s))
+    });
+    let first = hits.next();
+    // A selector that matches several subjects is ambiguous: refuse rather
+    // than pick one (the caller must name the subject).
+    if hits.next().is_some() {
+        return Err(PreviewError::InvalidRecord);
+    }
+    Ok(first)
+}
+
+/// Re-verify the published unit `parent -> child` (every retained gate report
+/// is replayed) and return the named gate's judgment at `site`. `Ok(None)`:
+/// the verified record carries no such gate at that site.
+pub fn recheck_applied_gate(
+    root: &Path,
+    parent: Base,
+    child: Base,
+    site: &Site,
+    gate: &str,
+    subject: Option<&RowId>,
+    mut budget: Budget,
+) -> Result<Option<GateJudgment>, PreviewError> {
+    let world = WorldSession::open_transition_for_views(root)?;
+    let policy = load_v2(&world)?;
+    let program = policy.digest()?;
+    let snapshot = pinned_snapshot_with_program(&world, child, &policy.schema, program)?;
+    let (record, record_digest) = retained_record(&world, &snapshot.revision)?;
+    let receipt = ProofPublicationReceipt {
+        parent,
+        child,
+        request_digest: record.request.digest()?,
+        record_digest,
+        result_digest: record.request.expected_result_digest,
+        request_key: snapshot.revision.idempotency_key.clone(),
+        is_idempotent_replay: false,
+    };
+    verify_committed(&world, &policy, &receipt, &mut budget)?;
+    let Some(site_record) = record.sites.iter().find(|s| s.site == *site) else {
+        return Ok(None);
+    };
+    let evidence = Ref {
+        format: "brix.world.publication-record@2".to_owned(),
+        digest: record_digest,
+    };
+    Ok(select_report(site_record.reports.iter(), gate, subject)?
+        .map(|r| judgment_of(r, site, evidence)))
+}
+
+/// What re-deriving a proposed (unpublished) unit says about one gate.
+#[derive(Clone, Debug)]
+pub enum ProposedGate {
+    /// The unit derives and the gate judged positively.
+    Holds(GateJudgment),
+    /// The unit derives to a violation of exactly this gate: a verified dual.
+    Violated(GateJudgment),
+    /// The unit was refused at a different gate, or carries no such gate.
+    Unresolved(String),
+}
+
+/// Re-derive `request` at its pinned parent and report the named gate at
+/// `site`. Nothing is published and HEAD never moves.
+pub fn recheck_proposed_gate(
+    root: &Path,
+    request: &UnitRequest,
+    site: &Site,
+    gate: &str,
+    subject: Option<&RowId>,
+    mut budget: Budget,
+) -> Result<ProposedGate, PreviewError> {
+    let request = rebuild(request)?;
+    let world = WorldSession::open_transition_for_views(root)?;
+    let policy = load_v2(&world)?;
+    let snap =
+        pinned_snapshot_with_program(&world, request.base, &policy.schema, policy.digest()?)?;
+    let parent = scan(&snap, &policy.schema)?;
+    let slot = ViolationSlot::default();
+    let evidence = Ref {
+        format: "brix.world.transition.request@2".to_owned(),
+        digest: request.digest()?,
+    };
+    match derive_with(&policy, &request, parent, &mut budget, &slot) {
+        Ok(derived) => {
+            let Some(site_record) = derived.sites.iter().find(|s| s.site == *site) else {
+                return Ok(ProposedGate::Unresolved("no_such_site".into()));
+            };
+            Ok(
+                match select_report(site_record.reports.iter(), gate, subject)? {
+                    Some(r) => ProposedGate::Holds(judgment_of(r, site, evidence)),
+                    None => ProposedGate::Unresolved("no_such_gate_at_site".into()),
+                },
+            )
+        }
+        Err(PreviewError::ProofViolated { .. }) => {
+            let Some(v) = slot.into_inner() else {
+                return Ok(ProposedGate::Unresolved("violation_not_retained".into()));
+            };
+            let same = v.site == *site
+                && v.report.target.gate == gate
+                && subject.is_none_or(|s| v.report.target.subject.as_ref() == Some(s));
+            Ok(if same {
+                ProposedGate::Violated(judgment_of(&v.report, site, evidence))
+            } else {
+                ProposedGate::Unresolved(format!("refused_at_gate:{}", v.report.target.gate))
+            })
+        }
+        Err(e) => Err(e),
+    }
+}
+
 #[cfg(test)]
 fn apply_locked(
     world: &mut WorldSession,

@@ -1757,7 +1757,7 @@ fn parse_world_transition_args(args: &[String], json: bool) -> Result<Transition
     let command = "world transition";
     let invalid = || {
         CliUsageError::usage(
-            "usage: brix world transition <init|status|preview|apply|verify> ... (alpha, positional)\n   or: brix world transition <match|instantiate|independence|preview|plot|execute-next|finish|verify-completion|verify|verify-plan|verify-log|verify-view|morphism-check|delta|sigma|pi|impact|recheck-claim> --world DIR --input FILE [--artifact FILE] [--engine scan|indexed] [--limit NAME=N]\nRun 'brix --help' for every command's request shape.",
+            "usage: brix world transition <init|status|preview|apply|verify> ... (alpha, positional)\n   or: brix world transition <match|instantiate|independence|preview|plot|execute-next|finish|verify-completion|verify|verify-plan|verify-log|verify-view|morphism-check|delta|sigma|pi|impact|recheck-claim|verify-projection> --world DIR --input FILE [--artifact FILE] [--engine scan|indexed] [--limit NAME=N]\nRun 'brix --help' for every command's request shape.",
             json,
             Some(command.into()),
         )
@@ -3509,7 +3509,14 @@ Commands:
         delta|sigma|pi     {{other_schema, morphism: Doc, pin}}  (world holds the target for delta,
                                                                 the source for sigma and pi)
         impact             {{from, to, scope, [claims]}}
-        recheck-claim      {{target: claim target | retained_violation}}
+        recheck-claim      {{target: claim | applied_gate | proposed_gate | retained_violation}}
+                           (proposed_gate also takes --artifact REQUEST_FILE, the unit request the
+                           target's reference names; read_finish is a named unsupported error)
+        verify-projection  {{target: {{source: edge, program_before, program_after, mapping: Ref,
+                           required_scope}}, receipt: Doc<projection-receipt@1>, map: Doc<projection-map@1>,
+                           program_world: DIR}}   (--world is the managed source world)
+                           Exit 0: verified, complete coverage. 1: refused, unfinished, or verified
+                           with coverage gaps (listed). Declared exclusions are not gaps.
 
   serve --stdio [--trusted-host]
       Run a long-running JSON-lines protocol (schema 'brix.serve@1') over

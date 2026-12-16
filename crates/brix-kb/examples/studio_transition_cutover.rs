@@ -6,9 +6,10 @@
 //!
 //! The managed catalogue uses Studio's own relation names. The full Studio
 //! program runs in a separate world with synthetic occurrence/claim rows.
-//! Beta 1 has no typed `ProjectionReceipt` (F8); the replay below uses an
-//! explicit, example-local row projection with independently recomputed
-//! digests and says so.
+//! The replay is driven by a declared F8 `ProjectionMap` (the managed `status`
+//! attribute and the directive relation are explicit exclusions) and closed by
+//! a verified `ProjectionReceipt`, recomputed from both worlds' rows at the
+//! exact pins.
 
 use brix_canon::{CanonWriter, Digest, Domain};
 use brix_csets_oracle::dpo::{apply as oracle_apply, GRows, OSchema};
@@ -19,6 +20,13 @@ use brix_kb::world::categorical::execute::{
 };
 use brix_kb::world::categorical::plot::{
     lower, rows_digest, successor_id, Goal, MigrationSpec, Retirement, Rewire,
+};
+use brix_kb::world::categorical::PinnedStore;
+use brix_kb::world::impact::delta::Edge;
+use brix_kb::world::impact::transport::InventoryScope;
+use brix_kb::world::projection::{
+    build_projection_receipt, verify_projection, ProjectionMap, ProjectionTarget, RelationMap,
+    WorldProgram,
 };
 use brix_kb::world::transition_contract::{doc_ref, Meter, MeterLimits, Pin, Run};
 use brix_kb::world::transition_preview::proof_gate::decision::{
@@ -447,62 +455,54 @@ fn studio_input(relation: &str, key: &str, tuple: Value) -> WorldBatchOp {
     }
 }
 
-/// Example-local projection (NOT an F8 `ProjectionReceipt`): managed rows to
-/// Studio batch operations. Studio's `motifs` relation is `{ id }`, so the
-/// managed `status` attribute is dropped; the directive relation does not
-/// exist in Studio.
-fn project(before: &Rows, after: &Rows) -> Vec<WorldBatchOp> {
-    let map = |id: &RowId, f: &BTreeMap<String, String>| -> Option<WorldBatchOp> {
-        if id.relation == DIRECTIVES {
-            return None;
-        }
-        let mut obj = serde_json::Map::new();
-        obj.insert("id".into(), Value::String(id.key.clone()));
-        for (k, v) in f {
-            if id.relation == MOTIFS && k == "status" {
-                continue;
-            }
-            obj.insert(k.clone(), Value::String(v.clone()));
-        }
-        Some(studio_input(&id.relation, &id.key, Value::Object(obj)))
+/// The declared F8 map from the managed catalogue to Studio's relations. The
+/// managed `status` attribute and the directive relation have no Studio form;
+/// the map says so instead of a helper silently skipping them (CQ-S1).
+fn projection_map() -> ProjectionMap {
+    let rm = |rel: &str, fields: &[&str], dropped: &[&str]| RelationMap {
+        source: rel.into(),
+        dest: rel.into(),
+        key_field: "id".into(),
+        fields: fields.iter().map(|f| ((*f).into(), (*f).into())).collect(),
+        dropped_fields: dropped.iter().map(|f| (*f).into()).collect(),
     };
-    let mut ops = Vec::new();
-    for (id, f) in after {
-        if before.get(id) != Some(f) {
-            ops.extend(map(id, f));
-        }
+    ProjectionMap {
+        relations: vec![
+            rm(MOTIFS, &[], &["status"]),
+            rm(USES, &["motif", "song"], &[]),
+            rm(SONGS, &[], &[]),
+        ],
+        excluded_relations: [DIRECTIVES.to_string()].into_iter().collect(),
     }
-    for id in before.keys() {
-        if !after.contains_key(id) && id.relation != DIRECTIVES {
-            ops.push(WorldBatchOp::Remove {
-                relation: id.relation.clone(),
-                key: WorldKey::from_str(&id.key),
-            });
-        }
-    }
-    ops
 }
 
-/// Independent recomputation of the mapped operations from the row maps.
-fn projected_digest(ops: &[WorldBatchOp]) -> Digest {
-    let mut lines: Vec<String> = ops
+/// Managed rows to Studio batch operations through the declared map.
+fn project(before: &Rows, after: &Rows) -> Vec<WorldBatchOp> {
+    projection_map()
+        .mapped_edits(before, after)
         .iter()
-        .map(|op| match op {
-            WorldBatchOp::Upsert {
-                relation,
-                key,
-                tuple,
-            } => format!("U {relation} {key} {}", tuple.as_bytes().len()),
-            WorldBatchOp::Remove { relation, key } => format!("R {relation} {key}"),
+        .map(|e| match &e.new {
+            Some(f) => {
+                let obj: serde_json::Map<String, Value> = f
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+                    .collect();
+                studio_input(&e.id.relation, &e.id.key, Value::Object(obj))
+            }
+            None => WorldBatchOp::Remove {
+                relation: e.id.relation.clone(),
+                key: WorldKey::from_str(&e.id.key),
+            },
         })
-        .collect();
-    lines.sort();
-    let mut w = CanonWriter::new();
-    w.write_tag("brix.studio.example.projection-rows@1");
-    for l in lines {
-        w.write_str(&l);
+        .collect()
+}
+
+fn studio_pin(w: &WorldSession) -> Pin {
+    Pin {
+        manifest_digest: w.manifest().digest(),
+        revision_seq: w.current_revision(),
+        revision_digest: w.current_revision_digest().unwrap(),
     }
-    w.digest(Domain::Value)
 }
 
 fn variant(nominal: &str, name: &str) -> Value {
@@ -977,9 +977,8 @@ fn run(studio: &Path, scratch: &Path) {
     // -- 3. Replay the verified row changes through the full Studio program.
     let ops = project(&seed, &oracle_target);
     println!(
-        "Example-local projection (no F8 ProjectionReceipt in this build): {} operations, digest {}. Managed revision {} and Studio revision {} are different worlds.",
+        "Mapped delta through the declared projection map: {} operations. Managed revision {} and Studio revision {} are different worlds.",
         ops.len(),
-        projected_digest(&ops).to_hex(),
         r1.child.revision_seq,
         studio_before.revision_seq
     );
@@ -1024,6 +1023,58 @@ fn run(studio: &Path, scratch: &Path) {
             .unwrap(),
         Some(old_claim)
     );
+    // F8: the typed projection, recomputed from both worlds' rows at the pins.
+    {
+        let map = projection_map();
+        let edge = Edge {
+            parent: origin,
+            child: r1.child,
+        };
+        let (store, _) = PinnedStore::open_proof_world(&managed_root).expect("managed store");
+        let program = WorldProgram {
+            root: decision_root.clone(),
+        };
+        let (before_pin, after_pin) = (
+            Pin {
+                manifest_digest: world.manifest().digest(),
+                revision_seq: studio_before.revision_seq,
+                revision_digest: world
+                    .pin_revision(studio_before.revision_seq)
+                    .unwrap()
+                    .revision_digest(),
+            },
+            studio_pin(&world),
+        );
+        let receipt = fin(build_projection_receipt(
+            &store,
+            &program,
+            &map,
+            edge,
+            before_pin,
+            after_pin,
+            &mut meter(),
+        )
+        .expect("projection receipt"));
+        let expected = ProjectionTarget {
+            source: edge,
+            program_before: before_pin,
+            program_after: after_pin,
+            mapping: doc_ref(&map).unwrap(),
+            required_scope: InventoryScope::RegisteredWorld,
+        };
+        let vp = fin(
+            verify_projection(&store, &program, &expected, &receipt, &map, &mut meter())
+                .expect("the projection verifies against both worlds' rows"),
+        );
+        println!(
+            "F8 projection verified: receipt {}, {} mapped edits over {} covered relations; declared exclusions {:?}; coverage gaps {:?}.",
+            vp.receipt().digest.to_hex(),
+            vp.mapped_delta().len(),
+            vp.covered_relations().len(),
+            vp.excluded_relations(),
+            vp.destination_gaps()
+        );
+    }
     let destination_key = decision_key("song-a", NEW);
     let destination_evidence = world
         .request_decision_evidence(
@@ -1070,7 +1121,6 @@ fn run(studio: &Path, scratch: &Path) {
         "The Suggested receipt verifies only at its original Studio revision {}; fresh Member evidence verifies at revision {}.",
         studio_before.revision_seq, studio_after.revision_seq
     );
-    println!("Open gap: F8 ProjectionReceipt (another lane).");
 }
 
 fn main() {

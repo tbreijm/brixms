@@ -16,7 +16,8 @@ use super::super::transition_contract::{
     decode_doc_canonical, digest_hex, doc_digest_of_bytes, doc_ref, encode_doc, pin_strict,
     DepError, Id, Limit, Meter, Pin, Point, Ref, Run, Set, WireDoc, WireLimits, D,
 };
-use super::super::transition_preview::proof_publication::v2::Site;
+use super::super::transition_preview::proof_publication::v2::{self, Site};
+use super::super::transition_preview::PreviewError;
 use super::super::transition_preview::{Rows, Rule};
 use super::classify::{
     classify, extract, jkey_public, ClaimKey, ClaimKind, Deps, Evaluated, Extractors, Locus,
@@ -26,6 +27,7 @@ use super::delta::{
     identity_changes, rows_of, unfinished, Delta, Edge, VerifiedDelta, VerifiedEdge,
 };
 use brix_canon::{CanonWriter, Domain};
+use brix_kernel::Budget;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -978,19 +980,53 @@ impl ImpactSummary {
 // ---------------------------------------------------------------------------
 
 /// F6 `recheck_at`. A `Claim` target is re-derived at its pin by the
-/// registered evaluator. Gate targets need the policy-@2 publication
-/// context, which this store does not carry: they are `Pending`, never a
-/// grade.
+/// registered evaluator. An `AppliedGate` target replays the published unit's
+/// retained record and reports the named gate's judgment at the named site.
+/// A `ProposedGate` needs the request document ([`recheck_proposed_gate_at`]);
+/// a `ReadFinish` intent cannot be resolved from a bare reference, so both
+/// stay `Pending` here, never a grade.
 pub fn recheck_at(
     store: &PinnedStore,
     ex: &Extractors,
     target: &RecheckTarget,
     m: &mut Meter,
 ) -> Result<Run<Recheck>, DepError> {
-    let RecheckTarget::Claim { at, key } = target else {
-        return Ok(Run::Finished(Recheck::Pending {
-            reason: "gate_recheck_requires_checked_publication_context".into(),
-        }));
+    recheck_at_with(
+        store,
+        ex,
+        target,
+        Budget::new(GATE_BUDGET.0, GATE_BUDGET.1),
+        m,
+    )
+}
+
+/// [`recheck_at`] with the caller's kernel/replay budget for gate targets. An
+/// exhausted budget is an interruption (`Unfinished`), never a verdict.
+pub fn recheck_at_with(
+    store: &PinnedStore,
+    ex: &Extractors,
+    target: &RecheckTarget,
+    budget: Budget,
+    m: &mut Meter,
+) -> Result<Run<Recheck>, DepError> {
+    let (at, key) = match target {
+        RecheckTarget::Claim { at, key } => (at, key),
+        RecheckTarget::AppliedGate {
+            edge,
+            site,
+            gate,
+            subject,
+        } => return recheck_applied(store, edge, site, gate, subject.as_ref(), budget, m),
+        RecheckTarget::ProposedGate { .. } => {
+            return Ok(Run::Finished(Recheck::Pending {
+                reason: "proposed_request_document_not_supplied".into(),
+            }))
+        }
+        RecheckTarget::ReadFinish { .. } => {
+            return Ok(Run::Finished(Recheck::Pending {
+                reason: "read_finish_intent_not_resolvable_from_a_reference".into(),
+            }))
+        }
     };
     let (rows, _lease) = match rows_of(store, at, m)? {
         Ok(v) => v,
@@ -1034,4 +1070,133 @@ pub fn recheck_at(
             polarity: "dual_holds",
         }),
     }))
+}
+
+const GATE_BUDGET: (usize, usize) = (5_000_000, 64);
+
+fn gate_key(gate: &str, subject: Option<&Id>) -> ClaimKey {
+    ClaimKey {
+        kind: ClaimKind::ProofGate,
+        name: gate.to_owned(),
+        entity: subject
+            .map(|s| format!("{}/{}", s.relation, s.key))
+            .unwrap_or_default(),
+        params: D::from_bytes([0; 32]),
+    }
+}
+
+fn gate_outcome(j: v2::GateJudgment, at: Pin) -> Recheck {
+    if j.positive {
+        Recheck::Established(VerifiedJudgment {
+            grade: AtGrade {
+                at,
+                target: j.binding,
+                issuer: j.issuer.to_hex(),
+                grade: j.grade.unwrap_or_else(|| "proven".into()),
+                evidence: j.evidence,
+            },
+        })
+    } else {
+        use super::super::transition_preview::proof_gate::wire::Side;
+        Recheck::Violated(VerifiedViolation {
+            binding: gate_key(&j.gate, j.subject.as_ref()),
+            locus: Locus {
+                side: match j.judged_at.side {
+                    Side::Parent => super::classify::ReadSide::Parent,
+                    Side::Result => super::classify::ReadSide::Result,
+                },
+                at: Point::Published(j.judged_at.parent),
+            },
+            witness: j.evidence,
+            polarity: "dual_holds",
+        })
+    }
+}
+
+fn gate_error(e: PreviewError) -> Result<Run<Recheck>, DepError> {
+    match e {
+        PreviewError::BudgetExceeded => unfinished(Limit::Work),
+        other => Err(DepError::Invalid {
+            reason: format!("gate recheck refused: {other}"),
+        }),
+    }
+}
+
+fn recheck_applied(
+    store: &PinnedStore,
+    edge: &Edge,
+    site: &Site,
+    gate: &str,
+    subject: Option<&Id>,
+    budget: Budget,
+    m: &mut Meter,
+) -> Result<Run<Recheck>, DepError> {
+    let Some(root) = store.world_root() else {
+        return Ok(Run::Finished(Recheck::Pending {
+            reason: "gate_recheck_needs_an_authenticated_managed_world".into(),
+        }));
+    };
+    if edge.parent.manifest_digest != edge.child.manifest_digest
+        || edge.parent.revision_seq.checked_add(1) != Some(edge.child.revision_seq)
+    {
+        return Ok(Run::Finished(Recheck::Pending {
+            reason: "edge_is_not_one_published_unit".into(),
+        }));
+    }
+    if let Err(l) = m.charge(Limit::Work, 1) {
+        return unfinished(l);
+    }
+    match v2::recheck_applied_gate(root, edge.parent, edge.child, site, gate, subject, budget) {
+        Ok(None) => Ok(Run::Finished(Recheck::Pending {
+            reason: "no_such_gate_at_site".into(),
+        })),
+        Ok(Some(j)) => Ok(Run::Finished(gate_outcome(j, edge.child))),
+        Err(e) => gate_error(e),
+    }
+}
+
+/// `recheck_at` for a `ProposedGate` whose request document the caller holds.
+/// The document must hash to the reference named by the target; the unit is
+/// re-derived at its pinned parent and nothing is published.
+pub fn recheck_proposed_gate_at(
+    store: &PinnedStore,
+    request: &v2::UnitRequest,
+    target: &RecheckTarget,
+    budget: Budget,
+    m: &mut Meter,
+) -> Result<Run<Recheck>, DepError> {
+    let RecheckTarget::ProposedGate {
+        request: named,
+        site,
+        gate,
+        subject,
+    } = target
+    else {
+        return Err(DepError::Invalid {
+            reason: "not a proposed-gate target".into(),
+        });
+    };
+    let digest = request.digest().map_err(|e| DepError::Invalid {
+        reason: e.to_string(),
+    })?;
+    if named.format != "brix.world.transition.request@2" || named.digest != digest {
+        return Err(DepError::Invalid {
+            reason: "request document does not match the named reference".into(),
+        });
+    }
+    let Some(root) = store.world_root() else {
+        return Ok(Run::Finished(Recheck::Pending {
+            reason: "gate_recheck_needs_an_authenticated_managed_world".into(),
+        }));
+    };
+    if let Err(l) = m.charge(Limit::Work, 1) {
+        return unfinished(l);
+    }
+    match v2::recheck_proposed_gate(root, request, site, gate, subject.as_ref(), budget) {
+        Ok(v2::ProposedGate::Holds(j)) | Ok(v2::ProposedGate::Violated(j)) => {
+            Ok(Run::Finished(gate_outcome(j, request.base)))
+        }
+        Ok(v2::ProposedGate::Unresolved(reason)) => Ok(Run::Finished(Recheck::Pending { reason })),
+        Err(e) => gate_error(e),
+    }
 }

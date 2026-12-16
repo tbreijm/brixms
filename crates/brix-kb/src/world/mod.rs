@@ -27,6 +27,7 @@ pub mod paths;
 pub mod persistent;
 pub mod policy_evidence;
 pub mod policy_trace;
+pub mod projection;
 pub mod reference;
 pub mod revision;
 pub mod scoped_query;

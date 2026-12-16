@@ -37,14 +37,17 @@ use brix_kb::world::categorical::{
 use brix_kb::world::impact::classify::Extractors;
 use brix_kb::world::impact::delta::verify_delta;
 use brix_kb::world::impact::transport::{
-    impact, preview_with_impact, recheck_at, ClaimRef, ClaimSource, EdgeImpact, Inventory,
-    InventoryScope, Recheck, RecheckTarget, SiteImpact,
+    impact, preview_with_impact, recheck_at_with, recheck_proposed_gate_at, ClaimRef, ClaimSource,
+    EdgeImpact, Inventory, InventoryScope, Recheck, RecheckTarget, SiteImpact,
+};
+use brix_kb::world::projection::{
+    verify_projection, ProjectionMap, ProjectionReceipt, ProjectionTarget, WorldProgram,
 };
 use brix_kb::world::transition_contract::{
     decode_doc_admit, decode_doc_canonical, doc_digest_of_bytes, doc_ref, encode_doc, parse_strict,
-    write_canonical_value, ApplyError, Engine, Map, Matches, Meter, MeterLimits, OrderMode,
-    Pattern, Pin, Point, Query, Ref, Residual, Response, Rule2, Run, RunFailure, RunReport,
-    Selection, Stop, Template, WireDoc, WireLimits, WorldIds,
+    write_canonical_value, ApplyError, DepError, Engine, Map, Matches, Meter, MeterLimits,
+    OrderMode, Pattern, Pin, Point, Query, Ref, Residual, Response, Rule2, Run, RunFailure,
+    RunReport, Selection, Stop, Template, WireDoc, WireLimits, WorldIds,
 };
 use brix_kb::world::transition_preview::proof_gate::wire::Site as GateSite;
 use brix_kb::world::transition_preview::proof_publication::v2::{
@@ -85,6 +88,7 @@ pub const F8_COMMANDS: &[&str] = &[
     "pi",
     "impact",
     "recheck-claim",
+    "verify-projection",
 ];
 
 // ---------------------------------------------------------------------------
@@ -509,6 +513,7 @@ fn dispatch(cx: &mut Cx) -> Result<Out, Fail> {
         "pi" => cmd_mapping(cx, MappingKind::Pi),
         "impact" => cmd_impact(cx),
         "recheck-claim" => cmd_recheck(cx),
+        "verify-projection" => cmd_verify_projection(cx),
         other => Err(Fail::usage(format!("unknown transition command `{other}`"))),
     }
 }
@@ -1456,18 +1461,43 @@ fn cmd_recheck(cx: &mut Cx) -> Result<Out, Fail> {
     }
     let target: RecheckTarget =
         serde_json::from_value(req.target).map_err(|e| Fail::input(format!("target: {e}")))?;
-    if !matches!(target, RecheckTarget::Claim { .. }) {
-        return Err(Fail::unsupported(
-            "recheck_gate_target",
-            "gate and read-finish recheck targets need the checked-publication context, which the production store does not carry yet (recheck_at answers Pending)",
-        ));
-    }
-    let result = finished!(recheck_at(
-        &store,
-        &Extractors::new(),
-        &target,
-        &mut cx.meter
-    )?);
+    let result = match &target {
+        RecheckTarget::ReadFinish { .. } => {
+            return Err(Fail::unsupported(
+                "recheck_read_finish_target",
+                "a read-only finish intent cannot be resolved from a reference; replay it with finish/verify-completion (recheck_at answers Pending)",
+            ))
+        }
+        RecheckTarget::ProposedGate { .. } => {
+            // The request document travels as --artifact; the target names it
+            // by reference and the production checker re-hashes it.
+            let path = cx
+                .args
+                .artifact
+                .as_ref()
+                .ok_or_else(|| Fail::usage("a proposed_gate target needs --artifact REQUEST_FILE"))?;
+            let bytes = read_bytes(path)?;
+            let value = parse_strict(&bytes, &WireLimits::V1).map_err(Fail::from)?;
+            let request: UnitRequest = serde_json::from_value(value)
+                .map_err(|e| Fail::input(format!("request document: {e}")))?;
+            finished!(recheck_proposed_gate_at(
+                &store,
+                &request,
+                &target,
+                cx.budget,
+                &mut cx.meter
+            )?)
+        }
+        RecheckTarget::Claim { .. } | RecheckTarget::AppliedGate { .. } => {
+            finished!(recheck_at_with(
+                &store,
+                &Extractors::new(),
+                &target,
+                cx.budget,
+                &mut cx.meter
+            )?)
+        }
+    };
     Ok(match result {
         Recheck::Established(j) => Out::finished(&json!({
             "kind": "established",
@@ -1489,4 +1519,68 @@ fn cmd_recheck(cx: &mut Cx) -> Result<Out, Fail> {
             EXIT_REJECTED_OR_UNKNOWN,
         ),
     })
+}
+
+// ---------------------------------------------------------------------------
+// verify-projection
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectionReq {
+    target: ProjectionTarget,
+    receipt: Value,
+    map: Value,
+    /// Directory of the program (destination) world.
+    program_world: PathBuf,
+}
+
+/// F8 `verify_projection`: recompute both mapped snapshots and deltas from
+/// the rows of the managed world (`--world`) and the program world at the
+/// named pins. Exit 0 only for a verified projection with no coverage gap;
+/// a verified but partial projection (an unmapped relation/field, or a
+/// program change the source edge does not explain) lists its gaps and exits
+/// 1, like an incomplete impact report.
+fn cmd_verify_projection(cx: &mut Cx) -> Result<Out, Fail> {
+    let req: ProjectionReq = request(cx.args)?;
+    let receipt: ProjectionReceipt = doc(&req.receipt)?;
+    let map: ProjectionMap = doc(&req.map)?;
+    let (_root, store, _ids) = open_world(cx.args)?;
+    let program = WorldProgram {
+        root: req.program_world,
+    };
+    let verified =
+        finished!(
+            verify_projection(&store, &program, &req.target, &receipt, &map, &mut cx.meter)
+                .map_err(|e| match e {
+                    DepError::Invalid { reason } => Fail::refused("projection_invalid", reason),
+                    other => Fail::from(other),
+                })?
+        );
+    let partial = !verified.source_gaps().is_empty() || !verified.destination_gaps().is_empty();
+    let body = json!({
+        "artifact": verified.receipt(),
+        "verified_at": {
+            "source": req.target.source,
+            "program_before": req.target.program_before,
+            "program_after": req.target.program_after,
+        },
+        "coverage": if partial { "partial" } else { "complete" },
+        "covered_relations": verified.covered_relations(),
+        "excluded_relations": verified.excluded_relations(),
+        "source_gaps": verified.source_gaps(),
+        "destination_gaps": verified.destination_gaps(),
+        "mapped_edits": verified.mapped_delta().len(),
+    });
+    let exit = if partial {
+        EXIT_REJECTED_OR_UNKNOWN
+    } else {
+        EXIT_SUCCESS
+    };
+    Ok(Out::raw(json!({"kind": "finished", "value": body}), exit)
+        .input("mapping", req.target.mapping.clone())
+        .pin(req.target.source.parent)
+        .pin(req.target.source.child)
+        .pin(req.target.program_before)
+        .pin(req.target.program_after))
 }

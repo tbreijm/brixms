@@ -478,6 +478,84 @@ fn derive(
     }
     Ok(Run::Finished(record))
 }
+/// The persisted base relations a decision can read, by statically closing
+/// the lowered relation graph from the decide's source relation (lane P:
+/// relation-level precision for impact).
+///
+/// `Ok(None)` means the closure cannot be made soundly (a name that is neither
+/// a lowered relation nor a persisted base relation, or a relation with a
+/// valid-time clause): callers must keep the whole-base footprint. The pin,
+/// program and execution profile are authenticated exactly as `derive` does.
+/// The reference evaluator computes a decision from its source relation and
+/// the proposals' pure expressions only, so this closure is its complete read
+/// set; a caller that classifies `Stable` from it should still compare the
+/// destination recomputation (see `decision_impact`).
+pub fn static_footprint(
+    root: &Path,
+    request: &DecisionDepRequest,
+) -> Result<Option<std::collections::BTreeSet<String>>, DecisionDepError> {
+    validate_request(request)?;
+    let world = WorldSession::open_for_views(root)?;
+    if world.manifest().digest() != request.pin.manifest_digest {
+        return Err(DecisionDepError::Mismatch("manifest pin".into()));
+    }
+    let snapshot = world.pin_revision(request.pin.revision_seq)?;
+    if snapshot.revision_digest() != request.pin.revision_digest {
+        return Err(DecisionDepError::Mismatch("revision pin".into()));
+    }
+    if snapshot.revision.program_digest != Some(request.program)
+        || world.manifest().program_digest != request.program
+    {
+        return Err(DecisionDepError::Mismatch(
+            "program identity or historical program unsupported".into(),
+        ));
+    }
+    let profile = snapshot.revision.exec_profile_digest.ok_or_else(|| {
+        DecisionDepError::Unsupported("missing execution profile identity".into())
+    })?;
+    if request.exec_profile != profile.to_hex() {
+        return Err(DecisionDepError::Mismatch(
+            "execution profile identity".into(),
+        ));
+    }
+    let exec = world.exec_profile.as_ref().ok_or_else(|| {
+        DecisionDepError::Unsupported("missing retained execution profile".into())
+    })?;
+    if !exec.is_supported() || exec.digest() != profile {
+        return Err(DecisionDepError::Unsupported(
+            "execution profile unavailable or unsupported".into(),
+        ));
+    }
+    let linked = world.load_linked_program()?;
+    let program = reference::from_program_with_collect_ordering(&linked, exec.collect_ordering()?)?;
+    let decide = program
+        .decides
+        .iter()
+        .find(|d| d.name == request.decide)
+        .ok_or_else(|| DecisionDepError::Unsupported("unknown decision".into()))?;
+    let mut base = std::collections::BTreeSet::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut stack = vec![decide.source_relation.clone()];
+    while let Some(name) = stack.pop() {
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        if program.dag.relation_valid_time.contains_key(&name) {
+            return Ok(None);
+        }
+        // A persisted relation is a leaf even when the lowered graph lists it
+        // (inputs carry an empty dependency list); anything else must be a
+        // lowered relation whose dependencies we can follow.
+        if snapshot.relations.contains_key(&name) {
+            base.insert(name);
+        } else if let Some(deps) = program.dag.relation_dependencies.get(&name) {
+            stack.extend(deps.iter().cloned());
+        } else {
+            return Ok(None);
+        }
+    }
+    Ok(Some(base))
+}
 /// Reopen and replay at the independently requested pin; no world writes.
 pub fn record_decision_deps(
     root: &Path,
