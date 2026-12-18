@@ -2018,8 +2018,19 @@ fn oracle_replay_with(
     target: &serde_json::Value,
     bindings: &serde_json::Value,
 ) -> (serde_json::Value, i32) {
-    use oracle_ops_support::{oracle, rows_json};
-    oracle(
+    oracle_migration_fixture(goal, w, log, target, bindings, json!({"firings": 1000}))
+}
+
+fn oracle_migration_fixture(
+    goal: &Goal,
+    w: &W,
+    log: &serde_json::Value,
+    target: &serde_json::Value,
+    bindings: &serde_json::Value,
+    limits: serde_json::Value,
+) -> (serde_json::Value, i32) {
+    use oracle_ops_support::{oracle_with_limits, rows_json};
+    oracle_with_limits(
         "verify_log",
         &[
             ("log", "brix.world.chase-log@1", log.clone()),
@@ -2036,6 +2047,7 @@ fn oracle_replay_with(
                 json!({"bindings": bindings, "adoption_refs": [], "adoptions": [], "target": target}),
             ),
         ],
+        limits,
     )
 }
 
@@ -3410,4 +3422,282 @@ fn r3_oracle_verifies_unify_and_three_head_logs() {
     let g = goal_of(&w, vec![studio()], vec![t], vec![], vec![]);
     let log = r3o_log(plot_at(&w, &g));
     assert!(r3o_verifies(&g, &w, &json!(log), &json!([])), "three head");
+}
+
+#[test]
+fn review4_occupied_synthetic_key_cannot_supply_a_constant() {
+    use brix_kb::world::categorical::execute::Bind;
+    use brix_kb::world::categorical::migrate_chase::{generated_key, target_birth};
+    use brix_kb::world::transition_contract::{Const, Null, Sort};
+
+    for prefix in ["a-", "zz-"] {
+        let mut t = mirror_tgd();
+        t.head = vec![
+            atom("gsucc", v("i"), &[("group", c("A")), ("value", v("n"))]),
+            atom("gsucc", c("z"), &[("group", c("B")), ("value", v("n"))]),
+        ];
+        t.exists = fields(&[("i", prefix), ("n", "n-")]);
+        let birth = target_birth(t.id().unwrap(), "i", &BTreeMap::new()).unwrap();
+        let generated = generated_key(prefix, &birth);
+        let w = world(vec![
+            dir_simple("d", "s", "ok"),
+            (
+                id("gsucc", &generated),
+                fields(&[("group", "A"), ("value", "wrong")]),
+            ),
+            (
+                id("gsucc", "z"),
+                fields(&[("group", "B"), ("value", "right")]),
+            ),
+        ]);
+        let g = goal_of(&w, vec![studio()], vec![t], vec![], vec![]);
+        let goal_ref = doc_ref(&g).unwrap();
+        let mut input = chase_input(&g, &w, &goal_ref);
+        let blocked = migrate_chase(&input, &mut big()).unwrap().log;
+        assert!(
+            matches!(
+                blocked.events.last(),
+                Some(MEvent::TgdConflict { row, existing, required, .. })
+                    if *row == id("gsucc", &generated)
+                        && *existing == fields(&[("group", "A"), ("value", "wrong")])
+                        && *required == fields(&[("group", "A"), ("value", "right")])
+            ),
+            "{:?}",
+            blocked.events
+        );
+        verify_migrate_log(&input, &blocked, &mut big()).unwrap();
+        assert!(r3o_verifies(&g, &w, &json!(blocked), &json!([])));
+        assert!(matches!(
+            plot_at(&w, &g),
+            Plot::Blocked { .. } | Plot::NeedsBindings { .. }
+        ));
+
+        let sort = Sort::Key {
+            relation: "gsucc".into(),
+        };
+        let bindings = [Bind {
+            null: Null {
+                birth,
+                sort: sort.clone(),
+            },
+            value: Const::new(sort, "free").unwrap(),
+        }];
+        input.bindings = &bindings;
+        let rebound = migrate_chase(&input, &mut big()).unwrap().log;
+        verify_migrate_log(&input, &rebound, &mut big()).unwrap();
+        assert!(r3o_verifies(&g, &w, &json!(rebound), &json!(bindings)));
+        let root = w.fx.root();
+        let result = plot(&root, &g, w.p, &bindings, &mut big(), budget());
+        let Ok(Run::Finished(Plot::Ready(p))) = result else {
+            panic!("expected a plan after rebinding: {result:?}");
+        };
+        assert!(p.steps.iter().any(|s| {
+            s.body.rule.right.get(&id("gsucc", "free"))
+                == Some(&fields(&[("group", "A"), ("value", "right")]))
+        }));
+
+        let solution = v2::preview_unit(
+            &root,
+            w.p,
+            vec![add_rule(&[
+                (id("succ", "s"), fields(&[("value", "ok")])),
+                (
+                    id("gsucc", "free"),
+                    fields(&[("group", "A"), ("value", "right")]),
+                ),
+            ])],
+            "solution",
+            Purpose::Direct,
+            budget(),
+        )
+        .unwrap();
+        let child = v2::apply_unit(&root, &solution, budget()).unwrap().child;
+        assert!(matches!(
+            fin(check_goal(&root, &g, child, &[], &mut big()).unwrap()),
+            Finish::Satisfied(_)
+        ));
+    }
+}
+
+#[test]
+fn review4_all_fd_pairs_include_existing() {
+    let w = world(vec![
+        dir_simple("d", "s", "ok"),
+        (id("mirror", "s"), fields(&[("value", "a")])),
+    ]);
+    let mut t = mirror_tgd();
+    t.head = vec![
+        atom("mirror", v("k"), &[("value", c("z"))]),
+        atom("mirror", c("s"), &[("value", c("b"))]),
+    ];
+    let g = goal_of(&w, vec![studio()], vec![t], vec![], vec![]);
+    let Plot::Contradicted { log, contradiction } = plot_at(&w, &g) else {
+        panic!()
+    };
+    let MEvent::Clash { a, b, origins, .. } = &contradiction.clash else {
+        panic!()
+    };
+    assert_eq!((a.as_str(), b.as_str()), ("a", "b"));
+    assert!(origins.contains(&Origin::Destination {
+        row: id("mirror", "s")
+    }));
+    assert!(accepts(&g, &w, &log));
+    assert!(r3o_verifies(&g, &w, &json!(log), &json!([])));
+}
+
+#[test]
+fn review4_local_closure_spends_union_credit() {
+    use brix_kb::world::categorical::execute::verify_migration_log;
+    let w = world(vec![dir_simple("d", "s", "ok")]);
+    let mut t = mirror_tgd();
+    t.head = vec![
+        atom("mirror", v("k"), &[("value", v("n"))]),
+        atom("mirror", c("s"), &[("value", c("fixed"))]),
+    ];
+    t.exists = fields(&[("n", "n-")]);
+    let g = goal_of(&w, vec![studio()], vec![t], vec![], vec![]);
+    let log = r3o_log(plot_at(&w, &g));
+    let mut limits = *big().limits();
+    limits.unions = 1;
+    let r = plot(
+        &w.fx.root(),
+        &g,
+        w.p,
+        &[],
+        &mut Meter::new(limits),
+        budget(),
+    );
+    assert!(matches!(r, Ok(Run::Finished(Plot::Ready(_)))));
+    assert!(matches!(
+        verify_migration_log(
+            &w.fx.root(),
+            &g,
+            &intent(&g),
+            w.p,
+            &log,
+            &[],
+            &mut Meter::new(limits),
+        ),
+        Ok(Run::Finished(()))
+    ));
+    let oracle = |unions| {
+        oracle_migration_fixture(
+            &g,
+            &w,
+            &json!(log),
+            &json!(w.p),
+            &json!([]),
+            json!({"unions": unions}),
+        )
+    };
+    let (answer, code) = oracle(1);
+    assert_eq!(code, 0, "{answer}");
+    assert_eq!(oracle_ops_support::result_of(&answer)["verified"], true);
+    let (answer, code) = oracle(0);
+    assert_eq!(code, 0, "{answer}");
+    assert_eq!(answer["status"], "unfinished");
+    assert_eq!(answer["stop"]["limit"], "unions");
+    limits.unions = 0;
+    let r = plot(
+        &w.fx.root(),
+        &g,
+        w.p,
+        &[],
+        &mut Meter::new(limits),
+        budget(),
+    );
+    let replay = verify_migration_log(
+        &w.fx.root(),
+        &g,
+        &intent(&g),
+        w.p,
+        &log,
+        &[],
+        &mut Meter::new(limits),
+    );
+    let p_stop = matches!(r,Ok(Run::Unfinished(ref stop)) if stop.limit==Limit::Unions && !stop.unsearched.is_empty());
+    let v_stop = matches!(replay,Ok(Run::Unfinished(ref stop)) if stop.limit==Limit::Unions && !stop.unsearched.is_empty());
+    assert!(
+        p_stop && v_stop,
+        "plot_ready={} replay={replay:?}",
+        matches!(r, Ok(Run::Finished(Plot::Ready(_))))
+    );
+}
+
+#[test]
+fn round4_replay_charges_target_tgd_firings() {
+    let w = world(vec![(id("succ", "s"), fields(&[("value", "ok")]))]);
+    let goal = goal_of(&w, vec![], vec![mirror_tgd()], vec![], vec![]);
+    let goal_ref = doc_ref(&goal).unwrap();
+    let input = chase_input(&goal, &w, &goal_ref);
+    let log = migrate_chase(&input, &mut big()).unwrap().log;
+    assert!(matches!(log.events.as_slice(), [MEvent::TgdFire { .. }]));
+    let mut limits = *big().limits();
+    limits.firings = 1;
+    assert!(verify_migrate_log(&input, &log, &mut Meter::new(limits)).is_ok());
+    limits.firings = 0;
+    let result = verify_migrate_log(&input, &log, &mut Meter::new(limits));
+    assert!(
+        matches!(result, Err(MigrateError::Limit(Limit::Firings))),
+        "replay at zero firing credit returned {result:?}"
+    );
+}
+
+#[test]
+fn round4_migration_rekey_does_not_drop_rigid_disagreement() {
+    let w = world(vec![dir_simple("d", "s", "ok")]);
+    let make = TargetTgd {
+        name: "make_two_rows".into(),
+        body: vec![atom("dir", c("d"), &[])],
+        head: vec![
+            atom(
+                "msucc",
+                v("k1"),
+                &[("group", c("g")), ("x", v("n")), ("y", c("left"))],
+            ),
+            atom(
+                "msucc",
+                v("k2"),
+                &[("group", c("g")), ("x", c("fixed")), ("y", c("right"))],
+            ),
+        ],
+        exists: BTreeMap::from([
+            ("k1".into(), "row-a-".into()),
+            ("k2".into(), "row-b-".into()),
+            ("n".into(), "value-".into()),
+        ]),
+    };
+    let goal = goal_of(&w, vec![], vec![make], vec![one_row_per_group()], vec![]);
+    let goal_ref = doc_ref(&goal).unwrap();
+    let input = chase_input(&goal, &w, &goal_ref);
+    let result = migrate_chase(&input, &mut meter_with(100_000, 12));
+    let out = result.expect("the mandatory y conflict is finite");
+    assert!(accepts(&goal, &w, &out.log));
+    assert!(r3o_verifies(&goal, &w, &json!(out.log), &json!([])));
+    let firings = out
+        .log
+        .events
+        .iter()
+        .filter(|e| matches!(e, MEvent::TgdFire { .. }))
+        .count();
+    let events: Vec<_> = out
+        .log
+        .events
+        .iter()
+        .map(|event| match event {
+            MEvent::TgdFire { .. } => "fire",
+            MEvent::Equate { .. } => "equate",
+            MEvent::FdEquate { .. } => "fd_equate",
+            MEvent::Clash { .. } => "clash",
+            _ => "other",
+        })
+        .collect();
+    assert_eq!(
+        firings, 1,
+        "key-FD closure must report both disagreements before another firing: {events:?}"
+    );
+    assert!(
+        out.log.events.iter().any(|e| matches!(e, MEvent::Clash { cause: ClashCause::KeyFd { field, .. }, a, b, .. } if field == "y" && a == "left" && b == "right")),
+        "the mandatory y equality must clash: {:?}", out.log.events
+    );
 }

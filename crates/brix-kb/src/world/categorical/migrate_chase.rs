@@ -770,15 +770,6 @@ fn least_violation(
     Ok(best.map(|(_, v)| v))
 }
 
-fn first_difference(existing: &Fields, required: &Fields) -> Option<(String, String, String)> {
-    required.iter().find_map(|(k, v)| {
-        existing.get(k).filter(|e| *e != v).map(|e| {
-            let (a, b) = order_pair(e.clone(), v.clone());
-            (k.clone(), a, b)
-        })
-    })
-}
-
 fn under_inputs(origins: &BTreeSet<Origin>) -> bool {
     origins
         .iter()
@@ -880,98 +871,102 @@ fn existing_diffs(
     (rigid, soft)
 }
 
-/// Substitute the null key `victim` by `rep` in every staged key and value,
-/// merging rows that collide; a collision of rigid values (or with a retained
-/// row) is a key-FD clash. The result is sorted by row id.
+/// Rewrite every occurrence and find the next key-FD equality before coalescing
+/// rows. While a merge is pending, retain all occurrences for the next rewrite.
 fn substitute(
-    rows: Vec<Staged>,
+    mut rows: Vec<Staged>,
     victim: &str,
     rep: &str,
     dest: &Rows,
     nulls: &BTreeSet<String>,
 ) -> (Vec<Staged>, Option<Collision>) {
-    let mut out: BTreeMap<RowId, Staged> = BTreeMap::new();
-    let mut renamed: BTreeSet<RowId> = BTreeSet::new();
-    let mut pending: Option<(FdDiff, Collision)> = None;
-    let note = |c: Collision, pending: &mut Option<(FdDiff, Collision)>| {
-        if let Some(d) = c.diff() {
-            if pending.as_ref().is_none_or(|(old, _)| d < *old) {
-                *pending = Some((d, c));
-            }
-        }
-    };
-    for mut row in rows {
-        let moved = row.id.key == victim;
-        if moved {
+    for row in &mut rows {
+        if row.id.key == victim {
             row.id.key = rep.to_owned();
-            renamed.insert(row.id.clone());
         }
-        for v in row.fields.values_mut() {
-            if v == victim {
-                *v = rep.to_owned();
+        for value in row.fields.values_mut() {
+            if value == victim {
+                *value = rep.to_owned();
             }
         }
-        match out.get_mut(&row.id) {
-            None => {
-                out.insert(row.id.clone(), row);
+    }
+
+    let mut groups: BTreeMap<&RowId, Vec<&Staged>> = BTreeMap::new();
+    for row in &rows {
+        groups.entry(&row.id).or_default().push(row);
+    }
+    let mut collision = None;
+    for (id, group) in groups {
+        let retained = dest.get(id);
+        if group.len() == 1 && retained.is_none() {
+            continue;
+        }
+        let mut fields: BTreeMap<&str, BTreeMap<&str, BTreeSet<Origin>>> = BTreeMap::new();
+        for row in group {
+            for (field, value) in &row.fields {
+                fields
+                    .entry(field)
+                    .or_default()
+                    .entry(value)
+                    .or_default()
+                    .extend(row.origins.iter().cloned());
             }
-            Some(have) => {
-                if let Some((field, a, b)) = first_difference(&have.fields, &row.fields) {
-                    let mut origins = have.origins.clone();
-                    origins.extend(row.origins.iter().cloned());
-                    let c = Collision {
-                        mergeable: nulls.contains(&a) || nulls.contains(&b),
-                        cause: ClashCause::KeyFd {
-                            relation: row.id.relation.clone(),
-                            key: row.id.key.clone(),
-                            field,
-                        },
-                        a,
-                        b,
-                        origins,
-                    };
-                    if !c.mergeable {
-                        return (out.into_values().collect(), Some(c));
-                    }
-                    note(c, &mut pending);
-                    // The disagreeing field keeps the first value; the queued
-                    // equality identifies the two, so nothing is lost.
-                    for (f, v) in row.fields {
-                        have.fields.entry(f).or_insert(v);
-                    }
-                } else {
-                    have.fields.extend(row.fields);
+        }
+        if let Some(retained) = retained {
+            for (field, value) in retained {
+                fields
+                    .entry(field)
+                    .or_default()
+                    .entry(value)
+                    .or_default()
+                    .insert(Origin::Destination { row: id.clone() });
+            }
+        }
+        for (field, values) in fields {
+            let mut values = values.into_iter();
+            if let (Some((a, mut origins)), Some((b, other))) = (values.next(), values.next()) {
+                origins.extend(other);
+                collision = Some(Collision {
+                    cause: ClashCause::KeyFd {
+                        relation: id.relation.clone(),
+                        key: id.key.clone(),
+                        field: field.to_owned(),
+                    },
+                    a: a.to_owned(),
+                    b: b.to_owned(),
+                    origins,
+                    mergeable: nulls.contains(a) || nulls.contains(b),
+                });
+                break;
+            }
+        }
+        if collision.is_some() {
+            break;
+        }
+    }
+    if collision.as_ref().is_some_and(|c| c.mergeable) {
+        return (rows, collision);
+    }
+
+    // At saturation the occurrences agree. For a terminal clash retain the
+    // same deterministic projection for the producer and replay diagnostics.
+    let mut out: BTreeMap<RowId, Staged> = BTreeMap::new();
+    for row in rows {
+        match out.entry(row.id.clone()) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(row);
+            }
+            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                let have = slot.get_mut();
+                for (field, value) in row.fields {
+                    have.fields.entry(field).or_insert(value);
                 }
                 have.producers.extend(row.producers);
                 have.origins.extend(row.origins);
             }
         }
     }
-    for id in &renamed {
-        let (Some(row), Some(d)) = (out.get(id), dest.get(id)) else {
-            continue;
-        };
-        if let Some((field, a, b)) = first_difference(d, &row.fields) {
-            let mut origins = row.origins.clone();
-            origins.insert(Origin::Destination { row: id.clone() });
-            let c = Collision {
-                mergeable: nulls.contains(&a) || nulls.contains(&b),
-                cause: ClashCause::KeyFd {
-                    relation: id.relation.clone(),
-                    key: id.key.clone(),
-                    field,
-                },
-                a,
-                b,
-                origins,
-            };
-            if !c.mergeable {
-                return (out.into_values().collect(), Some(c));
-            }
-            note(c, &mut pending);
-        }
-    }
-    (out.into_values().collect(), pending.map(|(_, c)| c))
+    (out.into_values().collect(), collision)
 }
 
 fn st_origin(t: &Trigger) -> Origin {
@@ -997,222 +992,227 @@ fn frontier_of(tgd: &super::migrate_constraints::TargetTgd, env: &Env) -> Env {
         .collect()
 }
 
-/// A same-firing key clash: two head atoms force different rigid values on
-/// one field of one row.
-struct HeadClash {
-    relation: String,
-    key: String,
-    field: String,
-    a: String,
-    b: String,
-    atoms: [u64; 2],
+/// Head terms keep a provisional existential distinct from a literal or live
+/// value with the same spelling until the head is logically closed.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct HeadValue {
+    text: String,
+    slot: Option<String>,
 }
 
-/// One key-FD disagreement candidate of a firing's head: the row, the field
-/// and the two ordered values, with the head atoms that force them.
-type Disagreement = (String, String, String, String, String, [u64; 2]);
+impl HeadValue {
+    fn established(text: String) -> Self {
+        Self { text, slot: None }
+    }
+}
+
+struct HeadClash {
+    diff: FdDiff,
+    // None marks the row already in the target.
+    labels: [Option<u64>; 2],
+}
 
 enum HeadRows {
     Closed {
         rows: Vec<ProducedRow>,
-        merged: BTreeMap<String, String>,
+        merged: BTreeSet<String>,
     },
     Clash(HeadClash),
     Equate(FdDiff),
+    Occupied {
+        row: RowId,
+        existing: Fields,
+        required: Fields,
+    },
 }
 
 /// Close the labelled occurrences of one firing under the key dependency.
-/// A provisional null can be identified locally before its birth is logged.
-/// An equality between a live null and another established value must be
-/// logged and applied to the entire target before looking for the next firing.
+/// Only established keys take part in joins with the current instance.
 fn head_rows(
     tgd: &super::migrate_constraints::TargetTgd,
     env: &Env,
     fresh: &BTreeSet<String>,
     live: &BTreeSet<String>,
     existing: &dyn Fn(&RowId) -> Option<Fields>,
+    meter: &mut Meter,
 ) -> Result<HeadRows, MigrateError> {
-    let provisional = |v: &str| fresh.contains(v) && !live.contains(v);
-    let is_null = |v: &str| fresh.contains(v) || live.contains(v);
     let bad = || MigrateError::Input(format!("target tgd `{}`: unbound head term", tgd.name));
-    let mut occurrences: Vec<(u64, RowId, Fields)> = Vec::new();
-    for (i, atom) in tgd.head.iter().enumerate() {
-        let id = atom_row(atom, env).ok_or_else(bad)?;
-        let mut fields = Fields::new();
-        for (f, term) in &atom.fields {
-            fields.insert(f.clone(), resolve(term, env).ok_or_else(bad)?);
-        }
-        occurrences.push((i as u64, id, fields));
+    let term = |t: &PTerm| {
+        let text = resolve(t, env).ok_or_else(bad)?;
+        let slot = match t {
+            PTerm::Var { name } if fresh.contains(name) => Some(name.clone()),
+            _ => None,
+        };
+        Ok::<_, MigrateError>(HeadValue { text, slot })
+    };
+    let work = tgd
+        .head
+        .iter()
+        .map(|atom| 1 + atom.fields.len() as u64)
+        .sum();
+    meter
+        .charge(Limit::Work, work)
+        .map_err(MigrateError::Limit)?;
+    let mut occurrences = Vec::new();
+    for (index, atom) in tgd.head.iter().enumerate() {
+        let fields = atom
+            .fields
+            .iter()
+            .map(|(field, t)| Ok((field.clone(), term(t)?)))
+            .collect::<Result<BTreeMap<_, _>, MigrateError>>()?;
+        occurrences.push((
+            index as u64,
+            atom.relation.clone(),
+            term(&atom.key)?,
+            fields,
+        ));
     }
-    let mut subst: BTreeMap<String, String> = BTreeMap::new();
-    let root = |subst: &BTreeMap<String, String>, v: &str| {
-        let mut v = v.to_owned();
-        while let Some(next) = subst.get(&v) {
-            v = next.clone();
+    let mut subst: BTreeMap<HeadValue, HeadValue> = BTreeMap::new();
+    let root = |subst: &BTreeMap<HeadValue, HeadValue>, mut value: HeadValue| {
+        while let Some(next) = subst.get(&value) {
+            value = next.clone();
         }
-        v
+        value
     };
     loop {
-        // The quotient so far, applied to every key and value.
-        let view: Vec<(u64, RowId, Fields)> = occurrences
-            .iter()
-            .map(|(atom, id, fields)| {
-                (
-                    *atom,
-                    RowId {
-                        relation: id.relation.clone(),
-                        key: root(&subst, &id.key),
-                    },
-                    fields
-                        .iter()
-                        .map(|(f, v)| (f.clone(), root(&subst, v)))
-                        .collect::<Fields>(),
-                )
-            })
-            .collect();
-        // (relation, key, field) -> value -> least forcing atom.
-        let mut forced: BTreeMap<(String, String, String), BTreeMap<String, u64>> = BTreeMap::new();
-        for (atom, id, fields) in &view {
-            for (f, v) in fields {
-                let slot = forced
-                    .entry((id.relation.clone(), id.key.clone(), f.clone()))
-                    .or_default();
-                let at = slot.entry(v.clone()).or_insert(*atom);
-                *at = (*at).min(*atom);
+        meter
+            .charge(Limit::Work, work)
+            .map_err(MigrateError::Limit)?;
+        // Group by the abstract key, then collect each field's labelled values.
+        let mut groups = BTreeMap::new();
+        for (label, relation, key, fields) in &occurrences {
+            let group: &mut BTreeMap<&str, BTreeMap<HeadValue, Option<u64>>> = groups
+                .entry((relation.as_str(), root(&subst, key.clone())))
+                .or_default();
+            for (field, value) in fields {
+                group
+                    .entry(field)
+                    .or_default()
+                    .entry(root(&subst, value.clone()))
+                    .or_insert(Some(*label));
             }
         }
-        let mut rigid: Option<Disagreement> = None;
-        let mut merge: Option<Disagreement> = None;
-        for ((relation, key, field), values) in &forced {
-            let list: Vec<(&String, &u64)> = values.iter().collect();
-            for (x, (va, aa)) in list.iter().enumerate() {
-                for (vb, ab) in list.iter().skip(x + 1) {
-                    let (lo, hi) = order_pair((*va).clone(), (*vb).clone());
-                    let atoms = if *va == &lo {
-                        [**aa, **ab]
-                    } else {
-                        [**ab, **aa]
-                    };
-                    let cand = (
-                        relation.clone(),
-                        key.clone(),
-                        field.clone(),
-                        lo.clone(),
-                        hi.clone(),
-                        atoms,
-                    );
-                    let slot = if is_null(&lo) || is_null(&hi) {
-                        &mut merge
-                    } else {
-                        &mut rigid
-                    };
-                    let order = |c: &Disagreement| {
-                        (
-                            c.0.clone(),
-                            c.1.clone(),
-                            c.2.clone(),
-                            c.3.clone(),
-                            c.4.clone(),
-                        )
-                    };
-                    if slot.as_ref().is_none_or(|old| order(&cand) < order(old)) {
-                        *slot = Some(cand);
-                    }
-                }
-            }
-            // A null meeting the value of a row already in the target.
-            if let Some(have) = existing(&RowId {
-                relation: relation.clone(),
-                key: key.clone(),
-            })
-            .and_then(|row| row.get(field).cloned())
-            {
-                for (v, atom) in values {
-                    if *v != have && provisional(v) {
-                        let (lo, hi) = order_pair(have.clone(), v.clone());
-                        let cand = (
-                            relation.clone(),
-                            key.clone(),
-                            field.clone(),
-                            lo,
-                            hi,
-                            [*atom, *atom],
-                        );
-                        let order = |c: &Disagreement| {
-                            (
-                                c.0.clone(),
-                                c.1.clone(),
-                                c.2.clone(),
-                                c.3.clone(),
-                                c.4.clone(),
-                            )
-                        };
-                        if merge.as_ref().is_none_or(|old| order(&cand) < order(old)) {
-                            merge = Some(cand);
+
+        let mut equality = None;
+        let mut rows = Vec::new();
+        for ((relation, key), mut fields) in groups {
+            let row = RowId {
+                relation: relation.to_owned(),
+                key: key.text.clone(),
+            };
+            if key.slot.is_none() {
+                if let Some(have) = existing(&row) {
+                    meter
+                        .charge(Limit::Work, have.len() as u64)
+                        .map_err(MigrateError::Limit)?;
+                    for (field, values) in &mut fields {
+                        if let Some(value) = have.get(*field) {
+                            values.insert(HeadValue::established(value.clone()), None);
                         }
                     }
                 }
             }
-        }
-        if let Some((relation, key, field, a, b, atoms)) = rigid {
-            return Ok(HeadRows::Clash(HeadClash {
-                relation,
-                key,
-                field,
-                a,
-                b,
-                atoms,
-            }));
-        }
-        if let Some((relation, key, field, a, b, _)) = merge {
-            let (victim, rep) = match (provisional(&a), provisional(&b)) {
-                (true, false) => (a, b),
-                (_, true) => (b, a),
-                (false, false) => {
-                    return Ok(HeadRows::Equate(FdDiff {
-                        relation,
-                        key,
-                        field,
-                        a,
-                        b,
-                    }))
+            let mut required = Fields::new();
+            for (field, values) in fields {
+                let mut values = values.into_iter();
+                let (a, a_label) = values.next().expect("each grouped field has an occurrence");
+                if let Some((b, b_label)) = values.next() {
+                    let diff = FdDiff {
+                        relation: relation.to_owned(),
+                        key: key.text.clone(),
+                        field: field.to_owned(),
+                        a: a.text.clone(),
+                        b: b.text.clone(),
+                    };
+                    match (a.slot.is_some(), b.slot.is_some()) {
+                        (_, true) => equality = Some((b, a)),
+                        (true, false) => equality = Some((a, b)),
+                        (false, false) if live.contains(&a.text) || live.contains(&b.text) => {
+                            return Ok(HeadRows::Equate(diff));
+                        }
+                        (false, false) => {
+                            return Ok(HeadRows::Clash(HeadClash {
+                                diff,
+                                labels: [a_label, b_label],
+                            }))
+                        }
+                    }
+                    break;
                 }
-            };
+                required.insert(field.to_owned(), a.text);
+            }
+            if equality.is_some() {
+                break;
+            }
+            rows.push((row, key.slot.is_some(), required));
+        }
+
+        if let Some((victim, rep)) = equality {
+            meter
+                .charge(Limit::Unions, 1)
+                .map_err(MigrateError::Limit)?;
             subst.insert(victim, rep);
             continue;
         }
-        // Closed: stage the merged rows.
-        let mut out: BTreeMap<RowId, Fields> = BTreeMap::new();
-        for (_, id, fields) in view {
-            out.entry(id).or_default().extend(fields);
+
+        // Check physical names only after all logical equalities are closed.
+        let mut materialized = BTreeMap::new();
+        let mut occupied = None;
+        for (row, provisional, required) in rows {
+            if provisional {
+                if let Some(have) = existing(&row) {
+                    occupied = Some(HeadRows::Occupied {
+                        row,
+                        existing: have,
+                        required,
+                    });
+                    break;
+                }
+            }
+            if let Some(have) = materialized.insert(row.clone(), required.clone()) {
+                occupied = Some(HeadRows::Occupied {
+                    row,
+                    existing: have,
+                    required,
+                });
+                break;
+            }
+        }
+        if let Some(conflict) = occupied {
+            return Ok(conflict);
         }
         return Ok(HeadRows::Closed {
-            rows: out
+            rows: materialized
                 .into_iter()
                 .map(|(id, fields)| ProducedRow { id, fields })
                 .collect(),
-            merged: subst,
+            merged: subst.into_keys().filter_map(|value| value.slot).collect(),
         });
     }
 }
 
-/// The origins of a same-firing clash: the firing's support plus both head
-/// occurrences.
+/// Keep the head labels and any retained or staged row that forced the clash.
 fn head_clash_origins(
     id: D,
     event: u64,
-    support: &BTreeSet<Origin>,
+    mut support: BTreeSet<Origin>,
     c: &HeadClash,
+    origins_of: impl FnOnce(&RowId) -> BTreeSet<Origin>,
 ) -> BTreeSet<Origin> {
-    let mut origins = support.clone();
-    for atom in c.atoms {
-        origins.insert(Origin::Head {
+    if c.labels.contains(&None) {
+        support.extend(origins_of(&RowId {
+            relation: c.diff.relation.clone(),
+            key: c.diff.key.clone(),
+        }));
+    }
+    for atom in c.labels.into_iter().flatten() {
+        support.insert(Origin::Head {
             constraint: id,
             event,
             atom,
         });
     }
-    origins
+    support
 }
 
 /// A pending constraint step (selection key: existential class, rule, tie).
@@ -1762,48 +1762,52 @@ impl<'a, 'b> Engine<'a, 'b> {
             b: y,
             representative: rep.clone(),
         });
-        self.nulls.remove(&victim);
-        let staged: Vec<Staged> = std::mem::take(&mut self.produced)
+        self.rebuild_after_union(victim, rep, m)
+    }
+
+    fn rebuild_after_union(
+        &mut self,
+        mut victim: String,
+        mut rep: String,
+        m: &mut Meter,
+    ) -> Result<(), MigrateError> {
+        let mut staged = std::mem::take(&mut self.produced)
             .into_values()
             .map(|d| Staged {
-                origins: self.origins.get(&d.id).cloned().unwrap_or_default(),
+                origins: self.origins.remove(&d.id).unwrap_or_default(),
                 id: d.id,
                 fields: d.fields,
                 producers: d.producers,
             })
             .collect();
-        self.origins.clear();
-        let (rows, collision) = substitute(staged, &victim, &rep, self.inp.dest, &self.nulls);
-        for r in rows {
-            self.origins.insert(r.id.clone(), r.origins);
-            self.produced.insert(
-                r.id.clone(),
-                Demanded {
-                    id: r.id,
-                    fields: r.fields,
-                    producers: r.producers,
-                },
-            );
-        }
-        self.settle(collision, m)
-    }
-
-    /// A collision after a substitution: a null-involving one is a queued
-    /// key-FD equality and is drained now; only unequal rigid values clash.
-    fn settle(
-        &mut self,
-        mut collision: Option<Collision>,
-        m: &mut Meter,
-    ) -> Result<(), MigrateError> {
-        while let Some(c) = collision.take() {
-            match c.diff().filter(|_| c.mergeable) {
-                Some(d) => collision = self.fd_merge(d, m)?,
-                None => {
-                    self.emit_clash(c.cause, c.a, c.b, c.origins);
-                }
+        loop {
+            self.nulls.remove(&victim);
+            let (rows, collision) = substitute(staged, &victim, &rep, self.inp.dest, &self.nulls);
+            if let Some(d) = collision
+                .as_ref()
+                .filter(|c| c.mergeable)
+                .and_then(Collision::diff)
+            {
+                (victim, rep) = self.record_fd(d, m)?;
+                staged = rows;
+                continue;
             }
+            for row in rows {
+                self.origins.insert(row.id.clone(), row.origins);
+                self.produced.insert(
+                    row.id.clone(),
+                    Demanded {
+                        id: row.id,
+                        fields: row.fields,
+                        producers: row.producers,
+                    },
+                );
+            }
+            if let Some(c) = collision {
+                self.emit_clash(c.cause, c.a, c.b, c.origins);
+            }
+            return Ok(());
         }
-        Ok(())
     }
 
     /// An ST head meeting a row already staged by this run (producer): unequal
@@ -1844,16 +1848,15 @@ impl<'a, 'b> Engine<'a, 'b> {
         }
         if let Some(d) = soft {
             self.done[ti] = false;
-            let collision = self.fd_merge(d, m)?;
-            self.settle(collision, m)?;
+            let (victim, rep) = self.record_fd(d, m)?;
+            self.rebuild_after_union(victim, rep, m)?;
             return Ok(true);
         }
         Ok(false)
     }
 
-    /// One queued key-FD equality (producer): log it, substitute, and return
-    /// the next collision it uncovers.
-    fn fd_merge(&mut self, d: FdDiff, m: &mut Meter) -> Result<Option<Collision>, MigrateError> {
+    /// Record one key-FD equality and return the substitution it induces.
+    fn record_fd(&mut self, d: FdDiff, m: &mut Meter) -> Result<(String, String), MigrateError> {
         use crate::world::transition_contract::Phase;
         let (rep, victim) = fd_sides(&self.nulls, &d.a, &d.b);
         m.charge(Limit::Unions, 1)
@@ -1866,30 +1869,7 @@ impl<'a, 'b> Engine<'a, 'b> {
             b: d.b,
             representative: rep.clone(),
         });
-        self.nulls.remove(&victim);
-        let staged: Vec<Staged> = std::mem::take(&mut self.produced)
-            .into_values()
-            .map(|d| Staged {
-                origins: self.origins.get(&d.id).cloned().unwrap_or_default(),
-                id: d.id,
-                fields: d.fields,
-                producers: d.producers,
-            })
-            .collect();
-        self.origins.clear();
-        let (rows, collision) = substitute(staged, &victim, &rep, self.inp.dest, &self.nulls);
-        for r in rows {
-            self.origins.insert(r.id.clone(), r.origins);
-            self.produced.insert(
-                r.id.clone(),
-                Demanded {
-                    id: r.id,
-                    fields: r.fields,
-                    producers: r.producers,
-                },
-            );
-        }
-        Ok(collision)
+        Ok((victim, rep))
     }
 
     /// One firing of the constraint/ST scheduler; false when saturated.
@@ -1986,7 +1966,7 @@ impl<'a, 'b> Engine<'a, 'b> {
             if is_bound {
                 bound_births.push(birth);
             } else {
-                fresh.insert(key.clone());
+                fresh.insert(slot.clone());
             }
             full.insert(slot.clone(), key.clone());
             births.push(TargetBirth {
@@ -2010,81 +1990,55 @@ impl<'a, 'b> Engine<'a, 'b> {
                 support.extend(self.origins_of(&r));
             }
         }
-        let (rows, merged) = match head_rows(tgd, &full, &fresh, &self.nulls, &|r| self.lookup(r))?
-        {
+        let head = head_rows(tgd, &full, &fresh, &self.nulls, &|r| self.lookup(r), m).map_err(
+            |e| match e {
+                MigrateError::Limit(l) => self.stopped(l, Phase::HeadExtension, Some(id)),
+                other => other,
+            },
+        )?;
+        let (rows, merged) = match head {
             HeadRows::Closed { rows, merged } => (rows, merged),
             HeadRows::Equate(d) => {
-                let collision = self.fd_merge(d, m)?;
-                return self.settle(collision, m);
+                let (victim, rep) = self.record_fd(d, m)?;
+                return self.rebuild_after_union(victim, rep, m);
             }
             HeadRows::Clash(c) => {
-                let origins = head_clash_origins(id, ev_idx, &support, &c);
+                let origins = head_clash_origins(id, ev_idx, support, &c, |r| self.origins_of(r));
+                let d = c.diff;
                 self.emit_clash(
                     ClashCause::KeyFd {
-                        relation: c.relation,
-                        key: c.key,
-                        field: c.field,
+                        relation: d.relation,
+                        key: d.key,
+                        field: d.field,
                     },
-                    c.a,
-                    c.b,
+                    d.a,
+                    d.b,
                     origins,
                 );
                 return Ok(());
             }
+            HeadRows::Occupied {
+                row,
+                existing,
+                required,
+            } => {
+                self.conflicts.insert(MConflict {
+                    row: row.clone(),
+                    reason: "generated key of a target tgd existential is occupied".into(),
+                });
+                self.blocked.insert((i, env.clone()));
+                self.events.push(MEvent::TgdConflict {
+                    constraint: id,
+                    witness: env,
+                    row,
+                    existing,
+                    required,
+                });
+                return Ok(());
+            }
         };
-        births.retain(|b| !merged.contains_key(&b.key));
-        // A generated key that is physically occupied is a binding conflict,
-        // not a contradiction: the null class is retained (F3 l.461).
-        for r in &rows {
-            if !births
-                .iter()
-                .any(|b| fresh.contains(&b.key) && b.key == r.id.key)
-            {
-                continue;
-            }
-            if let Some(existing) = self.lookup(&r.id) {
-                if first_difference(&existing, &r.fields).is_some() {
-                    self.conflicts.insert(MConflict {
-                        row: r.id.clone(),
-                        reason: "generated key of a target tgd existential is occupied by an incompatible row".into(),
-                    });
-                    self.blocked.insert((i, env.clone()));
-                    self.events.push(MEvent::TgdConflict {
-                        constraint: id,
-                        witness: env,
-                        row: r.id.clone(),
-                        existing,
-                        required: r.fields.clone(),
-                    });
-                    return Ok(());
-                }
-            }
-        }
-        let (rigid, soft) = existing_diffs(&rows, &|r| self.lookup(r), &self.nulls);
-        if let Some(d) = rigid {
-            let row = RowId {
-                relation: d.relation.clone(),
-                key: d.key.clone(),
-            };
-            let mut origins = self.origins_of(&row);
-            origins.extend(support.iter().cloned());
-            self.emit_clash(
-                ClashCause::KeyFd {
-                    relation: d.relation,
-                    key: d.key,
-                    field: d.field,
-                },
-                d.a,
-                d.b,
-                origins,
-            );
-            return Ok(());
-        }
-        if let Some(d) = soft {
-            let collision = self.fd_merge(d, m)?;
-            return self.settle(collision, m);
-        }
-        for b in births.iter().filter(|b| fresh.contains(&b.key)) {
+        births.retain(|b| !merged.contains(&b.slot));
+        for b in births.iter().filter(|b| fresh.contains(&b.slot)) {
             self.nulls.insert(b.key.clone());
         }
         for r in &rows {
@@ -2311,6 +2265,9 @@ impl<'a, 'b> Replay<'a, 'b> {
                 let e = &cons.egds[*i];
                 let envs = match_scan(&e.body, r, &Env::new(), m).map_err(MigrateError::Limit)?;
                 if let Some((env, a, b)) = least_violation(*id, &e.a, &e.b, envs)? {
+                    if self.nulls.contains(&a) || self.nulls.contains(&b) {
+                        m.charge(Limit::Unions, 1).map_err(MigrateError::Limit)?;
+                    }
                     self.next_idx += 1;
                     return Ok(Some(self.egd_event(*id, *i, env, a, b)));
                 }
@@ -2518,18 +2475,20 @@ impl<'a, 'b> Replay<'a, 'b> {
         let inp = self.inp;
         let tgd = &inp.constraints.tgds[i];
         let id = tgd.id()?;
+        m.charge(Limit::Firings, 1).map_err(MigrateError::Limit)?;
         let frontier = frontier_of(tgd, &env);
         let mut full = env.clone();
         let mut births = Vec::new();
         let mut fresh: BTreeSet<String> = BTreeSet::new();
         let mut bound_births: Vec<D> = Vec::new();
         for (slot, prefix) in &tgd.exists {
+            m.charge(Limit::Nulls, 1).map_err(MigrateError::Limit)?;
             let birth = target_birth(id, slot, &frontier)?;
             let (key, is_bound) = target_key(inp.bindings, prefix, &birth);
             if is_bound {
                 bound_births.push(birth);
             } else {
-                fresh.insert(key.clone());
+                fresh.insert(slot.clone());
             }
             full.insert(slot.clone(), key.clone());
             births.push(TargetBirth {
@@ -2553,69 +2512,40 @@ impl<'a, 'b> Replay<'a, 'b> {
             }
         }
         let (rows, merged) =
-            match head_rows(tgd, &full, &fresh, &self.nulls, &|r| self.find_row(r))? {
+            match head_rows(tgd, &full, &fresh, &self.nulls, &|r| self.find_row(r), m)? {
                 HeadRows::Closed { rows, merged } => (rows, merged),
-                HeadRows::Equate(d) => {
-                    return self.fd_event(d, m);
-                }
+                HeadRows::Equate(d) => return self.fd_event(d, m),
                 HeadRows::Clash(c) => {
-                    let origins = head_clash_origins(id, k, &support, &c);
+                    let origins = head_clash_origins(id, k, support, &c, |r| self.origins_of(r));
+                    let d = c.diff;
                     return Ok(self.clash_event(
                         ClashCause::KeyFd {
-                            relation: c.relation,
-                            key: c.key,
-                            field: c.field,
+                            relation: d.relation,
+                            key: d.key,
+                            field: d.field,
                         },
-                        c.a,
-                        c.b,
+                        d.a,
+                        d.b,
                         origins,
                     ));
                 }
-            };
-        births.retain(|b| !merged.contains_key(&b.key));
-        for r in &rows {
-            if !births
-                .iter()
-                .any(|b| fresh.contains(&b.key) && b.key == r.id.key)
-            {
-                continue;
-            }
-            if let Some(existing) = self.find_row(&r.id) {
-                if first_difference(&existing, &r.fields).is_some() {
+                HeadRows::Occupied {
+                    row,
+                    existing,
+                    required,
+                } => {
                     self.blocked.insert((i, env.clone()));
                     return Ok(MEvent::TgdConflict {
                         constraint: id,
                         witness: env,
-                        row: r.id.clone(),
+                        row,
                         existing,
-                        required: r.fields.clone(),
+                        required,
                     });
                 }
-            }
-        }
-        let (rigid, soft) = existing_diffs(&rows, &|r| self.find_row(r), &self.nulls);
-        if let Some(d) = rigid {
-            let row = RowId {
-                relation: d.relation.clone(),
-                key: d.key.clone(),
             };
-            let mut origins = self.origins_of(&row);
-            origins.extend(support.iter().cloned());
-            return Ok(self.clash_event(
-                ClashCause::KeyFd {
-                    relation: d.relation,
-                    key: d.key,
-                    field: d.field,
-                },
-                d.a,
-                d.b,
-                origins,
-            ));
-        }
-        if let Some(d) = soft {
-            return self.fd_event(d, m);
-        }
-        for b in births.iter().filter(|b| fresh.contains(&b.key)) {
+        births.retain(|b| !merged.contains(&b.slot));
+        for b in births.iter().filter(|b| fresh.contains(&b.slot)) {
             self.nulls.insert(b.key.clone());
         }
         for r in &rows {

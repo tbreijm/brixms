@@ -41,6 +41,10 @@ fn world_ids() -> Option<Value> {
 
 /// Run the oracle on one fixture; `(answer body, exit code)`.
 pub fn oracle(op: &str, inputs: &[(&str, &str, Value)]) -> (Value, i32) {
+    oracle_with_limits(op, inputs, json!({"firings": 1000}))
+}
+
+pub fn oracle_with_limits(op: &str, inputs: &[(&str, &str, Value)], limits: Value) -> (Value, i32) {
     let mut refs = serde_json::Map::new();
     let mut objects = Vec::new();
     for (name, format, body) in inputs {
@@ -60,7 +64,7 @@ pub fn oracle(op: &str, inputs: &[(&str, &str, Value)]) -> (Value, i32) {
     }
     let fixture = json!({"format": "brix.oracle.fixture@1", "body": {
         "operation": op, "inputs": refs, "roots": [], "objects": objects,
-        "limits": {"firings": 1000}}});
+        "limits": limits}});
     let (bytes, code) = brix_csets_oracle::fixture::answer_bytes(fixture.to_string().as_bytes());
     let answer: Value = serde_json::from_slice(&bytes).unwrap();
     (answer["body"].clone(), code)

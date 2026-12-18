@@ -748,10 +748,21 @@ fn verify_migration_log(fx: &Fixture) -> Result<Answer, OErr> {
         ])))
     };
     let mut firings = Work::new(fx.lim.firings);
+    let mut unions = Work::new(fx.lim.unions);
     Ok(
-        match replay_claimed(log, goal, &origin, &dest, &it, &mut work, &mut firings) {
+        match replay_claimed(
+            log,
+            goal,
+            &origin,
+            &dest,
+            &it,
+            &mut work,
+            &mut firings,
+            &mut unions,
+        ) {
             Err(Stop::Work) => Answer::Unfinished("work".into()),
             Err(Stop::Firings) => Answer::Unfinished("firings".into()),
+            Err(Stop::Unions) => Answer::Unfinished("unions".into()),
             Err(Stop::Invalid(why)) => Answer::Invalid(OErr::new("$", why)),
             Ok(Err((why, at))) => return refuse(why, at),
             Ok(Ok((r, events))) => Answer::Done(J::obj(vec![
@@ -881,6 +892,7 @@ type ReplayOutcome =
 
 /// Replay a claimed migration log against the expected goal and intent:
 /// `Ok(Err((refusal, event)))` when it is not the canonical log.
+#[allow(clippy::too_many_arguments)]
 fn replay_claimed(
     log: &J,
     goal: &J,
@@ -889,6 +901,7 @@ fn replay_claimed(
     it: &Intent,
     work: &mut Work,
     firings: &mut Work,
+    unions: &mut Work,
 ) -> ReplayOutcome {
     use crate::migrate::Chase;
     let spec = goal
@@ -917,6 +930,7 @@ fn replay_claimed(
         &it.adoptions,
         work,
         firings,
+        unions,
     )?;
     for (k, claimed) in events.iter().enumerate() {
         let Some(expected) = chase.step()? else {
@@ -929,7 +943,7 @@ fn replay_claimed(
     if chase.step()?.is_some() {
         return Ok(Err(("log_stops_before_saturation", events.len())));
     }
-    Ok(Ok((chase.finish(), events.len())))
+    Ok(Ok((chase.finish()?, events.len())))
 }
 
 /// The row sets of `brix.oracle.plan@1`: the pinned sources (origin first),
@@ -1005,6 +1019,7 @@ fn plan_op(fx: &Fixture, verify: bool) -> Result<Answer, OErr> {
     pin_is_rooted(fx, &it.target)?;
     let mut work = Work::new(fx.lim.work);
     let mut firings = Work::new(fx.lim.firings);
+    let mut unions = Work::new(fx.lim.unions);
     // The migration chase runs over the repaired destination, derived here
     // from the frame, releases, rewires and revisions; the actual current
     // rows stay the diff's and the schedule's starting point.
@@ -1057,9 +1072,11 @@ fn plan_op(fx: &Fixture, verify: bool) -> Result<Answer, OErr> {
                 &it,
                 &mut work,
                 &mut firings,
+                &mut unions,
             ) {
                 Err(Stop::Work) => return Ok(Answer::Unfinished("work".into())),
                 Err(Stop::Firings) => return Ok(Answer::Unfinished("firings".into())),
+                Err(Stop::Unions) => return Ok(Answer::Unfinished("unions".into())),
                 Err(Stop::Invalid(why)) => return Ok(Answer::Invalid(OErr::new("$", why))),
                 Ok(Err((why, at))) => {
                     return refuse(
@@ -1085,6 +1102,7 @@ fn plan_op(fx: &Fixture, verify: bool) -> Result<Answer, OErr> {
                 &it.adoptions,
                 &mut work,
                 &mut firings,
+                &mut unions,
             )?;
             let (mut open, mut conflicts) = (0usize, Vec::new());
             while let Some(ev) = chase.step()? {
@@ -1105,7 +1123,7 @@ fn plan_op(fx: &Fixture, verify: bool) -> Result<Answer, OErr> {
                     _ => {}
                 }
             }
-            let r = chase.finish();
+            let r = chase.finish()?;
             Ok(MigOut {
                 demanded: r.demanded,
                 denied: r.denied,
@@ -1118,6 +1136,7 @@ fn plan_op(fx: &Fixture, verify: bool) -> Result<Answer, OErr> {
             Ok(m) => mig = Some(m),
             Err(Stop::Work) => return Ok(Answer::Unfinished("work".into())),
             Err(Stop::Firings) => return Ok(Answer::Unfinished("firings".into())),
+            Err(Stop::Unions) => return Ok(Answer::Unfinished("unions".into())),
             Err(Stop::Invalid(why)) => return Ok(Answer::Invalid(OErr::new("$", why))),
         }
     }
