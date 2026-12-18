@@ -1536,3 +1536,50 @@ fn review2_mapping_byte_budget_between_charges() {
         );
     }
 }
+
+#[test]
+fn review3_pi_failed_family_reads_both_sources() {
+    let (c, _d, k, _) = two_component();
+    let r = rows(&[
+        ("T", "t1", &[]),
+        ("T", "t2", &[]),
+        ("S", "s3", &[("a", "t1"), ("b", "t2")]),
+    ]);
+    let p = computed(pi(&k, &inst(&c, r), &mut meter()).unwrap());
+    assert!(p.families.iter().all(|f| f.row.id.relation != "S2"));
+    for relation in ["S", "T"] {
+        assert!(
+            p.deps.scans.iter().any(|s| s.extent
+                == Extent::All {
+                    relation: relation.into()
+                }),
+            "{:?}",
+            p.deps
+        );
+    }
+}
+
+#[test]
+fn review3_mapping_stops_name_remaining_work() {
+    let c = cat(&[("A", &[], &[])], &[]);
+    let k = checked(&c, &c, &morph(&c, &c, &[("A", "A")], &[], &[]));
+    let input = inst(&c, rows(&[("A", "a", &[])]));
+    let zero = || Meter::new(MeterLimits { bytes: 0, ..big() });
+    let Run::Unfinished(d) = delta_view(&k, &input, &mut zero()).unwrap() else {
+        panic!()
+    };
+    let Run::Unfinished(s) = sigma(&k, &input, &mut zero()).unwrap() else {
+        panic!()
+    };
+    let Run::Unfinished(p) = pi(&k, &input, &mut zero()).unwrap() else {
+        panic!()
+    };
+    let n = [d, s, p].map(|stop| {
+        assert_eq!(stop.limit, Limit::Bytes);
+        stop.unsearched.len()
+    });
+    assert!(
+        n.iter().all(|v| *v > 0),
+        "remaining ranges for delta, sigma and pi: {n:?}"
+    );
+}

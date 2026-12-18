@@ -40,6 +40,25 @@ pub struct FinalSt {
     pub head: Fields,
 }
 
+/// A ground row that must be ABSENT from the final rows, under a stable item name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FinalAbsent {
+    pub item: String,
+    pub relation: String,
+    pub key: String,
+}
+
+/// A ground row that must be PRESENT with exactly these fields.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FinalPresent {
+    pub item: String,
+    pub relation: String,
+    pub key: String,
+    pub fields: Fields,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FinalGoal {
@@ -53,6 +72,18 @@ pub struct FinalGoal {
     pub revisions: Vec<FinalRow>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub st: Vec<FinalSt>,
+    /// UNCONDITIONAL ground obligations derived from the pinned goal inputs
+    /// (never from the step diff, so a step cannot delete its own premise):
+    /// every preserved frame row stays exactly as pinned (`frame`), every
+    /// retired victim, directive and released source is gone (`absent`), and
+    /// every exact successor stands (`present`). `check_goal` and the staged
+    /// publisher judge these through the same [`FinalGoal::items`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frame: Vec<FinalRow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub absent: Vec<FinalAbsent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub present: Vec<FinalPresent>,
     /// The complete bound intent this goal was derived from (goal, bindings,
     /// adoptions). When present the publisher and every replay independently
     /// re-derive ALL the obligations above (and the finish spec) from the
@@ -69,6 +100,9 @@ impl FinalGoal {
             && self.denials.is_empty()
             && self.revisions.is_empty()
             && self.st.is_empty()
+            && self.frame.is_empty()
+            && self.absent.is_empty()
+            && self.present.is_empty()
             && self.intent.is_none()
     }
 
@@ -86,7 +120,7 @@ impl FinalGoal {
             cat.value_fields(relation)
                 .is_some_and(|fs| fs.contains_key(f))
         };
-        for r in &self.revisions {
+        for r in self.frame.iter().chain(&self.revisions) {
             if !cat.has_relation(&r.relation) {
                 return Err(format!("revision names unknown relation `{}`", r.relation));
             }
@@ -97,6 +131,28 @@ impl FinalGoal {
                         r.relation
                     ));
                 }
+            }
+        }
+        for a in &self.absent {
+            if !cat.has_relation(&a.relation) {
+                return Err(format!(
+                    "absent item names unknown relation `{}`",
+                    a.relation
+                ));
+            }
+        }
+        for p in &self.present {
+            if !cat.has_relation(&p.relation) {
+                return Err(format!(
+                    "present item names unknown relation `{}`",
+                    p.relation
+                ));
+            }
+            if let Some(f) = p.fields.keys().find(|f| !declared(&p.relation, f)) {
+                return Err(format!(
+                    "present item of `{}` names unknown field `{f}`",
+                    p.relation
+                ));
             }
         }
         for s in &self.st {
@@ -116,6 +172,31 @@ impl FinalGoal {
     /// Every item judged on `rows`, as `(name, satisfied)`.
     pub fn items(&self, rows: &Rows, meter: &mut Meter) -> Result<Vec<(String, bool)>, Limit> {
         let mut out = Vec::new();
+        if !self.frame.is_empty() {
+            meter.charge(Limit::Work, self.frame.len() as u64)?;
+            let kept = self.frame.iter().all(|r| {
+                let id = RowId {
+                    relation: r.relation.clone(),
+                    key: r.key.clone(),
+                };
+                matches!((rows.get(&id), &r.fields), (Some(a), Some(b)) if a == b)
+            });
+            out.push(("frame".to_owned(), kept));
+        }
+        for a in &self.absent {
+            let id = RowId {
+                relation: a.relation.clone(),
+                key: a.key.clone(),
+            };
+            out.push((a.item.clone(), !rows.contains_key(&id)));
+        }
+        for p in &self.present {
+            let id = RowId {
+                relation: p.relation.clone(),
+                key: p.key.clone(),
+            };
+            out.push((p.item.clone(), rows.get(&id) == Some(&p.fields)));
+        }
         for rev in &self.revisions {
             let id = RowId {
                 relation: rev.relation.clone(),

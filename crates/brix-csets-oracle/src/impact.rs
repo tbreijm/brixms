@@ -21,6 +21,9 @@
 //! (an independent extractor replay) is the caller's: a footprint it could
 //! not verify is passed as `null` and is `Unknown`.
 //!
+//! A verified footprint supplies `loci`, `rows`, `scans`, `idents`, `gaps` and
+//! `complete` from the replayed dependencies.
+//!
 //! Input (`claims`, `brix.oracle.impact@1`):
 //! `{"from":Point,"to":Point,"identities":[{dimension,name,old,new}],
 //! "identities_attested":bool,"before_complete":bool,"after_complete":bool,

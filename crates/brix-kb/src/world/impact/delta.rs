@@ -321,15 +321,23 @@ impl VerifiedEdge {
             Ok(v) => v,
             Err(l) => return unfinished(l),
         };
-        let trace = crate::world::transition_preview::proof_publication::v2::published_trace(
+        let trace = match crate::world::transition_preview::proof_publication::v2::published_trace(
             root,
             parent,
             child,
             &parent_rows,
-        )
-        .map_err(|e| DepError::Invalid {
-            reason: format!("published steps do not verify: {e}"),
-        })?;
+        ) {
+            Ok(t) => t,
+            // A spent replay allowance is an interruption, never invalidity.
+            Err(crate::world::transition_preview::PreviewError::BudgetExceeded) => {
+                return unfinished(Limit::Work)
+            }
+            Err(e) => {
+                return Err(DepError::Invalid {
+                    reason: format!("published steps do not verify: {e}"),
+                })
+            }
+        };
         if trace.is_empty() {
             return Err(DepError::Invalid {
                 reason: "an edge needs at least one step".into(),
@@ -458,6 +466,37 @@ impl VerifiedEdge {
                 EdgeProvenance::Preview
             },
         }))
+    }
+
+    /// R06: this edge's endpoint rows are the consuming store's rows at its
+    /// pins (the child only when published). Intermediate maps stay in the
+    /// candidate namespace either way.
+    pub(crate) fn check_bound_to(
+        &self,
+        store: &PinnedStore,
+        m: &mut Meter,
+    ) -> Result<Result<(), Limit>, DepError> {
+        let (parent_rows, _l) = match rows_of(store, &self.parent, m)? {
+            Ok(v) => v,
+            Err(l) => return Ok(Err(l)),
+        };
+        if parent_rows != self.maps[0] {
+            return Err(DepError::Invalid {
+                reason: "edge parent rows are not this store's rows at the parent pin".into(),
+            });
+        }
+        if let Point::Published(pin) = &self.child {
+            let (child_rows, _l) = match rows_of(store, pin, m)? {
+                Ok(v) => v,
+                Err(l) => return Ok(Err(l)),
+            };
+            if child_rows != self.maps[self.maps.len() - 1] {
+                return Err(DepError::Invalid {
+                    reason: "edge child rows are not this store's rows at the child pin".into(),
+                });
+            }
+        }
+        Ok(Ok(()))
     }
 
     pub fn parent(&self) -> Pin {

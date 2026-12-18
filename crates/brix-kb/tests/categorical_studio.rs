@@ -68,7 +68,9 @@ impl Fx {
         Self(p)
     }
     fn root(&self) -> PathBuf {
-        self.0.join("world")
+        let root = self.0.join("world");
+        oracle_ops_support::note_root(&root);
+        root
     }
 }
 impl Drop for Fx {
@@ -4058,5 +4060,72 @@ fn oracle_plot_and_verify_plan_agree_with_production_on_the_studio_plan() {
         serde_json::json!([]),
         "not_the_canonical_schedule",
         null.clone(),
+    );
+}
+
+#[test]
+fn review3_caller_attested_projection_issues_grades() {
+    // Reuse two authentic program pins with a fictitious extra use on both sides.
+    let m = studio_map();
+    let mut fx = f8_fixture(&m, true);
+    let ex = studio_extractors();
+    let (a, b) = (fx.real.q0, fx.real.q1);
+    let actual = f8_verify_real(&fx, &m);
+    let mut hints = ProgramHints::default();
+    for ((_, rows), pin) in fx.program.0.iter().zip([a, b]) {
+        hints.retain(&ex, rows, &Point::Published(pin));
+    }
+    let report = fin(projected_impact(&actual, &ex, &hints, &mut big()).unwrap());
+    let find = |rep: &brix_kb::world::impact::transport::ImpactReport| {
+        rep.claims
+            .iter()
+            .find(|c| c.key.entity == "alt-motif" && c.key.name == "uses_of")
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(find(&report).source_grade.unwrap().target, count_digest(1));
+    let mut fake = ProgramHints::default();
+    for ((p, rows), pin) in fx.program.0.iter_mut().zip([a, b]) {
+        *p = pin;
+        rows.insert(
+            id("catalogue::motif_uses", "made-up"),
+            fields(&[
+                ("id", "made-up"),
+                ("motif", "alt-motif"),
+                ("song", "song-keep"),
+            ]),
+        );
+        fake.retain(&ex, rows, &Point::Published(pin));
+    }
+    let receipt =
+        fin(
+            build_projection_receipt(&fx.store, &fx.program, &m, fx.edge, a, b, &mut big())
+                .unwrap(),
+        );
+    let expected = f8_target_on(&fx, &m, a, b);
+    let control = find(&fin(
+        projected_impact(&actual, &ex, &fake, &mut big()).unwrap()
+    ));
+    assert!(
+        control.source_grade.is_none()
+            && matches!(control.destination, Destination::Pending { .. })
+    );
+    let vp = fin(
+        verify_projection(&fx.store, &fx.program, &expected, &receipt, &m, &mut big()).unwrap(),
+    );
+    assert!(!vp.authenticated_pin_evidence());
+    let c = find(&fin(projected_impact(&vp, &ex, &fake, &mut big()).unwrap()));
+    assert!(matches!(c.value_impact, ValueImpact::Unknown { .. }));
+    eprintln!(
+        "at real pins, source grade for count 2={} destination={:?} receipt={:?}",
+        c.source_grade
+            .as_ref()
+            .is_some_and(|g| g.at == a && g.target == count_digest(2)),
+        c.destination,
+        c.receipt_valid_at
+    );
+    assert!(
+        c.source_grade.is_none() && matches!(c.destination, Destination::Pending { .. }),
+        "unverified program snapshots must not issue grades"
     );
 }

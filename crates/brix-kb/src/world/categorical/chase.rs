@@ -1115,6 +1115,16 @@ fn materialize(occ: &[Occurrence]) -> Result<Vec<SymRow>, InputError> {
     }
     Ok(map.into_values().collect())
 }
+/// THE one EGD tie-break (C-6 line 156): `(constraint digest, canonical encoded
+/// Match bytes)`. The read-only chase, the migration chase and both verifiers
+/// select among active EGD witnesses with exactly this key (Astra r3 R21).
+pub fn egd_order_key<W: serde::Serialize>(
+    constraint: D,
+    witness: &W,
+) -> Result<(D, Vec<u8>), InputError> {
+    Ok((constraint, canonical_json(witness)?))
+}
+
 fn egd_candidate(
     cat: &Catalogue,
     rows: &[SymRow],
@@ -1182,7 +1192,7 @@ fn egd_candidate(
                 support.extend(o.support.iter().cloned());
             }
             // C-6 (l.156): active egds order by (constraint digest, canonical Match bytes).
-            let key = (id, canonical_json(&witness)?);
+            let key = egd_order_key(id, &witness)?;
             let candidate = EqualityCandidate {
                 cause: ReadOnlyEqualityCause::Egd {
                     constraint: id,

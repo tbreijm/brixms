@@ -958,6 +958,22 @@ impl MigrationSpec {
             .collect()
     }
 
+    /// The ONE catalogue validator of a spec (Astra r3 R05): every source and
+    /// head relation, field, key expression and constant of each source-target
+    /// rule and every target constraint, checked before any enumeration (an
+    /// empty extent is not a licence to skip). Called by `execute::open`, the
+    /// entry of plot, check, finish and every verifier.
+    pub fn check_typed(&self, cat: &super::Catalogue) -> Result<(), InputError> {
+        self.constraints()
+            .check_typed(cat)
+            .map_err(|why| InputError::new("$.goal.spec", why))?;
+        for (i, rule) in self.st.iter().enumerate() {
+            rule.check_typed(cat)
+                .map_err(|why| InputError::new(format!("$.goal.spec.st[{i}]"), why))?;
+        }
+        Ok(())
+    }
+
     pub fn constraints(&self) -> super::migrate_constraints::Constraints<'_> {
         super::migrate_constraints::Constraints {
             tgds: &self.target_tgds,

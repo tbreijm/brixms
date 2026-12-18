@@ -1543,6 +1543,19 @@ fn norm_oracle(v: &serde_json::Value) -> (String, BTreeSet<String>, BTreeSet<Str
     (v["kind"].as_str().unwrap().to_owned(), hits, reasons)
 }
 
+fn oracle_impact_deps(deps: &Deps) -> serde_json::Value {
+    // The classification oracle consumes the footprint after extractor replay.
+    // These in-memory evaluators have identities but no retained extractor documents.
+    serde_json::json!({
+        "loci": deps.loci,
+        "rows": deps.rows,
+        "scans": deps.scans,
+        "idents": deps.idents,
+        "gaps": deps.gaps,
+        "complete": deps.complete,
+    })
+}
+
 fn run_oracle_impact(before: &Rows, after: &Rows, claims: serde_json::Value) -> serde_json::Value {
     use oracle_ops_support::{oracle, result_of, rows_json};
     let (a, code) = oracle(
@@ -1594,7 +1607,7 @@ fn oracle_impact_agrees_with_production_on_every_world_pair() {
                 .map(|k| {
                     let deps = extract(&e, k, &worlds[i], &p(i as u64))
                         .filter(|_| target(&r.before_inventory, k).is_some())
-                        .map(|(_, d)| serde_json::to_value(d).unwrap());
+                        .map(|(_, d)| oracle_impact_deps(&d));
                     let after_value = match extract(&e, k, &worlds[j], &p(j as u64)) {
                         Some((Evaluated::Value(v), _)) => json!(v.to_hex()),
                         _ => serde_json::Value::Null,
@@ -1737,7 +1750,7 @@ fn oracle_impact_refuses_what_production_classifies_unknown() {
             "before_complete": true, "after_complete": true,
             "claims": [{"key": key("b"),
                 "before": {"target_id": d(1).to_hex()}, "after": {"target_id": d(1).to_hex()},
-                "deps": serde_json::to_value(&deps).unwrap(), "after_value": d(1).to_hex()}]});
+                "deps": oracle_impact_deps(&deps), "after_value": d(1).to_hex()}]});
         let got = run_oracle_impact(&w0, &w1, doc);
         let (ok, oh, or) = norm_oracle(&got["claims"][0]["value_impact"]);
         let (pk, ph, pr) = norm_prod(&want);
@@ -1849,7 +1862,7 @@ fn oracle_impact_never_calls_a_vanished_claim_stable() {
             "before_complete": before_complete, "after_complete": after_complete,
             "claims": [{"key": ghost_key(),
                 "before": {"target_id": serde_json::to_value(&r0.claim).unwrap()["target_id"].clone()},
-                "after": null, "deps": serde_json::to_value(&deps).unwrap(),
+                "after": null, "deps": oracle_impact_deps(&deps),
                 "after_value": null}]})
     };
     let got = run_oracle_impact(&w0, &w1, doc(true, true));
@@ -1869,4 +1882,318 @@ fn oracle_impact_never_calls_a_vanished_claim_stable() {
     };
     assert_eq!(appeared(true), "appeared");
     assert_eq!(appeared(false), "unknown");
+}
+
+#[test]
+fn review3_partial_recheck_does_not_issue_grade() {
+    struct Partial;
+    impl ClaimEvaluator for Partial {
+        fn kind(&self) -> ClaimKind {
+            ClaimKind::Decision
+        }
+        fn identity(&self) -> Digest {
+            d(88)
+        }
+        fn exhaustive(&self) -> bool {
+            false
+        }
+        fn enumerate(&self, r: &Rows) -> Option<Vec<ClaimKey>> {
+            CountIn.enumerate(r)
+        }
+        fn evaluate(&self, k: &ClaimKey, v: &mut ReadView<'_>) -> Evaluated {
+            CountIn.evaluate(k, v)
+        }
+    }
+    let mut ex = Extractors::new();
+    ex.register(Box::new(Partial));
+    let r = rows(&[item("a", "1")]);
+    let st = store(vec![r.clone(), r.clone()]);
+    let mut hints = Hints::default();
+    hints.retain(&ex, &r, &p(0));
+    hints.retain(&ex, &r, &p(1));
+    let delta = fin(verify_delta(&st, pin(0), pin(1), &mut meter()));
+    let report = fin(impact(&st, &ex, &delta, &hints, &REG, &mut meter()));
+    let c = claim(&report, "a");
+    assert!(matches!(c.destination, Destination::Pending { .. }));
+    let target = RecheckTarget::Claim {
+        at: pin(1),
+        key: key("a"),
+    };
+    let checked = fin(recheck_at(&st, &ex, &target, &mut meter()));
+    if let Recheck::Established(j) = checked {
+        panic!(
+            "same incomplete evidence {:?} is {:?} in impact, grade={:?} on recheck",
+            c.after.as_ref().unwrap().evidence,
+            c.destination,
+            j.at_grade()
+        );
+    }
+}
+
+#[test]
+fn review3_inventory_keys_strict_on_wire() {
+    // A public F6 DTO decoded outside the CLI must reject duplicates too.
+    let k = key("a");
+    let dup = serde_json::json!({"kind":"explicit","keys":[k,k]});
+    use brix_kb::world::transition_contract::{decode_admit, WireLimits};
+    let admitted =
+        decode_admit::<InventoryScope>(&serde_json::to_vec(&dup).unwrap(), &WireLimits::V1);
+    assert!(admitted.is_err(), "duplicate keys admitted: {admitted:?}");
+}
+
+#[test]
+fn review3_inventory_key_order_is_canonical() {
+    let a = ClaimKey {
+        name: s("z"),
+        ..key("a")
+    };
+    let b = ClaimKey {
+        name: s("a"),
+        ..key("z")
+    };
+    let scope = InventoryScope::Explicit {
+        keys: BTreeSet::from([a, b]),
+    };
+    let wire = serde_json::to_value(scope).unwrap();
+    let keys = wire["keys"].as_array().unwrap();
+    let bytes = |x: &serde_json::Value| {
+        let mut b = vec![];
+        brix_kb::world::transition_contract::write_canonical_value(x, &mut b).unwrap();
+        b
+    };
+    assert!(bytes(&keys[0]) < bytes(&keys[1]), "ClaimKey output: {wire}");
+}
+
+#[test]
+fn review3_negative_to_positive_requires_establishment() {
+    struct Flip;
+    impl ClaimEvaluator for Flip {
+        fn kind(&self) -> ClaimKind {
+            ClaimKind::Decision
+        }
+        fn identity(&self) -> Digest {
+            d(123)
+        }
+        fn enumerate(&self, r: &Rows) -> Option<Vec<ClaimKey>> {
+            CountIn.enumerate(r)
+        }
+        fn evaluate(&self, k: &ClaimKey, v: &mut ReadView<'_>) -> Evaluated {
+            match v.get("item", &k.entity) {
+                Some(row) if row["n"] == "1" => Evaluated::Violated(d(23)),
+                Some(_) => Evaluated::Value(d(23)),
+                None => Evaluated::Absent,
+            }
+        }
+    }
+    let mut ex = Extractors::new();
+    ex.register(Box::new(Flip));
+    let before = rows(&[item("a", "1")]);
+    let after = rows(&[item("a", "2")]);
+    let st = store(vec![before.clone(), after.clone()]);
+    let mut hints = Hints::default();
+    hints.retain(&ex, &before, &p(0));
+    hints.retain(&ex, &after, &p(1));
+    let delta = fin(verify_delta(&st, pin(0), pin(1), &mut meter()));
+    let report = fin(impact(&st, &ex, &delta, &hints, &REG, &mut meter()));
+    let c = claim(&report, "a");
+    assert!(c.source_grade.is_none());
+    assert!(c.source_violation.is_some());
+    assert!(
+        matches!(c.destination, Destination::Established { .. }),
+        "no comparable positive at p, q={:?}",
+        c.destination
+    );
+}
+
+#[test]
+fn review3_attested_edge_with_foreign_endpoint_rows() {
+    use brix_kb::world::transition_preview::proof_publication::v2::{
+        self, Grant, ProofPolicyV2, Purpose, RelationActions,
+    };
+    use brix_kernel::Budget;
+    let dir = std::env::temp_dir().join(format!(
+        "brix-review3-edge-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let root = dir.join("world");
+    let actions = schema()
+        .relations
+        .into_keys()
+        .map(|name| {
+            (
+                name,
+                RelationActions {
+                    add: Grant::Permit,
+                    remove: Grant::Permit,
+                    update: Grant::Permit,
+                },
+            )
+        })
+        .collect();
+    let policy = ProofPolicyV2::new(schema(), actions, BTreeMap::new(), vec![]);
+    let zero = v2::init(&root, "w", &policy).unwrap();
+    let publish = |base, name: &str, step: Rule| {
+        let budget = || Budget::new(5_000_000, 64);
+        let req =
+            v2::preview_unit(&root, base, vec![step], name, Purpose::Direct, budget()).unwrap();
+        v2::apply_unit(&root, &req, budget()).unwrap().child
+    };
+    let a = publish(zero, "a", rule(&[], &[item("a", "1")]));
+    let keep = rows(&[item("a", "1")]);
+    let b = publish(
+        a,
+        "b",
+        Rule {
+            left: keep.clone(),
+            interface: keep,
+            right: rows(&[item("a", "1"), link("l", "a")]),
+        },
+    );
+    let (real, _) = PinnedStore::open_proof_world(&root).unwrap();
+    let actual = fin(VerifiedEdge::published(&real, a, b, &mut meter()));
+    let before = rows(&[item("a", "999")]);
+    let after = rows(&[item("a", "999"), item("b", "1")]);
+    assert_ne!(actual.rows(0), &before);
+    assert_ne!(actual.rows(1), &after);
+    let supplied = PinnedStore::in_memory(
+        Catalogue::new(schema()).unwrap(),
+        vec![(a, before.clone()), (b, after.clone())],
+    );
+    let foreign = fin(VerifiedEdge::from_maps(
+        &supplied,
+        a,
+        Some(b),
+        vec![before.clone(), after.clone()],
+        &mut meter(),
+    ));
+    assert_eq!(foreign.provenance(), EdgeProvenance::CallerAttested);
+    let mut hints = Hints::default();
+    hints.retain(&ex(), &before, &Point::Published(a));
+    hints.retain(&ex(), &after, &Point::Published(b));
+    let check = |edge: &VerifiedEdge| impact_edge(&real, &ex(), edge, &hints, &REG, &mut meter());
+    let mut good = Hints::default();
+    good.retain(&ex(), actual.rows(0), actual.point(0));
+    good.retain(&ex(), actual.rows(1), actual.point(1));
+    let known = fin(impact_edge(
+        &real,
+        &ex(),
+        &actual,
+        &good,
+        &REG,
+        &mut meter(),
+    ));
+    assert!(matches!(
+        claim(&known.sites.last().unwrap().report, "a").value_impact,
+        ValueImpact::Changed { .. }
+    ));
+    let control = fin(check(&actual));
+    let c = claim(&control.sites.last().unwrap().report, "a");
+    assert!(c.source_grade.is_none());
+    assert!(matches!(c.destination, Destination::Pending { .. }));
+    let tested = check(&foreign);
+    drop(real);
+    std::fs::remove_dir_all(&dir).unwrap();
+    if let Ok(Run::Finished(report)) = tested {
+        let c = claim(&report.sites.last().unwrap().report, "a");
+        assert!(
+          c.source_grade.is_none() && matches!(c.destination, Destination::Pending { .. })
+          && !matches!(c.receipt_valid_at, EvidenceValidity::ExactPin { .. })
+          && c.value_impact!=ValueImpact::Stable,
+          "caller-attested edge passed to real store, fabricated 999: impact={:?} source={} receipt={:?} destination={:?}",
+          c.value_impact,c.source_grade.is_some(),c.receipt_valid_at,c.destination);
+    }
+}
+
+#[test]
+fn r3_evid_edge_with_foreign_child_or_parent_rows_is_refused() {
+    // Same pins, different rows in the consuming store: any edge whose
+    // endpoint rows are not the consuming store's rows is refused (R06).
+    let add = rule(&[], &[item("b", "1")]);
+    let mk = |base: &str, extra: &str| {
+        store(vec![
+            rows(&[item("a", base)]),
+            rows(&[item("a", base), item(extra, "1")]),
+        ])
+    };
+    let foreign = mk("999", "b");
+    let real = mk("1", "b");
+    // A preview edge (no child) built over the foreign parent rows.
+    let preview = fin(VerifiedEdge::replay(
+        &foreign,
+        pin(0),
+        None,
+        std::slice::from_ref(&add),
+        &mut meter(),
+    ));
+    assert!(impact_edge(
+        &real,
+        &ex(),
+        &preview,
+        &Hints::default(),
+        &REG,
+        &mut meter()
+    )
+    .is_err());
+    // A published child whose rows agree with the real parent but not the
+    // real child.
+    let real2 = store(vec![
+        rows(&[item("a", "1")]),
+        rows(&[item("a", "1"), item("c", "1")]),
+    ]);
+    let edge = fin(VerifiedEdge::replay(
+        &real,
+        pin(0),
+        Some(pin(1)),
+        &[rule(&[], &[item("b", "1")])],
+        &mut meter(),
+    ));
+    assert!(impact_edge(&real2, &ex(), &edge, &Hints::default(), &REG, &mut meter()).is_err());
+    // Control: the consuming store that produced the edge accepts it.
+    assert!(impact_edge(&real, &ex(), &edge, &Hints::default(), &REG, &mut meter()).is_ok());
+}
+
+#[test]
+fn r3_evid_incomplete_recheck_matches_impact_for_violations_too() {
+    // A non-exhaustive evaluator that VIOLATES: impact and recheck agree on
+    // the polarity, and neither issues a grade.
+    struct PartialViolating;
+    impl ClaimEvaluator for PartialViolating {
+        fn kind(&self) -> ClaimKind {
+            ClaimKind::Decision
+        }
+        fn identity(&self) -> Digest {
+            d(89)
+        }
+        fn exhaustive(&self) -> bool {
+            false
+        }
+        fn enumerate(&self, r: &Rows) -> Option<Vec<ClaimKey>> {
+            CountIn.enumerate(r)
+        }
+        fn evaluate(&self, k: &ClaimKey, v: &mut ReadView<'_>) -> Evaluated {
+            match CountIn.evaluate(k, v) {
+                Evaluated::Value(x) => Evaluated::Violated(x),
+                other => other,
+            }
+        }
+    }
+    let mut e = Extractors::new();
+    e.register(Box::new(PartialViolating));
+    let r = rows(&[item("a", "1")]);
+    let st = store(vec![r.clone(), r]);
+    let checked = fin(recheck_at(
+        &st,
+        &e,
+        &RecheckTarget::Claim {
+            at: pin(1),
+            key: key("a"),
+        },
+        &mut meter(),
+    ));
+    assert!(!matches!(checked, Recheck::Established(_)), "{checked:?}");
 }

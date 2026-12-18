@@ -156,6 +156,98 @@ fn unhex(s: &str, path: &str) -> Result<Vec<u8>, OErr> {
         .map_err(|_| OErr::new(path, "bad hex"))
 }
 
+type ObjKey = (String, Digest32);
+
+/// A typed reference embedded in a document: exactly `format` and `digest`,
+/// a versioned `brix.` format and a 32-byte lowercase hex digest.
+fn embedded_ref(j: &J) -> Option<ObjKey> {
+    let J::Obj(pairs) = j else { return None };
+    if pairs.len() != 2 {
+        return None;
+    }
+    let (Some(J::Str(format)), Some(J::Str(digest))) = (j.get("format"), j.get("digest")) else {
+        return None;
+    };
+    if !format.starts_with("brix.") || !format.contains('@') {
+        return None;
+    }
+    dec_ref(j, "$")
+        .ok()
+        .map(|r| (r.format, r.digest))
+        .filter(|_| digest.len() == 64)
+}
+
+fn collect_refs(j: &J, path: &str, out: &mut Vec<(String, ObjKey)>) {
+    if let Some(key) = embedded_ref(j) {
+        out.push((path.to_owned(), key));
+        return;
+    }
+    match j {
+        J::Obj(pairs) => {
+            for (k, v) in pairs {
+                collect_refs(v, &format!("{path}.{k}"), out);
+            }
+        }
+        J::Arr(items) => {
+            for (i, v) in items.iter().enumerate() {
+                collect_refs(v, &format!("{path}[{i}]"), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Resolve `at` and everything it references, depth first in document order,
+/// tracking visited references; the first missing object is refused with its
+/// path.
+fn close_over(
+    objects: &BTreeMap<ObjKey, J>,
+    visited: &mut std::collections::BTreeSet<ObjKey>,
+    at: &ObjKey,
+    path: &str,
+) -> Result<(), OErr> {
+    if !visited.insert(at.clone()) {
+        return Ok(());
+    }
+    let Some(body) = objects.get(at) else {
+        return Err(OErr::new(path, "referenced object is absent"));
+    };
+    // The artifacts under verification carry references as claims: a log's or
+    // plan's goal, adoption, spec, dependency and origin-chase references are
+    // compared with the independently supplied expectations (and the plan's
+    // are rebuilt), never followed on the artifact's own word.
+    if matches!(
+        at.0.as_str(),
+        "brix.world.chase-log@1" | "brix.world.migration-plan@1"
+    ) {
+        return Ok(());
+    }
+    let mut refs = Vec::new();
+    collect_refs(body, "", &mut refs);
+    for (rel, key) in refs {
+        let p = format!("{path}{rel}");
+        // A document may carry a dependency inline (a goal's `spec`, a plan's
+        // chase and migration logs): it is resolved when some embedded value
+        // is exactly the referenced document.
+        if !objects.contains_key(&key) && carries_inline(body, &key) {
+            continue;
+        }
+        close_over(objects, visited, &key, &p)?;
+    }
+    Ok(())
+}
+
+fn carries_inline(body: &J, key: &ObjKey) -> bool {
+    if doc_digest(&key.0, body) == key.1 {
+        return true;
+    }
+    match body {
+        J::Obj(pairs) => pairs.iter().any(|(_, v)| carries_inline(v, key)),
+        J::Arr(items) => items.iter().any(|v| carries_inline(v, key)),
+        _ => false,
+    }
+}
+
 fn decode_fixture(bytes: &[u8]) -> Result<Fixture, OErr> {
     let j = parse(bytes, &Limits::BETA1)?;
     let v = keys_exact(&j, "$", &["format", "body"])?;
@@ -227,6 +319,18 @@ fn decode_fixture(bytes: &[u8]) -> Result<Fixture, OErr> {
                     "declared reference has no object",
                 ));
             }
+        }
+    }
+    // The whole transitive closure of typed references must be present.
+    if stop.is_none() {
+        let mut visited = std::collections::BTreeSet::new();
+        for (name, r) in &inputs {
+            close_over(
+                &objects,
+                &mut visited,
+                &(r.format.clone(), r.digest),
+                &format!("$.body.inputs.{name}"),
+            )?;
         }
     }
     Ok(Fixture {
@@ -344,6 +448,11 @@ fn run_inner(fx: &Fixture) -> Result<Answer, OErr> {
                 return Ok(Answer::Unfinished("work".into()));
             }
             Ok(match apply(&schema, &rows, &rule) {
+                // The result is live storage too: it must obey the same cap.
+                Ok(out) if out.len() as u64 > fx.lim.rows => Answer::Unfinished("rows".into()),
+                Ok(out) if !Work::new(fx.lim.work).charge(1 + (rows.len() + out.len()) as u64) => {
+                    Answer::Unfinished("work".into())
+                }
                 Ok(out) => Answer::Done(enc_ground(&out)),
                 Err(r) => Answer::Refused(J::obj(vec![("refusal", J::s(&format!("{r:?}")))])),
             })
@@ -613,15 +722,31 @@ fn verify_migration_log(fx: &Fixture) -> Result<Answer, OErr> {
     let log = fx.input("log", "brix.world.chase-log@1")?;
     let goal = fx.input("goal", "brix.world.migration-goal@1")?;
     let origin = ground(fx.input("origin", "brix.oracle.rows@1")?)?;
-    let dest = ground(fx.input("dest", "brix.oracle.rows@1")?)?;
     let it = decode_intent(fx.input("intent", "brix.oracle.intent@1")?)?;
+    pin_is_rooted(fx, &it.target)?;
+    let mut work = Work::new(fx.lim.work);
+    // With the plan inputs the destination is rebuilt exactly as the planner
+    // builds it (frame, releases, rewires, revisions); otherwise the caller's
+    // `dest` is taken to be that already-repaired chase destination.
+    let dest = if fx.inputs.iter().any(|(k, _)| k == "plan_inputs") {
+        let schema = crate::gate::GSchema::decode(fx.input("schema", "brix.oracle.schema@1")?)?;
+        let pi = PlanRows::decode(fx.input("plan_inputs", "brix.oracle.plan@1")?)?;
+        match crate::plan::chase_dest(goal, &schema, &pi.sources, &pi.frame, &pi.now, &mut work) {
+            Ok(d) => d,
+            Err(crate::plan::Stop::Limit(l)) => return Ok(Answer::Unfinished(l.into())),
+            Err(crate::plan::Stop::Invalid(why)) => {
+                return Ok(Answer::Invalid(OErr::new("$", why)))
+            }
+        }
+    } else {
+        ground(fx.input("dest", "brix.oracle.rows@1")?)?
+    };
     let refuse = |why: &str, at: usize| {
         Ok(Answer::Refused(J::obj(vec![
             ("refusal", J::s(why)),
             ("event", J::Int(at as i128)),
         ])))
     };
-    let mut work = Work::new(fx.lim.work);
     let mut firings = Work::new(fx.lim.firings);
     Ok(
         match replay_claimed(log, goal, &origin, &dest, &it, &mut work, &mut firings) {
@@ -676,6 +801,12 @@ struct Intent {
     adoptions: Vec<crate::migrate::Adoption>,
 }
 
+impl Intent {
+    fn refs_is_empty(&self) -> bool {
+        matches!(&self.refs, J::Arr(a) if a.is_empty())
+    }
+}
+
 fn decode_intent(intent: &J) -> Result<Intent, OErr> {
     use crate::migrate::Adoption;
     let get = |k: &str| {
@@ -687,6 +818,14 @@ fn decode_intent(intent: &J) -> Result<Intent, OErr> {
     let J::Arr(bindings) = get("bindings")? else {
         return Err(OErr::new("$.intent.bindings", "expected an array"));
     };
+    // The expected target is a typed pin, never any JSON value.
+    crate::model::dec_pin(&get("target")?, "$.intent.target")?;
+    let J::Arr(adoption_refs) = get("adoption_refs")? else {
+        return Err(OErr::new("$.intent.adoption_refs", "expected an array"));
+    };
+    for (i, r) in adoption_refs.iter().enumerate() {
+        dec_ref(r, &format!("$.intent.adoption_refs[{i}]"))?;
+    }
     let mut adoptions = Vec::new();
     if let Some(J::Arr(items)) = intent.get("adoptions") {
         for (i, a) in items.iter().enumerate() {
@@ -714,6 +853,16 @@ fn decode_intent(intent: &J) -> Result<Intent, OErr> {
         target: get("target")?,
         adoptions,
     })
+}
+
+/// The expected target must be one of the provided digest-bound roots when
+/// any are provided.
+fn pin_is_rooted(fx: &Fixture, target: &J) -> Result<(), OErr> {
+    let pin = crate::model::dec_pin(target, "$.intent.target")?;
+    if !fx.roots.is_empty() && !fx.roots.contains(&pin) {
+        return Err(OErr::new("$.intent.target", "pin is not a provided root"));
+    }
+    Ok(())
 }
 
 fn goal_ref_j(goal: &J) -> J {
@@ -746,7 +895,11 @@ fn replay_claimed(
         .get("spec")
         .ok_or_else(|| Stop::Invalid("$.goal.spec: missing field".into()))?;
     let same = |a: Option<&J>, b: &J| a.is_some_and(|a| canon(a) == canon(b));
+    // Each header field is decoded as its own type before it is compared.
+    let typed =
+        |a: Option<&J>| a.is_some_and(|a| crate::model::dec_pin(a, "$.log.current").is_ok());
     let header_ok = same(log.get("goal"), &goal_ref_j(goal))
+        && typed(log.get("current"))
         && same(log.get("current"), &it.target)
         && same(log.get("bindings"), &J::Arr(it.bindings.clone()))
         && same(log.get("adoptions"), &it.refs);
@@ -779,6 +932,48 @@ fn replay_claimed(
     Ok(Ok((chase.finish(), events.len())))
 }
 
+/// The row sets of `brix.oracle.plan@1`: the pinned sources (origin first),
+/// the destination frame and the current rows.
+struct PlanRows {
+    sources: Vec<(u64, GRows)>,
+    frame: GRows,
+    now: GRows,
+}
+
+impl PlanRows {
+    fn decode(pi: &J) -> Result<Self, OErr> {
+        let rows_of = |j: Option<&J>, path: &str| -> Result<GRows, OErr> {
+            ground(&J::obj(vec![(
+                "rows",
+                j.cloned().ok_or_else(|| OErr::new(path, "missing field"))?,
+            )]))
+        };
+        let mut sources = Vec::new();
+        let Some(J::Arr(srcs)) = pi.get("sources") else {
+            return Err(OErr::new("$.plan_inputs.sources", "expected an array"));
+        };
+        for (i, s) in srcs.iter().enumerate() {
+            let p = format!("$.plan_inputs.sources[{i}]");
+            let Some(J::Int(seq)) = s.get("seq") else {
+                return Err(OErr::new(format!("{p}.seq"), "expected a count"));
+            };
+            sources.push((
+                u64::try_from(*seq)
+                    .map_err(|_| OErr::new(format!("{p}.seq"), "expected a count"))?,
+                rows_of(s.get("rows"), &format!("{p}.rows"))?,
+            ));
+        }
+        if sources.is_empty() {
+            return Err(OErr::new("$.plan_inputs.sources", "needs the origin pin"));
+        }
+        Ok(Self {
+            sources,
+            frame: rows_of(pi.get("frame"), "$.plan_inputs.frame")?,
+            now: rows_of(pi.get("now"), "$.plan_inputs.now")?,
+        })
+    }
+}
+
 /// `plot` and `verify_plan` (see [`crate::plan`]). Inputs: `goal`
 /// (`brix.world.migration-goal@1`), `intent` (`brix.oracle.intent@1`),
 /// `schema` (`brix.oracle.schema@1`) and `plan_inputs` (`brix.oracle.plan@1`:
@@ -795,31 +990,11 @@ fn plan_op(fx: &Fixture, verify: bool) -> Result<Answer, OErr> {
     } else {
         None
     };
-    let rows_of = |j: Option<&J>, path: &str| -> Result<GRows, OErr> {
-        ground(&J::obj(vec![(
-            "rows",
-            j.cloned().ok_or_else(|| OErr::new(path, "missing field"))?,
-        )]))
-    };
-    let mut sources = Vec::new();
-    let Some(J::Arr(srcs)) = pi.get("sources") else {
-        return Err(OErr::new("$.plan_inputs.sources", "expected an array"));
-    };
-    for (i, s) in srcs.iter().enumerate() {
-        let p = format!("$.plan_inputs.sources[{i}]");
-        let Some(J::Int(seq)) = s.get("seq") else {
-            return Err(OErr::new(format!("{p}.seq"), "expected a count"));
-        };
-        sources.push((
-            u64::try_from(*seq).map_err(|_| OErr::new(format!("{p}.seq"), "expected a count"))?,
-            rows_of(s.get("rows"), &format!("{p}.rows"))?,
-        ));
-    }
-    if sources.is_empty() {
-        return Err(OErr::new("$.plan_inputs.sources", "needs the origin pin"));
-    }
-    let frame = rows_of(pi.get("frame"), "$.plan_inputs.frame")?;
-    let now = rows_of(pi.get("now"), "$.plan_inputs.now")?;
+    let PlanRows {
+        sources,
+        frame,
+        now,
+    } = PlanRows::decode(pi)?;
     let gates = decode_gates(pi.get("gates").unwrap_or(&J::Arr(vec![])))?;
     let final_check = match pi.get("final_check") {
         None | Some(J::Null) => None,
@@ -827,8 +1002,17 @@ fn plan_op(fx: &Fixture, verify: bool) -> Result<Answer, OErr> {
     };
     let st_empty =
         !matches!(goal.get("spec").and_then(|s| s.get("st")), Some(J::Arr(a)) if !a.is_empty());
+    pin_is_rooted(fx, &it.target)?;
     let mut work = Work::new(fx.lim.work);
     let mut firings = Work::new(fx.lim.firings);
+    // The migration chase runs over the repaired destination, derived here
+    // from the frame, releases, rewires and revisions; the actual current
+    // rows stay the diff's and the schedule's starting point.
+    let dest = match crate::plan::chase_dest(goal, &schema, &sources, &frame, &now, &mut work) {
+        Ok(d) => d,
+        Err(crate::plan::Stop::Limit(l)) => return Ok(Answer::Unfinished(l.into())),
+        Err(crate::plan::Stop::Invalid(why)) => return Ok(Answer::Invalid(OErr::new("$", why))),
+    };
     // The migration chase, verified or derived by the oracle's own chase.
     let mut mig = None;
     let refuse = |why: &str, detail: J| {
@@ -853,6 +1037,11 @@ fn plan_op(fx: &Fixture, verify: bool) -> Result<Answer, OErr> {
             return refuse("plan_names_another_spec", J::Null);
         }
         let record = plan.get("migration").filter(|m| !matches!(m, J::Null));
+        if (st_empty && plan.get("migration").is_some())
+            || (want_spec == J::Null && plan.get("spec").is_some())
+        {
+            return refuse("plan_has_an_unchecked_field", J::Null);
+        }
         if st_empty != record.is_none() {
             return refuse("migration_record_does_not_match_the_goal", J::Null);
         }
@@ -860,7 +1049,15 @@ fn plan_op(fx: &Fixture, verify: bool) -> Result<Answer, OErr> {
             let log = rec
                 .get("log")
                 .ok_or_else(|| OErr::new("$.plan.migration.log", "missing field"))?;
-            match replay_claimed(log, goal, &sources[0].1, &now, &it, &mut work, &mut firings) {
+            match replay_claimed(
+                log,
+                goal,
+                &sources[0].1,
+                &dest,
+                &it,
+                &mut work,
+                &mut firings,
+            ) {
                 Err(Stop::Work) => return Ok(Answer::Unfinished("work".into())),
                 Err(Stop::Firings) => return Ok(Answer::Unfinished("firings".into())),
                 Err(Stop::Invalid(why)) => return Ok(Answer::Invalid(OErr::new("$", why))),
@@ -883,7 +1080,7 @@ fn plan_op(fx: &Fixture, verify: bool) -> Result<Answer, OErr> {
             let mut chase = Chase::new(
                 spec,
                 &sources[0].1,
-                &now,
+                &dest,
                 &it.bindings,
                 &it.adoptions,
                 &mut work,
@@ -969,11 +1166,24 @@ fn plan_op(fx: &Fixture, verify: bool) -> Result<Answer, OErr> {
                 return Ok(Answer::Invalid(OErr::new("$", why)))
             }
             Ok(Some((why, detail))) => return refuse(why, detail),
-            Ok(None) => Answer::Done(J::obj(vec![
-                ("verified", J::Bool(true)),
-                ("steps", J::Int(p.step_ids().len() as i128)),
-                ("units", J::Int(p.units.len() as i128)),
-            ])),
+            Ok(None) => match crate::plan::identity_refusal(
+                plan,
+                &inp,
+                pi.get("ids"),
+                !it.refs_is_empty(),
+                &mut work,
+            ) {
+                Err(crate::plan::Stop::Limit(l)) => return Ok(Answer::Unfinished(l.into())),
+                Err(crate::plan::Stop::Invalid(why)) => {
+                    return Ok(Answer::Invalid(OErr::new("$", why)))
+                }
+                Ok(Some((why, detail))) => return refuse(why, detail),
+                Ok(None) => Answer::Done(J::obj(vec![
+                    ("verified", J::Bool(true)),
+                    ("steps", J::Int(p.step_ids().len() as i128)),
+                    ("units", J::Int(p.units.len() as i128)),
+                ])),
+            },
         },
         (_, Some(_)) => return refuse("no_plan_is_derivable_at_the_expected_target", J::Null),
     })

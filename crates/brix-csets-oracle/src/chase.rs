@@ -255,20 +255,53 @@ pub fn is_saturated(inst: &Inst, rules: &[Rule]) -> bool {
         .is_none()
 }
 
-/// The first field on which two rows with one id disagree (a missing field
-/// disagrees with a present one).
-fn first_field_difference(a: &SymRow, b: &SymRow) -> Option<String> {
+/// Replace every occurrence of the null `from` by `to` in one row.
+fn subst_row(row: &SymRow, from: &Null, to: &Value) -> SymRow {
+    let sub = |v: &Value| match v {
+        Value::Null(n) if n == from => to.clone(),
+        other => other.clone(),
+    };
+    SymRow {
+        id: RowKey {
+            relation: row.id.relation.clone(),
+            key: sub(&row.id.key),
+        },
+        fields: row
+            .fields
+            .iter()
+            .map(|(name, value)| (name.clone(), sub(value)))
+            .collect(),
+    }
+}
+
+/// How two same-id rows must be identified: `Ok(None)` already equal,
+/// `Ok(Some((null, value)))` a non-rigid pair to substitute globally, and
+/// `Err(field)` two unequal rigid values (or a missing field) at `field`.
+fn identify(a: &SymRow, b: &SymRow) -> Result<Option<(Null, Value)>, String> {
     let mut names: Vec<&String> = a.fields.keys().chain(b.fields.keys()).collect();
     names.sort();
     names.dedup();
-    names
-        .into_iter()
-        .find(|n| a.fields.get(*n) != b.fields.get(*n))
-        .cloned()
+    let mut pending = None;
+    for name in names {
+        match (a.fields.get(name), b.fields.get(name)) {
+            (Some(x), Some(y)) if x == y => {}
+            (Some(Value::Null(n)), Some(y)) | (Some(y), Some(Value::Null(n)))
+                if n.sort == *y.sort() =>
+            {
+                if pending.is_none() {
+                    pending = Some((n.clone(), y.clone()));
+                }
+            }
+            _ => return Err(name.clone()),
+        }
+    }
+    Ok(pending)
 }
 
-/// Stage every head occurrence; two occurrences of one row id that disagree
-/// are a witnessed clash naming both rows and where the first came from.
+/// Stage every head occurrence. Rows with one id are identified by global
+/// substitution of non-rigid values (fresh nulls), repeated until no two rows
+/// share an id; two unequal rigid values are a witnessed clash naming both
+/// rows and where the first came from.
 fn add_head(
     target: &mut Inst,
     event: &Fire,
@@ -276,16 +309,35 @@ fn add_head(
     prior: &[Fire],
     initial: &Inst,
 ) -> Result<(), Halt> {
-    for (pos, row) in event.rows.iter().enumerate() {
-        match target.rows.iter().find(|old| old.id == row.id) {
-            Some(old) if old == row => {}
-            Some(old) => {
-                let field = first_field_difference(old, row).unwrap_or_default();
+    let mut incoming: Vec<SymRow> = event.rows.clone();
+    let mut pos = 0;
+    while pos < incoming.len() {
+        let row = incoming[pos].clone();
+        let Some(index) = target.rows.iter().position(|old| old.id == row.id) else {
+            target.rows.push(row);
+            pos += 1;
+            continue;
+        };
+        let old = target.rows[index].clone();
+        match identify(&old, &row) {
+            Ok(None) => pos += 1,
+            Ok(Some((null, value))) => {
+                // Substitute everywhere (the target, the staged rows) and
+                // re-examine this row; collapsed duplicates close below.
+                for r in target.rows.iter_mut() {
+                    *r = subst_row(r, &null, &value);
+                }
+                for r in incoming.iter_mut() {
+                    *r = subst_row(r, &null, &value);
+                }
+                collapse(target, event, at)?;
+            }
+            Err(field) => {
                 let existing_origin = prior
                     .iter()
                     .position(|e| e.rows.iter().any(|r| r.id == row.id))
                     .or_else(|| {
-                        event.rows[..pos]
+                        event.rows[..pos.min(event.rows.len())]
                             .iter()
                             .any(|r| r.id == row.id)
                             .then_some(at)
@@ -298,15 +350,53 @@ fn add_head(
                     trigger: event.trigger.clone(),
                     event: at,
                     field,
-                    existing: old.clone(),
-                    incoming: row.clone(),
+                    existing: old,
+                    incoming: row,
                     existing_origin,
                 })));
             }
-            None => target.rows.push(row.clone()),
         }
     }
-    Ok(())
+    collapse(target, event, at)
+}
+
+/// Close the target under the key dependency: merge rows that have come to
+/// share an id after a substitution, repeating until none do.
+fn collapse(target: &mut Inst, event: &Fire, at: usize) -> Result<(), Halt> {
+    loop {
+        let mut found = None;
+        'scan: for i in 0..target.rows.len() {
+            for j in i + 1..target.rows.len() {
+                if target.rows[i].id == target.rows[j].id {
+                    found = Some((i, j));
+                    break 'scan;
+                }
+            }
+        }
+        let Some((i, j)) = found else { return Ok(()) };
+        let (x, y) = (target.rows[i].clone(), target.rows[j].clone());
+        match identify(&x, &y) {
+            Ok(None) => {
+                target.rows.remove(j);
+            }
+            Ok(Some((null, value))) => {
+                for r in target.rows.iter_mut() {
+                    *r = subst_row(r, &null, &value);
+                }
+            }
+            Err(field) => {
+                return Err(Halt::Clash(Box::new(Clash {
+                    rule: event.rule,
+                    trigger: event.trigger.clone(),
+                    event: at,
+                    field,
+                    existing: x,
+                    incoming: y,
+                    existing_origin: None,
+                })));
+            }
+        }
+    }
 }
 
 /// Count active firings only; the work meter is unbounded and a divergent

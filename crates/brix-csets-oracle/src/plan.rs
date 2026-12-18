@@ -300,6 +300,19 @@ fn obligations(
     sources: &[(u64, GRows)],
     work: &mut Work,
 ) -> Result<Vec<Obligation>, Stop> {
+    Ok(obligations_at(spec, schema, sources, work)?
+        .into_iter()
+        .map(|(_, o)| o)
+        .collect())
+}
+
+/// Every obligation with the pin (revision sequence) that first enrolled it.
+fn obligations_at(
+    spec: &Spec,
+    schema: &GSchema,
+    sources: &[(u64, GRows)],
+    work: &mut Work,
+) -> Result<Vec<(u64, Obligation)>, Stop> {
     for (rel, arrow, victim) in &spec.retire {
         if schema.arrows(rel).and_then(|a| a.get(arrow)) != Some(&victim.0) {
             return invalid("a retirement names an undeclared relation or arrow");
@@ -355,7 +368,7 @@ fn obligations(
         }
     }
     out.sort_by(|a, b| (a.0, &a.1.source).cmp(&(b.0, &b.1.source)));
-    Ok(out.into_iter().map(|(_, o)| o).collect())
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -1639,6 +1652,290 @@ pub fn diagnose(
     let derived_units = derived.units_j();
     if canon(&derived_units) != canon(&J::Arr(units.to_vec())) {
         return refuse("not_the_canonical_schedule", J::Null);
+    }
+    Ok(None)
+}
+
+// ---------------------------------------------------------------------------
+// The chase destination and the origin chase (independent derivations)
+// ---------------------------------------------------------------------------
+
+/// The destination the migration chase runs over (F3): the current rows with
+/// the goal's own required replacements applied. Rows of the frame that a
+/// retirement names, rewired victims and released sources are gone, the exact
+/// successors stand and revisions hold. The actual current rows stay the
+/// diff's starting point; only the chase sees this repaired view.
+pub fn chase_dest(
+    goal: &J,
+    schema: &GSchema,
+    sources: &[(u64, GRows)],
+    frame: &GRows,
+    now: &GRows,
+    work: &mut Work,
+) -> Result<GRows, Stop> {
+    let spec = decode_spec(goal)?;
+    let obs = obligations(&spec, schema, sources, work)?;
+    let mut rows = now.clone();
+    for (id, fields) in frame {
+        if retires(&spec, schema, id, fields) {
+            rows.remove(id);
+        }
+    }
+    for (victim, _) in &spec.rewires {
+        rows.remove(victim);
+    }
+    for ob in &obs {
+        if now.get(&ob.source) == Some(&ob.source_fields) {
+            rows.remove(&ob.source);
+        }
+        rows.entry(ob.successor.clone())
+            .or_insert_with(|| ob.successor_fields.clone());
+    }
+    for (row, set) in &spec.revise {
+        if let Some(fields) = rows.get_mut(row) {
+            fields.extend(set.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+    }
+    Ok(rows)
+}
+
+fn const_of(sort: crate::model::Sort, text: &str) -> crate::model::Const {
+    crate::model::Const {
+        sort,
+        text: text.to_owned(),
+    }
+}
+
+fn const_atom(schema: &GSchema, id: &Id, fields: &Fields) -> crate::model::Atom {
+    use crate::model::{Atom, Sort, Term};
+    Atom {
+        relation: id.0.clone(),
+        key: Term::Const(const_of(Sort::Key(id.0.clone()), &id.1)),
+        fields: fields
+            .iter()
+            .map(|(f, v)| {
+                (
+                    f.clone(),
+                    Term::Const(const_of(schema.field_sort(&id.0, f), v)),
+                )
+            })
+            .collect(),
+    }
+}
+
+fn one_row(label: &str, atom: crate::model::Atom) -> crate::model::Pattern {
+    crate::model::Pattern {
+        vars: Default::default(),
+        rows: BTreeMap::from([(label.to_owned(), atom)]),
+        tests: Vec::new(),
+    }
+}
+
+fn digest_ref(format: &str, body: &J) -> J {
+    J::obj(vec![
+        ("format", J::s(format)),
+        ("digest", J::Str(hex(&doc_digest(format, body)))),
+    ])
+}
+
+pub const RO_SPEC: &str = "brix.world.read-only-constraints@2";
+pub const RO_LOG: &str = "brix.world.read-only-log@2";
+pub const RO_GOAL: &str = "brix.world.read-only-goal@2";
+
+/// The saturated origin chase (`Plan.chase`): the source-to-successor TGDs of
+/// every obligation first enrolled at the origin pin, chased over the origin
+/// pin's rows. `Ok(Err(why))` is a chase that does not saturate cleanly.
+pub fn origin_chase(
+    goal: &J,
+    schema: &GSchema,
+    sources: &[(u64, GRows)],
+    ids: &J,
+    work: &mut Work,
+) -> Result<Result<(J, J), String>, Stop> {
+    use crate::chase::{chase_metered, Halt, Rule, Run};
+    use crate::matcher::Inst;
+    use crate::model::{enc_match, enc_pattern, enc_symrow, RowKey, SymRow, Value};
+    let spec = decode_spec(goal)?;
+    let origin_pin = goal
+        .get("origin")
+        .ok_or_else(|| Stop::Invalid("goal.origin: missing".into()))?;
+    let origin_seq = dec_pin(origin_pin, "$.goal.origin")
+        .map_err(|e| Stop::Invalid(e.reason))?
+        .revision_seq;
+    let Some((_, origin_rows)) = sources.iter().find(|(seq, _)| *seq == origin_seq) else {
+        return invalid("the origin pin's rows are not supplied");
+    };
+    let obs = obligations_at(&spec, schema, sources, work)?;
+    let mut target = Vec::new();
+    let mut rules = Vec::new();
+    for (seq, ob) in obs.iter().filter(|(seq, _)| *seq == origin_seq) {
+        let _ = seq;
+        let body = one_row("source", const_atom(schema, &ob.source, &ob.source_fields));
+        let head = one_row(
+            "successor",
+            const_atom(schema, &ob.successor, &ob.successor_fields),
+        );
+        target.push(J::obj(vec![
+            ("body", crate::model::enc_pattern(&body)),
+            ("head", enc_pattern(&head)),
+            ("exists", J::Obj(vec![])),
+        ]));
+        rules.push(Rule::new(body, head, Default::default()));
+    }
+    let spec_j = J::obj(vec![
+        ("target", J::Arr(target)),
+        ("denials", J::Arr(vec![])),
+        ("equalities", J::Arr(vec![])),
+    ]);
+    let ids_ok = matches!(ids, J::Obj(p) if p.len() == 4)
+        && ["schema", "policy", "program", "profile"]
+            .iter()
+            .all(|k| matches!(ids.get(k), Some(J::Str(h)) if unhex(h).is_some()));
+    if !ids_ok {
+        return invalid("plan_inputs.ids: expected schema, policy, program and profile digests");
+    }
+    let goal_body = J::obj(vec![
+        ("pin", origin_pin.clone()),
+        ("ids", ids.clone()),
+        ("spec", digest_ref(RO_SPEC, &spec_j)),
+    ]);
+    let mut events: Vec<J> = origin_rows
+        .keys()
+        .map(|id| {
+            J::obj(vec![
+                ("kind", J::s("keep")),
+                ("pin", origin_pin.clone()),
+                ("row", id_j(id)),
+            ])
+        })
+        .collect();
+    let key_value =
+        |rel: &str, key: &str| Value::Const(const_of(crate::model::Sort::Key(rel.to_owned()), key));
+    let inst = Inst {
+        rows: origin_rows
+            .iter()
+            .map(|(id, f)| SymRow {
+                id: RowKey {
+                    relation: id.0.clone(),
+                    key: key_value(&id.0, &id.1),
+                },
+                fields: f
+                    .iter()
+                    .map(|(name, v)| {
+                        (
+                            name.clone(),
+                            Value::Const(const_of(schema.field_sort(&id.0, name), v)),
+                        )
+                    })
+                    .collect(),
+            })
+            .collect(),
+    };
+    match chase_metered(&inst, &rules, usize::MAX, work) {
+        Ok(Run::Saturated(t)) => {
+            for e in &t.events {
+                events.push(J::obj(vec![
+                    ("kind", J::s("fire")),
+                    ("rule", J::Str(hex(&e.rule))),
+                    ("witness", enc_match(&e.trigger)),
+                    ("produced", J::Arr(e.rows.iter().map(enc_symrow).collect())),
+                    ("births", J::Arr(vec![])),
+                ]));
+            }
+        }
+        Ok(Run::Unfinished { .. }) => return invalid("origin chase did not saturate"),
+        Err(Halt::Work) => return Err(Stop::Limit("work")),
+        Err(Halt::Invalid(e)) => return Err(Stop::Invalid(e.reason)),
+        Err(Halt::Clash(_)) => return Ok(Err("origin chase is not saturated".into())),
+    }
+    let log = J::obj(vec![
+        ("goal", digest_ref(RO_GOAL, &goal_body)),
+        ("events", J::Arr(events)),
+    ]);
+    Ok(Ok((spec_j, log)))
+}
+
+/// Every identity-bearing field of a supplied plan that the structural
+/// comparison (`diagnose`) does not reach: the origin chase with its header,
+/// the dependency list, the migration record and the field set itself.
+/// `Some((refusal, detail))` is a plan that is not the derived one, including
+/// a plan whose required inputs cannot be checked (never accepted).
+pub fn identity_refusal(
+    supplied: &J,
+    inp: &PlanIn,
+    ids: Option<&J>,
+    have_adoptions: bool,
+    work: &mut Work,
+) -> Result<Option<(&'static str, J)>, Stop> {
+    const FIELDS: [&str; 11] = [
+        "goal",
+        "current",
+        "bindings",
+        "adoptions",
+        "steps",
+        "edges",
+        "units",
+        "chase",
+        "deps",
+        "migration",
+        "spec",
+    ];
+    let J::Obj(pairs) = supplied else {
+        return Ok(Some(("plan_is_not_an_object", J::Null)));
+    };
+    if let Some((k, _)) = pairs.iter().find(|(k, _)| !FIELDS.contains(&k.as_str())) {
+        return Ok(Some(("plan_has_an_unchecked_field", J::s(k))));
+    }
+    for k in [
+        "goal",
+        "current",
+        "bindings",
+        "adoptions",
+        "steps",
+        "edges",
+        "units",
+        "chase",
+        "deps",
+    ] {
+        if supplied.get(k).is_none() {
+            return Ok(Some(("plan_is_missing_a_field", J::s(k))));
+        }
+    }
+    let Some(ids) = ids else {
+        return Ok(Some((
+            "origin_chase_cannot_be_checked",
+            J::s("plan_inputs.ids (the world identities) were not supplied"),
+        )));
+    };
+    let (spec_j, log_j) = match origin_chase(inp.goal, inp.schema, &inp.sources, ids, work)? {
+        Ok(x) => x,
+        Err(why) => return Ok(Some(("origin_chase_is_not_saturated", J::s(&why)))),
+    };
+    let chase = J::obj(vec![("spec", spec_j.clone()), ("log", log_j.clone())]);
+    if supplied.get("chase").map(canon) != Some(canon(&chase)) {
+        return Ok(Some(("origin_chase_differs", J::Null)));
+    }
+    let mut deps = vec![digest_ref(RO_SPEC, &spec_j), digest_ref(RO_LOG, &log_j)];
+    let migration = supplied.get("migration");
+    if let Some(m) = migration {
+        let J::Obj(m_pairs) = m else {
+            return Ok(Some(("migration_record_is_malformed", J::Null)));
+        };
+        if m_pairs.len() != 2 {
+            return Ok(Some(("migration_record_has_an_unchecked_field", J::Null)));
+        }
+        let (Some(log), Some(J::Arr(docs))) = (m.get("log"), m.get("adoption_docs")) else {
+            return Ok(Some(("migration_record_is_malformed", J::Null)));
+        };
+        // Adoption documents chain through the store's history; the oracle
+        // has no store, so a plan that retains any cannot be verified here.
+        if !docs.is_empty() || have_adoptions {
+            return Ok(Some(("adoption_documents_cannot_be_checked", J::Null)));
+        }
+        deps.push(digest_ref("brix.world.chase-log@1", log));
+    }
+    if supplied.get("deps").map(canon) != Some(canon(&J::Arr(deps))) {
+        return Ok(Some(("dependencies_differ", J::Null)));
     }
     Ok(None)
 }

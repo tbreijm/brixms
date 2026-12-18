@@ -114,6 +114,33 @@ pub(crate) fn stop_with(
     }
 }
 
+/// A stopped mapping operation names the mapping (the morphism's reference, as
+/// the cursor constraint), the source it ran on (its pinned revision) and the
+/// remaining phase (`label`: the operation, whole because partial results are
+/// discarded), so a resumed run knows exactly what was not examined (C-8 172).
+pub(crate) fn mapping_stop(
+    limit: Limit,
+    f: &super::morphism::CheckedMorphism,
+    source: &super::match_search::VerifiedInstance,
+    operation: &str,
+) -> Stop {
+    use super::super::transition_contract::{Cursor, Phase, Point, WorkScope};
+    stop_with(
+        limit,
+        Vec::new(),
+        vec![Cursor {
+            phase: Phase::Mapping,
+            scope: WorkScope::Subtree {
+                at: Point::Published(source.pin()),
+                constraint: f.reference().digest,
+                prefix: Default::default(),
+                label: format!("mapping:{operation}:whole"),
+                first_key: None,
+            },
+        }],
+    )
+}
+
 /// Work units to visit every part of a pattern body once: the pattern, each
 /// variable, each test, and each row with each of its field terms. Standalone
 /// admission and template admission both charge this.

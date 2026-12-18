@@ -745,3 +745,55 @@ fn published_steps_replay_with_their_real_intermediate_states() {
     drop(store);
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn review3_published_and_supplied_impact_maps() {
+    use brix_kb::world::categorical::PinnedStore;
+    use brix_kb::world::impact::delta::{EdgeProvenance, VerifiedEdge};
+    use brix_kb::world::transition_contract::{Meter, MeterLimits, Run};
+    let (dir, root, p) = world("review3-traces", &permissive(BTreeMap::new(), vec![]));
+    let mut m = Meter::new(MeterLimits {
+        work: 10_000_000,
+        rows: 10000,
+        bytes: 10_000_000,
+        ..Default::default()
+    });
+    let mut pins = vec![p];
+    for key in ["one", "two"] {
+        let req = v2::preview_steps(
+            &root,
+            *pins.last().unwrap(),
+            vec![update_m1("a", "b"), update_m1("b", "a")],
+            key,
+            Purpose::Direct,
+            budget(),
+        )
+        .unwrap();
+        pins.push(v2::apply2(&root, &req, budget()).unwrap().edge.child);
+    }
+    let (store, _) = PinnedStore::open_proof_world(&root).unwrap();
+    assert!(VerifiedEdge::published(&store, p, pins[2], &mut m).is_err());
+    let Run::Finished(e) = VerifiedEdge::published(&store, p, pins[1], &mut m).unwrap() else {
+        panic!()
+    };
+    assert_eq!(e.provenance(), EdgeProvenance::PublishedTrace);
+    let mut fake = e.rows(0).clone();
+    fake.insert(
+        id("motif", "fake"),
+        BTreeMap::from([("label".into(), "z".into())]),
+    );
+    let maps = vec![e.rows(0).clone(), fake, e.rows(2).clone()];
+    for (child, expected) in [
+        (Some(pins[1]), EdgeProvenance::CallerAttested),
+        (None, EdgeProvenance::Preview),
+    ] {
+        if let Ok(Run::Finished(supplied)) =
+            VerifiedEdge::from_maps(&store, p, child, maps.clone(), &mut m)
+        {
+            assert_eq!(supplied.provenance(), expected);
+            assert_ne!(supplied.rows(1), e.rows(1));
+        }
+    }
+    drop(store);
+    fs::remove_dir_all(dir).unwrap();
+}

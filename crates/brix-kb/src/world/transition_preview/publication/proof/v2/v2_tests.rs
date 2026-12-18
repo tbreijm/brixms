@@ -2670,3 +2670,319 @@ fn continue_or_intent_finish_without_retained_goal_is_refused() {
     assert!(apply2(&root, &claims, budget()).is_err());
     assert_eq!(current_base(&root).unwrap(), base);
 }
+
+#[test]
+fn review3_completion_requires_finish_replay() {
+    use crate::world::categorical::execute::{self as ex, BoundIntent, Completion, Finish, Plot};
+    use crate::world::categorical::plot::{Goal, MigrationSpec, Rewire};
+    let policy = ProofPolicyV2::new(
+        schema(),
+        actions(Grant::Permit, Grant::Permit),
+        BTreeMap::from([(
+            "final".into(),
+            gate(
+                GateOn::FinishIntegrity,
+                ProofGateRole::Integrity,
+                Formula::True,
+            ),
+        )]),
+        vec![],
+    );
+    let (dir, p) = seeded(&policy);
+    let root = dir.root();
+    let g = Goal {
+        origin: p,
+        dest_origin: p,
+        enrolled: vec![],
+        spec_ref: None,
+        spec: MigrationSpec {
+            rewires: vec![Rewire {
+                victim: id("motif", "m1"),
+                into: id("motif", "m2"),
+            }],
+            ..Default::default()
+        },
+    };
+    let intent = BoundIntent {
+        goal: g.goal_ref().unwrap(),
+        bindings: vec![],
+        adoptions: vec![],
+    };
+    let m = || meter_for(5_000_000);
+    let Run::Finished(Plot::Ready(plan)) = ex::plot(&root, &g, p, &[], &mut m(), budget()).unwrap()
+    else {
+        panic!()
+    };
+    let Run::Finished(good) =
+        ex::execute_next(&root, &g, &intent, p, &plan, &mut m(), budget()).unwrap()
+    else {
+        panic!()
+    };
+    verify(&root, &good, budget()).unwrap();
+    let Run::Finished(Finish::Satisfied(check)) =
+        ex::check_goal(&root, &g, good.child, &[], &mut m()).unwrap()
+    else {
+        panic!()
+    };
+    let mut c = Completion {
+        target: good.child,
+        check: *check,
+        adoption_docs: vec![],
+    };
+    assert!(matches!(
+        ex::verify_completion(&root, &g, &intent, c.target, &c, &mut m()),
+        Ok(Run::Finished(_))
+    ));
+    let bad = rewrite(&root, &good, |record| {
+        assert!(record.finish.take().is_some());
+        assert_eq!(record.sites.pop().unwrap().site, Site::Finish);
+    });
+    let edge_error = verify(&root, &bad, budget()).unwrap_err();
+    c.target = bad.child;
+    let checked = ex::verify_completion(&root, &g, &intent, c.target, &c, &mut m());
+    assert!(
+        !matches!(checked, Ok(Run::Finished(_))),
+        "edge failed {edge_error:?}, completion verified with no FinishCheck or Finish site"
+    );
+}
+
+#[test]
+fn review3_guard_legacy_order_and_seed() {
+    let mut g = guard(Require::All, Selection::ForEach);
+    g.query.seed.insert(
+        "typo".into(),
+        crate::world::transition_contract::Value::Const(
+            Const::new(
+                Sort::Key {
+                    relation: "motif".into(),
+                },
+                "x",
+            )
+            .unwrap(),
+        ),
+    );
+    let bad = TestDir::new();
+    assert!(init(&bad.root(), "bad", &guarded_policy(g)).is_err());
+
+    let (dir, p) = seeded(&guarded_policy(guard(Require::All, Selection::ForEach)));
+    let root = dir.root();
+    let q = unit(&root, p, vec![add(&[old("x"), old("y")])], "more")
+        .unwrap()
+        .child;
+    let mut steps = vec![del(&[old("x")]), del(&[old("y")])];
+    steps.reverse();
+    let bad = unchecked_request(&root, q, steps.clone(), "reverse", Purpose::Direct).unwrap();
+    assert!(apply2(&root, &bad, budget()).is_err());
+    assert_eq!(current_base(&root).unwrap(), q);
+    steps.reverse();
+    let good = unit(&root, q, steps, "correct").unwrap();
+    verify(&root, &good, budget()).unwrap();
+}
+
+#[test]
+fn review3_net_report_required_on_replay() {
+    let policy = ProofPolicyV2::new(
+        schema(),
+        actions(Grant::Permit, Grant::Permit),
+        BTreeMap::from([(
+            "unit".into(),
+            gate(
+                GateOn::EveryUnit,
+                ProofGateRole::Integrity,
+                no_grants_left(),
+            ),
+        )]),
+        vec![],
+    );
+    let (dir, p) = seeded(&policy);
+    let root = dir.root();
+    let a = unit(
+        &root,
+        p,
+        vec![add(&[old("x")]), del(&[old("x")])],
+        "roundtrip",
+    )
+    .unwrap();
+    verify(&root, &a, budget()).unwrap();
+    let edited = rewrite(&root, &a, |record| {
+        let net = record.sites.last_mut().unwrap();
+        assert_eq!(net.site, Site::Net);
+        assert_eq!(net.before, net.after);
+        assert_eq!(net.reports.len(), 1);
+        net.reports.clear();
+    });
+    assert!(verify(&root, &edited, budget()).is_err());
+}
+
+fn exists_over(relation: &str, body: Formula) -> ProofPolicyV2 {
+    ProofPolicyV2::new(
+        schema(),
+        actions(Grant::RequireProof, Grant::Deny),
+        BTreeMap::from([(
+            "g".into(),
+            gate(
+                remove_motif(),
+                ProofGateRole::Authorization,
+                Formula::Exists {
+                    var: "g".into(),
+                    scope: Scope::All {
+                        relation: relation.into(),
+                    },
+                    body: Box::new(body),
+                },
+            ),
+        )]),
+        vec![],
+    )
+}
+fn cmp_lit(f: PropTerm, v: &str) -> Formula {
+    Formula::Cmp {
+        op: PropOp::Eq,
+        lhs: f,
+        rhs: PropTerm::Lit {
+            value: PropScalar::Str { value: v.into() },
+        },
+    }
+}
+
+#[test]
+fn r3_pub_subject_scoped_gates_are_credentials_in_every_shape() {
+    let g = || VarRef::Bound { name: "g".into() };
+    let and = |a, b| Formula::And {
+        a: Box::new(a),
+        b: Box::new(b),
+    };
+    let subject_cmp = |op, f: &str| Formula::Cmp {
+        op,
+        lhs: field(g(), f),
+        rhs: field(VarRef::Subject, "id"),
+    };
+    let credentials = [
+        // key == subject
+        subject_cmp(PropOp::Eq, "id"),
+        // key == subject and non-key == literal (the R01 shape)
+        and(
+            subject_cmp(PropOp::Eq, "id"),
+            cmp_lit(field(g(), "label"), "yes"),
+        ),
+        // literal first, then subject
+        and(
+            cmp_lit(field(g(), "label"), "yes"),
+            subject_cmp(PropOp::Eq, "id"),
+        ),
+        // non-key == subject
+        subject_cmp(PropOp::Eq, "for_motif"),
+        // any operator
+        subject_cmp(PropOp::Ne, "for_motif"),
+        // subject on the left
+        Formula::Cmp {
+            op: PropOp::Eq,
+            lhs: field(VarRef::Subject, "id"),
+            rhs: field(g(), "for_motif"),
+        },
+    ];
+    for body in credentials {
+        let p = exists_over("grant", body.clone());
+        assert!(
+            p.credential_relations().contains("grant"),
+            "not a credential: {body:?}"
+        );
+        // Explicit preconditions override inference.
+        let q = exists_over("grant", body).with_preconditions(vec!["grant".into()]);
+        assert!(q.credential_relations().is_empty());
+    }
+    let mut universal = exists_over("grant", Formula::True);
+    let Requirement::KernelHolds { prop, .. } =
+        &mut universal.gates.get_mut("g").unwrap().requirement
+    else {
+        unreachable!()
+    };
+    *prop = Formula::ForAll {
+        var: "g".into(),
+        scope: Scope::All {
+            relation: "grant".into(),
+        },
+        body: Box::new(subject_cmp(PropOp::Eq, "id")),
+    };
+    assert!(universal.credential_relations().contains("grant"));
+
+    // State preconditions: the body never relates the row to the subject.
+    for body in [
+        Formula::True,
+        cmp_lit(field(g(), "label"), "yes"),
+        Formula::False,
+    ] {
+        assert!(
+            exists_over("grant", body.clone())
+                .credential_relations()
+                .is_empty(),
+            "wrongly a credential: {body:?}"
+        );
+    }
+    // Reached only through an arrow: structural, as in Studio.
+    let through = Formula::Cmp {
+        op: PropOp::Eq,
+        lhs: PropTerm::Field {
+            var: g(),
+            arrows: vec!["motif".into()],
+            field: "id".into(),
+        },
+        rhs: field(VarRef::Subject, "id"),
+    };
+    assert!(exists_over("use", through.clone())
+        .credential_relations()
+        .is_empty());
+    // A direct subject comparison beside the arrow makes it a credential.
+    assert!(
+        exists_over("use", and(through, subject_cmp(PropOp::Eq, "for_motif")))
+            .credential_relations()
+            .contains("use")
+    );
+    // An explicit credential declaration holds regardless of shape.
+    assert!(exists_over("grant", Formula::True)
+        .with_credentials(vec!["grant".into()])
+        .credential_relations()
+        .contains("grant"));
+    // A relation in both lists is refused.
+    grant_policy()
+        .with_credentials(vec!["grant".into()])
+        .validate()
+        .unwrap();
+    let both = grant_policy()
+        .with_credentials(vec!["grant".into()])
+        .with_preconditions(vec!["grant".into()]);
+    assert!(both.validate().is_err());
+}
+
+#[test]
+fn r3_pub_issue_prefix_is_reserved_outside_owner_and_replay() {
+    let (dir, base) = seeded(&grant_policy());
+    let root = dir.root();
+    let steps = vec![add(&[r("grant", "x", &[("for_motif", "m1")])])];
+    // Ordinary preview refuses the reserved key; the owner entry derives it.
+    assert!(preview_unit(
+        &root,
+        base,
+        steps.clone(),
+        "issue:x",
+        Purpose::Direct,
+        budget()
+    )
+    .is_err());
+    let request =
+        unchecked_request(&root, base, steps.clone(), "issue:x", Purpose::Direct).unwrap();
+    assert!(apply_unit(&root, &request, budget()).is_err());
+    // A proposed request with the reserved key is refused, not judged.
+    assert!(recheck_proposed_gate(
+        &root,
+        &request,
+        &Site::Step { index: 0 },
+        "requires-grant",
+        None,
+        budget()
+    )
+    .is_err());
+    // The owner entry point still issues, and the issued unit replays.
+    let receipt = issue_credentials(&root, base, steps, "x", budget()).unwrap();
+    verify(&root, &receipt, budget()).unwrap();
+}

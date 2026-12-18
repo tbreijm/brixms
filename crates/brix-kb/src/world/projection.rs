@@ -21,6 +21,7 @@
 use super::categorical::PinnedStore;
 use super::impact::classify::{extract, ClaimKey, Extractors, ValueImpact};
 use super::impact::delta::{diff_edits, unfinished, Edge, Edit, VerifiedDelta};
+use super::impact::eligibility::RowAuth;
 use super::impact::transport::{
     impact_rows, verify_inventory_rows, ClaimSource, ImpactReport, Inventory, InventoryScope,
 };
@@ -399,6 +400,7 @@ pub struct RelationMap {
     /// Source attribute (or arrow field) to destination field.
     pub fields: BTreeMap<String, String>,
     /// Source attributes explicitly declared to have no destination form.
+    #[serde(with = "super::transition_contract::wire_set_json")]
     pub dropped_fields: BTreeSet<String>,
 }
 
@@ -409,6 +411,7 @@ pub struct RelationMap {
 pub struct ProjectionMap {
     pub relations: Vec<RelationMap>,
     /// Source relations explicitly declared to have no destination form.
+    #[serde(with = "super::transition_contract::wire_set_json")]
     pub excluded_relations: BTreeSet<String>,
 }
 impl WireDoc for ProjectionMap {
@@ -1101,6 +1104,7 @@ pub fn projected_impact(
     // identity-bearing claims stay Unknown.
     let delta = VerifiedDelta::between(from.clone(), to, &vp.dest_before, &vp.dest_after, None);
     let mut report = match impact_rows(
+        RowAuth::from_flag(vp.authenticated_pin_evidence()),
         ex,
         &delta,
         &vp.dest_before,

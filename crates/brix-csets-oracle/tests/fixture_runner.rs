@@ -447,3 +447,152 @@ fn every_contract_operation_has_a_real_handler() {
         assert_ne!(body(&answer).get("status"), Some(&J::s("not_computable")));
     }
 }
+
+#[test]
+fn review3_oracle_requires_nested_goal_object() {
+    let (goal, _) = object("brix.world.migration-goal@1", &j("{}"));
+    let (r, o) = object(
+        "brix.world.bound-intent@1",
+        &J::obj(vec![
+            ("goal", goal),
+            ("bindings", j("[]")),
+            ("adoptions", j("[]")),
+        ]),
+    );
+    let (answer, code, _) = run(&fixture("record", vec![("record", r)], vec![o]));
+    assert_eq!(
+        code,
+        2,
+        "absent goal reached {:?}",
+        body(&answer).get("status")
+    );
+}
+
+#[test]
+fn review3_oracle_dpo_result_obeys_live_rows() {
+    let (sr, so) = object(
+        "brix.oracle.schema@1",
+        &j(
+            r#"{"relations":{"motif":{"key_field":"id","attributes":{},"arrows":{}}},"equations":[]}"#,
+        ),
+    );
+    let (gr, go) = object("brix.oracle.rows@1", &j(r#"{"rows":[]}"#));
+    let (ur, uo) = object(
+        "brix.world.rule@2",
+        &j(
+            r#"{"left":[],"interface":[],"right":[{"id":{"relation":"motif","key":"m1"},"fields":{}}]}"#,
+        ),
+    );
+    let input = fixture(
+        "dpo",
+        vec![("schema", sr), ("rows", gr), ("rule", ur)],
+        vec![so, go, uo],
+    );
+    let (good, code, _) = run(&input);
+    assert_eq!(code, 0);
+    assert!(matches!(result_body(&good).get("rows"),Some(J::Arr(list)) if list.len()==1));
+    let limited = String::from_utf8(input)
+        .unwrap()
+        .replace(r#""firings":100"#, r#""rows":0"#);
+    let (answer, code, _) = run(limited.as_bytes());
+    assert_eq!(code, 0);
+    assert_eq!(body(&answer).get("status"), Some(&J::s("unfinished")));
+}
+
+#[test]
+fn review3_oracle_merges_nonrigid_sibling() {
+    let (rr, ro) = object(
+        "brix.oracle.rules@1",
+        &j(r#"{"rules":[{
+        "body":{"vars":{"k":{"kind":"key","relation":"A"}},"rows":{"x":{"relation":"A","key":{"kind":"var","value":"k"},"fields":{}}},"tests":[]},
+        "head":{"vars":{"n":{"kind":"attr","ty":"str"}},"rows":{
+          "y":{"relation":"B","key":{"kind":"const","value":{"sort":{"kind":"key","relation":"B"},"text":"made"}},"fields":{"v":{"kind":"var","value":"n"}}},
+          "z":{"relation":"B","key":{"kind":"const","value":{"sort":{"kind":"key","relation":"B"},"text":"made"}},"fields":{"v":{"kind":"const","value":{"sort":{"kind":"attr","ty":"str"},"text":"fixed"}}}}
+        },"tests":[]}, "exists":{"n":{"kind":"attr","ty":"str"}}}]}"#),
+    );
+    let (ir, io) = a_instance();
+    let (answer, c, _) = run(&fixture(
+        "chase",
+        vec![("rules", rr), ("instance", ir)],
+        vec![ro, io],
+    ));
+    assert_eq!(c, 0, "{:?}", body(&answer).get("status"));
+    assert_eq!(body(&answer).get("status"), Some(&J::s("completed")));
+    let out = result_body(&answer);
+    assert_eq!(out.get("finish"), Some(&J::s("saturated")));
+    let Some(J::Arr(rows)) = out.get("rows") else {
+        panic!("{out:?}")
+    };
+    assert_eq!(rows.len(), 2);
+}
+
+#[test]
+fn r3_oracle_closure_reports_the_first_missing_reference_path() {
+    // record -> intent (present) -> goal (present) -> spec (absent).
+    let (spec, _) = object("brix.world.migration-spec@1", &j(r#"{"st":[]}"#));
+    let (goal, go) = object(
+        "brix.world.migration-goal@1",
+        &J::obj(vec![("spec_ref", spec)]),
+    );
+    let (r, o) = object(
+        "brix.world.bound-intent@1",
+        &J::obj(vec![("goal", goal), ("bindings", j("[]"))]),
+    );
+    let (answer, code, _) = run(&fixture("record", vec![("record", r)], vec![o, go]));
+    assert_eq!(code, 2, "{:?}", body(&answer).get("status"));
+    let witness = body(&answer).get("witness").unwrap();
+    assert!(matches!(witness, J::Obj(_)));
+}
+
+#[test]
+fn r3_oracle_dpo_rows_boundary_is_inclusive() {
+    let (sr, so) = object(
+        "brix.oracle.schema@1",
+        &j(
+            r#"{"relations":{"motif":{"key_field":"id","attributes":{},"arrows":{}}},"equations":[]}"#,
+        ),
+    );
+    let (gr, go) = object("brix.oracle.rows@1", &j(r#"{"rows":[]}"#));
+    let (ur, uo) = object(
+        "brix.world.rule@2",
+        &j(
+            r#"{"left":[],"interface":[],"right":[{"id":{"relation":"motif","key":"m1"},"fields":{}}]}"#,
+        ),
+    );
+    let input = fixture(
+        "dpo",
+        vec![("schema", sr), ("rows", gr), ("rule", ur)],
+        vec![so, go, uo],
+    );
+    let at_cap = String::from_utf8(input)
+        .unwrap()
+        .replace(r#""firings":100"#, r#""rows":1"#);
+    let (answer, code, _) = run(at_cap.as_bytes());
+    assert_eq!(code, 0);
+    assert_eq!(body(&answer).get("status"), Some(&J::s("completed")));
+}
+
+#[test]
+fn r3_oracle_two_fresh_nulls_at_one_key_merge() {
+    let (rr, ro) = object(
+        "brix.oracle.rules@1",
+        &j(r#"{"rules":[{
+        "body":{"vars":{"k":{"kind":"key","relation":"A"}},"rows":{"x":{"relation":"A","key":{"kind":"var","value":"k"},"fields":{}}},"tests":[]},
+        "head":{"vars":{"n":{"kind":"attr","ty":"str"},"m":{"kind":"attr","ty":"str"}},"rows":{
+          "y":{"relation":"B","key":{"kind":"const","value":{"sort":{"kind":"key","relation":"B"},"text":"made"}},"fields":{"v":{"kind":"var","value":"n"}}},
+          "z":{"relation":"B","key":{"kind":"const","value":{"sort":{"kind":"key","relation":"B"},"text":"made"}},"fields":{"v":{"kind":"var","value":"m"}}}
+        },"tests":[]}, "exists":{"n":{"kind":"attr","ty":"str"},"m":{"kind":"attr","ty":"str"}}}]}"#),
+    );
+    let (ir, io) = a_instance();
+    let (answer, c, _) = run(&fixture(
+        "chase",
+        vec![("rules", rr), ("instance", ir)],
+        vec![ro, io],
+    ));
+    assert_eq!(c, 0);
+    assert_eq!(body(&answer).get("status"), Some(&J::s("completed")));
+    let Some(J::Arr(rows)) = result_body(&answer).get("rows").cloned() else {
+        panic!()
+    };
+    assert_eq!(rows.len(), 2);
+}

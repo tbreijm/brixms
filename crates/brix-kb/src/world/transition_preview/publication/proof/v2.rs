@@ -159,6 +159,10 @@ pub struct ProofPolicyV2 {
     /// attribute-scoped `Exists` pattern is also recognized without it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub credentials: Vec<String>,
+    /// Relations explicitly declared to be ordinary state preconditions.
+    /// This overrides credential inference from subject-scoped gate formulas.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preconditions: Vec<String>,
 }
 
 /// `selection_guard`: the unit's whole step list must equal the expansion of
@@ -189,7 +193,12 @@ impl ProofPolicyV2 {
             denials,
             guards: Vec::new(),
             credentials: Vec::new(),
+            preconditions: Vec::new(),
         }
+    }
+    pub fn with_preconditions(mut self, preconditions: Vec<String>) -> Self {
+        self.preconditions = preconditions;
+        self
     }
     pub fn with_credentials(mut self, credentials: Vec<String>) -> Self {
         self.credentials = credentials;
@@ -206,78 +215,63 @@ impl ProofPolicyV2 {
         document_digest(POLICY_TAG, self)
     }
 
-    /// Approval-credential relations (C-1 l.95-99, F2 l.366). A relation is a
-    /// credential when the policy declares it, or when an Authorization gate
-    /// quantifies existentially over it and matches a free (non-key) attribute
-    /// of the bound row against the gated subject: an "issued for X" label that
-    /// any writer could otherwise mint. Structural facts reached through arrows
-    /// (a `use` of the subject) remain ordinary state preconditions.
+    /// C-1 requires policies to “scope approval evidence to the exact action
+    /// and subject” and allows mutable parent facts to satisfy state
+    /// preconditions. A relation is a credential when explicitly declared
+    /// or when an Authorization gate compares a direct field of a quantified
+    /// row to a direct field of the gated subject. An explicit precondition
+    /// declaration overrides inference. Arrow traversal and subject-free
+    /// checks can express ordinary state preconditions.
     pub(super) fn credential_relations(&self) -> BTreeSet<String> {
-        fn rooted(t: &PropTerm, bound: Option<&str>) -> bool {
-            match (t, bound) {
-                (
-                    PropTerm::Field {
-                        var: VarRef::Subject,
-                        ..
-                    },
-                    None,
-                ) => true,
-                (
-                    PropTerm::Field {
-                        var: VarRef::Bound { name },
-                        ..
-                    },
-                    Some(b),
-                ) => name == b,
-                _ => false,
-            }
+        fn direct(t: &PropTerm, var: &str) -> bool {
+            matches!(t, PropTerm::Field { var: VarRef::Bound { name }, arrows, .. }
+                if name == var && arrows.is_empty())
         }
-        fn scoped_to_subject(f: &Formula, var: &str, key: &str) -> bool {
+        fn subject(t: &PropTerm) -> bool {
+            matches!(
+                t,
+                PropTerm::Field { var: VarRef::Subject, arrows, .. } if arrows.is_empty()
+            )
+        }
+        fn scoped(f: &Formula, var: &str) -> bool {
             match f {
                 Formula::True | Formula::False => false,
                 Formula::Cmp { lhs, rhs, .. } => {
-                    let free = |t: &PropTerm| {
-                        matches!(t, PropTerm::Field { arrows, field, .. }
-                            if rooted(t, Some(var)) && arrows.is_empty() && field != key)
-                    };
-                    (free(lhs) && rooted(rhs, None)) || (free(rhs) && rooted(lhs, None))
+                    (direct(lhs, var) && subject(rhs)) || (direct(rhs, var) && subject(lhs))
                 }
-                Formula::And { a, b } | Formula::Or { a, b } => {
-                    scoped_to_subject(a, var, key) || scoped_to_subject(b, var, key)
-                }
-                Formula::ForAll { body, .. } | Formula::Exists { body, .. } => {
-                    scoped_to_subject(body, var, key)
-                }
+                Formula::And { a, b } | Formula::Or { a, b } => scoped(a, var) || scoped(b, var),
+                Formula::ForAll { body, .. } | Formula::Exists { body, .. } => scoped(body, var),
             }
         }
-        fn walk(f: &Formula, schema: &Schema, out: &mut BTreeSet<String>) {
+        fn walk(f: &Formula, out: &mut BTreeSet<String>) {
             match f {
                 Formula::True | Formula::False | Formula::Cmp { .. } => {}
                 Formula::And { a, b } | Formula::Or { a, b } => {
-                    walk(a, schema, out);
-                    walk(b, schema, out);
+                    walk(a, out);
+                    walk(b, out);
                 }
-                Formula::ForAll { body, .. } => walk(body, schema, out),
-                Formula::Exists { var, scope, body } => {
-                    if let Scope::All { relation } = scope {
-                        if let Some(decl) = schema.relations.get(relation) {
-                            if scoped_to_subject(body, var, &decl.key_field) {
-                                out.insert(relation.clone());
-                            }
-                        }
+                Formula::ForAll { var, scope, body } | Formula::Exists { var, scope, body } => {
+                    let (Scope::All { relation } | Scope::Incoming { relation, .. }) = scope;
+                    if scoped(body, var) {
+                        out.insert(relation.clone());
                     }
-                    walk(body, schema, out);
+                    walk(body, out);
                 }
             }
         }
-        let mut out: BTreeSet<String> = self.credentials.iter().cloned().collect();
+        let mut inferred = BTreeSet::new();
         for gate in self.gates.values() {
             if gate.role == ProofGateRole::Authorization {
                 if let Requirement::KernelHolds { prop, .. } = &gate.requirement {
-                    walk(prop, &self.schema, &mut out);
+                    walk(prop, &mut inferred);
                 }
             }
         }
+        let mut out: BTreeSet<String> = inferred
+            .into_iter()
+            .filter(|r| !self.preconditions.contains(r))
+            .collect();
+        out.extend(self.credentials.iter().cloned());
         out
     }
 
@@ -348,7 +342,12 @@ impl ProofPolicyV2 {
         if self
             .credentials
             .iter()
+            .chain(&self.preconditions)
             .any(|c| !self.actions.contains_key(c))
+            || self
+                .credentials
+                .iter()
+                .any(|c| self.preconditions.contains(c))
         {
             return Err(PreviewError::InvalidSchema);
         }
@@ -448,6 +447,8 @@ pub fn init(root: &Path, world_id: &str, policy: &ProofPolicyV2) -> Result<Base,
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+// Boxing `goal` would change the public constructor used by every caller.
+#[allow(clippy::large_enum_variant)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Purpose {
     Direct,
@@ -783,6 +784,31 @@ fn is_issuance(request: &UnitRequest) -> bool {
     request.request_key.starts_with(ISSUE_PREFIX)
 }
 
+/// Who is asking for a derivation. This is the ONE place the reserved `issue:`
+/// request-key prefix is judged (R14): ordinary preview, proposed-request
+/// admission and ordinary apply refuse it; only the owner entry point derives
+/// in `Issue` mode; only replay of an already retained record trusts the key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeriveMode {
+    Ordinary,
+    Issue,
+    Replay,
+}
+
+fn issuing(mode: DeriveMode, request: &UnitRequest) -> Result<bool, PreviewError> {
+    match (mode, is_issuance(request)) {
+        (DeriveMode::Ordinary, true) | (DeriveMode::Issue, false) => {
+            Err(PreviewError::PolicyDenied {
+                subject: unit_site(),
+                change: "issuance",
+            })
+        }
+        (DeriveMode::Ordinary, false) => Ok(false),
+        (DeriveMode::Issue, true) => Ok(true),
+        (DeriveMode::Replay, prefixed) => Ok(prefixed),
+    }
+}
+
 fn unit_site() -> RowId {
     RowId {
         relation: "<unit>".into(),
@@ -1113,8 +1139,16 @@ fn derive(
     request: &UnitRequest,
     parent: Rows,
     budget: &mut Budget,
+    mode: DeriveMode,
 ) -> Result<Derived, PreviewError> {
-    derive_with(policy, request, parent, budget, &ViolationSlot::default())
+    derive_with(
+        policy,
+        request,
+        parent,
+        budget,
+        &ViolationSlot::default(),
+        mode,
+    )
 }
 
 fn derive_with(
@@ -1123,7 +1157,9 @@ fn derive_with(
     parent: Rows,
     budget: &mut Budget,
     violation: &ViolationSlot,
+    mode: DeriveMode,
 ) -> Result<Derived, PreviewError> {
+    let issuing = issuing(mode, request)?;
     let schema = &policy.schema;
     let cat = Catalogue::new(schema.clone()).map_err(|_| PreviewError::InvalidSchema)?;
     let policy_digest = policy.digest()?;
@@ -1235,7 +1271,7 @@ fn derive_with(
     let mut before_digest = ctx.parent_digest;
     for (i, (rows, changes)) in results.iter().zip(&step_changes).enumerate() {
         let site = Site::Step { index: i as u32 };
-        check_grants(policy, changes, is_issuance(request), budget)?;
+        check_grants(policy, changes, issuing, budget)?;
         let after_digest = result_digest(rows, schema);
         let reqs = requirements(policy, changes, false, false, budget)?;
         let mut reports = Vec::new();
@@ -1255,7 +1291,7 @@ fn derive_with(
 
     // Net site: the unit delta, plus every EveryUnit gate even if the net is empty.
     let net = diff(&ctx.parent, &final_rows);
-    check_grants(policy, &net, is_issuance(request), budget)?;
+    check_grants(policy, &net, issuing, budget)?;
     // Net requirements come from the full net diff: a step that touched the
     // same subject never suppresses the net-site judgment.
     let reqs = requirements(policy, &net, true, false, budget)?;
@@ -1432,6 +1468,57 @@ pub fn finish_binding(root: &Path, pin: Base) -> Result<FinishBinding, PreviewEr
     })
 }
 
+/// What the REPLAYED published edge into a pin says about goal completion.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReplayedBinding {
+    /// The pin has no retained transition record, or its record is not a Finish.
+    NoFinish,
+    /// A verified intent-less Finish: never evidence for any named goal.
+    Unbound,
+    /// A verified Finish whose retained intent is exactly this (goal, typed
+    /// assignments, adoption references).
+    Intent(crate::world::categorical::execute::BoundIntent),
+}
+
+/// Reconstruct the exact edge that produced `pin` from its retained record and
+/// REPLAY it (every mandatory record, site, check and report, through the one
+/// `verify_committed`), then report the verified Finish intent. Unlike
+/// [`finish_binding`] this never trusts the stored bytes: a record whose Finish
+/// check or site was removed fails here (Astra r3 R03/R04).
+pub fn replay_target_binding(
+    root: &Path,
+    pin: Base,
+    budget: &mut Budget,
+) -> Result<ReplayedBinding, PreviewError> {
+    let world = WorldSession::open_transition_for_views(root)?;
+    let Ok(policy) = load_v2(&world) else {
+        return Ok(ReplayedBinding::NoFinish);
+    };
+    let program = policy.digest()?;
+    let snap = pinned_snapshot_with_program(&world, pin, &policy.schema, program)?;
+    if snap.revision.transition_digest.is_none() {
+        return Ok(ReplayedBinding::NoFinish);
+    }
+    let (record, record_digest) = retained_record(&world, &snap.revision)?;
+    let receipt = ProofPublicationReceipt {
+        parent: record.request.base,
+        child: pin,
+        request_digest: record.request.digest()?,
+        record_digest,
+        result_digest: record.request.expected_result_digest,
+        request_key: snap.revision.idempotency_key.clone(),
+        is_idempotent_replay: false,
+    };
+    verify_committed(&world, &policy, &receipt, budget)?;
+    Ok(match &record.request.purpose {
+        Purpose::Finish { goal, .. } => match &goal.intent {
+            Some(i) => ReplayedBinding::Intent(i.clone()),
+            None => ReplayedBinding::Unbound,
+        },
+        _ => ReplayedBinding::NoFinish,
+    })
+}
+
 fn check_finish(
     policy: &ProofPolicyV2,
     request: &UnitRequest,
@@ -1577,28 +1664,34 @@ pub fn preview_steps_with_intent(
     request_key: &str,
     purpose: Purpose,
     intent: Option<Box<RetainedIntent>>,
-    mut budget: Budget,
+    budget: Budget,
 ) -> Result<UnitRequest, PreviewError> {
-    let (request, policy, parent) = plan_request(root, base, steps, request_key, purpose, intent)?;
-    check_intent(root, &request)?;
-    derive(&policy, &request, parent, &mut budget)?;
-    Ok(request)
+    preview_steps_with_maps(root, base, steps, request_key, purpose, intent, budget)
+        .map(|(request, _)| request)
 }
 
-/// As [`preview_steps`], also returning the verified step maps (CLI impact):
-/// `maps[0]` is the parent, `maps[i + 1]` the rows after step `i`, for both
-/// rule forms.
+/// The ONE preview implementation: the checked request (with its retained
+/// intent, so its digest equals what execution publishes) and the verified step
+/// maps (`maps[0]` is the parent, `maps[i + 1]` the rows after step `i`, for
+/// both rule forms).
 pub fn preview_steps_with_maps(
     root: &Path,
     base: Base,
     steps: Vec<StepDto>,
     request_key: &str,
     purpose: Purpose,
+    intent: Option<Box<RetainedIntent>>,
     mut budget: Budget,
 ) -> Result<(UnitRequest, Vec<Rows>), PreviewError> {
-    let (request, policy, parent) = plan_request(root, base, steps, request_key, purpose, None)?;
+    let (request, policy, parent) = plan_request(root, base, steps, request_key, purpose, intent)?;
     check_intent(root, &request)?;
-    let derived = derive(&policy, &request, parent.clone(), &mut budget)?;
+    let derived = derive(
+        &policy,
+        &request,
+        parent.clone(),
+        &mut budget,
+        DeriveMode::Ordinary,
+    )?;
     let mut maps = vec![parent];
     maps.extend(derived.results);
     Ok((request, maps))
@@ -1620,10 +1713,74 @@ pub fn edge_step_maps(
     let (record, _) = retained_record(&world, &child.revision)?;
     let parent_snap = pinned_snapshot_with_program(&world, edge.parent, &policy.schema, program)?;
     let before = scan(&parent_snap, &policy.schema)?;
-    let derived = derive(&policy, &record.request, before.clone(), &mut budget)?;
+    let derived = derive(
+        &policy,
+        &record.request,
+        before.clone(),
+        &mut budget,
+        DeriveMode::Replay,
+    )?;
     let mut maps = vec![before];
     maps.extend(derived.results);
     Ok(maps)
+}
+
+/// The obligations a derivation owes, as a sorted multiset of order-independent
+/// judgment coordinates (C-3 l.119, F4 l.533): gate, role, action, subject,
+/// program, the judged side, the instantiated proposition, polarity, grade, and
+/// the read footprint. Only the order-dependent coordinates are normalized
+/// away: the request digest, the step index, the intermediate before/after
+/// digests, and the context, certificate and proof term bound to them. When two
+/// orders do not produce equal multisets, equivalence is NOT proved.
+fn judgment_multiset(derived: &Derived) -> Vec<String> {
+    let mut out: Vec<String> = derived
+        .sites
+        .iter()
+        .flat_map(|s| s.reports.iter().map(move |r| (&s.site, r)))
+        .map(|(site, r)| {
+            let site = match site {
+                Site::Step { .. } => "step",
+                Site::Net => "net",
+                Site::Finish => "finish",
+            };
+            let t = &r.target;
+            let proof = match &r.evidence {
+                GateEvidence::Kernel { proof } => format!(
+                    "kernel:{}:{:?}:{:?}",
+                    proof.proposition_id.to_hex(),
+                    proof.polarity,
+                    proof.grade
+                ),
+                GateEvidence::Decision { proof } => format!(
+                    "decision:{}:{}:{}:{}",
+                    proof.expected_program.to_hex(),
+                    proof.inputs.digest.to_hex(),
+                    proof.candidate,
+                    proof.allowed
+                ),
+            };
+            // The unit-wide side of an integrity judgment at a Step reads an
+            // intermediate world; the Net site reads the final rows.
+            let judged = if site == "net" {
+                format!("{:?}:{}", r.judged_at.side, r.judged_at.rows.to_hex())
+            } else {
+                format!("{:?}", r.judged_at.side)
+            };
+            format!(
+                "{site}|{}|{:?}|{:?}|{:?}|{}|{judged}|{proof}|{}:{}:{}",
+                t.gate,
+                t.role,
+                t.action,
+                t.subject,
+                t.gate_program.to_hex(),
+                r.reads.footprint.to_hex(),
+                r.reads.extents,
+                r.reads.lookups
+            )
+        })
+        .collect();
+    out.sort();
+    out
 }
 
 /// Policy admission of a pair of rules in both orders (C-3 l.119, F2 l.372):
@@ -1637,30 +1794,17 @@ pub fn orders_admitted(
     b: &Rule2,
     budget: Budget,
 ) -> Result<Option<&'static str>, PreviewError> {
-    let mut owed: Vec<BTreeSet<(String, Option<RowId>, String)>> = Vec::new();
+    let mut owed: Vec<Vec<String>> = Vec::new();
     let mut digests = Vec::new();
     for (name, steps) in [("ab", [a, b]), ("ba", [b, a])] {
         let steps: Vec<StepDto> = steps.iter().map(|r| StepDto::Rule2((*r).clone())).collect();
         let (request, policy, parent) =
             plan_request(root, base, steps, name, Purpose::Direct, None)?;
         let mut spent = budget;
-        match derive(&policy, &request, parent, &mut spent) {
+        match derive(&policy, &request, parent, &mut spent, DeriveMode::Ordinary) {
             Ok(derived) => {
                 digests.push(request.expected_result_digest);
-                owed.push(
-                    derived
-                        .sites
-                        .iter()
-                        .flat_map(|s| &s.reports)
-                        .map(|r| {
-                            (
-                                r.target.gate.clone(),
-                                r.target.subject.clone(),
-                                format!("{:?}", r.target.action),
-                            )
-                        })
-                        .collect(),
-                );
+                owed.push(judgment_multiset(&derived));
             }
             Err(PreviewError::BudgetExceeded) => return Err(PreviewError::BudgetExceeded),
             Err(_) => return Ok(Some(name)),
@@ -1692,7 +1836,7 @@ pub fn issue_credentials(
         None,
     )?;
     let mut spent = budget;
-    derive(&policy, &request, parent, &mut spent)?;
+    derive(&policy, &request, parent, &mut spent, DeriveMode::Issue)?;
     apply_inner(root, &request, budget, true).0
 }
 
@@ -2139,7 +2283,14 @@ pub fn verify_violation(
         pinned_snapshot_with_program(&world, request.base, &policy.schema, policy.digest()?)?;
     let parent = scan(&snap, &policy.schema)?;
     let slot = ViolationSlot::default();
-    match derive_with(&policy, &request, parent, &mut budget, &slot) {
+    match derive_with(
+        &policy,
+        &request,
+        parent,
+        &mut budget,
+        &slot,
+        DeriveMode::Replay,
+    ) {
         Err(PreviewError::ProofViolated { .. }) => {}
         // An interrupted replay says nothing about the record: keep it
         // distinguishable from a record that replays to something else.
@@ -2535,6 +2686,10 @@ pub fn recheck_proposed_gate(
     mut budget: Budget,
 ) -> Result<ProposedGate, PreviewError> {
     let request = rebuild(request)?;
+    // A proposed unit passes the same retained-intent derivation as a publish
+    // before any gate is graded (Astra r3 R08): a Finish that names a goal
+    // must retain it and equal what that goal derives.
+    check_intent(root, &request)?;
     let world = WorldSession::open_transition_for_views(root)?;
     let policy = load_v2(&world)?;
     let snap =
@@ -2545,7 +2700,14 @@ pub fn recheck_proposed_gate(
         format: "brix.world.transition.request@2".to_owned(),
         digest: request.digest()?,
     };
-    match derive_with(&policy, &request, parent, &mut budget, &slot) {
+    match derive_with(
+        &policy,
+        &request,
+        parent,
+        &mut budget,
+        &slot,
+        DeriveMode::Ordinary,
+    ) {
         Ok(derived) => {
             let Some(site_record) = derived.sites.iter().find(|s| s.site == *site) else {
                 return Ok(ProposedGate::Unresolved("no_such_site".into()));
@@ -2565,7 +2727,16 @@ pub fn recheck_proposed_gate(
                 && v.report.target.gate == gate
                 && subject.is_none_or(|s| v.report.target.subject.as_ref() == Some(s));
             Ok(if same {
-                ProposedGate::Violated(judgment_of(&v.report, site, evidence))
+                // The refusal store holds the exact negative report, bound to
+                // this request and site; the returned Ref replays against it
+                // through `verify_violation` (Astra r3 R15).
+                let blob = persist_violation(root, &v)?;
+                write_content_addressed(
+                    &violations_dir(root)
+                        .join(format!("request-{}.json", request.digest()?.to_hex())),
+                    &encode_document(&request)?,
+                )?;
+                ProposedGate::Violated(judgment_of(&v.report, site, blob))
             } else {
                 ProposedGate::Unresolved(format!("refused_at_gate:{}", v.report.target.gate))
             })
@@ -2592,12 +2763,12 @@ fn apply_core(
 ) -> Result<ProofPublicationReceipt, PreviewError> {
     // An ordinary writer never publishes an issuance unit, and the owner entry
     // point publishes nothing else.
-    if is_issuance(request) != issuing {
-        return Err(PreviewError::PolicyDenied {
-            subject: unit_site(),
-            change: "issuance",
-        });
-    }
+    let mode = if issuing {
+        DeriveMode::Issue
+    } else {
+        DeriveMode::Ordinary
+    };
+    self::issuing(mode, request)?;
     let request = rebuild(request)?;
     let request_digest = request.digest()?;
     let policy = load_v2(world)?;
@@ -2661,7 +2832,14 @@ fn apply_core(
         &mut budget,
         parent.len().saturating_mul(2).saturating_add(1),
     )?;
-    let derived = derive_with(&policy, &request, parent.clone(), &mut budget, violation)?;
+    let derived = derive_with(
+        &policy,
+        &request,
+        parent.clone(),
+        &mut budget,
+        violation,
+        mode,
+    )?;
     let result = derived.results.last().ok_or(PreviewError::InvalidRecord)?;
     let ops = net_ops(&policy.schema, &parent, result)?;
     let record = RecordV2 {
@@ -2673,7 +2851,7 @@ fn apply_core(
     let bytes = encode_document(&record)?;
     let decoded = strict_record(&bytes)?;
     // Replay the encoded bytes against the same staged maps before minting.
-    let replay = derive(&policy, &decoded.request, parent, &mut budget)?;
+    let replay = derive(&policy, &decoded.request, parent, &mut budget, mode)?;
     if replay.sites != decoded.sites || replay.finish != decoded.finish {
         return Err(PreviewError::InvalidRecord);
     }
@@ -2775,7 +2953,13 @@ pub(super) fn verify_committed(
         .schema
         .validate_rows(&after)
         .map_err(PreviewError::InvalidSnapshot)?;
-    let derived = derive(policy, &record.request, before.clone(), budget)?;
+    let derived = derive(
+        policy,
+        &record.request,
+        before.clone(),
+        budget,
+        DeriveMode::Replay,
+    )?;
     if derived.results.last() != Some(&after) {
         return Err(PreviewError::ResultMismatch);
     }

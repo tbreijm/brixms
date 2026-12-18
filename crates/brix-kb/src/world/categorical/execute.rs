@@ -9,7 +9,7 @@ use super::chase::{
     admit_read_only_spec, read_only_chase, verify_read_only_log, ReadOnlyFinish, ReadOnlyGoal,
     ReadOnlyLog, ReadOnlySpec, ReadOnlyTgd,
 };
-use super::final_goal::{FinalGoal, FinalRow, FinalSt};
+use super::final_goal::{FinalAbsent, FinalGoal, FinalPresent, FinalRow, FinalSt};
 use super::migrate_chase::{
     check_assignment, class_tables, migrate_chase, triggers, verify_migrate_log, AdoptionDoc,
     ChaseInput, Contradiction, Demanded, MConflict, MEvent, MigrateError, MigrateLog, MigrateOut,
@@ -375,9 +375,7 @@ fn open(root: &Path, goal: &Goal) -> Result<Ctx, ExecError> {
     let (store, ids) = PinnedStore::open_proof_world(root)?;
     // Typed constraint admission on every entry (plot, finish, verify, execute):
     // a misspelled field is an error, not an absent match (Astra r2 B07).
-    if let Err(why) = goal.spec.constraints().check_typed(store.catalogue()) {
-        return Err(ExecError::Input(InputError::new("$.goal.spec", why)));
-    }
+    goal.spec.check_typed(store.catalogue())?;
     Ok(Ctx {
         store,
         ids,
@@ -556,7 +554,7 @@ fn resolve_adoptions(
         )?);
         let (frame, obligations) = replace;
         let base_rows = finished!(scan(ctx, doc.base, meter)?);
-        let base_rows = chase_dest(
+        let base_rows = comparison_state(
             ctx.store.catalogue().schema(),
             goal,
             obligations,
@@ -612,6 +610,10 @@ fn reachable_docs(refs: &[Ref], docs: &[AdoptionDoc]) -> usize {
     seen.len()
 }
 
+/// THE one derivation of the comparison state (Astra r3 R09): planning,
+/// `verify_plan`, adoption replay and standalone `verify_migration_log` all
+/// call this, so no verifier judges a different state than the planner.
+///
 /// The destination the migration chase runs over: the retained current rows
 /// with the goal's own required replacements already applied (Astra r2 B16).
 /// Released sources, retired directives and rewired victims are gone, the exact
@@ -621,7 +623,7 @@ fn reachable_docs(refs: &[Ref], docs: &[AdoptionDoc]) -> usize {
 /// transient intermediate world. Foreign rows are kept, and a row that is
 /// foreign-edited or occupied is left as found for `derive_target_with` to
 /// block on.
-fn chase_dest(
+fn comparison_state(
     schema: &crate::world::transition_preview::Schema,
     goal: &Goal,
     obligations: &[super::plot::Obligation],
@@ -746,7 +748,7 @@ fn read_inputs(
             return refused(why);
         }
         if chase {
-            let dest = chase_dest(
+            let dest = comparison_state(
                 ctx.store.catalogue().schema(),
                 goal,
                 &obs,
@@ -945,8 +947,69 @@ fn build_finish_spec(ctx: &Ctx, goal: &Goal, inputs: &Inputs) -> Result<ReadOnly
 
 /// The full goal constraints a final world must satisfy, built from the goal
 /// and the inputs only (never from the planner's diff).
-fn final_goal(goal: &Goal, inputs: &Inputs) -> Result<FinalGoal, MigrateError> {
+fn final_goal(
+    schema: &crate::world::transition_preview::Schema,
+    goal: &Goal,
+    inputs: &Inputs,
+) -> Result<FinalGoal, MigrateError> {
     let cons = goal.spec.constraints();
+    // Unconditional ground obligations, derived from the pinned inputs alone.
+    let victims: BTreeSet<_> = goal.spec.rewires.iter().map(|r| r.victim.clone()).collect();
+    let sources: BTreeSet<_> = inputs
+        .obligations
+        .iter()
+        .map(|o| o.source.clone())
+        .collect();
+    let revised: BTreeSet<_> = goal.spec.revise.iter().map(|r| r.row.clone()).collect();
+    let retiring = goal.spec.retired_rows(schema, &inputs.frame);
+    let frame: Vec<FinalRow> = inputs
+        .frame
+        .iter()
+        .filter(|(id, _)| {
+            !sources.contains(*id)
+                && !victims.contains(*id)
+                && !revised.contains(*id)
+                && !retiring.contains(*id)
+        })
+        .map(|(id, fields)| FinalRow {
+            relation: id.relation.clone(),
+            key: id.key.clone(),
+            fields: Some(fields.clone()),
+        })
+        .collect();
+    let mut absent: Vec<FinalAbsent> = Vec::new();
+    for v in &victims {
+        absent.push(FinalAbsent {
+            item: format!("retired:{}/{}", v.relation, v.key),
+            relation: v.relation.clone(),
+            key: v.key.clone(),
+        });
+    }
+    for r in &retiring {
+        absent.push(FinalAbsent {
+            item: format!("retired-directive:{}/{}", r.relation, r.key),
+            relation: r.relation.clone(),
+            key: r.key.clone(),
+        });
+    }
+    let mut present: Vec<FinalPresent> = Vec::new();
+    for ob in &inputs.obligations {
+        present.push(FinalPresent {
+            item: format!("successor:{}/{}", ob.successor.relation, ob.successor.key),
+            relation: ob.successor.relation.clone(),
+            key: ob.successor.key.clone(),
+            fields: ob.successor_fields.clone(),
+        });
+        absent.push(FinalAbsent {
+            item: format!("source-released:{}/{}", ob.source.relation, ob.source.key),
+            relation: ob.source.relation.clone(),
+            key: ob.source.key.clone(),
+        });
+    }
+    absent.sort_by(|a, b| a.item.cmp(&b.item));
+    absent.dedup();
+    present.sort_by(|a, b| a.item.cmp(&b.item));
+    present.dedup();
     let mut revisions: Vec<FinalRow> = goal
         .spec
         .revise
@@ -992,12 +1055,24 @@ fn final_goal(goal: &Goal, inputs: &Inputs) -> Result<FinalGoal, MigrateError> {
             }
         }
     }
+    // Canonical order: the goal document is retained and decoded (where its
+    // constraint lists may be re-ordered), so the derived obligations are
+    // sorted to compare equal across publish and replay.
+    let mut tgds = cons.tgds.to_vec();
+    tgds.sort();
+    let mut egds = cons.egds.to_vec();
+    egds.sort();
+    let mut denials = cons.denials.to_vec();
+    denials.sort();
     Ok(FinalGoal {
-        tgds: cons.tgds.to_vec(),
-        egds: cons.egds.to_vec(),
-        denials: cons.denials.to_vec(),
+        tgds,
+        egds,
+        denials,
         revisions,
         st,
+        frame,
+        absent,
+        present,
         intent: None,
     })
 }
@@ -1029,7 +1104,7 @@ fn finish_spec_assigned(
 ) -> Result<Run<(ReadOnlySpec, FinalGoal)>, ExecError> {
     let ctx = open(root, goal)?;
     let inputs = finished!(read_inputs(&ctx, goal, now, assign, true, meter)?);
-    let fg = match final_goal(goal, &inputs) {
+    let fg = match final_goal(ctx.store.catalogue().schema(), goal, &inputs) {
         Ok(f) => f,
         Err(e) => return mig_unfinished(e, &ctx, Phase::Finish),
     };
@@ -1386,7 +1461,7 @@ pub fn plot_with(
     // against every goal constraint, independently of the diff and of the
     // pre-revision chase. A violated denial/EGD/TGD/revision/ST item blocks.
     {
-        let fg = match final_goal(goal, &inputs) {
+        let fg = match final_goal(ctx.store.catalogue().schema(), goal, &inputs) {
             Ok(f) => f,
             Err(e) => return mig_unfinished(e, &ctx, Phase::Plot),
         };
@@ -1413,18 +1488,17 @@ pub fn plot_with(
     if graph.steps.is_empty() {
         // A zero-step body still needs the full satisfaction check at `now`.
         return Ok(Run::Finished(
-            match finished!(check_goal_with(root, goal, now, intent, docs, meter)?) {
-                Finish::Satisfied(check) => Plot::Satisfied(Completion {
-                    target: now,
-                    check: *check,
-                    adoption_docs: sorted_docs(docs),
-                }),
-                Finish::Remaining(items) => Plot::Blocked {
+            match finished!(complete(root, goal, now, intent, docs, meter)?) {
+                Complete::Satisfied(c) => Plot::Satisfied(*c),
+                Complete::Remaining(items) => Plot::Blocked {
                     residual: items
                         .into_iter()
                         .filter(|i| !i.satisfied)
                         .map(|i| Blocker::Unit { reason: i.item })
                         .collect(),
+                },
+                Complete::Ineligible(reason) => Plot::Blocked {
+                    residual: vec![Blocker::Unit { reason }],
                 },
             },
         ));
@@ -1466,7 +1540,7 @@ pub fn plot_with(
         counter: 0,
         scratch_root: scratch_root.clone(),
         finish: build_finish_spec(&ctx, goal, &inputs)?,
-        final_goal: match final_goal(goal, &inputs) {
+        final_goal: match final_goal(ctx.store.catalogue().schema(), goal, &inputs) {
             Ok(f) => f,
             Err(e) => return mig_unfinished(e, &ctx, Phase::Plot),
         },
@@ -1670,66 +1744,8 @@ pub fn check_goal_with(
     let inputs = finished!(read_inputs(&ctx, goal, target, assign, false, meter)?);
     let schema = ctx.store.catalogue().schema();
     let victims: BTreeSet<_> = goal.spec.rewires.iter().map(|r| r.victim.clone()).collect();
-    let sources: BTreeSet<_> = inputs
-        .obligations
-        .iter()
-        .map(|o| o.source.clone())
-        .collect();
-    let revised: BTreeSet<_> = goal.spec.revise.iter().map(|r| r.row.clone()).collect();
-    let retiring = goal.spec.retired_rows(schema, &inputs.frame);
     let mut items: Vec<CheckItem> = Vec::new();
     let mut charge = |n: u64| meter.charge(Limit::Work, n);
-    let mut frame_ok = true;
-    for (id, fields) in &inputs.frame {
-        if let Err(limit) = charge(1) {
-            return Ok(Run::Unfinished(stop_at(
-                limit,
-                Phase::Finish,
-                &ctx.goal_ref,
-            )));
-        }
-        if !sources.contains(id)
-            && !victims.contains(id)
-            && !revised.contains(id)
-            && !retiring.contains(id)
-            && inputs.now.get(id) != Some(fields)
-        {
-            frame_ok = false;
-        }
-    }
-    items.push(CheckItem {
-        item: "frame".into(),
-        satisfied: frame_ok,
-    });
-    for victim in &victims {
-        items.push(CheckItem {
-            item: format!("retired:{}/{}", victim.relation, victim.key),
-            satisfied: !inputs.now.contains_key(victim),
-        });
-    }
-    for row in &retiring {
-        items.push(CheckItem {
-            item: format!("retired-directive:{}/{}", row.relation, row.key),
-            satisfied: !inputs.now.contains_key(row),
-        });
-    }
-    for ob in &inputs.obligations {
-        if let Err(limit) = charge(1 + ob.successor_fields.len() as u64) {
-            return Ok(Run::Unfinished(stop_at(
-                limit,
-                Phase::Finish,
-                &ctx.goal_ref,
-            )));
-        }
-        items.push(CheckItem {
-            item: format!("successor:{}/{}", ob.successor.relation, ob.successor.key),
-            satisfied: inputs.now.get(&ob.successor) == Some(&ob.successor_fields),
-        });
-        items.push(CheckItem {
-            item: format!("source-released:{}/{}", ob.source.relation, ob.source.key),
-            satisfied: !inputs.now.contains_key(&ob.source),
-        });
-    }
     let mut dangling: Vec<String> = Vec::new();
     for (id, fields) in &inputs.now {
         if let Err(limit) = charge(1) {
@@ -1761,16 +1777,26 @@ pub fn check_goal_with(
     // Revisions, ST obligations and declared target constraints are judged by
     // the one shared final-rows verifier (also run by plot, simulation,
     // publication and replay).
-    let fg = match final_goal(goal, &inputs) {
+    let fg = match final_goal(ctx.store.catalogue().schema(), goal, &inputs) {
         Ok(f) => f,
         Err(e) => return mig_unfinished(e, &ctx, Phase::Finish),
     };
     match fg.items(&inputs.now, meter) {
-        Ok(found) => items.extend(
-            found
-                .into_iter()
-                .map(|(item, satisfied)| CheckItem { item, satisfied }),
-        ),
+        Ok(found) => {
+            // The ground frame, retirement, successor and release items come
+            // from the same `FinalGoal::items` the staged publisher judges.
+            if !found.iter().any(|(item, _)| item == "frame") {
+                items.push(CheckItem {
+                    item: "frame".into(),
+                    satisfied: true,
+                });
+            }
+            items.extend(
+                found
+                    .into_iter()
+                    .map(|(item, satisfied)| CheckItem { item, satisfied }),
+            )
+        }
         Err(limit) => {
             return Ok(Run::Unfinished(stop_at(
                 limit,
@@ -1803,6 +1829,88 @@ pub fn check_goal_with(
     }))))
 }
 
+/// Whether a completion for `expected` may exist at `target`.
+#[derive(Debug, PartialEq, Eq)]
+enum Eligible {
+    Yes,
+    No(String),
+}
+
+/// The ONE published-edge gate on completions, shared by issuance
+/// (`complete`, `plot_with`, the CLI) and `verify_completion`: the edge that
+/// produced `target` is reconstructed and replayed in full (R03). A Finish
+/// there is evidence only for the exact intent it published (goal, typed
+/// assignments and adoption references), never a weaker or different one (R04),
+/// and an intent-less Finish can never complete a named goal (CQ-R2-2, R11).
+fn published_finish_gate(
+    root: &Path,
+    expected: &BoundIntent,
+    target: Pin,
+    meter: &mut Meter,
+) -> Result<Run<Eligible>, ExecError> {
+    let mut budget: Budget = meter.kernel_budget();
+    let replayed = v2::replay_target_binding(root, target, &mut budget);
+    meter.restore_kernel_budget(budget);
+    Ok(Run::Finished(match replayed {
+        Ok(v2::ReplayedBinding::NoFinish) => Eligible::Yes,
+        Ok(v2::ReplayedBinding::Unbound) => {
+            Eligible::No("the published finish is unbound to any goal".into())
+        }
+        Ok(v2::ReplayedBinding::Intent(i)) if i.goal != expected.goal => {
+            Eligible::No("the published finish names another goal".into())
+        }
+        Ok(v2::ReplayedBinding::Intent(i)) if i != *expected => {
+            Eligible::No("the published finish carries a different intent".into())
+        }
+        Ok(v2::ReplayedBinding::Intent(_)) => Eligible::Yes,
+        Err(PreviewError::BudgetExceeded) => {
+            return Ok(Run::Unfinished(stop_at(
+                Limit::Work,
+                Phase::Finish,
+                &expected.goal,
+            )))
+        }
+        Err(e) => Eligible::No(format!("the published edge does not replay: {e:?}")),
+    }))
+}
+
+#[derive(Debug)]
+pub enum Complete {
+    Satisfied(Box<Completion>),
+    Remaining(Vec<CheckItem>),
+    /// The goal holds on the rows but the published edge cannot carry a
+    /// completion for this intent (unbound, other intent, or no replay).
+    Ineligible(String),
+}
+
+/// The ONLY way a [`Completion`] is issued: the ground check at `target` plus
+/// the same published-edge gate `verify_completion` applies. Everything this
+/// returns as `Satisfied` verifies at the same pin.
+pub fn complete(
+    root: &Path,
+    goal: &Goal,
+    target: Pin,
+    intent: &BoundIntent,
+    docs: &[AdoptionDoc],
+    meter: &mut Meter,
+) -> Result<Run<Complete>, ExecError> {
+    Ok(Run::Finished(
+        match finished!(check_goal_with(root, goal, target, intent, docs, meter)?) {
+            Finish::Remaining(items) => Complete::Remaining(items),
+            Finish::Satisfied(check) => {
+                match finished!(published_finish_gate(root, intent, target, meter)?) {
+                    Eligible::No(why) => Complete::Ineligible(why),
+                    Eligible::Yes => Complete::Satisfied(Box::new(Completion {
+                        target,
+                        check: *check,
+                        adoption_docs: sorted_docs(docs),
+                    })),
+                }
+            }
+        },
+    ))
+}
+
 /// Recheck a completion at the exact published pin against the expected intent.
 pub fn verify_completion(
     root: &Path,
@@ -1823,18 +1931,15 @@ pub fn verify_completion(
             "completion differs from the expected intent".into(),
         ));
     }
-    // A Finish record at the target is evidence only for the goal its retained
-    // intent names; an intent-less Finish certifies just its own obligations
-    // and can never complete a named goal (CQ-R2-2).
-    match v2::finish_binding(root, expected_target)? {
-        v2::FinishBinding::NoFinish => {}
-        v2::FinishBinding::Goal(g) if g == expected.goal => {}
-        v2::FinishBinding::Goal(_) => {
-            return refused("the published finish names another goal");
-        }
-        v2::FinishBinding::Unbound => {
-            return refused("the published finish is unbound to any goal");
-        }
+    // The exact target edge is replayed (every mandatory Finish record, site,
+    // check and report) and its published intent must equal the supplied one.
+    if let Eligible::No(why) = finished!(published_finish_gate(
+        root,
+        expected,
+        expected_target,
+        meter
+    )?) {
+        return Err(ExecError::Refused(why));
     }
     match finished!(check_goal_with(
         root,
@@ -1912,7 +2017,7 @@ pub fn verify_plan(
             return refused("plan's migration record does not match the goal");
         }
         if let Some(rec) = &plan.migration {
-            let dest = chase_dest(
+            let dest = comparison_state(
                 ctx.store.catalogue().schema(),
                 goal,
                 &inputs.obligations,
@@ -2039,10 +2144,17 @@ pub fn verify_migration_log(
         false,
         meter
     )?);
+    let dest = comparison_state(
+        ctx.store.catalogue().schema(),
+        goal,
+        &inputs.obligations,
+        &inputs.frame,
+        &inputs.now,
+    );
     let input = ChaseInput {
         st: &goal.spec.st,
         origin: &inputs.origin,
-        dest: &inputs.now,
+        dest: &dest,
         bindings: &expected.bindings,
         adoptions: &inputs.resolved,
         goal: expected.goal.clone(),

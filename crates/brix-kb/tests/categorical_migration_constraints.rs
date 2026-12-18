@@ -39,7 +39,9 @@ impl Fx {
         Self(p)
     }
     fn root(&self) -> PathBuf {
-        self.0.join("world")
+        let root = self.0.join("world");
+        oracle_ops_support::note_root(&root);
+        root
     }
 }
 impl Drop for Fx {
@@ -2629,4 +2631,783 @@ fn oracle_orders_denial_events_by_denial_id_not_declaration() {
     let (a, code) = oracle_replay(&goal, &w, &swapped, &target);
     assert_eq!(code, 0, "{a}");
     assert_eq!(a["status"], "refused", "{a}");
+}
+
+#[test]
+fn review3_named_finish_deletes_frame() {
+    use brix_kb::world::categorical::execute::derive_finish;
+    let protected = (id("mirror", "protected"), fields(&[("value", "A")]));
+    let w = world(vec![dir_simple("d", "s", "ok"), protected.clone()]);
+    let g = goal_of(&w, vec![studio()], vec![], vec![], vec![]);
+    let root = w.fx.root();
+    let bound = intent(&g);
+    let (spec, mut goal) = fin(derive_finish(&root, &g, w.p, &bound, &[], &mut big()).unwrap());
+    goal.intent = Some(bound.clone());
+    let request = v2::unchecked_request(
+        &root,
+        w.p,
+        vec![Rule {
+            left: Rows::from([protected]),
+            interface: Rows::new(),
+            right: Rows::from([(id("succ", "s"), fields(&[("value", "ok")]))]),
+        }],
+        "finish-with-frame-loss",
+        Purpose::Finish { spec, goal },
+    )
+    .unwrap()
+    .with_intent(Some(Box::new(v2::RetainedIntent {
+        goal: g.clone(),
+        adoption_docs: vec![],
+    })));
+    if let Ok(receipt) = v2::apply2(&root, &request, budget()) {
+        let q = receipt.edge.child;
+        assert_eq!(current_base(&root).unwrap(), q);
+        let verified = v2::verify_edge(&root, &receipt.edge, budget()).is_ok();
+        let binding = v2::finish_binding(&root, q).unwrap();
+        let check = fin(check_goal(&root, &g, q, &[], &mut big()).unwrap());
+        panic!(
+            "published at {} verified={verified} binding={binding:?} check={check:?}",
+            q.revision_seq
+        );
+    }
+    assert_eq!(current_base(&root).unwrap(), w.p);
+}
+
+/// Near-variants of `review3_named_finish_deletes_frame` (r3-fin): a MODIFIED
+/// frame row, and the faithful unit as the positive control. All three run the
+/// same staged verifier as publication and replay.
+#[test]
+fn r3_fin_finish_frame_modified_refused_and_faithful_unit_publishes() {
+    use brix_kb::world::categorical::execute::derive_finish;
+    let protected = (id("mirror", "protected"), fields(&[("value", "A")]));
+    let changed = (id("mirror", "protected"), fields(&[("value", "B")]));
+    let succ = (id("succ", "s"), fields(&[("value", "ok")]));
+    let rule = |left: Rows, right: Rows| Rule {
+        left,
+        interface: Rows::new(),
+        right,
+    };
+    for (name, rules, faithful) in [
+        (
+            "modified",
+            vec![
+                rule(Rows::from([protected.clone()]), Rows::new()),
+                rule(Rows::new(), Rows::from([changed, succ.clone()])),
+            ],
+            false,
+        ),
+        (
+            "faithful",
+            vec![rule(Rows::new(), Rows::from([succ.clone()]))],
+            true,
+        ),
+    ] {
+        let w = world(vec![dir_simple("d", "s", "ok"), protected.clone()]);
+        let g = goal_of(&w, vec![studio()], vec![], vec![], vec![]);
+        let root = w.fx.root();
+        let bound = intent(&g);
+        let (spec, mut goal) = fin(derive_finish(&root, &g, w.p, &bound, &[], &mut big()).unwrap());
+        goal.intent = Some(bound.clone());
+        let request =
+            v2::unchecked_request(&root, w.p, rules, name, Purpose::Finish { spec, goal })
+                .unwrap()
+                .with_intent(Some(Box::new(v2::RetainedIntent {
+                    goal: g.clone(),
+                    adoption_docs: vec![],
+                })));
+        let applied = v2::apply2(&root, &request, budget());
+        assert_eq!(applied.is_ok(), faithful, "{name}: {applied:?}");
+        if let Ok(receipt) = applied {
+            v2::verify_edge(&root, &receipt.edge, budget()).unwrap();
+            assert!(matches!(
+                check_goal(&root, &g, receipt.edge.child, &[], &mut big()).unwrap(),
+                Run::Finished(Finish::Satisfied(_))
+            ));
+        } else {
+            assert_eq!(current_base(&root).unwrap(), w.p);
+        }
+    }
+}
+
+#[test]
+fn review3_absent_st_relation_is_invalid() {
+    use brix_kb::world::categorical::execute::{verify_completion, Completion};
+    let w = world(vec![dir_simple("d", "s", "required")]);
+    let root = w.fx.root();
+    let mut rule = studio();
+    rule.source_relation = "dri".into();
+    let g = goal_of(&w, vec![rule], vec![], vec![], vec![]);
+    if let Ok(Run::Finished(Finish::Satisfied(check))) = check_goal(&root, &g, w.p, &[], &mut big())
+    {
+        let c = Completion {
+            target: w.p,
+            check: *check,
+            adoption_docs: vec![],
+        };
+        let verified = matches!(
+            verify_completion(&root, &g, &intent(&g), w.p, &c, &mut big()),
+            Ok(Run::Finished(_))
+        );
+        panic!("undeclared ST source dri counted as empty, verified={verified}");
+    }
+    assert!(plot(&root, &g, w.p, &[], &mut big(), budget()).is_err());
+}
+
+#[test]
+fn review3_repaired_log_matches_plan_verifier() {
+    use brix_kb::world::categorical::execute::{verify_migration_log, verify_plan};
+    use brix_kb::world::categorical::plot::Revision;
+    let w = world(vec![
+        dir_simple("d", "s", "ok"),
+        (id("mirror", "m"), fields(&[("value", "before")])),
+    ]);
+    let e = TargetEgd {
+        name: "fixed".into(),
+        body: vec![atom("mirror", c("m"), &[("value", v("x"))])],
+        a: v("x"),
+        b: c("after"),
+    };
+    let mut g = goal_of(&w, vec![studio()], vec![], vec![e], vec![]);
+    g.spec.revise.push(Revision {
+        row: id("mirror", "m"),
+        set: fields(&[("value", "after")]),
+    });
+    let p = golden_plan(&w, &g, 10_000_000);
+    let root = w.fx.root();
+    let expected = intent(&g);
+    fin(verify_plan(&root, &g, &expected, w.p, &p, &mut big(), budget()).unwrap());
+    let log = &p.migration.as_ref().unwrap().log;
+    let old = migrate_chase(&chase_input(&g, &w, &expected.goal), &mut big()).unwrap();
+    assert!(old.contradiction.is_some());
+    let verify = |l| verify_migration_log(&root, &g, &expected, w.p, l, &[], &mut big());
+    let (valid, obsolete) = (verify(log), verify(&old.log));
+    assert!(
+        matches!(valid, Ok(Run::Finished(()))) && obsolete.is_err(),
+        "verified plan's own log={valid:?}, pre-repair contradiction={obsolete:?}"
+    );
+}
+
+#[test]
+fn review3_oracle_replays_repaired_plan() {
+    use brix_kb::world::categorical::execute::verify_plan;
+    use brix_kb::world::categorical::plot::Revision;
+    let w = world(vec![
+        dir_simple("d", "s", "ok"),
+        (id("mirror", "m"), fields(&[("value", "before")])),
+    ]);
+    let e = TargetEgd {
+        name: "fixed".into(),
+        body: vec![atom("mirror", c("m"), &[("value", v("x"))])],
+        a: v("x"),
+        b: c("after"),
+    };
+    let mut g = goal_of(&w, vec![studio()], vec![], vec![e], vec![]);
+    g.spec.revise.push(Revision {
+        row: id("mirror", "m"),
+        set: fields(&[("value", "after")]),
+    });
+    let p = golden_plan(&w, &g, 10_000_000);
+    fin(verify_plan(&w.fx.root(), &g, &intent(&g), w.p, &p, &mut big(), budget()).unwrap());
+    let (a, code) = oracle_plan_op("plot", &g, &w, None);
+    assert_eq!(code, 0);
+    let output = if a["status"] == "completed" {
+        oracle_ops_support::result_of(&a)
+    } else {
+        json!({"outcome":a["status"]})
+    };
+    let (b, _) = oracle_plan_op("verify_plan", &g, &w, Some(json!(p)));
+    assert!(
+        output["outcome"] == "ready"
+            && b["status"] == "completed"
+            && oracle_ops_support::result_of(&b)["verified"] == true,
+        "production Ready and verified, oracle plot={output} verify={}",
+        b["status"]
+    );
+}
+
+#[test]
+fn review3_oracle_verifies_origin_log_and_dependencies() {
+    use brix_kb::world::categorical::execute::verify_plan;
+    let w = world(golden_rows());
+    let g = golden_goal(&w, 0);
+    let p = golden_plan(&w, &g, 50_000_000);
+    let accepted = |plan: &Plan| {
+        let (a, code) = oracle_plan_op("verify_plan", &g, &w, Some(json!(plan)));
+        code == 0
+            && a["status"] == "completed"
+            && oracle_ops_support::result_of(&a)["verified"] == true
+    };
+    assert!(accepted(&p));
+    let mut bad = vec![];
+    for change in ["wrong origin chase goal", "no deps"] {
+        let mut tampered = p.clone();
+        if change == "no deps" {
+            tampered.deps.clear();
+        } else {
+            tampered.chase.log.goal.digest = w.p.revision_digest;
+        }
+        assert_ne!(p.id().unwrap(), tampered.id().unwrap());
+        assert!(verify_plan(
+            &w.fx.root(),
+            &g,
+            &intent(&g),
+            w.p,
+            &tampered,
+            &mut meter_with(50_000_000, 1000),
+            budget()
+        )
+        .is_err());
+        if accepted(&tampered) {
+            bad.push(change);
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "oracle verified altered production plan(s): {bad:?}"
+    );
+}
+
+#[test]
+fn review3_migration_egd_uses_encoded_witness_order() {
+    // The space sorts before the end quote in a JSON string.
+    let w = world(vec![
+        (id("mirror", "a"), fields(&[("value", "z")])),
+        (id("mirror", "a b"), fields(&[("value", "y")])),
+    ]);
+    let e = TargetEgd {
+        name: "fixed".into(),
+        body: vec![atom("mirror", v("k"), &[("value", v("v"))])],
+        a: v("v"),
+        b: c("fixed"),
+    };
+    let g = goal_of(&w, vec![studio()], vec![], vec![e], vec![]);
+    let Plot::Contradicted { log, contradiction } = plot_at(&w, &g) else {
+        panic!()
+    };
+    let MEvent::Clash {
+        cause: ClashCause::Egd { witness, .. },
+        ..
+    } = &contradiction.clash
+    else {
+        panic!()
+    };
+    let earlier = fields(&[("k", "a b"), ("v", "y")]);
+    let later = fields(&[("k", "a"), ("v", "z")]);
+    assert!(serde_json::to_vec(&earlier).unwrap() < serde_json::to_vec(&later).unwrap());
+    let accepts = accepts(&g, &w, &log);
+    assert_eq!(witness, &earlier, "migration log replay accepts={accepts}");
+}
+
+#[test]
+fn review3_three_head_fd_least_pair() {
+    let w = world(vec![dir_simple("d", "s", "ok")]);
+    let mut t = mirror_tgd();
+    t.head = vec![
+        atom("mirror", v("k"), &[("value", c("z"))]),
+        atom("mirror", c("s"), &[("value", c("b"))]),
+        atom("mirror", c("s"), &[("value", c("a"))]),
+    ];
+    let g = goal_of(&w, vec![studio()], vec![t], vec![], vec![]);
+    let Plot::Contradicted { log, contradiction } = plot_at(&w, &g) else {
+        panic!()
+    };
+    let MEvent::Clash { a, b, origins, .. } = &contradiction.clash else {
+        panic!()
+    };
+    let accepts = accepts(&g, &w, &log);
+    assert_eq!(
+        (a.as_str(), b.as_str()),
+        ("a", "b"),
+        "origins={origins:?}, replay accepts={accepts}"
+    );
+}
+
+#[test]
+fn review3_unify_existential_before_fd_contradiction() {
+    let w = world(vec![dir_simple("d", "s", "ok")]);
+    let mut t = mirror_tgd();
+    t.head = vec![
+        atom("mirror", v("k"), &[("value", v("n"))]),
+        atom("mirror", c("s"), &[("value", c("fixed"))]),
+    ];
+    t.exists = BTreeMap::from([("n".into(), "m-".into())]);
+    let g = goal_of(&w, vec![studio()], vec![t], vec![], vec![]);
+    let outcome = plot_at(&w, &g);
+    let root = w.fx.root();
+    let solution = v2::preview_unit(
+        &root,
+        w.p,
+        vec![add_rule(&[
+            (id("succ", "s"), fields(&[("value", "ok")])),
+            (id("mirror", "s"), fields(&[("value", "fixed")])),
+        ])],
+        "solution",
+        Purpose::Direct,
+        budget(),
+    )
+    .unwrap();
+    let q = v2::apply_unit(&root, &solution, budget()).unwrap().child;
+    assert!(matches!(
+        fin(check_goal(&root, &g, q, &[], &mut big()).unwrap()),
+        Finish::Satisfied(_)
+    ));
+    if let Plot::Contradicted { log, contradiction } = outcome {
+        panic!(
+            "same goal has a ground solution, clash={:?} replay={}",
+            contradiction.clash,
+            accepts(&g, &w, &log)
+        );
+    }
+}
+
+#[test]
+fn review3_rebind_colliding_target_birth() {
+    use brix_kb::world::categorical::execute::Bind;
+    use brix_kb::world::categorical::migrate_chase::{generated_key, target_birth};
+    use brix_kb::world::transition_contract::{Const, Null, Sort};
+    let mut t = mirror_tgd();
+    t.head[0].key = v("n");
+    t.exists = BTreeMap::from([("n".into(), "m-".into())]);
+    let birth = target_birth(t.id().unwrap(), "n", &fields(&[("v", "ok")])).unwrap();
+    let occupied = generated_key("m-", &birth);
+    let w = world(vec![
+        dir_simple("d", "s", "ok"),
+        (id("mirror", &occupied), fields(&[("value", "busy")])),
+    ]);
+    let g = goal_of(&w, vec![studio()], vec![t], vec![], vec![]);
+    assert!(matches!(
+        plot_at(&w, &g),
+        Plot::Blocked { .. } | Plot::NeedsBindings { .. }
+    ));
+    let sort = Sort::Key {
+        relation: "mirror".into(),
+    };
+    let bind = Bind {
+        null: Null {
+            birth,
+            sort: sort.clone(),
+        },
+        value: Const::new(sort, "free").unwrap(),
+    };
+    let r = plot(&w.fx.root(), &g, w.p, &[bind], &mut big(), budget());
+    assert!(
+        matches!(&r,Ok(Run::Finished(Plot::Ready(p))) if p.steps.iter().any(|s|s.body.rule.right.contains_key(&id("mirror","free")))),
+        "rebind explicitly to a free key: {r:?}"
+    );
+}
+
+#[test]
+fn review3_oracle_requires_real_log_target() {
+    let w = world(golden_rows());
+    let g = golden_goal(&w, 0);
+    let p = golden_plan(&w, &g, 50_000_000);
+    let mut log = json!(p.migration.as_ref().unwrap().log);
+    let (a, c) = oracle_replay(&g, &w, &log, &json!(w.p));
+    assert_eq!(c, 0);
+    assert_eq!(oracle_ops_support::result_of(&a)["verified"], true);
+    for target in [json!(null), json!("unbound")] {
+        log["current"] = target.clone();
+        let (a, c) = oracle_replay(&g, &w, &log, &target);
+        assert!(
+            c != 0
+                || a["status"] != "completed"
+                || oracle_ops_support::result_of(&a)["verified"] != true,
+            "verified a migration log at {target}"
+        );
+    }
+}
+
+#[test]
+fn review3_log_replay_debits_firings() {
+    use brix_kb::world::categorical::execute::verify_migration_log;
+    let w = world(vec![dir_simple("d", "s", "ok")]);
+    let g = goal_of(&w, vec![studio()], vec![], vec![], vec![]);
+    let p = golden_plan(&w, &g, 10_000_000);
+    let log = &p.migration.as_ref().unwrap().log;
+    assert!(!log.events.is_empty());
+    let check =
+        |m: &mut Meter| verify_migration_log(&w.fx.root(), &g, &intent(&g), w.p, log, &[], m);
+    let mut m = big();
+    fin(check(&mut m).unwrap());
+    assert!(m.used().firings > 0);
+    let mut limits = *m.limits();
+    limits.firings = 0;
+    let stopped = check(&mut Meter::new(limits));
+    assert!(
+        matches!(stopped,Ok(Run::Unfinished(ref stop)) if stop.limit==Limit::Firings && !stop.unsearched.is_empty()),
+        "{stopped:?}"
+    );
+}
+
+#[test]
+fn r3_chase_every_st_field_is_typed_before_enumeration() {
+    let w = world(vec![dir_simple("d", "s", "ok")]);
+    let root = w.fx.root();
+    for edit in 0..3 {
+        let mut rule = studio();
+        match edit {
+            0 => rule.head_relation = "nowhere".into(),
+            1 => {
+                rule.fields.insert(
+                    "ghost".into(),
+                    brix_kb::world::categorical::migrate_chase::HeadVal::SourceKey,
+                );
+            }
+            _ => {
+                rule.fields.insert(
+                    "value".into(),
+                    brix_kb::world::categorical::migrate_chase::HeadVal::SourceField {
+                        field: "ghost".into(),
+                    },
+                );
+            }
+        }
+        let g = goal_of(&w, vec![rule], vec![], vec![], vec![]);
+        assert!(
+            plot(&root, &g, w.p, &[], &mut big(), budget()).is_err(),
+            "edit {edit}"
+        );
+        assert!(
+            check_goal(&root, &g, w.p, &[], &mut big()).is_err(),
+            "edit {edit}"
+        );
+    }
+}
+
+#[test]
+fn r3_chase_head_null_meets_existing_row_value_by_merge() {
+    let w = world(vec![
+        dir_simple("d", "s", "ok"),
+        (id("mirror", "s"), fields(&[("value", "fixed")])),
+    ]);
+    let mut t = mirror_tgd();
+    t.head = vec![atom("mirror", c("s"), &[("value", v("n"))])];
+    t.exists = BTreeMap::from([("n".into(), "m-".into())]);
+    let g = goal_of(&w, vec![studio()], vec![t], vec![], vec![]);
+    assert!(!matches!(plot_at(&w, &g), Plot::Contradicted { .. }));
+}
+
+#[test]
+fn r3_chase_earlier_null_meets_rigid_constant_merges() {
+    // A fires first and leaves mirror/s with a typed null; B (existential-free,
+    // body on mirror) then demands the rigid constant at the same key and field.
+    // A queued key-FD equality (F3 Cause::KeyFd) merges the null with the
+    // constant; it is not a contradiction, and the log replays.
+    let w = world(vec![dir_simple("d", "s", "ok")]);
+    let mut a = mirror_tgd();
+    a.name = "make".into();
+    a.head = vec![atom("mirror", v("k"), &[("value", v("n"))])];
+    a.exists = BTreeMap::from([("n".into(), "m-".into())]);
+    let b = TargetTgd {
+        name: "pin".into(),
+        body: vec![atom("mirror", v("k"), &[])],
+        head: vec![atom("mirror", v("k"), &[("value", c("fixed"))])],
+        exists: BTreeMap::new(),
+    };
+    let g = goal_of(&w, vec![studio()], vec![a, b], vec![], vec![]);
+    let Plot::Ready(p) = plot_at(&w, &g) else {
+        panic!("a null meeting a rigid constant must merge, not contradict")
+    };
+    let log = &p.migration.as_ref().unwrap().log;
+    assert!(
+        log.events.iter().any(
+            |e| matches!(e, MEvent::FdEquate { representative, .. } if representative == "fixed")
+        ),
+        "{:?}",
+        log.events
+    );
+    assert!(accepts(&g, &w, log), "the merge replays");
+    assert!(
+        p.steps
+            .iter()
+            .any(|s| s.body.rule.right.get(&id("mirror", "s"))
+                == Some(&fields(&[("value", "fixed")])))
+    );
+    // A tampered log (event dropped) is refused.
+    let mut cut = log.clone();
+    let i = cut
+        .events
+        .iter()
+        .position(|e| matches!(e, MEvent::FdEquate { .. }))
+        .unwrap();
+    cut.events.remove(i);
+    assert!(!accepts(&g, &w, &cut));
+}
+
+#[test]
+fn r3_chase_st_rule_null_meets_constant_merges() {
+    use brix_kb::world::categorical::execute::Bind;
+    use brix_kb::world::categorical::migrate_chase::birth_of;
+    use brix_kb::world::transition_contract::{Const, Null, Sort};
+    // The ST rule `pin` (existential, bound to key `s`) demands mirror/s=fixed
+    // after TGD `make` has left a typed null at mirror/s: the same queued
+    // key-FD equality merges them (FdEquate), the ST trigger then fires again.
+    let w = world(vec![dir_simple("d", "s", "ok")]);
+    let pin = st_rule(
+        "pin",
+        "mirror",
+        KeyPolicy::Operator,
+        &[(
+            "value",
+            HeadVal::Const {
+                value: "fixed".into(),
+            },
+        )],
+    );
+    let mut make = mirror_tgd();
+    make.head = vec![atom("mirror", v("k"), &[("value", v("n"))])];
+    make.exists = BTreeMap::from([("n".into(), "m-".into())]);
+    // The existential candidates are ordered by rule digest: make must go first.
+    let mut tag = 0;
+    while {
+        make.name = format!("make{tag}");
+        make.id().unwrap() > pin.id().unwrap()
+    } {
+        tag += 1;
+    }
+    let g = goal_of(&w, vec![studio(), pin.clone()], vec![make], vec![], vec![]);
+    let sort = Sort::Key {
+        relation: "mirror".into(),
+    };
+    let bind = Bind {
+        null: Null {
+            birth: birth_of(pin.id().unwrap(), "k", &id("dir", "d")).unwrap(),
+            sort: sort.clone(),
+        },
+        value: Const::new(sort, "s").unwrap(),
+    };
+    let r = plot(
+        &w.fx.root(),
+        &g,
+        w.p,
+        std::slice::from_ref(&bind),
+        &mut big(),
+        budget(),
+    );
+    let Ok(Run::Finished(Plot::Ready(p))) = r else {
+        panic!("a null meeting a rigid ST value must merge: {r:?}")
+    };
+    let log = &p.migration.as_ref().unwrap().log;
+    assert!(log.events.iter().any(
+        |e| matches!(e, MEvent::FdEquate { representative, .. } if representative == "fixed")
+    ));
+    let gref = doc_ref(&g).unwrap();
+    let binds = [bind];
+    let verify = |l: &MigrateLog| {
+        let mut input = chase_input(&g, &w, &gref);
+        input.bindings = &binds;
+        verify_migrate_log(&input, l, &mut big()).is_ok()
+    };
+    assert!(verify(log), "the merge replays");
+    let mut cut = log.clone();
+    let i = cut
+        .events
+        .iter()
+        .position(|e| matches!(e, MEvent::FdEquate { .. }))
+        .unwrap();
+    cut.events.remove(i);
+    assert!(!verify(&cut), "a log without the FdEquate is refused");
+}
+
+// ---------------------------------------------------------------------------
+// r3-oracle slice 2: the oracle's independent chase verifies FdEquate logs
+// ---------------------------------------------------------------------------
+
+/// The production log of a plot outcome (Ready or Contradicted).
+fn r3o_log(outcome: Plot) -> MigrateLog {
+    match outcome {
+        Plot::Ready(p) => p.migration.as_ref().unwrap().log.clone(),
+        Plot::Contradicted { log, .. } => log,
+        _ => panic!("expected a Ready or Contradicted plot"),
+    }
+}
+
+/// Whether the independent oracle verifies `log`.
+fn r3o_verifies(g: &Goal, w: &W, log: &serde_json::Value, bindings: &serde_json::Value) -> bool {
+    let (a, code) = oracle_replay_with(g, w, log, &json!(w.p), bindings);
+    code == 0 && a["status"] == "completed" && oracle_ops_support::result_of(&a)["verified"] == true
+}
+
+/// The log verifies, and no variant verifies with the event at `index` removed
+/// or its representative altered.
+fn r3o_check_equate_log(g: &Goal, w: &W, log: &MigrateLog, bindings: &serde_json::Value) {
+    let genuine = json!(log);
+    assert!(r3o_verifies(g, w, &genuine, bindings), "genuine log");
+    let events = genuine["events"].as_array().unwrap();
+    let at = events
+        .iter()
+        .position(|e| e["kind"] == "fd_equate")
+        .expect("log has an fd_equate");
+    let mut cut = genuine.clone();
+    cut["events"].as_array_mut().unwrap().remove(at);
+    assert!(!r3o_verifies(g, w, &cut, bindings), "FdEquate removed");
+    let mut other = genuine.clone();
+    let ev = &mut other["events"][at];
+    let (a, b) = (ev["a"].clone(), ev["b"].clone());
+    ev["representative"] = if ev["representative"] == a { b } else { a };
+    assert!(
+        !r3o_verifies(g, w, &other, bindings),
+        "representative altered"
+    );
+}
+
+#[test]
+fn r3_chase_earlier_firing_null_meets_rigid_in_one_head() {
+    let w = world(vec![dir_simple("d", "s", "ok")]);
+    let mut make = mirror_tgd();
+    make.head = vec![
+        atom("mirror", v("k"), &[("value", v("n"))]),
+        atom("mirror", c("other"), &[("value", v("n"))]),
+    ];
+    make.exists = BTreeMap::from([("n".into(), "m-".into())]);
+    let pin = TargetTgd {
+        name: "pin_in_head".into(),
+        body: vec![atom("mirror", c("s"), &[("value", v("current"))])],
+        head: vec![
+            atom("mirror", c("s"), &[("value", v("current"))]),
+            atom("mirror", c("s"), &[("value", c("fixed"))]),
+        ],
+        exists: BTreeMap::new(),
+    };
+    let g = goal_of(&w, vec![studio()], vec![make, pin], vec![], vec![]);
+    let outcome = plot_at(&w, &g);
+    let Plot::Ready(p) = outcome else {
+        panic!("earlier null must merge with the head's constant: {outcome:?}")
+    };
+    let log = &p.migration.as_ref().unwrap().log;
+    assert!(matches!(
+        log.events.last(),
+        Some(MEvent::FdEquate { relation, key, field, representative, .. })
+            if relation == "mirror" && key == "s" && field == "value" && representative == "fixed"
+    ));
+    for key in ["s", "other"] {
+        assert!(p.steps.iter().any(|step| {
+            step.body.rule.right.get(&id("mirror", key)) == Some(&fields(&[("value", "fixed")]))
+        }));
+    }
+    assert!(accepts(&g, &w, log));
+    let mut cut = log.clone();
+    cut.events.pop();
+    assert!(!accepts(&g, &w, &cut));
+    r3o_check_equate_log(&g, &w, log, &json!([]));
+}
+
+#[test]
+fn r3_oracle_verifies_earlier_null_meets_rigid_constant() {
+    let w = world(vec![dir_simple("d", "s", "ok")]);
+    let mut a = mirror_tgd();
+    a.name = "make".into();
+    a.head = vec![atom("mirror", v("k"), &[("value", v("n"))])];
+    a.exists = BTreeMap::from([("n".into(), "m-".into())]);
+    let b = TargetTgd {
+        name: "pin".into(),
+        body: vec![atom("mirror", v("k"), &[])],
+        head: vec![atom("mirror", v("k"), &[("value", c("fixed"))])],
+        exists: BTreeMap::new(),
+    };
+    let g = goal_of(&w, vec![studio()], vec![a, b], vec![], vec![]);
+    let log = r3o_log(plot_at(&w, &g));
+    r3o_check_equate_log(&g, &w, &log, &json!([]));
+}
+
+#[test]
+fn r3_oracle_verifies_st_rule_null_meets_constant() {
+    use brix_kb::world::categorical::execute::Bind;
+    use brix_kb::world::categorical::migrate_chase::birth_of;
+    use brix_kb::world::transition_contract::{Const, Null, Sort};
+    let w = world(vec![dir_simple("d", "s", "ok")]);
+    let pin = st_rule(
+        "pin",
+        "mirror",
+        KeyPolicy::Operator,
+        &[(
+            "value",
+            HeadVal::Const {
+                value: "fixed".into(),
+            },
+        )],
+    );
+    let mut make = mirror_tgd();
+    make.head = vec![atom("mirror", v("k"), &[("value", v("n"))])];
+    make.exists = BTreeMap::from([("n".into(), "m-".into())]);
+    let mut tag = 0;
+    while {
+        make.name = format!("make{tag}");
+        make.id().unwrap() > pin.id().unwrap()
+    } {
+        tag += 1;
+    }
+    let g = goal_of(&w, vec![studio(), pin.clone()], vec![make], vec![], vec![]);
+    let sort = Sort::Key {
+        relation: "mirror".into(),
+    };
+    let bind = Bind {
+        null: Null {
+            birth: birth_of(pin.id().unwrap(), "k", &id("dir", "d")).unwrap(),
+            sort: sort.clone(),
+        },
+        value: Const::new(sort, "s").unwrap(),
+    };
+    let Ok(Run::Finished(Plot::Ready(p))) = plot(
+        &w.fx.root(),
+        &g,
+        w.p,
+        std::slice::from_ref(&bind),
+        &mut big(),
+        budget(),
+    ) else {
+        panic!("st merge")
+    };
+    let log = p.migration.as_ref().unwrap().log.clone();
+    r3o_check_equate_log(&g, &w, &log, &json!([bind]));
+}
+
+#[test]
+fn r3_oracle_verifies_head_null_meets_existing_row_value() {
+    let w = world(vec![
+        dir_simple("d", "s", "ok"),
+        (id("mirror", "s"), fields(&[("value", "fixed")])),
+    ]);
+    let mut t = mirror_tgd();
+    t.head = vec![atom("mirror", c("s"), &[("value", v("n"))])];
+    t.exists = BTreeMap::from([("n".into(), "m-".into())]);
+    let g = goal_of(&w, vec![studio()], vec![t], vec![], vec![]);
+    let log = r3o_log(plot_at(&w, &g));
+    assert!(r3o_verifies(&g, &w, &json!(log), &json!([])));
+}
+
+#[test]
+fn r3_oracle_verifies_unify_and_three_head_logs() {
+    // review3_unify_existential_before_fd_contradiction's goal.
+    let w = world(vec![dir_simple("d", "s", "ok")]);
+    let mut t = mirror_tgd();
+    t.head = vec![
+        atom("mirror", v("k"), &[("value", v("n"))]),
+        atom("mirror", c("s"), &[("value", c("fixed"))]),
+    ];
+    t.exists = BTreeMap::from([("n".into(), "m-".into())]);
+    let g = goal_of(&w, vec![studio()], vec![t], vec![], vec![]);
+    let log = r3o_log(plot_at(&w, &g));
+    assert!(r3o_verifies(&g, &w, &json!(log), &json!([])), "unify");
+    // The merged-away null's birth is omitted: a log that names it is refused.
+    let mut forged = json!(log);
+    let fire = forged["events"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|e| e["kind"] == "tgd_fire" && e["births"] == json!([]))
+        .expect("a tgd_fire whose null was merged away");
+    fire["births"] = json!([{"slot": "n", "birth": "00".repeat(32), "key": "m-x"}]);
+    assert!(!r3o_verifies(&g, &w, &forged, &json!([])), "births");
+    // review3_three_head_fd_least_pair's goal.
+    let w = world(vec![dir_simple("d", "s", "ok")]);
+    let mut t = mirror_tgd();
+    t.head = vec![
+        atom("mirror", v("k"), &[("value", c("z"))]),
+        atom("mirror", c("s"), &[("value", c("b"))]),
+        atom("mirror", c("s"), &[("value", c("a"))]),
+    ];
+    let g = goal_of(&w, vec![studio()], vec![t], vec![], vec![]);
+    let log = r3o_log(plot_at(&w, &g));
+    assert!(r3o_verifies(&g, &w, &json!(log), &json!([])), "three head");
 }

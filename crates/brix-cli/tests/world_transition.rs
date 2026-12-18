@@ -2876,3 +2876,1060 @@ fn review2_rule2_preview_has_impact_sites() {
     assert_eq!(impact["kind"], "finished", "{impact}");
     assert_eq!(impact["value"].as_array().unwrap().len(), 2);
 }
+
+#[test]
+fn review3_keyed_issued_approval() {
+    use brix_kb::world::transition_preview::proof_gate::prop::PropScalar;
+    // One approval row per motif, with an explicit issuance condition.
+    let mut p = permissive();
+    p.schema.relations.get_mut("grant").unwrap().attributes =
+        BTreeMap::from([("issued".into(), AttrType::Str)]);
+    let field = |var, f: &str| PropTerm::Field {
+        var,
+        arrows: vec![],
+        field: f.into(),
+    };
+    let g = VarRef::Bound { name: "g".into() };
+    p.actions.get_mut("motif").unwrap().remove = Grant::RequireProof;
+    p.gates.insert(
+        "needs-issued-approval".into(),
+        GateV2::kernel(
+            GateOn::Row {
+                relation: "motif".into(),
+                change: Change::Remove,
+            },
+            ProofGateRole::Authorization,
+            Formula::Exists {
+                var: "g".into(),
+                scope: Scope::All {
+                    relation: "grant".into(),
+                },
+                body: Box::new(Formula::And {
+                    a: Box::new(Formula::Cmp {
+                        op: PropOp::Eq,
+                        lhs: field(g.clone(), "id"),
+                        rhs: field(VarRef::Subject, "id"),
+                    }),
+                    b: Box::new(Formula::Cmp {
+                        op: PropOp::Eq,
+                        lhs: field(g, "issued"),
+                        rhs: PropTerm::Lit {
+                            value: PropScalar::Str {
+                                value: "yes".into(),
+                            },
+                        },
+                    }),
+                }),
+            },
+            limits64(),
+        ),
+    );
+    let w = world(p, &[], &["draft"], false);
+    let remove = |at| {
+        v2::unchecked_request(
+            &w.root,
+            at,
+            vec![Rule {
+                left: Rows::from([(rid("motif", "draft"), flds(&[]))]),
+                interface: Rows::new(),
+                right: Rows::new(),
+            }],
+            "retire",
+            Purpose::Direct,
+        )
+        .unwrap()
+    };
+    assert!(matches!(
+        v2::apply2(&w.root, &remove(w.seeded), kb_budget()),
+        Err(ApplyError::Refused(_))
+    ));
+    let grant = v2::unchecked_request(
+        &w.root,
+        w.seeded,
+        vec![add_rule(vec![(
+            rid("grant", "draft"),
+            flds(&[("issued", "yes")]),
+        )])],
+        "mine",
+        Purpose::Direct,
+    )
+    .unwrap();
+    if let Ok(a) = v2::apply2(&w.root, &grant, kb_budget()) {
+        v2::verify_edge(&w.root, &a.edge, kb_budget()).unwrap();
+        if let Ok(b) = v2::apply2(&w.root, &remove(a.edge.child), kb_budget()) {
+            v2::verify_edge(&w.root, &b.edge, kb_budget()).unwrap();
+            panic!(
+                "ordinary grant at {} authorized removal at {}",
+                a.edge.child.revision_seq, b.edge.child.revision_seq
+            );
+        }
+    }
+}
+
+#[test]
+fn review3_preview_reserves_issue_key() {
+    let w = world(grant_policy(), &[], &["draft"], false);
+    let step = add_rule(vec![(rid("grant", "mine"), flds(&[("for_row", "draft")]))]);
+    let req = v2::unchecked_request(
+        &w.root,
+        w.seeded,
+        vec![step.clone()],
+        "issue:mine",
+        Purpose::Direct,
+    )
+    .unwrap();
+    assert!(matches!(
+        v2::apply2(&w.root, &req, kb_budget()),
+        Err(ApplyError::Refused(_))
+    ));
+    assert!(v2::preview_unit(
+        &w.root,
+        w.seeded,
+        vec![step],
+        "mine",
+        Purpose::Direct,
+        kb_budget()
+    )
+    .is_err());
+    let r = run(
+        &w,
+        "preview",
+        &json!({"base":w.seeded,"request_key":"issue:mine","steps":req.steps,"scope":{"kind":"explicit","keys":[]}}),
+        &[],
+    );
+    assert_eq!(current_base(&w.root).unwrap(), w.seeded);
+    assert_ne!(
+        r.code,
+        0,
+        "ordinary CLI preview entered issuance mode, key={} impact={}",
+        r.value()["request"]["request_key"],
+        r.value()["impact"]["kind"]
+    );
+}
+
+#[test]
+fn review3_proposed_dual_must_replay() {
+    let w = world(grant_policy(), &[], &["draft"], false);
+    let req = v2::unchecked_request(
+        &w.root,
+        w.seeded,
+        vec![Rule {
+            left: Rows::from([(rid("motif", "draft"), flds(&[]))]),
+            interface: Rows::new(),
+            right: Rows::new(),
+        }],
+        "proposal",
+        Purpose::Direct,
+    )
+    .unwrap();
+    let file = w.dir.join("proposed.json");
+    fs::write(&file, serde_json::to_vec(&req).unwrap()).unwrap();
+    let site = json!({"kind":"step","index":0});
+    let res = run(
+        &w,
+        "recheck-claim",
+        &json!({"target":{"kind":"proposed_gate","request":{"format":"brix.world.transition.request@2","digest":req.digest().unwrap().to_hex()},"site":site,"gate":"needs-grant","subject":null}}),
+        &["--artifact", path(&file)],
+    );
+    assert_eq!(res.value()["kind"], "violated");
+    let retry = run(
+        &w,
+        "recheck-claim",
+        &json!({"target":{"kind":"retained_violation","request":req,"site":site,"evidence":res.value()["witness"]}}),
+        &[],
+    );
+    assert_eq!(
+        retry.value()["kind"],
+        "violated",
+        "witness={} replay={}",
+        res.value()["witness"],
+        retry.json
+    );
+}
+
+#[test]
+fn review3_proposed_finish_requires_retained_intent() {
+    use brix_kb::world::categorical::chase::ReadOnlySpec;
+    use brix_kb::world::categorical::execute::BoundIntent;
+    use brix_kb::world::categorical::final_goal::FinalGoal;
+    let mut p = permissive();
+    p.gates.insert(
+        "final".into(),
+        GateV2::kernel(
+            GateOn::FinishIntegrity,
+            ProofGateRole::Integrity,
+            Formula::True,
+            limits64(),
+        ),
+    );
+    let w = world(p, &[], &["draft"], false);
+    let bound: BoundIntent = serde_json::from_value(intent(&w)).unwrap();
+    let req = v2::unchecked_request(
+        &w.root,
+        w.seeded,
+        vec![add_rule(vec![(
+            rid("grant", "g"),
+            flds(&[("for_row", "draft")]),
+        )])],
+        "incomplete",
+        Purpose::Finish {
+            spec: ReadOnlySpec {
+                target: vec![],
+                denials: vec![],
+                equalities: vec![],
+            },
+            goal: FinalGoal {
+                intent: Some(bound),
+                ..Default::default()
+            },
+        },
+    )
+    .unwrap();
+    assert!(v2::apply2(&w.root, &req, kb_budget()).is_err());
+    let file = w.dir.join("bad-finish.json");
+    fs::write(&file, serde_json::to_vec(&req).unwrap()).unwrap();
+    let r = run(
+        &w,
+        "recheck-claim",
+        &json!({"target":{"kind":"proposed_gate","request":{"format":"brix.world.transition.request@2","digest":req.digest().unwrap().to_hex()},"site":{"kind":"finish"},"gate":"final","subject":null}}),
+        &["--artifact", path(&file)],
+    );
+    assert_ne!(
+        r.value()["kind"],
+        "established",
+        "graded a named Finish without its goal or the required retirement: {}",
+        r.value()["grade"]
+    );
+}
+
+#[test]
+fn review3_cli_unbound_finish_cannot_complete() {
+    use brix_kb::world::categorical::chase::ReadOnlySpec;
+    let w = world(permissive(), &[], &["draft"], false);
+    let req = v2::preview_unit(
+        &w.root,
+        w.seeded,
+        vec![Rule {
+            left: Rows::from([(rid("motif", "draft"), flds(&[]))]),
+            interface: Rows::new(),
+            right: Rows::new(),
+        }],
+        "low-level",
+        Purpose::Finish {
+            spec: ReadOnlySpec {
+                target: vec![],
+                denials: vec![],
+                equalities: vec![],
+            },
+            goal: Default::default(),
+        },
+        kb_budget(),
+    )
+    .unwrap();
+    let q = v2::apply_unit(&w.root, &req, kb_budget()).unwrap().child;
+    assert_eq!(
+        v2::finish_binding(&w.root, q).unwrap(),
+        v2::FinishBinding::Unbound
+    );
+    let mut emitted = vec![];
+    for cmd in ["finish", "plot"] {
+        let r = run(&w, cmd, &plot_input(&w, q), &[]);
+        if r.code == 0 && r.value()["kind"] == "satisfied" {
+            let completion = &r.value()["completion"];
+            assert!(!completion.is_null());
+            let v = run(
+                &w,
+                "verify-completion",
+                &json!({"goal":goal_doc(&w),"target":q,"intent":intent(&w),"completion":completion}),
+                &[],
+            );
+            emitted.push((cmd, v.code, v.body()["error"].clone()));
+        }
+    }
+    assert!(
+        emitted.is_empty(),
+        "issued named completions on an unbound target: {emitted:?}"
+    );
+}
+
+#[test]
+fn review3_continue_preserves_adopted_intent() {
+    use brix_kb::world::categorical::execute::{plot_with, BoundIntent, Plot};
+    use brix_kb::world::categorical::migrate_chase::{
+        birth_of, AdoptionDoc, HeadVal, KeyPolicy, StTgd,
+    };
+    use brix_kb::world::transition_contract::{Meter, MeterLimits, Run};
+    let mut w = world(permissive(), &[], &[], false);
+    let st = StTgd {
+        name: "copy".into(),
+        source_relation: "song".into(),
+        head_relation: "grant".into(),
+        slot: "k".into(),
+        key: KeyPolicy::Skolem {
+            prefix: "copy/".into(),
+        },
+        fields: BTreeMap::from([("for_row".into(), HeadVal::SourceKey)]),
+    };
+    let birth = birth_of(st.id().unwrap(), "k", &rid("song", "one")).unwrap();
+    w.goal.spec.st.push(st);
+    let mut it: BoundIntent = serde_json::from_value(intent(&w)).unwrap();
+    let plan_for = |i: &BoundIntent, docs: &[AdoptionDoc]| {
+        let mut m = Meter::new(MeterLimits {
+            work: 50_000_000,
+            bytes: 64_000_000,
+            rows: 100_000,
+            depth: 256,
+            attempts: 100_000,
+            firings: 100_000,
+            unions: 100_000,
+            nulls: 100_000,
+            matches: 100_000,
+        });
+        let Run::Finished(Plot::Ready(p)) =
+            plot_with(&w.root, &w.goal, w.seeded, i, docs, &mut m, kb_budget()).unwrap()
+        else {
+            panic!()
+        };
+        p
+    };
+    let p = plan_for(&it, &[]);
+    let adoption = AdoptionDoc {
+        goal: it.goal.clone(),
+        base: w.seeded,
+        prior_bindings: vec![],
+        prior_adoptions: vec![],
+        log: doc_ref(&p.migration.unwrap().log).unwrap(),
+        birth,
+        requested_value: "assigned".into(),
+    };
+    it.adoptions.push(doc_ref(&adoption).unwrap());
+    let docs = [adoption];
+    let adopted = plan_for(&it, &docs);
+    assert_eq!(adopted.units.len(), 1);
+    let mut req = exec_input(&w, w.seeded, &doc_json(&adopted), 1);
+    req["intent"] = json!(it);
+    let run_result = run(&w, "execute-next", &req, &[]);
+    assert_eq!(run_result.code, 0, "{}", run_result.body()["error"]);
+    let q = current_base(&w.root).unwrap();
+    let record = v2::RecordV2::from_json(
+        &fs::read(
+            w.root
+                .join(format!("revisions/{}.transition", q.revision_seq)),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        record.request.intent.unwrap().adoption_docs.to_vec(),
+        docs.to_vec()
+    );
+    let c = &run_result.value()["completion"];
+    let check = run(
+        &w,
+        "verify-completion",
+        &json!({"goal":goal_doc(&w),"intent":it,"target":q,"completion":c}),
+        &[],
+    );
+    assert_eq!(
+        check.code,
+        0,
+        "retained one adoption, continuation completion has {}. verification={}",
+        c["body"]["check"]["adoptions"],
+        check.body()["error"]
+    );
+}
+
+#[test]
+fn review3_preview_real_retained_request() {
+    let w = world(
+        two_unit_policy(),
+        &[("a", "draft", "one"), ("b", "draft", "two")],
+        &["draft"],
+        false,
+    );
+    let (_, plan) = plotted(&w);
+    let r = run(&w, "execute-next", &exec_input(&w, w.seeded, &plan, 1), &[]);
+    assert_eq!(r.code, 0, "{}", r.body()["error"]);
+    let mut failures = vec![];
+    for seq in [2, 3] {
+        let record = v2::RecordV2::from_json(
+            &fs::read(w.root.join(format!("revisions/{seq}.transition"))).unwrap(),
+        )
+        .unwrap();
+        let req = record.request;
+        assert!(req.intent.is_some());
+        let again = v2::preview_steps_with_intent(
+            &w.root,
+            req.base,
+            req.steps.clone(),
+            &req.request_key,
+            req.purpose.clone(),
+            req.intent.clone(),
+            kb_budget(),
+        )
+        .unwrap();
+        assert_eq!(again.digest().unwrap(), req.digest().unwrap());
+        let cli = run(
+            &w,
+            "preview",
+            &json!({"base":req.base,"steps":req.steps,"purpose":req.purpose,"intent":req.intent,
+            "request_key":req.request_key,"scope":{"kind":"explicit","keys":[]}}),
+            &[],
+        );
+        if cli.code != 0 {
+            failures.push((seq, cli.body()["error"].clone()));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "library previews both, CLI errors {failures:?}"
+    );
+}
+
+#[test]
+fn review3_independence_compares_judgments() {
+    use brix_kb::world::transition_contract::{Row, Rule2};
+    let mut p = permissive();
+    p.actions.get_mut("grant").unwrap().add = Grant::RequireProof;
+    let on = GateOn::Row {
+        relation: "grant".into(),
+        change: Change::Add,
+    };
+    p.gates.insert(
+        "allow".into(),
+        GateV2::kernel(
+            on.clone(),
+            ProofGateRole::Authorization,
+            Formula::True,
+            limits64(),
+        ),
+    );
+    p.gates.insert(
+        "songs".into(),
+        GateV2::kernel(
+            on,
+            ProofGateRole::Integrity,
+            Formula::ForAll {
+                var: "s".into(),
+                scope: Scope::All {
+                    relation: "song".into(),
+                },
+                body: Box::new(Formula::Cmp {
+                    op: PropOp::Eq,
+                    lhs: PropTerm::Field {
+                        var: VarRef::Bound { name: "s".into() },
+                        arrows: vec![],
+                        field: "id".into(),
+                    },
+                    rhs: PropTerm::Field {
+                        var: VarRef::Bound { name: "s".into() },
+                        arrows: vec![],
+                        field: "id".into(),
+                    },
+                }),
+            },
+            limits64(),
+        ),
+    );
+    let w = world(p, &[], &["draft"], false);
+    let add = |id, fields| Rule2 {
+        left: vec![],
+        interface: vec![],
+        right: vec![Row { id, fields }],
+    };
+    let a = add(rid("grant", "g"), flds(&[("for_row", "draft")]));
+    let b = add(rid("song", "three"), flds(&[]));
+    let proposition = |x, y, index| {
+        let req = v2::preview_steps(
+            &w.root,
+            w.seeded,
+            vec![v2::StepDto::Rule2(x), v2::StepDto::Rule2(y)],
+            "order",
+            Purpose::Direct,
+            kb_budget(),
+        )
+        .unwrap();
+        let v2::ProposedGate::Holds(j) = v2::recheck_proposed_gate(
+            &w.root,
+            &req,
+            &v2::Site::Step { index },
+            "songs",
+            None,
+            kb_budget(),
+        )
+        .unwrap() else {
+            panic!()
+        };
+        j.proposition.unwrap()
+    };
+    let ab = proposition(a.clone(), b.clone(), 0);
+    let ba = proposition(b.clone(), a.clone(), 1);
+    assert_ne!(ab, ba);
+    let r = run(
+        &w,
+        "independence",
+        &json!({"pin":w.seeded,"mode":"sequential","a":doc_json(&a),"b":doc_json(&b)}),
+        &[],
+    );
+    assert_ne!(
+        r.code,
+        0,
+        "distinct integrity judgments {ab} vs {ba}: {}",
+        r.value()
+    );
+}
+
+#[test]
+#[allow(clippy::nonminimal_bool)] // Astra round-3 test, kept verbatim
+fn review3_standalone_impact_frontier() {
+    let w = world(permissive(), &[], &["draft"], false);
+    let (_, plan) = plotted(&w);
+    let r = run(&w, "execute-next", &exec_input(&w, w.seeded, &plan, 0), &[]);
+    assert_eq!(r.code, 0);
+    let e = &r.value()["receipt"]["edge"];
+    let mut missing = vec![];
+    for (name, mut q) in [
+        ("edge", json!({"edge":e})),
+        ("pins", json!({"from":e["parent"],"to":e["child"]})),
+    ] {
+        q["scope"] = json!({"kind":"explicit","keys":[]});
+        let x = run(&w, "impact", &q, &["--limit", "work=0"]);
+        assert_eq!(x.code, 1, "{}", x.json);
+        let stop = &x.body()["run"]["stop"];
+        if !stop["unsearched"].as_array().is_some_and(|v| !v.is_empty()) {
+            missing.push((name, stop.clone()));
+        }
+    }
+    assert!(missing.is_empty(), "no scope: {missing:?}");
+}
+
+#[test]
+fn review3_unknown_scope_fields_cannot_reach_publication() {
+    let w = world(permissive(), &[], &["draft"], false);
+    let (_, plan) = plotted(&w);
+    let mut req = exec_input(&w, w.seeded, &plan, 0);
+    req["scope"] = json!({"kind":"registered_world","keys":[{"kind":"data_claim","name":"read","entity":"draft","params":"0".repeat(64)}]});
+    let r = run(&w, "execute-next", &req, &[]);
+    let q = current_base(&w.root).unwrap();
+    assert!(
+        r.code != 0 && q == w.seeded,
+        "keys on a unit variant ignored: exit {} HEAD {} -> {}",
+        r.code,
+        w.seeded.revision_seq,
+        q.revision_seq
+    );
+}
+
+#[test]
+fn review3_reserved_credentials_across_retained_units() {
+    let fresh = || {
+        world(
+            two_unit_policy().with_credentials(vec!["grant".into()]),
+            &[("a", "draft", "one"), ("b", "draft", "two")],
+            &["draft"],
+            false,
+        )
+    };
+    let w = fresh();
+    let twin = fresh();
+    assert_eq!(twin.seeded, w.seeded);
+    let (_, plan) = plotted(&w);
+    let r = run(&w, "execute-next", &exec_input(&w, w.seeded, &plan, 1), &[]);
+    assert_eq!(r.code, 0, "{}", r.body()["error"]);
+    let head = current_base(&w.root).unwrap();
+    let row = (rid("grant", "mine"), flds(&[("for_row", "draft")]));
+    for seq in [2, 3] {
+        let rec = v2::RecordV2::from_json(
+            &fs::read(w.root.join(format!("revisions/{seq}.transition"))).unwrap(),
+        )
+        .unwrap();
+        let req = rec.request;
+        assert!(req.intent.is_some());
+        let mut attempt = req.clone();
+        attempt.request_key = "ordinary".into();
+        attempt.steps.splice(
+            0..0,
+            [
+                v2::StepDto::Rule(add_rule(vec![row.clone()])),
+                v2::StepDto::Rule(Rule {
+                    left: Rows::from([row.clone()]),
+                    interface: Rows::new(),
+                    right: Rows::new(),
+                }),
+            ],
+        );
+        assert!(v2::preview_steps_with_intent(
+            &w.root,
+            req.base,
+            attempt.steps.clone(),
+            "ordinary",
+            req.purpose.clone(),
+            req.intent.clone(),
+            kb_budget()
+        )
+        .is_err());
+        // A second deterministic world is still at this exact parent.
+        assert_eq!(current_base(&twin.root).unwrap(), req.base);
+        assert!(v2::apply2(&twin.root, &attempt, kb_budget()).is_err());
+        assert_eq!(current_base(&twin.root).unwrap(), req.base);
+        let good = v2::apply2(&twin.root, &req, kb_budget()).unwrap();
+        v2::verify_edge(&twin.root, &good.edge, kb_budget()).unwrap();
+        assert!(v2::issue_credentials(
+            &w.root,
+            head,
+            vec![add_rule(vec![(rid("motif", "ordinary"), flds(&[]))])],
+            "mixed",
+            kb_budget()
+        )
+        .is_err());
+        assert_eq!(current_base(&w.root).unwrap(), head);
+    }
+}
+
+#[test]
+fn review3_multicommit_delivery_retry() {
+    let w = world(
+        two_unit_policy(),
+        &[("a", "draft", "one"), ("b", "draft", "two")],
+        &["draft"],
+        false,
+    );
+    let (_, plan) = plotted(&w);
+    let request = exec_input(&w, w.seeded, &plan, 1);
+    let file = w.dir.join("delivery.json");
+    fs::write(&file, canon(&request)).unwrap();
+    let sink = w.dir.join("closed-output");
+    fs::write(&sink, b"").unwrap();
+    let out = Command::new(brix_bin())
+        .args(["world", "transition", "execute-next", "--world"])
+        .arg(&w.root)
+        .arg("--input")
+        .arg(&file)
+        .stdout(fs::File::open(&sink).unwrap())
+        .output()
+        .unwrap();
+    let q = current_base(&w.root).unwrap();
+    assert_eq!(q.revision_seq, w.seeded.revision_seq + 2);
+    assert!(!out.status.success());
+    let retry = run(&w, "execute-next", &request, &[]);
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(current_base(&w.root).unwrap(), q);
+    assert!(error.contains("delivery_indeterminate"));
+    for seq in [q.revision_seq - 1, q.revision_seq] {
+        let rec = v2::RecordV2::from_json(
+            &fs::read(w.root.join(format!("revisions/{seq}.transition"))).unwrap(),
+        )
+        .unwrap();
+        assert!(error.contains(&rec.request.request_key));
+        let replay = v2::apply2(&w.root, &rec.request, kb_budget()).unwrap();
+        assert_eq!(replay.edge.child.revision_seq, seq);
+        v2::verify_edge(&w.root, &replay.edge, kb_budget()).unwrap();
+    }
+    assert_eq!(retry.code, 0);
+    assert_eq!(retry.value()["receipts"][0]["replay"], true);
+    assert_eq!(current_base(&w.root).unwrap(), q);
+}
+
+#[test]
+fn review3_impact_replay_budget_is_not_invalid() {
+    let mut p = permissive();
+    p.gates.insert(
+        "ok".into(),
+        GateV2::kernel(
+            GateOn::FinishIntegrity,
+            ProofGateRole::Integrity,
+            Formula::True,
+            limits64(),
+        ),
+    );
+    let w = world(p, &[], &["draft"], false);
+    let (_, plan) = plotted(&w);
+    let applied = run(&w, "execute-next", &exec_input(&w, w.seeded, &plan, 0), &[]);
+    assert_eq!(applied.code, 0);
+    let request =
+        json!({"edge":applied.value()["receipt"]["edge"],"scope":{"kind":"explicit","keys":[]}});
+    assert_eq!(run(&w, "impact", &request, &[]).code, 0);
+    let limited = run(&w, "impact", &request, &["--limit", "kernel_steps=1"]);
+    assert_eq!(limited.code, 1, "{}", limited.json);
+    assert!(
+        limited.body()["outcome"]["kind"] == "unfinished"
+            || limited.body()["run"]["stop"].is_object(),
+        "{}",
+        limited.json
+    );
+}
+
+#[test]
+fn review3_read_finish_dual_pins_and_intents() {
+    let mut p = permissive();
+    p.gates.insert(
+        "deny".into(),
+        GateV2::kernel(
+            GateOn::FinishIntegrity,
+            ProofGateRole::Integrity,
+            Formula::False,
+            limits64(),
+        ),
+    );
+    let w = world(p, &[], &["draft"], false);
+    let at = w.seeded;
+    let goal = doc_ref(&w.goal).unwrap();
+    let expected = v2::FinishIntent::new(goal.clone(), at, &[], &[]);
+    let evidence =
+        match v2::recheck_finish_gates(&w.root, &expected, Some("deny"), &mut kb_budget()).unwrap()
+        {
+            v2::FinishGates::Violated(v) => v.evidence.clone(),
+            other => panic!("{other:?}"),
+        };
+    let loaded = v2::load_finish_intent(&w.root, &expected.digest().unwrap()).unwrap();
+    assert_eq!(loaded.digest().unwrap(), expected.digest().unwrap());
+    v2::verify_finish_violation(&w.root, &loaded, &evidence, &mut kb_budget()).unwrap();
+    let mut wrong = loaded.clone();
+    wrong.goal.digest = at.revision_digest;
+    assert!(v2::verify_finish_violation(&w.root, &wrong, &evidence, &mut kb_budget()).is_err());
+    let req = v2::preview_unit(
+        &w.root,
+        at,
+        vec![add_rule(vec![(
+            rid("grant", "g"),
+            flds(&[("for_row", "draft")]),
+        )])],
+        "head",
+        Purpose::Direct,
+        kb_budget(),
+    )
+    .unwrap();
+    let q = v2::apply_unit(&w.root, &req, kb_budget()).unwrap().child;
+    let later = v2::FinishIntent::new(goal, q, &[], &[]);
+    assert!(v2::verify_finish_violation(&w.root, &later, &evidence, &mut kb_budget()).is_err());
+    v2::verify_finish_violation(&w.root, &loaded, &evidence, &mut kb_budget()).unwrap();
+}
+
+#[test]
+fn review3_dense_simulation_history_and_retry() {
+    let w = world(
+        two_unit_policy(),
+        &[("b", "draft", "two")],
+        &["draft"],
+        false,
+    );
+    let mut q = w.seeded;
+    for n in 1..=6 {
+        let r = v2::preview_unit(
+            &w.root,
+            q,
+            vec![add_rule(vec![(
+                rid("grant", &format!("g{n}")),
+                flds(&[("for_row", "unrelated")]),
+            )])],
+            &format!("sim/{n}"),
+            Purpose::Direct,
+            kb_budget(),
+        )
+        .unwrap();
+        q = v2::apply_unit(&w.root, &r, kb_budget()).unwrap().child;
+    }
+    let before = tree(&w.root);
+    let r = run(&w, "plot", &plot_input(&w, q), &[]);
+    assert_eq!(r.code, 0, "{}", r.body()["error"]);
+    assert_eq!(tree(&w.root), before);
+    let plan = &r.value()["artifact"];
+    assert_eq!(plan["body"]["units"].as_array().unwrap().len(), 2);
+    let request = exec_input(&w, q, plan, 0);
+    let applied = run(&w, "execute-next", &request, &[]);
+    assert_eq!(applied.code, 0, "{}", applied.body()["error"]);
+    let after = tree(&w.root);
+    let exact = run(&w, "execute-next", &request, &[]);
+    assert_eq!(exact.code, 0);
+    assert_eq!(exact.value()["receipt"]["replay"], true);
+    assert_eq!(
+        exact.value()["receipt"]["edge"],
+        applied.value()["receipt"]["edge"]
+    );
+    assert_eq!(tree(&w.root), after);
+}
+
+#[test]
+fn review3_proposed_policy_cap_stays_pending() {
+    let mut p = permissive();
+    let mut cap = limits64();
+    cap.extent_rows = 1;
+    p.gates.insert(
+        "all-songs".into(),
+        GateV2::kernel(
+            GateOn::FinishIntegrity,
+            ProofGateRole::Integrity,
+            Formula::ForAll {
+                var: "s".into(),
+                scope: Scope::All {
+                    relation: "song".into(),
+                },
+                body: Box::new(Formula::True),
+            },
+            cap,
+        ),
+    );
+    let w = world(p, &[], &["draft"], false);
+    let req = v2::unchecked_request(
+        &w.root,
+        w.seeded,
+        vec![Rule {
+            left: Rows::from([(rid("motif", "draft"), flds(&[]))]),
+            interface: Rows::new(),
+            right: Rows::new(),
+        }],
+        "cap",
+        Purpose::Finish {
+            spec: brix_kb::world::categorical::chase::ReadOnlySpec {
+                target: vec![],
+                denials: vec![],
+                equalities: vec![],
+            },
+            goal: Default::default(),
+        },
+    )
+    .unwrap();
+    let file = w.dir.join("proposed.json");
+    fs::write(&file, serde_json::to_vec(&req).unwrap()).unwrap();
+    let before = tree(&w.root);
+    let r = run(
+        &w,
+        "recheck-claim",
+        &json!({"target":{"kind":"proposed_gate","request":{"format":"brix.world.transition.request@2","digest":req.digest().unwrap().to_hex()},"site":{"kind":"finish"},"gate":"all-songs","subject":null}}),
+        &["--artifact", path(&file)],
+    );
+    assert_eq!(r.code, 1, "{}", r.json);
+    assert_eq!(r.value()["kind"], "pending", "{}", r.json);
+    assert!(r.value()["grade"].is_null());
+    assert_eq!(tree(&w.root), before);
+}
+
+#[test]
+fn review3_finish_loses_mandatory_successor() {
+    use brix_kb::world::categorical::execute::{self as ex, BoundIntent};
+    use brix_kb::world::transition_contract::{Meter, MeterLimits, Run};
+    let w = world(permissive(), &[("a", "draft", "one")], &["draft"], false);
+    let mut m = Meter::new(MeterLimits {
+        work: 50_000_000,
+        bytes: 64_000_000,
+        rows: 100_000,
+        depth: 256,
+        attempts: 100_000,
+        firings: 100_000,
+        unions: 100_000,
+        nulls: 100_000,
+        matches: 100_000,
+    });
+    let bound: BoundIntent = serde_json::from_value(intent(&w)).unwrap();
+    let Run::Finished((spec, mut goal)) =
+        ex::derive_finish(&w.root, &w.goal, w.seeded, &bound, &[], &mut m).unwrap()
+    else {
+        panic!()
+    };
+    assert!(!spec.target.is_empty());
+    goal.intent = Some(bound);
+    let Run::Finished(left) = ex::rows_at(&w.root, w.seeded, &mut m).unwrap() else {
+        panic!()
+    };
+    let songs: Rows = left
+        .iter()
+        .filter(|(k, _)| k.relation == "song")
+        .map(|(k, f)| (k.clone(), f.clone()))
+        .collect();
+    let step = Rule {
+        left,
+        interface: songs.clone(),
+        right: songs,
+    };
+    let request = v2::unchecked_request(
+        &w.root,
+        w.seeded,
+        vec![step],
+        "drop-both-motifs",
+        Purpose::Finish { spec, goal },
+    )
+    .unwrap()
+    .with_intent(Some(Box::new(v2::RetainedIntent {
+        goal: w.goal.clone(),
+        adoption_docs: vec![],
+    })));
+    if let Ok(receipt) = v2::apply2(&w.root, &request, kb_budget()) {
+        let q = receipt.edge.child;
+        let edge = v2::verify_edge(&w.root, &receipt.edge, kb_budget()).is_ok();
+        let check = ex::check_goal(&w.root, &w.goal, q, &[], &mut m);
+        panic!(
+            "lost all uses and their replacement at {}, verified={edge}, goal={check:?}",
+            q.revision_seq
+        );
+    }
+    assert_eq!(current_base(&w.root).unwrap(), w.seeded);
+}
+
+/// R18 class: a unit-variant sibling field is refused with its path, in every
+/// request document (not only the scope), and publication never runs.
+#[test]
+fn r3_cli_extra_field_on_unit_variant_is_path_named() {
+    let w = world(permissive(), &[], &["draft"], false);
+    let (_, plan) = plotted(&w);
+    let mut req = exec_input(&w, w.seeded, &plan, 0);
+    req["scope"] = json!({"kind":"registered_world","keys":[]});
+    let r = run(&w, "execute-next", &req, &[]);
+    assert_ne!(r.code, 0);
+    assert!(
+        r.body()["error"].to_string().contains("$.scope.keys"),
+        "{}",
+        r.body()["error"]
+    );
+    let r = run(
+        &w,
+        "preview",
+        &json!({"base":w.seeded,"steps":[],"request_key":"k",
+            "purpose":{"kind":"direct","stray":1}}),
+        &[],
+    );
+    assert_ne!(r.code, 0);
+    assert!(
+        r.body()["error"].to_string().contains("$.purpose.stray"),
+        "{}",
+        r.body()["error"]
+    );
+    assert_eq!(current_base(&w.root).unwrap(), w.seeded);
+}
+
+/// R20 class: a stopped preview-free impact names the pair and the scope.
+#[test]
+fn r3_cli_impact_stop_names_pair_and_scope() {
+    let w = world(permissive(), &[], &["draft"], false);
+    let (_, plan) = plotted(&w);
+    let r = run(&w, "execute-next", &exec_input(&w, w.seeded, &plan, 0), &[]);
+    assert_eq!(r.code, 0);
+    let e = &r.value()["receipt"]["edge"];
+    let q = json!({"from":e["parent"],"to":e["child"],"scope":{"kind":"registered_world"}});
+    let x = run(&w, "impact", &q, &["--limit", "work=0"]);
+    assert_eq!(x.code, 1);
+    let c = x.body()["run"]["stop"]["unsearched"].to_string();
+    assert!(
+        c.contains("impact:pins:") && c.contains("registered_world"),
+        "{c}"
+    );
+}
+
+/// R18 class, every CLI input decoder: a sibling field that serde would drop
+/// is refused with its path, and HEAD is unchanged.
+#[test]
+fn r3_cli_decoders_refuse_dropped_members() {
+    let w = world(grant_policy(), &[], &["draft"], false);
+    let req = v2::unchecked_request(
+        &w.root,
+        w.seeded,
+        vec![Rule {
+            left: Rows::from([(rid("motif", "draft"), flds(&[]))]),
+            interface: Rows::new(),
+            right: Rows::new(),
+        }],
+        "proposal",
+        Purpose::Direct,
+    )
+    .unwrap();
+    let refused = |what: &str, r: &Ran, needle: &str| {
+        assert_ne!(r.code, 0, "{what}: accepted");
+        assert!(
+            r.body()["error"].to_string().contains(needle),
+            "{what}: want `{needle}` in {}",
+            r.body()["error"]
+        );
+        assert_eq!(
+            current_base(&w.root).unwrap(),
+            w.seeded,
+            "{what}: HEAD moved"
+        );
+    };
+    // recheck target (retained violation): unit-variant site with a stray field.
+    let r = run(
+        &w,
+        "recheck-claim",
+        &json!({"target":{"kind":"retained_violation","request":req,
+            "site":{"kind":"net","stray":1},
+            "evidence":{"format":"brix.world.transition.request@2","digest":"0".repeat(64)}}}),
+        &[],
+    );
+    refused("retained_violation target", &r, "$.target.site.stray");
+    // recheck target (proposed gate): same, through the enum target.
+    let digest = req.digest().unwrap().to_hex();
+    let r = run(
+        &w,
+        "recheck-claim",
+        &json!({"target":{"kind":"proposed_gate",
+            "request":{"format":"brix.world.transition.request@2","digest":digest},
+            "site":{"kind":"net","stray":1},"gate":"needs-grant","subject":null}}),
+        &[],
+    );
+    refused("proposed_gate target", &r, "$.target.site.stray");
+    // the request document supplied as an artifact.
+    let mut doc = serde_json::to_value(&req).unwrap();
+    doc["purpose"] = json!({"kind":"direct","stray":1});
+    let file = w.dir.join("stray-request.json");
+    fs::write(&file, doc.to_string()).unwrap();
+    let r = run(
+        &w,
+        "recheck-claim",
+        &json!({"target":{"kind":"proposed_gate",
+            "request":{"format":"brix.world.transition.request@2","digest":digest},
+            "site":{"kind":"step","index":0},"gate":"needs-grant","subject":null}}),
+        &["--artifact", path(&file)],
+    );
+    refused("request document", &r, "$.request.purpose.stray");
+    // the claims file: an invalid scope variant inside a declared inventory.
+    let claims = w.dir.join("stray-claims.json");
+    fs::write(
+        &claims,
+        json!({"inventories":[{"at":{"kind":"published","value":w.seeded},
+            "inventory":{"scope":{"kind":"registered_world","keys":[]},
+                "claims":[],"complete":true,"missing_scopes":[]}}]})
+        .to_string(),
+    )
+    .unwrap();
+    let r = run(
+        &w,
+        "impact",
+        &json!({"from":w.seeded,"to":w.seeded,"claims":claims,"scope":{"kind":"registered_world"}}),
+        &[],
+    );
+    refused("claims file", &r, "keys");
+}
+
+/// R18 class, `doc()` bodies: a stray member on an adjacently tagged step
+/// owner inside an embedded plan document (serde ignores it) is refused by the
+/// document admission's wire-shape check, with the path, and HEAD is unchanged.
+#[test]
+fn r3_cli_doc_body_refuses_dropped_member() {
+    fn stray(v: &mut Value) -> bool {
+        match v {
+            Value::Object(m) => {
+                if matches!(m.get("kind").and_then(Value::as_str), Some("event" | "row"))
+                    && m.contains_key("value")
+                {
+                    m.insert("stray".into(), json!(1));
+                    return true;
+                }
+                m.values_mut().any(stray)
+            }
+            Value::Array(a) => a.iter_mut().any(stray),
+            _ => false,
+        }
+    }
+    let w = world(permissive(), &[], &["draft"], false);
+    let (_, plan) = plotted(&w);
+    let mut req = exec_input(&w, w.seeded, &plan, 0);
+    assert!(stray(&mut req["plan"]["body"]), "plan has no step owner");
+    let r = run(&w, "execute-next", &req, &[]);
+    assert_ne!(r.code, 0, "accepted");
+    assert!(
+        r.body()["error"]
+            .to_string()
+            .contains("$.body.steps[0].body.owner.stray"),
+        "{}",
+        r.body()["error"]
+    );
+    assert_eq!(current_base(&w.root).unwrap(), w.seeded);
+}

@@ -26,6 +26,7 @@ use super::classify::{
 use super::delta::{
     identity_changes, rows_of, unfinished, Delta, Edge, EdgeProvenance, VerifiedDelta, VerifiedEdge,
 };
+use super::eligibility::{self, RowAuth};
 use brix_canon::{CanonWriter, Domain};
 use brix_kernel::Budget;
 use serde::{Deserialize, Serialize};
@@ -47,10 +48,63 @@ pub struct ClaimRef {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    deny_unknown_fields,
+    try_from = "InventoryScopeWire"
+)]
 pub enum InventoryScope {
     RegisteredWorld,
-    Explicit { keys: Set<ClaimKey> },
+    Explicit {
+        /// A non-Id set: canonical member byte order on the wire (F0 247, F1
+        /// 306), duplicates refused at admission.
+        #[serde(with = "super::super::transition_contract::wire_set_json")]
+        keys: Set<ClaimKey>,
+    },
+}
+
+/// Strict decoding of [`InventoryScope`]: serde's internally tagged unit
+/// variant silently drops sibling fields, so each variant's exact field set is
+/// checked here (an unknown or missing field is an error naming the field).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InventoryScopeWire {
+    kind: String,
+    #[serde(default, with = "scope_keys_opt")]
+    keys: Option<Set<ClaimKey>>,
+}
+
+mod scope_keys_opt {
+    use super::*;
+    use serde::{Deserialize, Deserializer};
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        de: D,
+    ) -> Result<Option<Set<ClaimKey>>, D::Error> {
+        #[derive(Deserialize)]
+        struct W(
+            #[serde(with = "super::super::super::transition_contract::wire_set_json")]
+            Set<ClaimKey>,
+        );
+        Ok(Some(W::deserialize(de)?.0))
+    }
+}
+
+impl TryFrom<InventoryScopeWire> for InventoryScope {
+    type Error = String;
+    fn try_from(w: InventoryScopeWire) -> Result<Self, String> {
+        match (w.kind.as_str(), w.keys) {
+            ("registered_world", None) => Ok(Self::RegisteredWorld),
+            ("registered_world", Some(_)) => {
+                Err("$.scope.keys: unknown field `keys` for scope kind `registered_world`".into())
+            }
+            ("explicit", Some(keys)) => Ok(Self::Explicit { keys }),
+            ("explicit", None) => {
+                Err("$.scope.keys: missing field `keys` for scope kind `explicit`".into())
+            }
+            (other, _) => Err(format!("$.scope.kind: unknown scope kind `{other}`")),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -337,7 +391,7 @@ pub trait ClaimSource {
 // Dependency verification
 // ---------------------------------------------------------------------------
 
-fn target_ref(d: &D) -> Ref {
+pub(crate) fn target_ref(d: &D) -> Ref {
     Ref {
         format: "brix.world.claim-target@1".into(),
         digest: *d,
@@ -651,6 +705,7 @@ pub fn default_scope(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn impact_rows(
+    auth: RowAuth,
     ex: &Extractors,
     delta: &VerifiedDelta,
     from_rows: &Rows,
@@ -704,14 +759,16 @@ pub(crate) fn impact_rows(
                         EvidenceValidity::Unverified { reason: short(&e) },
                     ),
                     Ok(v) => {
-                        verified += 1;
-                        let validity = match &d.from {
-                            Point::Published(p) => EvidenceValidity::ExactPin { value: *p },
-                            Point::Candidate { .. } => EvidenceValidity::Unverified {
-                                reason: "candidate_namespace_only".into(),
-                            },
+                        if auth.is_authenticated() {
+                            verified += 1;
+                        }
+                        let validity = eligibility::source_receipt(auth, &d.from);
+                        let impact = if auth.is_authenticated() {
+                            classify(&v.deps, delta)
+                        } else {
+                            ValueImpact::unknown(eligibility::CALLER_ROWS)
                         };
-                        (classify(&v.deps, delta), Some(v), validity)
+                        (impact, Some(v), validity)
                     }
                 },
             },
@@ -748,16 +805,9 @@ pub(crate) fn impact_rows(
         }
         // Grades belong to positive judgments over complete extraction only
         // (D-REFUTE): a violated source, or a partial record, gets none.
-        let source_grade = match (&source_deps, &d.from) {
-            (Some(v), Point::Published(p)) if !v.violated && v.deps.complete => Some(AtGrade {
-                at: *p,
-                target: v.claim.target_id,
-                issuer: v.deps.extractor.digest.to_hex(),
-                grade: GRADE_REPLAYED.into(),
-                evidence: v.reference.clone(),
-            }),
-            _ => Option::None,
-        };
+        let source_grade = source_deps
+            .as_ref()
+            .and_then(|v| eligibility::source_grade(auth, &d.from, v));
         if source_deps.is_none() && matches!(receipt, EvidenceValidity::ExactPin { .. }) {
             receipt = EvidenceValidity::None;
         }
@@ -778,44 +828,21 @@ pub(crate) fn impact_rows(
                     Err(e) => Destination::Pending {
                         reason: format!("destination_evidence_unverified:{}", short(&e)),
                     },
-                    Ok(v) if v.violated => Destination::Violated {
-                        target: target_ref(&a.target_id),
-                        evidence: r.clone(),
-                    },
-                    Ok(v) if !v.deps.complete => Destination::Pending {
-                        reason: "destination_dependencies_incomplete".into(),
-                    },
-                    Ok(v) => match &d.to {
-                        Point::Candidate { .. } => Destination::Pending {
-                            reason: "candidate_point_issues_no_published_grade".into(),
-                        },
-                        Point::Published(q) => {
-                            let grade = AtGrade {
-                                at: *q,
-                                target: a.target_id,
-                                issuer: v.deps.extractor.digest.to_hex(),
-                                grade: GRADE_REPLAYED.into(),
-                                evidence: r.clone(),
-                            };
-                            let same = source_deps.as_ref().is_some_and(|s| {
-                                s.deps.complete && s.claim.target_id == a.target_id
-                            });
-                            if same {
-                                Destination::Rechecked { grade }
-                            } else {
-                                Destination::Established { grade }
-                            }
-                        }
-                    },
+                    Ok(v) => eligibility::destination(auth, &d.to, &v, r, source_deps.as_ref()),
                 },
             },
         };
-        let source_violation = match (&source_deps, &d.from) {
-            (Some(v), Point::Published(p)) if v.violated => Some(SourceViolation {
-                at: *p,
-                witness: target_ref(&v.claim.target_id),
-                evidence: v.reference.clone(),
-            }),
+        let source_violation = match &source_deps {
+            Some(v) if eligibility::source_violation_eligible(auth, &d.from, v) => {
+                let Point::Published(p) = &d.from else {
+                    unreachable!("eligibility requires a published point")
+                };
+                Some(SourceViolation {
+                    at: *p,
+                    witness: target_ref(&v.claim.target_id),
+                    evidence: v.reference.clone(),
+                })
+            }
             _ => Option::None,
         };
         out.push(ClaimImpact {
@@ -868,7 +895,16 @@ pub fn impact(
             reason: "delta does not match the endpoint rows".into(),
         });
     }
-    impact_rows(ex, delta, &a, &b, claims, expected_scope, m)
+    impact_rows(
+        RowAuth::Authenticated,
+        ex,
+        delta,
+        &a,
+        &b,
+        claims,
+        expected_scope,
+        m,
+    )
 }
 
 /// F6 `impact_edge`: one `SiteImpact` per replayed step (candidate
@@ -881,6 +917,11 @@ pub fn impact_edge(
     expected_scope: &InventoryScope,
     m: &mut Meter,
 ) -> Result<Run<EdgeImpact>, DepError> {
+    // R06: the edge's endpoint rows must be exactly the consuming store's
+    // rows at its pins; an edge built over another store's rows is refused.
+    if let Err(l) = edge.check_bound_to(store, m)? {
+        return unfinished(l);
+    }
     let ids = identity_changes(store);
     let mut sites = Vec::new();
     for i in 0..edge.steps() {
@@ -892,6 +933,7 @@ pub fn impact_edge(
             ids.clone(),
         );
         match impact_rows(
+            RowAuth::Authenticated,
             ex,
             &delta,
             edge.rows(i),
@@ -915,6 +957,7 @@ pub fn impact_edge(
         ids,
     );
     match impact_rows(
+        RowAuth::Authenticated,
         ex,
         &net,
         edge.rows(0),
@@ -1107,6 +1150,12 @@ pub fn recheck_at_with(
     let evidence = doc_ref(&deps).map_err(|e| DepError::Invalid {
         reason: e.to_string(),
     })?;
+    // One eligibility rule for impact and recheck (R17).
+    let verdict = match &out {
+        Evaluated::Value(_) => eligibility::recheck(false, deps.complete),
+        Evaluated::Violated(_) => eligibility::recheck(true, deps.complete),
+        _ => eligibility::recheck(false, true),
+    };
     Ok(Run::Finished(match out {
         Evaluated::Absent => Recheck::Pending {
             reason: "claim_absent_at_pin".into(),
@@ -1114,6 +1163,14 @@ pub fn recheck_at_with(
         Evaluated::Failed(why) => Recheck::Pending {
             reason: format!("evaluation_failed:{why}"),
         },
+        Evaluated::Value(_) if matches!(verdict, eligibility::RecheckVerdict::Pending(_)) => {
+            let eligibility::RecheckVerdict::Pending(reason) = verdict else {
+                unreachable!()
+            };
+            Recheck::Pending {
+                reason: reason.into(),
+            }
+        }
         Evaluated::Value(d) => Recheck::Established(VerifiedJudgment {
             grade: AtGrade {
                 at: *at,

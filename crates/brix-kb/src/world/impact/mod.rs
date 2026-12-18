@@ -14,4 +14,5 @@
 pub mod classify;
 pub mod decision;
 pub mod delta;
+pub(crate) mod eligibility;
 pub mod transport;

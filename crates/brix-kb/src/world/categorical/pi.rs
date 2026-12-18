@@ -39,7 +39,7 @@ use super::morphism::{
     path_class_digest, CheckedMorphism, MapResult, MappingConflict, FORMAT_PI_FAMILY_KEY,
     FORMAT_PI_VIEW,
 };
-use super::pattern::stop;
+use super::pattern::mapping_stop;
 use super::VerifiedInstance;
 use crate::world::transition_contract::Id;
 use crate::world::transition_contract::{
@@ -230,7 +230,7 @@ pub fn pi_ordered(
     macro_rules! meter {
         ($l:expr, $n:expr) => {
             if let Err(l) = m.charge($l, $n) {
-                return Ok(Run::Unfinished(stop(l, Vec::new())));
+                return Ok(Run::Unfinished(mapping_stop(l, f, i, "pi")));
             }
         };
     }
@@ -396,7 +396,7 @@ pub fn pi_ordered(
             reverse,
         };
         if let Err(l) = s.go(0) {
-            return Ok(Run::Unfinished(stop(l, Vec::new())));
+            return Ok(Run::Unfinished(mapping_stop(l, f, i, "pi")));
         }
         let fams: Vec<Vec<String>> = s
             .out

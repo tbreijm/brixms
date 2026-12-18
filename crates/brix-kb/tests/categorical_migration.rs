@@ -35,7 +35,9 @@ impl Fx {
         Self(p)
     }
     fn root(&self) -> PathBuf {
-        self.0.join("world")
+        let root = self.0.join("world");
+        oracle_ops_support::note_root(&root);
+        root
     }
 }
 impl Drop for Fx {
@@ -3858,4 +3860,76 @@ fn oracle_plot_agrees_with_diff_steps_on_heights_owners_and_because_edges() {
             .collect::<Vec<_>>(),
         units
     );
+}
+
+#[test]
+fn review3_completion_keeps_published_bindings() {
+    let w = mworld(&["t1"]);
+    let root = w.fx.root();
+    let goal = mgoal(&w, vec![credit_tgd(KeyPolicy::Operator)]);
+    let (_, birth) = rule_of(&goal, "t1");
+    let original = mintent(&goal, vec![bind_to("credit", birth, "chosen")], vec![]);
+    let Plot::Ready(p) = mplan(&root, &goal, w.p0, &original, &[]) else {
+        panic!()
+    };
+    let receipt =
+        fin(execute_next(&root, &goal, &original, w.p0, &p, &mut big(), budget()).unwrap());
+    let q = receipt.child;
+    let valid = |want: &BoundIntent| {
+        let Ok(Run::Finished(Finish::Satisfied(check))) =
+            check_goal_with(&root, &goal, q, want, &[], &mut big())
+        else {
+            return false;
+        };
+        let c = Completion {
+            target: q,
+            check: *check,
+            adoption_docs: vec![],
+        };
+        matches!(
+            verify_completion(&root, &goal, want, q, &c, &mut big()),
+            Ok(Run::Finished(_))
+        )
+    };
+    assert!(valid(&original));
+    assert!(
+        !valid(&mintent(&goal, vec![], vec![])),
+        "verified two distinct intents at one bound Finish, including one with no assignment"
+    );
+}
+
+#[test]
+fn review3_binding_order_and_expected_intent() {
+    let w = mworld(&["t1", "t2"]);
+    let root = w.fx.root();
+    let g = mgoal(&w, vec![credit_tgd(KeyPolicy::Operator)]);
+    let mut bindings = vec![
+        bind_to("credit", rule_of(&g, "t1").1, "a"),
+        bind_to("credit", rule_of(&g, "t2").1, "b"),
+    ];
+    bindings.sort();
+    let a = mintent(&g, bindings.clone(), vec![]);
+    bindings.reverse();
+    let b = mintent(&g, bindings, vec![]);
+    let Plot::Ready(p) = mplan(&root, &g, w.p0, &a, &[]) else {
+        panic!()
+    };
+    fin(verify_plan(&root, &g, &a, w.p0, &p, &mut big(), budget()).unwrap());
+    // Bindings are a Vec. Check reproducibility for the same input and
+    // ensure a different plan cannot be passed under the first expectation.
+    let Plot::Ready(again) = mplan(&root, &g, w.p0, &a, &[]) else {
+        panic!()
+    };
+    assert_eq!(p.id().unwrap(), again.id().unwrap());
+    if let Ok(Run::Finished(Plot::Ready(q))) =
+        plot_with(&root, &g, w.p0, &b, &[], &mut big(), budget())
+    {
+        fin(verify_plan(&root, &g, &b, w.p0, &q, &mut big(), budget()).unwrap());
+        if p.id().unwrap() != q.id().unwrap() {
+            assert!(verify_plan(&root, &g, &a, w.p0, &q, &mut big(), budget()).is_err());
+        }
+    }
+    let mut dup = a.clone();
+    dup.bindings.push(dup.bindings[0].clone());
+    assert!(plot_with(&root, &g, w.p0, &dup, &[], &mut big(), budget()).is_err());
 }

@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::morphism::{CheckedMorphism, MapResult, MappingConflict, FORMAT_DELTA_VIEW};
-use super::pattern::stop;
+use super::pattern::mapping_stop;
 use super::VerifiedInstance;
 use crate::world::transition_contract::Id;
 use crate::world::transition_contract::{
@@ -132,7 +132,7 @@ pub fn delta_view(
     macro_rules! meter {
         ($l:expr, $n:expr) => {
             if let Err(l) = m.charge($l, $n) {
-                return Ok(Run::Unfinished(stop(l, Vec::new())));
+                return Ok(Run::Unfinished(mapping_stop(l, f, j, "delta")));
             }
         };
     }
