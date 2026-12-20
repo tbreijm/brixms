@@ -1291,16 +1291,19 @@ decide choose for p in eligible per id {
         };
         assert!(matches!(c.destination, Destination::Pending { .. }));
 
-        // Depended-on row: re-derived, value really changes.
+        // Depended-on row: re-derived, the settlement disappears.
         let c = match decision_impact(&dir, &r1, r3.pin, Some(&rec1), None, &mut meter()).unwrap() {
             Run::Finished(c) => c,
             _ => panic!(),
         };
         assert!(matches!(c.value_impact, ValueImpact::Changed { at, .. } if at == r3.pin));
-        assert_ne!(
-            c.before.as_ref().unwrap().target_id,
-            c.after.as_ref().unwrap().target_id
-        );
+        assert_eq!(c.membership, Membership::Disappeared);
+        assert!(c.before.is_some());
+        assert!(c.after.is_none());
+        assert!(matches!(
+            c.destination,
+            Destination::Pending { ref reason } if reason == "decision_absent"
+        ));
 
         // Missing and tampered I0 evidence: Unknown, never a pass.
         let unknown = |rec: Option<&DecisionDeps>| match decision_impact(

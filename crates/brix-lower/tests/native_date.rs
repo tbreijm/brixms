@@ -359,3 +359,62 @@ commit c from (p)
     );
     assert!(lower("rule r() = date(\"1900-02-29\")\npropose p(r) priority 1 when true = true\ncommit c from (p)\n").is_err());
 }
+
+#[test]
+fn review5_typed_date_list_parameter_preserves_element_type() {
+    let mut accepted = vec![];
+    for op in ["<", "<=", ">", ">=", "==", "!="] {
+        let source = format!(
+            r#"
+fn bad(xs: List<Date>): Bool = only(xs) {op} 1
+rule r() = true || bad([date("2024-06-15")])
+propose p(r) priority 1 when r = true
+commit c from (p)
+"#
+        );
+        if let Ok(plan) = lower(&source) {
+            assert!(FiniteDecisionRuntime::build(&plan)
+                .unwrap()
+                .run()
+                .is_selected());
+            accepted.push(op);
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "Date compared to Int via List<Date>: {accepted:?}"
+    );
+}
+
+#[test]
+fn review5_match_of_date_lists_preserves_element_type() {
+    let source = r#"
+rule r() = only(match true { true => [date("2024-06-15")] false => [date("2024-06-15")] }) == 1
+propose p(r) priority 1 when true = r
+commit c from (p)
+"#;
+    if let Ok(plan) = lower(source) {
+        let run = FiniteDecisionRuntime::build(&plan).unwrap().run();
+        panic!(
+            "Date compared to Int was admitted, run {:?}",
+            run.first_fault()
+        );
+    }
+}
+
+#[test]
+fn review5_integer_operations_reject_input_date_even_without_literal() {
+    let mut accepted = vec![];
+    for op in ["div_floor", "div_ceil", "div_half_even", "mod_euclid"] {
+        let source = format!("input start: Date\nrule r() = {op}(start,2)\npropose p(r) priority 1 when true = r\ncommit c from (p)\n");
+        if let Ok(plan) = lower(&source) {
+            let input = snapshot(&date_input("2024-06-15"));
+            let run = FiniteDecisionRuntime::build_with_inputs(&plan, &input)
+                .unwrap()
+                .run();
+            assert!(run.first_fault().is_some());
+            accepted.push(op);
+        }
+    }
+    assert!(accepted.is_empty(), "Date input admitted by {accepted:?}");
+}

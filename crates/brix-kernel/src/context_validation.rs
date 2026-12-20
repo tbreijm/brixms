@@ -318,7 +318,7 @@ fn read_prop(r: &mut CanonReader<'_>, depth: usize, binders: usize) -> Option<Pr
         ),
         8 => Prop::Preserves(
             read_obj(r, d, binders)?,
-            Box::new(read_prop(r, d, binders)?),
+            Box::new(read_prop(r, d, binders + 1)?),
         ),
         _ => return None,
     })

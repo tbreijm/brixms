@@ -562,6 +562,7 @@ fn resolve_adoptions(
             &base_rows,
         );
         let input = ChaseInput {
+            schema: ctx.store.catalogue().schema(),
             st: &goal.spec.st,
             origin: origin_rows,
             dest: &base_rows,
@@ -756,6 +757,7 @@ fn read_inputs(
                 &now_rows,
             );
             let input = ChaseInput {
+                schema: ctx.store.catalogue().schema(),
                 st: &goal.spec.st,
                 origin: &origin,
                 dest: &dest,
@@ -2025,6 +2027,7 @@ pub fn verify_plan(
                 &inputs.now,
             );
             let input = ChaseInput {
+                schema: ctx.store.catalogue().schema(),
                 st: &goal.spec.st,
                 origin: &inputs.origin,
                 dest: &dest,
@@ -2152,6 +2155,7 @@ pub fn verify_migration_log(
         &inputs.now,
     );
     let input = ChaseInput {
+        schema: ctx.store.catalogue().schema(),
         st: &goal.spec.st,
         origin: &inputs.origin,
         dest: &dest,

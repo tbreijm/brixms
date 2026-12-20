@@ -168,7 +168,10 @@ impl Search<'_, '_> {
             }
             self.assign.push(x);
             if self.links_hold(idx) {
-                self.go(idx + 1)?;
+                self.m.enter()?;
+                let result = self.go(idx + 1);
+                self.m.leave();
+                result?;
             }
             self.assign.pop();
         }

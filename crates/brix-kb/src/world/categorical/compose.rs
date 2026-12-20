@@ -155,6 +155,13 @@ impl<'m> Applier<'m> {
         }
     }
 
+    fn charge_work(&mut self, work: u64) -> Result<(), Limit> {
+        if let Some(meter) = self.meter.as_deref_mut() {
+            meter.charge(Limit::Work, work)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn apply(
         &mut self,
         schema: &Schema,
@@ -162,6 +169,16 @@ impl<'m> Applier<'m> {
         rule: &Rule2,
     ) -> Result<Result<Rows, DpoRefusal>, Limit> {
         if let Some(m) = self.meter.as_deref_mut() {
+            m.charge(Limit::Work, 1)?;
+            for fields in base.values().chain(
+                rule.left
+                    .iter()
+                    .chain(&rule.interface)
+                    .chain(&rule.right)
+                    .map(|row| &row.fields),
+            ) {
+                m.charge(Limit::Work, 1 + fields.len() as u64)?;
+            }
             let deleted = deleted_ids(rule);
             let added: BTreeSet<_> = rule.right.iter().map(|r| r.id.clone()).collect();
             let remaining = base.keys().filter(|id| !deleted.contains(*id)).count();
@@ -203,10 +220,12 @@ pub(super) fn compose_with(
     rules: &[Rule2],
     guards: &[Guard],
 ) -> Result<Composition, Limit> {
+    ap.charge_work(1 + rows.len() as u64)?;
     let mut cur = rows.clone();
     let mut trace = Vec::new();
     let mut intermediates = Vec::new();
-    let mut before_digest = rows_digest(rows);
+    let base = rows_digest(rows);
+    let mut before_digest = base;
     for (i, rule) in rules.iter().enumerate() {
         let step = i as u32;
         let fail = |trace: Vec<AtStep>, stage, reason: String, rows, refusal| Composition::Failed {
@@ -231,11 +250,13 @@ pub(super) fn compose_with(
                 return Ok(fail(trace, FailStage::Apply, reason, rows, Some(e)));
             }
         };
+        ap.charge_work(1 + next.len() as u64 + schema.gates.len() as u64)?;
         if let Err(e) = check_gates(schema, &cur, &next) {
             let r = gate_rows(&e, rule);
             return Ok(fail(trace, FailStage::Gate, "gate".into(), r, None));
         }
         for g in guards {
+            ap.charge_work(1)?;
             if let Err(r) = g.run(&cur, &next) {
                 return Ok(fail(
                     trace,
@@ -248,12 +269,14 @@ pub(super) fn compose_with(
         }
         // Whole-sequence obligations: the cumulative result of the prefix.
         if i > 0 {
+            ap.charge_work(1 + rows.len() as u64 + schema.gates.len() as u64)?;
             if let Err(e) = check_gates(schema, rows, &next) {
                 let r = gate_rows(&e, rule);
                 return Ok(fail(trace, FailStage::Net, "gate".into(), r, None));
             }
         }
         for g in guards {
+            ap.charge_work(1)?;
             if let Err(r) = g.run(rows, &next) {
                 return Ok(fail(
                     trace,
@@ -276,7 +299,7 @@ pub(super) fn compose_with(
     }
     Ok(Composition::Composed(ComposedUnit {
         steps: rules.to_vec(),
-        base: rows_digest(rows),
+        base,
         trace,
         intermediates,
         net: NetEffect::between(rows, &cur),

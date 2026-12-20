@@ -680,3 +680,38 @@ fn differential_confirmed_means_identical_rows_and_guarded_orders() {
     assert!(confirmed > 50 && conflicts > 50, "{confirmed} {conflicts}");
     assert!(guard_blocked > 0, "the guard case was never exercised");
 }
+
+#[test]
+fn review6_composition_and_replay_cannot_finish_at_zero_work() {
+    let schema = schema();
+    let rows = Rows::new();
+    let rules = [add_r("a", "1"), add_r("b", "2")];
+    let proof = compose_sequence(&schema, &rows, &rules, &[], None).unwrap();
+    assert!(matches!(&proof, Composition::Composed(unit) if unit.result.len() == 2));
+    verify_composition(&schema, &rows, &proof, &rules, &[], None).unwrap();
+    let limits = MeterLimits {
+        work: 0,
+        bytes: 1 << 20,
+        firings: 100,
+        unions: 100,
+        rows: 100,
+        nulls: 100,
+        depth: 100,
+        matches: 100,
+        attempts: 100,
+    };
+    let apply = compose_sequence(&schema, &rows, &rules, &[], Some(&mut Meter::new(limits)));
+    let replay = verify_composition(
+        &schema,
+        &rows,
+        &proof,
+        &rules,
+        &[],
+        Some(&mut Meter::new(limits)),
+    );
+    assert!(
+        matches!(apply, Err(Limit::Work)) && replay == Err(ReplayError::Limit(Limit::Work)),
+        "completed at zero work: compose={}, replay={replay:?}",
+        matches!(apply, Ok(Composition::Composed(_))),
+    );
+}

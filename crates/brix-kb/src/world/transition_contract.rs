@@ -1873,22 +1873,20 @@ impl Const {
 // UTF-8 bytes (D-CMP-1: "Str (byte order)"). Unparsable Int text (only
 // reachable by bypassing `Const::new`) sorts before every valid Int, then
 // by bytes.
+pub(crate) fn compare_const_text(sort: &Sort, left: &str, right: &str) -> Ordering {
+    if matches!(sort, Sort::Attr { ty: Attr::Int }) {
+        let int = |s: &str| s.parse::<i64>().ok();
+        int(left).cmp(&int(right)).then_with(|| left.cmp(right))
+    } else {
+        left.cmp(right)
+    }
+}
+
 impl Ord for Const {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.sort.cmp(&other.sort).then_with(|| {
-            if matches!(self.sort, Sort::Attr { ty: Attr::Int }) {
-                let key = |t: &str| t.parse::<i64>().ok();
-                match (key(&self.text), key(&other.text)) {
-                    (Some(a), Some(b)) => a.cmp(&b),
-                    (None, Some(_)) => Ordering::Less,
-                    (Some(_), None) => Ordering::Greater,
-                    (None, None) => Ordering::Equal,
-                }
-                .then_with(|| self.text.as_bytes().cmp(other.text.as_bytes()))
-            } else {
-                self.text.as_bytes().cmp(other.text.as_bytes())
-            }
-        })
+        self.sort
+            .cmp(&other.sort)
+            .then_with(|| compare_const_text(&self.sort, &self.text, &other.text))
     }
 }
 

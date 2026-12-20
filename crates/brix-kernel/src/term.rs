@@ -326,7 +326,7 @@ fn subst_prop(prop: &Prop, replacement: &ObjectTerm, depth: usize) -> Prop {
         ),
         Prop::Preserves(w, motive) => Prop::Preserves(
             subst_obj(w, replacement, depth),
-            Box::new(subst_prop(motive, replacement, depth)),
+            Box::new(subst_prop(motive, replacement, depth + 1)),
         ),
     }
 }

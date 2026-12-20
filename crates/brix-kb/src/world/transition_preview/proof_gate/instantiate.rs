@@ -7,15 +7,16 @@
 use super::prop::{Formula, ProofLimits, PropOp, PropScalar, PropTerm, Scope, VarRef};
 use super::wire::{GateBinding, KernelProof, Locus, Polarity, Reads, Side};
 use super::ProofGateRole;
-use crate::world::transition_contract::Ref;
+use crate::world::transition_contract::{canonical_json, doc_digest_of_bytes, Doc, Ref};
 use crate::world::transition_preview::{
-    publication::document_digest, result_digest, AttrType, PreviewError, RowId, Rows, Schema,
+    result_digest, AttrType, PreviewError, RowId, Rows, Schema,
 };
 use crate::world::WorldKey;
 use brix_canon::{CanonWriter, Canonical, Date, Digest, Domain};
 use brix_kernel::{
-    check_gate_term, cmp_pred, scalar_id, Budget, ExplicitTerm, ObjectTerm, Prop, Scalar, ScalarOp,
-    TermKind, Verdict, GATE_PROFILE_V1, NO_AXIOMS_PROFILE_V1, PROOF_REGIME_PROFILE_V1,
+    check_gate_term, cmp_pred, scalar_id, Budget, ExplicitTerm, ObjectTerm, Prop,
+    ResourceBudgetReason, Scalar, ScalarOp, TermKind, Verdict, GATE_PROFILE_V1,
+    NO_AXIOMS_PROFILE_V1, PROOF_REGIME_PROFILE_V1,
 };
 use brix_semantic::{
     encode_context_model_v2, ArtifactRefV2, ContextDimensionsV2, ContextId, ContextModelV2,
@@ -54,7 +55,12 @@ impl Judged {
 }
 
 pub fn formula_digest(formula: &Formula) -> Result<Digest, PreviewError> {
-    document_digest(FORMULA_TAG, formula)
+    let bytes = canonical_json(&Doc {
+        format: FORMULA_TAG.into(),
+        body: formula,
+    })
+    .map_err(|error| PreviewError::Document(error.to_string()))?;
+    Ok(doc_digest_of_bytes(FORMULA_TAG, &bytes))
 }
 
 pub fn side_of(role: ProofGateRole) -> Side {
@@ -65,17 +71,24 @@ pub fn side_of(role: ProofGateRole) -> Side {
 }
 
 pub fn program_bytes(b: &GateBinding) -> Vec<u8> {
-    let mut program = CanonWriter::new();
-    program.write_tag(PROGRAM_KIND);
-    program.write_bytes(b.ids.schema.as_bytes());
-    program.write_bytes(b.ids.policy.as_bytes());
-    program.write_bytes(b.ids.program.as_bytes());
-    program.write_bytes(b.gate_program.as_bytes());
-    program.finish()
+    canonical_json(&Doc {
+        format: PROGRAM_KIND.into(),
+        body: serde_json::json!({
+            "schema": b.ids.schema.to_hex(),
+            "policy": b.ids.policy.to_hex(),
+            "managed_program": b.ids.program.to_hex(),
+            "gate_program": b.gate_program.to_hex(),
+        }),
+    })
+    .expect("gate program summaries contain only canonical digest strings")
 }
 
 pub fn binding_bytes(b: &GateBinding) -> Vec<u8> {
-    serde_json::to_vec(b).unwrap_or_default()
+    canonical_json(&Doc {
+        format: BINDING_KIND.into(),
+        body: b,
+    })
+    .expect("gate bindings have a canonical JSON representation")
 }
 
 pub fn binding_digest(b: &GateBinding) -> Digest {
@@ -203,7 +216,13 @@ impl Eval<'_> {
             .input
             .rows
             .get(row)
-            .and_then(|fields| fields.get(field))
+            .and_then(|fields| {
+                if field == self.input.schema.relations[&row.relation].key_field {
+                    Some(&row.key)
+                } else {
+                    fields.get(field)
+                }
+            })
             .ok_or_else(|| {
                 Fail::Unresolved(format!(
                     "missing {}.{}.{} at the judged world",
@@ -229,15 +248,21 @@ impl Eval<'_> {
                         .map_err(|_| Fail::Unresolved("malformed date literal".into()))?,
                 ),
             }),
-            PropTerm::Fixed { row, field } => self.read(row.clone(), &[], field),
+            PropTerm::Fixed { row, field } => self.read(row.clone(), &[], field, true),
             PropTerm::Field { var, arrows, field } => {
                 let start = self.var(var)?.clone();
-                self.read(start, arrows, field)
+                self.read(start, arrows, field, false)
             }
         }
     }
 
-    fn read(&mut self, start: RowId, arrows: &[String], field: &str) -> Result<Scalar, Fail> {
+    fn read(
+        &mut self,
+        start: RowId,
+        arrows: &[String],
+        field: &str,
+        fixed: bool,
+    ) -> Result<Scalar, Fail> {
         let schema = self.input.schema;
         let mut at = start;
         for arrow in arrows {
@@ -253,7 +278,7 @@ impl Eval<'_> {
             };
         }
         let decl = &schema.relations[&at.relation];
-        if field == decl.key_field {
+        if field == decl.key_field && !fixed {
             return Ok(Scalar::Str(at.key));
         }
         let text = self.lookup(&at, field)?;
@@ -275,34 +300,39 @@ impl Eval<'_> {
     }
 
     fn extent(&mut self, scope: &Scope) -> Result<Vec<RowId>, Fail> {
-        let items: Vec<RowId> = match scope {
-            Scope::All { relation } => self
-                .input
-                .rows
-                .keys()
-                .filter(|id| id.relation == *relation)
-                .cloned()
-                .collect(),
+        let (relation, incoming) = match scope {
+            Scope::All { relation } => (relation, None),
             Scope::Incoming {
                 relation,
                 arrow,
                 target,
-            } => {
-                let key = self.var(target)?.key.clone();
-                self.input
-                    .rows
-                    .iter()
-                    .filter(|(id, f)| id.relation == *relation && f.get(arrow) == Some(&key))
-                    .map(|(id, _)| id.clone())
-                    .collect()
-            }
+            } => (relation, Some((arrow, self.var(target)?.key.clone()))),
+        };
+        let mut items = Vec::new();
+        let lower = RowId {
+            relation: relation.clone(),
+            key: String::new(),
         };
         self.extents += 1;
-        self.extent_rows += items.len() as u64;
-        if self.extent_rows > u64::from(self.input.limits.extent_rows) {
-            return Err(Fail::Limit("extent_rows"));
+        self.spend(1)?;
+        for (row, fields) in self
+            .input
+            .rows
+            .range(lower..)
+            .take_while(|(id, _)| id.relation == *relation)
+        {
+            self.spend(1)?;
+            if incoming
+                .as_ref()
+                .is_none_or(|(arrow, key)| fields.get(*arrow) == Some(key))
+            {
+                if self.extent_rows >= u64::from(self.input.limits.extent_rows) {
+                    return Err(Fail::Limit("extent_rows"));
+                }
+                self.extent_rows += 1;
+                items.push(row.clone());
+            }
         }
-        self.spend(items.len() as u64 + 1)?;
         // Empty extents are recorded exactly like populated ones.
         self.reads.write_tag("extent");
         match scope {
@@ -646,7 +676,7 @@ pub fn judge_with(
         tweak
             .kernel_steps
             .unwrap_or(policy_steps.min(meter.max_steps)),
-        (input.limits.depth as usize).min(meter.max_depth.max(1)),
+        (input.limits.depth as usize).min(meter.max_depth),
     );
     // `check_gate_term` returning Ok only means it ran: the inner verdict decides.
     let verdict = check_gate_term(
@@ -662,12 +692,24 @@ pub fn judge_with(
     .into_verdict();
     let certificate = match verdict {
         Verdict::Accepted(c) => c,
-        Verdict::ResourceExhausted(_) => {
-            return Err(if policy_steps <= meter.max_steps {
-                inconclusive(&binding.gate, "proof limit exceeded: steps")
-            } else {
-                PreviewError::BudgetExceeded
-            })
+        Verdict::ResourceExhausted(reason) => {
+            let policy_limited = match reason {
+                ResourceBudgetReason::StepLimitExceeded if policy_steps <= meter.max_steps => {
+                    Some("steps")
+                }
+                ResourceBudgetReason::DepthLimitExceeded
+                    if input.limits.depth as usize <= meter.max_depth =>
+                {
+                    Some("depth")
+                }
+                _ => None,
+            };
+            return Err(match policy_limited {
+                Some(which) => {
+                    inconclusive(&binding.gate, format!("proof limit exceeded: {which}"))
+                }
+                None => PreviewError::BudgetExceeded,
+            });
         }
         _ => return Err(PreviewError::InvalidRecord),
     };

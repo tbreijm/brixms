@@ -17,7 +17,7 @@ use brix_lower::audit_bundle::check_finite_decision_audit_input_bundle_from_modu
 use brix_lower::finite_decision::{
     produce_finite_decision_audit_input_bundle_v1, FiniteDecisionRuntime, FINITE_DECISION_PROFILE,
 };
-use brix_lower::input::{InputSnapshot, InputValue};
+use brix_lower::input::InputSnapshot;
 use brix_lower::l3::PlanLimitsV1;
 use brix_lower::l3_v2::L3ValueV2;
 use serde::{Deserialize, Serialize};
@@ -54,31 +54,34 @@ pub fn profile_ref() -> Ref {
     }
 }
 
-fn scalar(ty: AttrType) -> Option<GateScalar> {
+fn scalar(ty: AttrType) -> GateScalar {
     match ty {
-        AttrType::Str | AttrType::Date => Some(GateScalar::Str),
-        AttrType::Int => Some(GateScalar::Int),
-        AttrType::Bool => Some(GateScalar::Bool),
+        AttrType::Str => GateScalar::Str,
+        AttrType::Date => GateScalar::Date,
+        AttrType::Int => GateScalar::Int,
+        AttrType::Bool => GateScalar::Bool,
     }
 }
 
-fn as_gate(req: &DecisionRequirement, relation: &str) -> Result<DecisionGate, PreviewError> {
-    let mut inputs = BTreeMap::new();
-    for (alias, input) in &req.inputs {
-        inputs.insert(
-            alias.clone(),
-            GateInput {
-                snapshot: GateSnapshot::Parent,
-                source: input.read.clone(),
-                ty: scalar(input.ty).ok_or(PreviewError::InvalidSchema)?,
-            },
-        );
-    }
-    Ok(DecisionGate {
+fn as_gate(req: &DecisionRequirement, relation: &str) -> DecisionGate {
+    DecisionGate {
         on: GateTrigger::Remove(relation.to_owned()),
         source: req.source.clone(),
-        inputs,
-    })
+        inputs: req
+            .inputs
+            .iter()
+            .map(|(alias, input)| {
+                (
+                    alias.clone(),
+                    GateInput {
+                        snapshot: GateSnapshot::Parent,
+                        source: input.read.clone(),
+                        ty: scalar(input.ty),
+                    },
+                )
+            })
+            .collect(),
+    }
 }
 
 impl DecisionRequirement {
@@ -126,7 +129,7 @@ impl DecisionRequirement {
                     GateScalar::Int
                 }
             };
-            let declared = scalar(input.ty).ok_or(PreviewError::InvalidSchema)?;
+            let declared = scalar(input.ty);
             if std::mem::discriminant(&expected) != std::mem::discriminant(&declared) {
                 return Err(PreviewError::InvalidSchema);
             }
@@ -134,7 +137,7 @@ impl DecisionRequirement {
         let relation = subject
             .or_else(|| schema.relations.keys().next().map(String::as_str))
             .ok_or(PreviewError::InvalidSchema)?;
-        let gate = as_gate(self, relation)?;
+        let gate = as_gate(self, relation);
         compile(name, &gate).map(|_| ())
     }
 
@@ -184,7 +187,7 @@ pub fn judge(i: &DecisionInputs<'_>, meter: &mut Budget) -> Result<DecisionJudge
         .map(|s| s.relation.as_str())
         .or_else(|| i.schema.relations.keys().next().map(String::as_str))
         .ok_or(PreviewError::InvalidSchema)?;
-    let gate = as_gate(i.requirement, relation)?;
+    let gate = as_gate(i.requirement, relation);
     let (module, plan) = compile(name, &gate)?;
     let cost = i
         .rows
@@ -201,6 +204,7 @@ pub fn judge(i: &DecisionInputs<'_>, meter: &mut Budget) -> Result<DecisionJudge
     let mut footprint = CanonWriter::new();
     footprint.write_tag("brix.world.gate-reads@1");
     let mut lookups = 0u64;
+    let mut extents = 0u64;
     for (alias, input) in &i.requirement.inputs {
         let (raw, visited) = read_raw(i.schema, i.rows, &input.read, subject)
             .map_err(|why| unavailable(name, format!("{alias}: {why}")))?;
@@ -211,21 +215,18 @@ pub fn judge(i: &DecisionInputs<'_>, meter: &mut Budget) -> Result<DecisionJudge
             footprint.write_str(&row.relation);
             footprint.write_str(&row.key);
         }
-        let value = match scalar(input.ty) {
-            Some(GateScalar::Str) => Some(InputValue::Str(raw.clone())),
-            Some(GateScalar::Int) => raw
-                .parse::<i64>()
-                .ok()
-                .filter(|v| v.to_string() == raw)
-                .map(InputValue::Int),
-            Some(GateScalar::Bool) => match raw.as_str() {
-                "true" => Some(InputValue::Bool(true)),
-                "false" => Some(InputValue::Bool(false)),
-                _ => None,
-            },
-            None => None,
+        if let GateSource::IncomingCount { relation, arrow } = &input.read {
+            let target = subject.ok_or(PreviewError::InvalidSchema)?;
+            extents += 1;
+            footprint.write_tag("incoming");
+            footprint.write_str(relation);
+            footprint.write_str(arrow);
+            footprint.write_str(&target.relation);
+            footprint.write_str(&target.key);
         }
-        .ok_or_else(|| unavailable(name, format!("invalid scalar for {alias}")))?;
+        let value = scalar(input.ty)
+            .parse(&raw)
+            .ok_or_else(|| unavailable(name, format!("invalid scalar for {alias}")))?;
         shard.insert(alias.clone(), format!("{:?}:{raw}", input.ty));
         values.insert(alias.clone(), value);
     }
@@ -296,7 +297,7 @@ pub fn judge(i: &DecisionInputs<'_>, meter: &mut Budget) -> Result<DecisionJudge
         },
         reads: Reads {
             footprint: footprint.digest(Domain::Value),
-            extents: 0,
+            extents,
             lookups,
         },
     })

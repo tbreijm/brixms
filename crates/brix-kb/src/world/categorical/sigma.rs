@@ -280,7 +280,6 @@ pub fn sigma_ordered(
             .map(|(id, r)| super::delta::row_bytes(id, Some(r)))
             .sum::<u64>()
     );
-    meter!(Limit::Nulls, src.len() as u64);
     let mut base = Vec::with_capacity(src.len());
     let mut first = Vec::with_capacity(src.len());
     let mut total = 0usize;
@@ -297,6 +296,10 @@ pub fn sigma_ordered(
         total += list.len();
     }
     meter!(Limit::Work, total as u64);
+    let _terms = match m.reserve(Limit::Nulls, total as u64) {
+        Ok(lease) => lease,
+        Err(limit) => return Ok(Run::Unfinished(mapping_stop(limit, f, i, "sigma"))),
+    };
     // term id = base[s] + (rec - first[s])
     let mut term_info: Vec<(usize, usize)> = Vec::with_capacity(total); // (source idx, rec)
     for (s, (id, _)) in src.iter().enumerate() {
@@ -441,6 +444,10 @@ pub fn sigma_ordered(
         }
     }
     meter!(Limit::Work, total as u64);
+    let _terms = match m.reserve(Limit::Nulls, total as u64) {
+        Ok(lease) => lease,
+        Err(limit) => return Ok(Run::Unfinished(mapping_stop(limit, f, i, "sigma"))),
+    };
     // Scalars: source attributes fix classes; a class forced to two constants
     // is a witnessed conflict.
     let mut canon: Vec<(&RowId, &BTreeMap<String, String>)> = rows.iter().collect();

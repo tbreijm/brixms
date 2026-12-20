@@ -317,7 +317,10 @@ impl PathTable {
                         index.get(&(u.start.clone(), lp)),
                         index.get(&(u.start.clone(), rp)),
                     ) {
-                        uf.union(*a, *b);
+                        if uf.find(*a) != uf.find(*b) {
+                            m.charge(Limit::Unions, 1)?;
+                            uf.union(*a, *b);
+                        }
                     }
                 }
             }

@@ -3312,6 +3312,7 @@ fn vml_fixture(
     let rows: Rows = ["t1", "t2"].iter().map(|t| track_row(t)).collect();
     let gref = doc_ref(&goal).unwrap();
     let input = ChaseInput {
+        schema: &mc_schema(),
         st: &goal.spec.st,
         origin: &rows,
         dest: &rows,
@@ -3337,6 +3338,7 @@ fn vml(
     log: &MigrateLog,
 ) -> bool {
     let input = ChaseInput {
+        schema: &mc_schema(),
         st: &goal.spec.st,
         origin: rows,
         dest: rows,

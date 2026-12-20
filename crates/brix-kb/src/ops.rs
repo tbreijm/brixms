@@ -242,6 +242,23 @@ pub fn read_head(root: &Path) -> Result<Head, KbError> {
 }
 
 pub fn read_revision(root: &Path, seq: u64) -> Result<RevisionRecord, KbError> {
+    let head = read_head(root)?;
+    read_committed_revision(root, seq, &head)
+}
+
+/// Read at one observed commit boundary. Files beyond it can have been
+/// written by a transaction that has yet to publish its HEAD.
+pub(crate) fn read_committed_revision(
+    root: &Path,
+    seq: u64,
+    head: &Head,
+) -> Result<RevisionRecord, KbError> {
+    if seq == 0 || seq > head.seq {
+        return Err(KbError::usage(
+            "kb-revision-not-found",
+            format!("revision {seq} not found"),
+        ));
+    }
     let path = paths::revision_file(root, seq);
     let bytes = std::fs::read(&path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
@@ -307,6 +324,25 @@ fn store_snapshot(root: &Path, snapshot: &InputSnapshot) -> Result<(), KbError> 
     )
 }
 
+fn load_recorded_plan(
+    root: &Path,
+    record: &RevisionRecord,
+    package_paths: &[PathBuf],
+) -> Result<FiniteDecisionPlan, KbError> {
+    let source = read_stored_program(root, record.program_id.digest())?;
+    let plan = pipeline::load_plan(&source, package_paths)?;
+    if pipeline::program_id(&plan) != record.program_id {
+        return Err(KbError::unknown(
+            "kb-verify-program-id-mismatch",
+            format!(
+                "revision {}: resolved program differs from the recorded program id",
+                record.seq
+            ),
+        ));
+    }
+    Ok(plan)
+}
+
 /// Read the stored program and snapshot for a revision record, load the plan,
 /// and replay it. Used by every read-only op (`log`, `show`, `diff`, `audit`).
 pub fn load_and_replay(
@@ -314,8 +350,7 @@ pub fn load_and_replay(
     record: &RevisionRecord,
     package_paths: &[PathBuf],
 ) -> Result<(FiniteDecisionPlan, InputSnapshot, ReplayResult), KbError> {
-    let source = read_stored_program(root, record.program_id.digest())?;
-    let plan = pipeline::load_plan(&source, package_paths)?;
+    let plan = load_recorded_plan(root, record, package_paths)?;
     let snapshot = read_stored_snapshot(root, record.snapshot_id.digest())?;
     let replay = pipeline::replay(&plan, &snapshot)?;
     Ok((plan, snapshot, replay))
@@ -487,10 +522,9 @@ pub fn assert_inputs(
     let _lock = LockGuard::acquire(root)?;
     read_manifest(root)?;
     let head = read_head(root)?;
-    let parent = read_revision(root, head.seq)?;
+    let parent = read_committed_revision(root, head.seq, &head)?;
 
-    let source = read_stored_program(root, parent.program_id.digest())?;
-    let plan = pipeline::load_plan(&source, package_paths)?;
+    let plan = load_recorded_plan(root, &parent, package_paths)?;
     let base_snapshot = read_stored_snapshot(root, parent.snapshot_id.digest())?;
 
     let asserted = load_input_snapshot_from_paths(input_paths, &InputLimits::default())
@@ -554,10 +588,9 @@ pub fn retract_inputs(
     let _lock = LockGuard::acquire(root)?;
     read_manifest(root)?;
     let head = read_head(root)?;
-    let parent = read_revision(root, head.seq)?;
+    let parent = read_committed_revision(root, head.seq, &head)?;
 
-    let source = read_stored_program(root, parent.program_id.digest())?;
-    let plan = pipeline::load_plan(&source, package_paths)?;
+    let plan = load_recorded_plan(root, &parent, package_paths)?;
     let base_snapshot = read_stored_snapshot(root, parent.snapshot_id.digest())?;
 
     let mut values = base_snapshot.values().clone();
@@ -615,7 +648,7 @@ pub fn set_program(
     let _lock = LockGuard::acquire(root)?;
     read_manifest(root)?;
     let head = read_head(root)?;
-    let parent = read_revision(root, head.seq)?;
+    let parent = read_committed_revision(root, head.seq, &head)?;
     let base_snapshot = read_stored_snapshot(root, parent.snapshot_id.digest())?;
 
     let new_source = pipeline::read_program_source(new_program_path)?;
@@ -677,7 +710,7 @@ pub fn log(root: &Path, package_paths: &[PathBuf]) -> Result<Vec<OpOutcome>, KbE
     let head = read_head(root)?;
     let mut out = Vec::with_capacity(head.seq as usize);
     for seq in 1..=head.seq {
-        let record = read_revision(root, seq)?;
+        let record = read_committed_revision(root, seq, &head)?;
         let (plan, _snapshot, replay) = load_and_replay(root, &record, package_paths)?;
         out.push(OpOutcome {
             record,
@@ -695,11 +728,9 @@ pub fn show(
     package_paths: &[PathBuf],
 ) -> Result<OpOutcome, KbError> {
     read_manifest(root)?;
-    let seq = match rev {
-        Some(s) => s,
-        None => read_head(root)?.seq,
-    };
-    let record = read_revision(root, seq)?;
+    let head = read_head(root)?;
+    let seq = rev.unwrap_or(head.seq);
+    let record = read_committed_revision(root, seq, &head)?;
     let (plan, _snapshot, replay) = load_and_replay(root, &record, package_paths)?;
     Ok(OpOutcome {
         record,
@@ -829,7 +860,7 @@ pub fn verify(root: &Path, package_paths: &[PathBuf]) -> Result<VerifyReport, Kb
     let mut expected_parent: Option<Digest> = None;
 
     for seq in 1..=head.seq {
-        let record = read_revision(root, seq)?;
+        let record = read_committed_revision(root, seq, &head)?;
         if record.seq != seq {
             return Err(KbError::unknown(
                 "kb-verify-seq-mismatch",
@@ -846,17 +877,7 @@ pub fn verify(root: &Path, package_paths: &[PathBuf]) -> Result<VerifyReport, Kb
             ));
         }
 
-        let source = read_stored_program(root, record.program_id.digest())?;
-        let plan = pipeline::load_plan(&source, package_paths)?;
-        let recomputed_program_id = pipeline::program_id(&plan);
-        if recomputed_program_id != record.program_id {
-            return Err(KbError::unknown(
-                "kb-verify-program-id-mismatch",
-                format!(
-                    "revision {seq}: stored program source no longer hashes to the recorded program id (the program file was edited)"
-                ),
-            ));
-        }
+        let plan = load_recorded_plan(root, &record, package_paths)?;
 
         let snapshot = read_stored_snapshot(root, record.snapshot_id.digest())?;
         if snapshot.id() != record.snapshot_id {

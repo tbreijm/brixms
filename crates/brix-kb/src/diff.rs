@@ -101,8 +101,9 @@ pub fn diff(
     package_paths: &[PathBuf],
 ) -> Result<DiffReport, KbError> {
     ops::read_manifest(root)?;
-    let record_a = ops::read_revision(root, rev_a)?;
-    let record_b = ops::read_revision(root, rev_b)?;
+    let head = ops::read_head(root)?;
+    let record_a = ops::read_committed_revision(root, rev_a, &head)?;
+    let record_b = ops::read_committed_revision(root, rev_b, &head)?;
     let (plan_a, snapshot_a, replay_a) = ops::load_and_replay(root, &record_a, package_paths)?;
     let (plan_b, snapshot_b, replay_b) = ops::load_and_replay(root, &record_b, package_paths)?;
 

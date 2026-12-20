@@ -204,7 +204,7 @@ impl Ev<'_> {
             .ok_or_else(|| Stop::Unresolved(format!("missing {}.{}.{field}", row.0, row.1)))
     }
 
-    fn read(&mut self, start: Row, arrows: &[J], field: &str) -> Result<Sc, Stop> {
+    fn read(&mut self, start: Row, arrows: &[J], field: &str, fixed: bool) -> Result<Sc, Stop> {
         let mut at = start;
         for a in arrows {
             let J::Str(a) = a else {
@@ -229,6 +229,14 @@ impl Ev<'_> {
             .get(&at.0)
             .ok_or_else(|| Stop::Unresolved(format!("unknown relation {}", at.0)))?;
         if field == rel.key_field {
+            if fixed {
+                if !self.work.charge(1) {
+                    return Err(Stop::Work);
+                }
+                if !self.rows.contains_key(&at) {
+                    return unresolved(format!("row {}.{} is absent", at.0, at.1));
+                }
+            }
             return Ok(Sc::Str(at.1));
         }
         let ty = rel.attributes.get(field).copied().unwrap_or(Ty::Str);
@@ -276,7 +284,7 @@ impl Ev<'_> {
                 else {
                     return unresolved(format!("{path}: malformed fixed row"));
                 };
-                self.read((rel.clone(), key.clone()), &[], field)
+                self.read((rel.clone(), key.clone()), &[], field, true)
             }
             Some(J::Str(k)) if k == "field" => {
                 let (Some(var), Some(J::Arr(arrows)), Some(J::Str(field))) =
@@ -285,40 +293,47 @@ impl Ev<'_> {
                     return unresolved(format!("{path}: malformed field term"));
                 };
                 let start = self.var(var, path)?;
-                self.read(start, arrows, field)
+                self.read(start, arrows, field, false)
             }
             _ => unresolved(format!("{path}: unknown term")),
         }
     }
 
     fn extent(&mut self, scope: &J, path: &str) -> Result<Vec<Row>, Stop> {
-        let items: Vec<Row> = match (scope.get("kind"), scope.get("relation")) {
-            (Some(J::Str(k)), Some(J::Str(rel))) if k == "all" => self
-                .rows
-                .keys()
-                .filter(|(r, _)| r == rel)
-                .cloned()
-                .collect(),
-            (Some(J::Str(k)), Some(J::Str(rel))) if k == "incoming" => {
+        let relation = str_of(scope.get("relation"), path)
+            .map_err(|error| Stop::Unresolved(error.to_string()))?;
+        let incoming = match scope.get("kind") {
+            Some(J::Str(k)) if k == "all" => None,
+            Some(J::Str(k)) if k == "incoming" => {
                 let (Some(J::Str(arrow)), Some(target)) = (scope.get("arrow"), scope.get("target"))
                 else {
                     return unresolved(format!("{path}: malformed incoming scope"));
                 };
-                let key = self.var(target, path)?.1;
-                self.rows
-                    .iter()
-                    .filter(|((r, _), f)| r == rel && f.get(arrow) == Some(&key))
-                    .map(|(id, _)| id.clone())
-                    .collect()
+                Some((arrow, self.var(target, path)?.1))
             }
             _ => return unresolved(format!("{path}: unknown scope")),
         };
-        self.extent_seen += items.len() as u64;
-        if self.extent_seen > self.extent_cap {
-            return Err(Stop::Extent);
-        }
-        if !self.work.charge(1 + items.len() as u64) {
+        if !self.work.charge(1) {
             return Err(Stop::Work);
+        }
+        let mut items = Vec::new();
+        for (row, fields) in self.rows.range((relation.to_owned(), String::new())..) {
+            if row.0 != relation {
+                break;
+            }
+            if !self.work.charge(1) {
+                return Err(Stop::Work);
+            }
+            if incoming
+                .as_ref()
+                .is_none_or(|(arrow, key)| fields.get(*arrow) == Some(key))
+            {
+                if self.extent_seen >= self.extent_cap {
+                    return Err(Stop::Extent);
+                }
+                self.extent_seen += 1;
+                items.push(row.clone());
+            }
         }
         Ok(items)
     }

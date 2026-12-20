@@ -100,6 +100,26 @@ pub enum GateScalar {
     Str,
     Int,
     Bool,
+    Date,
+}
+
+impl GateScalar {
+    pub(super) fn parse(self, raw: &str) -> Option<InputValue> {
+        match self {
+            Self::Str => Some(InputValue::Str(raw.to_owned())),
+            Self::Date => brix_canon::Date::parse_iso(raw).ok().map(InputValue::Date),
+            Self::Int => raw
+                .parse::<i64>()
+                .ok()
+                .filter(|value| value.to_string() == raw)
+                .map(InputValue::Int),
+            Self::Bool => match raw {
+                "true" => Some(InputValue::Bool(true)),
+                "false" => Some(InputValue::Bool(false)),
+                _ => None,
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -172,6 +192,10 @@ pub(super) fn validate(schema: &Schema) -> Result<(), PreviewError> {
                     GateScalar::Int
                 }
             };
+            let expected = match expected {
+                GateScalar::Date => GateScalar::Str,
+                other => other,
+            };
             if std::mem::discriminant(&expected) != std::mem::discriminant(&input.ty) {
                 return Err(PreviewError::InvalidSchema);
             }
@@ -194,7 +218,8 @@ pub(super) fn field_type(
         return Ok(GateScalar::Str);
     }
     match relation.attributes.get(field) {
-        Some(AttrType::Str | AttrType::Date) => Ok(GateScalar::Str),
+        Some(AttrType::Str) => Ok(GateScalar::Str),
+        Some(AttrType::Date) => Ok(GateScalar::Date),
         Some(AttrType::Int) => Ok(GateScalar::Int),
         Some(AttrType::Bool) => Ok(GateScalar::Bool),
         None => Err(PreviewError::InvalidSchema),
@@ -411,6 +436,7 @@ pub(super) fn compile(
                         GateScalar::Bool => L3ValueType::Bool,
                         GateScalar::Int => L3ValueType::Int,
                         GateScalar::Str => L3ValueType::Str,
+                        GateScalar::Date => L3ValueType::Date,
                     }
             })
         })
@@ -440,20 +466,10 @@ fn evaluate(
         let raw = read_input(schema, before, after, gate, binding, row)
             .map_err(|reason| unavailable(name, format!("{alias}: {reason}{suffix}")))?;
         let raw = raw.as_str();
-        let value = match binding.ty {
-            GateScalar::Str => Some(InputValue::Str(raw.to_owned())),
-            GateScalar::Int => raw
-                .parse::<i64>()
-                .ok()
-                .filter(|value| value.to_string() == raw)
-                .map(InputValue::Int),
-            GateScalar::Bool => match raw {
-                "true" => Some(InputValue::Bool(true)),
-                "false" => Some(InputValue::Bool(false)),
-                _ => None,
-            },
-        }
-        .ok_or_else(|| unavailable(name, format!("invalid scalar for {alias}{suffix}")))?;
+        let value = binding
+            .ty
+            .parse(raw)
+            .ok_or_else(|| unavailable(name, format!("invalid scalar for {alias}{suffix}")))?;
         values.insert(alias.clone(), value);
     }
     let inputs = InputSnapshot::from_values(values);

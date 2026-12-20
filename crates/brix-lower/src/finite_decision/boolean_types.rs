@@ -9,7 +9,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use super::plan::{FiniteDecisionLowerError as Error, FiniteDecisionPlan, MAX_EXPR_DEPTH};
+use super::plan::{
+    FiniteDecisionContract, FiniteDecisionLowerError as Error, FiniteDecisionPlan, MAX_EXPR_DEPTH,
+};
 use crate::l3_v2::{
     ArithOpV2, FoldOpV2, L3ExprV2 as Expr, L3PatternV2, L3SchemaBody, L3ValueType, NumericBuiltinV2,
 };
@@ -425,19 +427,28 @@ impl Checker<'_> {
         })
     }
 
-    /// The element shape of a list-typed shape, or [`Type::Unknown`] when
-    /// `shape` is not statically known to be a list (for example, a bare
-    /// reference to a declared `List<T>` input — the runtime type category
-    /// there is the flat `L3ValueType::List` marker, which carries no element
-    /// shape). Never an error: an unresolved element shape still lets every
-    /// downstream check pass permissively, exactly like [`unknown`] elsewhere
-    /// in this module, and the evaluator's own [`crate::l3_v2::EvalFault`]
-    /// checks remain the defensive boundary.
-    fn list_element(&self, shape: &Shape) -> Shape {
-        match shape.as_ref() {
+    fn contract_shape(&self, contract: &FiniteDecisionContract) -> Shape {
+        contract
+            .schema_ty
+            .as_ref()
+            .map(|ty| self.schema_shape(ty))
+            .unwrap_or_else(|| known(contract.ty.clone()))
+    }
+
+    /// Keep the element type of every statically known list alternative.
+    fn list_element(&mut self, shape: &Shape, depth: usize) -> Result<Shape, Error> {
+        Ok(match shape.as_ref() {
             Type::List(elem) => elem.clone(),
+            Type::Either(options) => {
+                self.charge(depth)?;
+                let elements = options
+                    .iter()
+                    .map(|option| self.list_element(option, depth + 1))
+                    .collect::<Result<_, _>>()?;
+                Arc::new(Type::Either(elements))
+            }
             _ => unknown(),
-        }
+        })
     }
 
     fn field(&mut self, base: &Shape, field: &str, depth: usize) -> Result<Shape, Error> {
@@ -704,7 +715,7 @@ impl Checker<'_> {
                         param
                             .contract
                             .as_ref()
-                            .map(|c| known(c.ty.clone()))
+                            .map(|c| self.contract_shape(c))
                             .unwrap_or(shape),
                     );
                 }
@@ -725,7 +736,7 @@ impl Checker<'_> {
                     return Ok(function
                         .ret_contract
                         .as_ref()
-                        .map(|c| known(c.ty.clone()))
+                        .map(|c| self.contract_shape(c))
                         .unwrap_or_else(unknown));
                 }
                 let body = self.expr(&function.body, &locals, next);
@@ -733,7 +744,7 @@ impl Checker<'_> {
                 function
                     .ret_contract
                     .as_ref()
-                    .map(|c| known(c.ty.clone()))
+                    .map(|c| self.contract_shape(c))
                     .unwrap_or(body?)
             }
             Expr::ListLit(_)
@@ -795,7 +806,7 @@ impl Checker<'_> {
                 body,
             } => {
                 let list_shape = self.expr(list, env, next)?;
-                let elem_shape = self.list_element(&list_shape);
+                let elem_shape = self.list_element(&list_shape, next)?;
                 let mut locals = env.clone();
                 locals.insert(binder.clone(), elem_shape);
                 let body_shape = self.expr(body, &locals, next)?;
@@ -816,7 +827,7 @@ impl Checker<'_> {
             }
             Expr::Filter { list, binder, cond } => {
                 let list_shape = self.expr(list, env, next)?;
-                let elem_shape = self.list_element(&list_shape);
+                let elem_shape = self.list_element(&list_shape, next)?;
                 let mut locals = env.clone();
                 locals.insert(binder.clone(), elem_shape.clone());
                 let cond_shape = self.expr(cond, &locals, next)?;
@@ -825,7 +836,7 @@ impl Checker<'_> {
             }
             Expr::Map { list, binder, body } => {
                 let list_shape = self.expr(list, env, next)?;
-                let elem_shape = self.list_element(&list_shape);
+                let elem_shape = self.list_element(&list_shape, next)?;
                 let mut locals = env.clone();
                 locals.insert(binder.clone(), elem_shape);
                 let body_shape = self.expr(body, &locals, next)?;
@@ -839,7 +850,7 @@ impl Checker<'_> {
                 let mut locals = env.clone();
                 for (binder, source) in generators {
                     let source_shape = self.expr(source, &locals, next)?;
-                    let elem_shape = self.list_element(&source_shape);
+                    let elem_shape = self.list_element(&source_shape, next)?;
                     locals.insert(binder.clone(), elem_shape);
                 }
                 if let Some(w) = where_clause {
@@ -860,13 +871,13 @@ impl Checker<'_> {
             }
             Expr::Distinct(list) => {
                 let list_shape = self.expr(list, env, next)?;
-                let elem_shape = self.list_element(&list_shape);
+                let elem_shape = self.list_element(&list_shape, next)?;
                 Arc::new(Type::List(elem_shape))
             }
             // `only(xs)` is the element itself: same shape, no coercion.
             Expr::Only(list) => {
                 let list_shape = self.expr(list, env, next)?;
-                self.list_element(&list_shape)
+                self.list_element(&list_shape, next)?
             }
             Expr::Ascribe { expr, element } => {
                 let shape = self.expr(expr, env, next)?;
@@ -1004,7 +1015,7 @@ pub(super) fn check(plan: &FiniteDecisionPlan, module: &ast::Module) -> Result<(
                     p.name.clone(),
                     p.contract
                         .as_ref()
-                        .map(|c| known(c.ty.clone()))
+                        .map(|c| checker.contract_shape(c))
                         .unwrap_or_else(unknown),
                 )
             })
@@ -1016,9 +1027,7 @@ pub(super) fn check(plan: &FiniteDecisionPlan, module: &ast::Module) -> Result<(
         .iter()
         .map(|i| {
             let shape = if let Some(list) = &i.list {
-                Arc::new(Type::List(
-                    checker.declared_shape(&ast::Ty::Named(list.element.display_name())),
-                ))
+                Arc::new(Type::List(checker.schema_shape(&list.element)))
             } else {
                 known(i.ty.clone())
             };
@@ -1040,7 +1049,7 @@ pub(super) fn check(plan: &FiniteDecisionPlan, module: &ast::Module) -> Result<(
     for decide in &plan.decides {
         let list_shape = checker.expr(&decide.list, &env, 0)?;
         let mut locals = env.clone();
-        locals.insert(decide.binder.clone(), checker.list_element(&list_shape));
+        locals.insert(decide.binder.clone(), checker.list_element(&list_shape, 0)?);
         for proposal in &decide.proposals {
             checker.expr(&proposal.guard, &locals, 0)?;
             checker.expr(&proposal.value, &locals, 0)?;
@@ -1146,7 +1155,7 @@ fn needs_shape_check(mut pending: Vec<&Expr>, string_possible: bool, date_possib
             | Expr::NumericBuiltin(..)
             | Expr::Arith(ArithOpV2::Div, ..) => return true,
             Expr::Date(_) => return true,
-            Expr::Cmp(..) | Expr::Arith(..) if date_possible => return true,
+            Expr::Cmp(..) | Expr::Arith(..) | Expr::IntDivMod(..) if date_possible => return true,
             Expr::Arith(ArithOpV2::Add, ..) | Expr::Cmp(crate::l3_v2::CmpOpV2::Lt, ..)
                 if string_possible =>
             {

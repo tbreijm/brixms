@@ -166,41 +166,53 @@ pub(crate) fn acceptance_with_gamma_in_profile(
     }
 }
 
-fn obj_term_contains(term: &ObjectTerm, target: &ObjectTerm) -> bool {
-    if term == target {
-        return true;
+/// The opened witness is represented as a constant by this checker. Check
+/// its absence in assumptions and the conclusion, including under binders.
+fn require_fresh_object<'a>(
+    state: &mut CheckerState,
+    target: PropositionId,
+    props: impl IntoIterator<Item = &'a Prop>,
+    position: &'static str,
+) -> Result<(), Verdict> {
+    enum Node<'a> {
+        Prop(&'a Prop),
+        Object(&'a ObjectTerm),
     }
-    match term {
-        ObjectTerm::Compose(g2, g1) => {
-            obj_term_contains(g2, target) || obj_term_contains(g1, target)
-        }
-        ObjectTerm::Tensor(left, right) => {
-            obj_term_contains(left, target) || obj_term_contains(right, target)
-        }
-        ObjectTerm::Id(inner) => obj_term_contains(inner, target),
-        _ => false,
-    }
-}
+    use Node::{Object, Prop as Proposition};
 
-/// Helper to check if an object term `target` occurs free in `prop`.
-fn prop_contains_obj_term(prop: &Prop, target: &ObjectTerm) -> bool {
-    match prop {
-        Prop::Atom(_) => false,
-        Prop::Impl(p1, p2) | Prop::Prod(p1, p2) | Prop::Sum(p1, p2) => {
-            prop_contains_obj_term(p1, target) || prop_contains_obj_term(p2, target)
-        }
-        Prop::Eq(t1, t2) => obj_term_contains(t1, target) || obj_term_contains(t2, target),
-        Prop::Exists(body) => prop_contains_obj_term(body, target),
-        Prop::Applied(_, args) => args.iter().any(|arg| obj_term_contains(arg, target)),
-        Prop::Realizes(w, x, y) => {
-            obj_term_contains(w, target)
-                || obj_term_contains(x, target)
-                || obj_term_contains(y, target)
-        }
-        Prop::Preserves(w, motive) => {
-            obj_term_contains(w, target) || prop_contains_obj_term(motive, target)
+    let mut pending = Vec::new();
+    for prop in props {
+        pending.push(Proposition(prop));
+        while let Some(node) = pending.pop() {
+            state.step()?;
+            match node {
+                Proposition(Prop::Atom(_)) | Object(ObjectTerm::BoundVar(_)) => {}
+                Proposition(Prop::Impl(a, b) | Prop::Prod(a, b) | Prop::Sum(a, b)) => {
+                    pending.extend([Proposition(a), Proposition(b)]);
+                }
+                Proposition(Prop::Eq(a, b)) => pending.extend([Object(a), Object(b)]),
+                Object(ObjectTerm::Compose(a, b) | ObjectTerm::Tensor(a, b)) => {
+                    pending.extend([Object(a), Object(b)]);
+                }
+                Proposition(Prop::Exists(body)) => pending.push(Proposition(body)),
+                Proposition(Prop::Applied(_, args)) => pending.extend(args.iter().map(Object)),
+                Proposition(Prop::Realizes(w, a, b)) => {
+                    pending.extend([Object(w), Object(a), Object(b)]);
+                }
+                Proposition(Prop::Preserves(w, motive)) => {
+                    pending.extend([Object(w), Proposition(motive)]);
+                }
+                Object(ObjectTerm::Id(value)) => pending.push(Object(value)),
+                Object(ObjectTerm::Const(id)) if *id == target => {
+                    return Err(Verdict::Malformed(format!(
+                        "Eigenvariable witness occurs in {position}"
+                    )));
+                }
+                Object(ObjectTerm::Const(_)) => {}
+            }
         }
     }
+    Ok(())
 }
 
 /// Check if `kind` has type `expected` in context `gamma`.
@@ -343,12 +355,16 @@ fn check_rule(
             );
             let fresh_x = ObjectTerm::Const(fresh_id);
 
-            // Eigenvariable freshness: x MUST NOT occur free in expected (conclusion R)
-            if prop_contains_obj_term(expected, &fresh_x) {
-                return Err(Verdict::Malformed(
-                    "Eigenvariable witness escape: eigenvariable occurs free in conclusion".into(),
-                ));
-            }
+            require_fresh_object(
+                state,
+                fresh_id,
+                gamma
+                    .iter()
+                    .map(|(_, prop)| prop)
+                    .chain(std::iter::once(pred.as_ref())),
+                "the assumptions",
+            )?;
+            require_fresh_object(state, fresh_id, [expected], "the conclusion")?;
 
             let hyp_type = instantiate(&pred, &fresh_x);
             gamma.push((proof_var.clone(), hyp_type));
@@ -928,19 +944,22 @@ fn infer_unpack(
     );
     let fresh_x = ObjectTerm::Const(fresh_id);
 
+    require_fresh_object(
+        state,
+        fresh_id,
+        gamma
+            .iter()
+            .map(|(_, prop)| prop)
+            .chain(std::iter::once(pred.as_ref())),
+        "the assumptions",
+    )?;
     let hyp_type = instantiate(&pred, &fresh_x);
     gamma.push((proof_var.clone(), hyp_type));
     let body_type = infer_type(state, gamma, body);
     gamma.pop();
     let body_type = body_type?;
 
-    // Eigenvariable freshness: x MUST NOT occur free in conclusion body_type
-    if prop_contains_obj_term(&body_type, &fresh_x) {
-        return Err(Verdict::Malformed(
-            "Eigenvariable witness escape: eigenvariable occurs free in conclusion".into(),
-        ));
-    }
-
+    require_fresh_object(state, fresh_id, [&body_type], "the conclusion")?;
     Ok(body_type)
 }
 
@@ -1411,6 +1430,25 @@ fn validate_and_digest_identity_witness(
 mod tests {
     use super::*;
     use brix_semantic::{compose_chain, GeneratorId, WitnessId};
+
+    #[test]
+    fn opened_object_must_be_fresh_under_assumption_binders() {
+        let fresh = PropositionId::from_canon(b"witness");
+        let independent = Prop::Exists(Box::new(Prop::Eq(
+            ObjectTerm::BoundVar(0),
+            ObjectTerm::BoundVar(0),
+        )));
+        let dependent = Prop::Exists(Box::new(Prop::Eq(
+            ObjectTerm::Const(fresh),
+            ObjectTerm::BoundVar(0),
+        )));
+        let mut state = CheckerState::new(Budget::new(20, 20));
+        assert!(require_fresh_object(&mut state, fresh, [&independent], "assumptions").is_ok());
+        assert!(matches!(
+            require_fresh_object(&mut state, fresh, [&independent, &dependent], "assumptions"),
+            Err(Verdict::Malformed(_))
+        ));
+    }
 
     #[test]
     fn test_realizes_comp_const_composite_witness_accepted() {

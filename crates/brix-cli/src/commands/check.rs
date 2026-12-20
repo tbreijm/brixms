@@ -80,10 +80,10 @@ pub fn execute_check_with_context(
     };
 
     // Determine if the module is in the finite-decision profile fragment.
-    let has_finite_decision_items = resolved_module
-        .items
-        .iter()
-        .any(|i| matches!(i, Item::Commit(_) | Item::Propose(_) | Item::Input(_)));
+    let has_finite_decision_items = resolved_module.items.iter().any(|i| {
+        matches!(i, Item::Commit(_) | Item::Propose(_) | Item::Input(_))
+            || (!has_world_relational_items && matches!(i, Item::Decide(_)))
+    });
 
     if has_finite_decision_items {
         let mut resolved_module = resolved_module;

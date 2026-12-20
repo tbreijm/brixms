@@ -575,3 +575,348 @@ fn admission_rejects_ill_typed_and_unhygienic_formulas() {
     l.steps = 0;
     assert!(Formula::True.admit(&ctx, &l).is_err());
 }
+
+#[test]
+fn review5_fixed_key_is_a_field_read_in_the_judged_map() {
+    let check = |key: &str, field_name: &str| {
+        let term = PropTerm::Fixed {
+            row: id("motif", key),
+            field: field_name.into(),
+        };
+        let mut f = Fixture::new(
+            cmp(PropOp::Eq, term, lit_s(key)),
+            Rows::from([row(
+                "motif",
+                "m1",
+                &[
+                    ("approved", "false"),
+                    ("rank", "5"),
+                    ("label", "b"),
+                    ("since", "2024-03-01"),
+                ],
+            )]),
+        );
+        f.role = ProofGateRole::Integrity;
+        f.subject = None;
+        f.formula
+            .admit(
+                &AdmitCtx {
+                    schema: &f.schema,
+                    subject: None,
+                    role: f.role,
+                    add: false,
+                },
+                &f.limits,
+            )
+            .unwrap();
+        let mut binding = f.binding();
+        binding.site = Site::Net;
+        let input = f.input(&binding);
+        let result = instantiate::judge(&input, &mut Budget::new(1_000_000, 256));
+        if let Ok(j) = &result {
+            instantiate::verify(
+                &input,
+                &j.proof,
+                &j.locus,
+                &j.reads,
+                &mut Budget::new(1_000_000, 256),
+            )
+            .unwrap();
+        }
+        result
+    };
+    assert!(check("m1", "id").unwrap().holds());
+    assert!(matches!(
+        check("m2", "label"),
+        Err(PreviewError::GateInconclusive { .. })
+    ));
+    match check("m2", "id") {
+        Err(PreviewError::GateInconclusive { .. }) => {}
+        Err(e) => panic!("unexpected {e:?}"),
+        Ok(judged) => panic!(
+            "missing fixed row yielded {:?}, lookups {}",
+            judged.proof.grade, judged.reads.lookups
+        ),
+    }
+}
+
+#[test]
+fn review5_native_date_and_str_are_distinct_decision_gate_sorts() {
+    use brix_kb::world::transition_preview::proof_gate::decision::{
+        profile_ref, DecisionInput, DecisionRequirement,
+    };
+    use brix_kb::world::transition_preview::GateSource;
+    let s = schema();
+    let ctx = AdmitCtx {
+        schema: &s,
+        subject: Some("motif"),
+        role: ProofGateRole::Integrity,
+        add: false,
+    };
+    let admit = |expected: &str, field: &str| {
+        let r = DecisionRequirement {
+            source: format!("input day: {expected}\nrule r() = day == day\npropose yes(r) priority 1 when true = r\ncommit c from (yes)\n"),
+            inputs: BTreeMap::from([(
+                "day".into(),
+                DecisionInput {
+                    read: GateSource::Subject { field: field.into() },
+                    ty: AttrType::Date,
+                },
+            )]),
+            profile: profile_ref(),
+        };
+        r.admit("day-test", &ctx)
+    };
+    let actual = [
+        admit("Date", "since"),
+        admit("Str", "since"),
+        admit("Str", "label"),
+    ];
+    eprintln!("decision gate admission {actual:?}");
+    assert_eq!(actual.map(|r| r.is_ok()), [true, false, false]);
+}
+
+#[test]
+fn review5_count_dependency_includes_empty_extent() {
+    use brix_kb::world::transition_preview::proof_gate::decision::{
+        self, profile_ref, DecisionInput, DecisionInputs, DecisionRequirement,
+    };
+    use brix_kb::world::transition_preview::GateSource;
+    let mut fx = Fixture::new(
+        Formula::True,
+        Rows::from([row(
+            "motif",
+            "m1",
+            &[
+                ("approved", "false"),
+                ("rank", "5"),
+                ("label", "b"),
+                ("since", "2024-03-01"),
+            ],
+        )]),
+    );
+    fx.role = ProofGateRole::Integrity;
+    let r = DecisionRequirement {
+        source: "input n: Int\nrule r() = n == 0\npropose score(r) priority 1 when true = r\ncommit c from (score)\n".into(),
+        inputs: BTreeMap::from([(
+            "n".into(),
+            DecisionInput{
+                read: GateSource::IncomingCount {relation: "use".into(),arrow: "motif".into()},
+                ty: AttrType::Int,
+            },
+        )]),
+        profile: profile_ref(),
+    };
+    r.admit(
+        "g",
+        &AdmitCtx {
+            schema: &fx.schema,
+            subject: Some("motif"),
+            role: fx.role,
+            add: false,
+        },
+    )
+    .unwrap();
+    let mut b = fx.binding();
+    let mut w = brix_canon::CanonWriter::new();
+    w.write_tag("brix.world.gate-decision@1");
+    w.write_bytes(&serde_json::to_vec(&r).unwrap());
+    b.gate_program = w.digest(brix_canon::Domain::Value);
+    let i = DecisionInputs {
+        schema: &fx.schema,
+        binding: &b,
+        requirement: &r,
+        rows: &fx.rows,
+    };
+    let j = decision::judge(&i, &mut Budget::new(1_000_000, 256)).unwrap();
+    decision::verify(
+        &i,
+        &j.proof,
+        &j.blobs,
+        &j.locus,
+        &j.reads,
+        &mut Budget::new(1_000_000, 256),
+    )
+    .unwrap();
+    assert_eq!(j.reads.extents, 1);
+}
+
+fn review6_global(formula: Formula) -> Fixture {
+    let mut fx = Fixture::new(formula, Rows::new());
+    fx.subject = None;
+    fx.formula
+        .admit(
+            &AdmitCtx {
+                schema: &fx.schema,
+                role: fx.role,
+                subject: None,
+                add: false,
+            },
+            &fx.limits,
+        )
+        .unwrap();
+    fx
+}
+
+#[test]
+fn review6_gate_context_uses_three_canonical_documents() {
+    use brix_canon::{CanonWriter, Domain};
+    use brix_kb::world::transition_contract::{canonical_json, doc_digest_of_bytes, Doc};
+    use serde_json::json;
+
+    let fixture = review6_global(Formula::True);
+    let b = fixture.binding();
+    let input = fixture.input(&b);
+    let judged = fixture.judge().unwrap();
+    assert!(judged.holds());
+    instantiate::verify(
+        &input,
+        &judged.proof,
+        &judged.locus,
+        &judged.reads,
+        &mut Budget::new(1_000_000, 256),
+    )
+    .unwrap();
+
+    let tag = "brix.world.gate-formula@1";
+    let formula = br#"{"body":{"kind":"true"},"format":"brix.world.gate-formula@1"}"#;
+    let mut w = CanonWriter::new();
+    w.write_tag(tag);
+    w.write_bytes(formula);
+    let expected = w.digest(Domain::Value);
+    assert_eq!(doc_digest_of_bytes(tag, formula), expected);
+    assert_eq!(
+        canonical_json(&Doc {
+            format: tag.into(),
+            body: &fixture.formula
+        })
+        .unwrap(),
+        formula
+    );
+
+    // Keep b's own field values to isolate each encoding difference.
+    let binding = canonical_json(&Doc {
+        format: instantiate::BINDING_KIND.into(),
+        body: &b,
+    })
+    .unwrap();
+    let summary = json!({
+        "schema":b.ids.schema.to_hex(), "policy":b.ids.policy.to_hex(),
+        "managed_program":b.ids.program.to_hex(), "gate_program":b.gate_program.to_hex()
+    });
+    let program = canonical_json(&Doc {
+        format: instantiate::PROGRAM_KIND.into(),
+        body: summary,
+    })
+    .unwrap();
+    let actual_binding = instantiate::binding_bytes(&b);
+    let actual_program = instantiate::program_bytes(&b);
+    eprintln!(
+        "formula {} expected {}. binding bytes {} expected {}. program bytes {} expected {}.",
+        b.gate_program.to_hex(),
+        expected.to_hex(),
+        actual_binding.len(),
+        binding.len(),
+        actual_program.len(),
+        program.len()
+    );
+    assert_eq!(
+        (
+            b.gate_program == expected,
+            actual_binding == binding,
+            actual_program == program
+        ),
+        (true, true, true),
+        "F0 and F4 documents (formula, binding, program summary)"
+    );
+}
+
+#[test]
+fn review6_gate_interruption_tracks_the_exhausted_dimension() {
+    fn classify(fx: &Fixture, steps: usize, depth: usize) -> &'static str {
+        match instantiate::judge(&fx.input(&fx.binding()), &mut Budget::new(steps, depth)) {
+            Ok(j) if j.holds() => "holds",
+            Err(PreviewError::BudgetExceeded) => "interrupted",
+            Err(PreviewError::GateInconclusive { reason, .. }) => {
+                eprintln!("policy {reason}, job steps {steps}, job depth {depth}");
+                "policy"
+            }
+            _ => panic!("unexpected outcome"),
+        }
+    }
+    let leaf = review6_global(Formula::True);
+    let mut both = review6_global(Formula::And {
+        a: Box::new(Formula::True),
+        b: Box::new(Formula::True),
+    });
+    assert_eq!(classify(&leaf, 100, 1), "holds");
+    assert_eq!(classify(&both, 100, 2), "holds");
+    assert_eq!(classify(&both, 100, 1), "interrupted");
+    let zero = classify(&leaf, 100, 0);
+    let more = classify(&both, 100_000, 1);
+    both.limits.depth = 1;
+    let semantic = classify(&both, 100, 64);
+    assert_eq!(
+        (zero, more, semantic),
+        ("interrupted", "interrupted", "policy")
+    );
+}
+
+#[test]
+fn review6_empty_extent_still_inspects_the_relation() {
+    let mut rows = Rows::new();
+    for key in ["m1", "m2"] {
+        let (id, fields) = row(
+            "motif",
+            key,
+            &[
+                ("approved", "false"),
+                ("rank", "1"),
+                ("label", "a"),
+                ("since", "2024-01-01"),
+            ],
+        );
+        rows.insert(id, fields);
+    }
+    for i in 0..16 {
+        let (id, fields) = row("use", &format!("u{i}"), &[("motif", "m2")]);
+        rows.insert(id, fields);
+    }
+    let fx = Fixture::new(forall("u", uses_of_subject(), Formula::False), rows);
+    fx.formula
+        .admit(
+            &AdmitCtx {
+                schema: &fx.schema,
+                role: fx.role,
+                subject: Some("motif"),
+                add: false,
+            },
+            &fx.limits,
+        )
+        .unwrap();
+    use brix_kb::world::transition_preview::proof_gate::wire::{Change, Trigger};
+    let mut b = fx.binding();
+    b.action = Some(Trigger {
+        relation: "motif".into(),
+        change: Change::Update,
+    });
+    let input = fx.input(&b);
+    let mut sufficient = Budget::new(1000, 64);
+    let positive = instantiate::judge(&input, &mut sufficient).unwrap();
+    assert!(positive.holds());
+    assert_eq!(positive.reads.extents, 1);
+    eprintln!(
+        "16 nonmatching rows. Charged {} steps.",
+        1000 - sufficient.max_steps
+    );
+    let mut insufficient = Budget::new(8, 64);
+    let result = instantiate::judge(&input, &mut insufficient);
+    eprintln!(
+        "8-step outcome holds = {}",
+        result.as_ref().is_ok_and(|j| j.holds())
+    );
+    assert!(
+        matches!(result, Err(PreviewError::BudgetExceeded)),
+        "F0 requires at least one work unit for each inspected row"
+    );
+}

@@ -821,7 +821,10 @@ fn dispatch_kb(op_name: &str, params: &Value) -> Result<(u8, Value), DispatchErr
         "log" => KbOp::Log { dir, package_paths },
         "show" => KbOp::Show {
             dir,
-            rev: optional_u64_field(params, "rev"),
+            rev: params
+                .get("rev")
+                .map(|_| required_u64_field(params, "rev"))
+                .transpose()?,
             package_paths,
         },
         "diff" => KbOp::Diff {

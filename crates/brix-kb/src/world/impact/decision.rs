@@ -51,12 +51,26 @@ pub fn adapt(v: &VerifiedDecisionDeps) -> Deps {
 }
 
 /// As [`adapt`], narrowed to the persisted relations the decision can read
-/// (`Precision::Relation`). `None` keeps the whole-base footprint.
+/// (`Precision::Relation`). Caller-supplied omissions leave the record
+/// incomplete. The checked closure is derived internally by `decision_impact`.
 pub fn adapt_precise(
     v: &VerifiedDecisionDeps,
     footprint: Option<&std::collections::BTreeSet<String>>,
 ) -> Deps {
-    adapt_with(v, footprint)
+    let mut deps = adapt_with(v, footprint);
+    let rec = v.record();
+    if footprint.is_some_and(|relations| {
+        rec.rows
+            .iter()
+            .map(|r| r.relation.as_str())
+            .chain(rec.scans.iter().map(|s| s.relation.as_str()))
+            .any(|relation| relation != "@decision-index" && !relations.contains(relation))
+    }) {
+        deps.complete = false;
+        deps.gaps.push("unverified_relation_footprint".into());
+        deps.normalize();
+    }
+    deps
 }
 
 fn adapt_with(
@@ -302,10 +316,7 @@ pub fn decision_impact(
                 // Narrow to the relations the decision can read when the
                 // lowered graph closes soundly; otherwise keep the whole base.
                 let precise = static_footprint(root, source).ok().flatten();
-                (
-                    classify(&adapt_precise(&v, precise.as_ref()), &delta),
-                    Some(v),
-                )
+                (classify(&adapt_with(&v, precise.as_ref()), &delta), Some(v))
             }
         },
     };
@@ -339,16 +350,30 @@ pub fn decision_impact(
             };
         }
     }
-    let src_ref = src_verified
+    let src_settlement = src_verified
         .as_ref()
-        .map(|v| doc_ref(v.record()))
-        .transpose()
-        .map_err(|e| DepError::Invalid {
-            reason: e.to_string(),
-        })?;
-    let before = src_verified
-        .as_ref()
-        .map(|v| claim_ref(source, v.record(), src_ref.clone()));
+        .filter(|v| v.record().outcome.is_some());
+    let source_grade = src_settlement
+        .map(|v| {
+            let evidence = doc_ref(v.record()).map_err(|e| DepError::Invalid {
+                reason: e.to_string(),
+            })?;
+            Ok::<_, DepError>(AtGrade {
+                at: source.pin,
+                target: outcome_digest(v.record()),
+                issuer: v.record().extractor.digest.to_hex(),
+                grade: GRADE_REPLAYED.into(),
+                evidence,
+            })
+        })
+        .transpose()?;
+    let before = src_settlement.map(|v| {
+        claim_ref(
+            source,
+            v.record(),
+            source_grade.as_ref().map(|grade| grade.evidence.clone()),
+        )
+    });
     // Destination: only I0 evidence verified AT the destination pin counts.
     let dest_verified = retained_destination
         .map(|r| verify_decision_deps(root, &dest_req, r, m))
@@ -357,6 +382,9 @@ pub fn decision_impact(
     let destination = match dest_verified {
         Err(e) => Destination::Pending {
             reason: format!("destination_evidence_unverified:{e:?}"),
+        },
+        Ok(None | Some(Run::Finished(_))) if dest_rec.outcome.is_none() => Destination::Pending {
+            reason: "decision_absent".into(),
         },
         Ok(None) => Destination::Pending {
             reason: "destination_check_required".into(),
@@ -384,11 +412,21 @@ pub fn decision_impact(
         }
     };
     let after = claim_ref(&dest_req, &dest_rec, None);
+    let dest_present = dest_rec.outcome.is_some();
+    let membership = match (
+        src_verified.as_ref().map(|v| v.record().outcome.is_some()),
+        dest_present,
+    ) {
+        (Some(true), true) => Membership::PresentBoth,
+        (Some(false), true) => Membership::Appeared,
+        (Some(true), false) => Membership::Disappeared,
+        _ => Membership::Unknown,
+    };
     Ok(Run::Finished(ClaimImpact {
         key: after.key.clone(),
         before,
-        after: Some(after),
-        membership: Membership::PresentBoth,
+        after: dest_present.then_some(after),
+        membership,
         value_impact,
         receipt_valid_at: match &src_verified {
             Some(_) => EvidenceValidity::ExactPin { value: source.pin },
@@ -396,16 +434,7 @@ pub fn decision_impact(
                 reason: "source_decision_deps_unverified".into(),
             },
         },
-        source_grade: src_verified.as_ref().map(|v| AtGrade {
-            at: source.pin,
-            target: outcome_digest(v.record()),
-            issuer: v.record().extractor.digest.to_hex(),
-            grade: GRADE_REPLAYED.into(),
-            evidence: src_ref.clone().unwrap_or(Ref {
-                format: String::new(),
-                digest: D::from_bytes([0; 32]),
-            }),
-        }),
+        source_grade,
         source_violation: None,
         destination,
     }))

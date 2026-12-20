@@ -652,3 +652,30 @@ fn goal_rejects_malformed_inputs() {
     assert_eq!(code, 2, "{a}");
     assert_eq!(a["status"], "invalid");
 }
+
+#[test]
+fn review5_oracle_fixed_key_needs_an_actual_row() {
+    let rows = gate_rows(false);
+    assert!(!rows.contains_key(&rid("motif", "m3")));
+    let term = json!({"kind":"fixed","row":{"relation":"motif","key":"m3"},"field":"id"});
+    let (a, code) = oracle(
+        "gate",
+        &[
+            (
+                "gate",
+                "brix.oracle.gate@1",
+                json!({
+                    "formula": cmp("eq",term,strl("m3")),
+                    "schema":gate_schema(),
+                    "subject":null
+                }),
+            ),
+            ("rows", "brix.oracle.rows@1", rows_json(&rows)),
+        ],
+    );
+    assert_eq!(code, 0);
+    if a["status"] == "completed" {
+        panic!("oracle resolved a missing field: {}", result_of(&a));
+    }
+    assert_eq!(a["status"], "refused");
+}

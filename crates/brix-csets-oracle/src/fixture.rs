@@ -715,7 +715,7 @@ fn verify_chase_log(fx: &Fixture) -> Result<Answer, OErr> {
 }
 
 /// `verify_log` over a production migration log (F3, C-5/C-6): the expected
-/// goal, intent (bindings, adoptions, target pin) and origin/destination rows
+/// goal, schema, intent (bindings, adoptions, target pin) and origin/destination rows
 /// are supplied separately; every event is re-derived by the oracle's own
 /// chase and compared byte for byte.
 fn verify_migration_log(fx: &Fixture) -> Result<Answer, OErr> {
@@ -728,8 +728,8 @@ fn verify_migration_log(fx: &Fixture) -> Result<Answer, OErr> {
     // With the plan inputs the destination is rebuilt exactly as the planner
     // builds it (frame, releases, rewires, revisions); otherwise the caller's
     // `dest` is taken to be that already-repaired chase destination.
+    let schema = crate::gate::GSchema::decode(fx.input("schema", "brix.oracle.schema@1")?)?;
     let dest = if fx.inputs.iter().any(|(k, _)| k == "plan_inputs") {
-        let schema = crate::gate::GSchema::decode(fx.input("schema", "brix.oracle.schema@1")?)?;
         let pi = PlanRows::decode(fx.input("plan_inputs", "brix.oracle.plan@1")?)?;
         match crate::plan::chase_dest(goal, &schema, &pi.sources, &pi.frame, &pi.now, &mut work) {
             Ok(d) => d,
@@ -753,6 +753,7 @@ fn verify_migration_log(fx: &Fixture) -> Result<Answer, OErr> {
         match replay_claimed(
             log,
             goal,
+            &schema,
             &origin,
             &dest,
             &it,
@@ -896,6 +897,7 @@ type ReplayOutcome =
 fn replay_claimed(
     log: &J,
     goal: &J,
+    schema: &crate::gate::GSchema,
     origin: &GRows,
     dest: &GRows,
     it: &Intent,
@@ -924,6 +926,7 @@ fn replay_claimed(
     };
     let mut chase = Chase::new(
         spec,
+        schema,
         origin,
         dest,
         &it.bindings,
@@ -1067,6 +1070,7 @@ fn plan_op(fx: &Fixture, verify: bool) -> Result<Answer, OErr> {
             match replay_claimed(
                 log,
                 goal,
+                &schema,
                 &sources[0].1,
                 &dest,
                 &it,
@@ -1096,6 +1100,7 @@ fn plan_op(fx: &Fixture, verify: bool) -> Result<Answer, OErr> {
         let run = (|| -> Result<MigOut, Stop> {
             let mut chase = Chase::new(
                 spec,
+                &schema,
                 &sources[0].1,
                 &dest,
                 &it.bindings,

@@ -1583,3 +1583,78 @@ fn review3_mapping_stops_name_remaining_work() {
         "remaining ranges for delta, sigma and pi: {n:?}"
     );
 }
+
+#[test]
+fn review6_morphism_cannot_prove_congruence_at_zero_unions() {
+    let objects: &[RelSpec] = &[("A", &[], &[("a", "B"), ("b", "B")]), ("B", &[], &[])];
+    let unrestricted = cat(objects, &[]);
+    let quotiented = cat(objects, &[("A", &["a"], &["b"])]);
+    let map = |d: &Catalogue| {
+        morph(
+            &quotiented,
+            d,
+            &[("A", "A"), ("B", "B")],
+            &[("A", "a", &["a"]), ("A", "b", &["b"])],
+            &[],
+        )
+    };
+    let zero = || Meter::new(MeterLimits { unions: 0, ..big() });
+    assert!(matches!(
+        check_morphism(&quotiented, &unrestricted, &map(&unrestricted), &mut zero()).unwrap(),
+        Run::Finished(MapCheck::NotPreserved { .. })
+    ));
+    let f = map(&quotiented);
+    assert!(matches!(
+        check_morphism(
+            &quotiented,
+            &quotiented,
+            &f,
+            &mut Meter::new(MeterLimits { unions: 1, ..big() })
+        )
+        .unwrap(),
+        Run::Finished(MapCheck::Preserved(_))
+    ));
+    let mut m = zero();
+    let result = check_morphism(&quotiented, &quotiented, &f, &mut m).unwrap();
+    assert!(
+        matches!(&result, Run::Unfinished(stop) if stop.limit == Limit::Unions),
+        "preservation={} with {} charged unions",
+        matches!(result, Run::Finished(MapCheck::Preserved(_))),
+        m.used().unions
+    );
+}
+
+#[test]
+fn review6_pi_cannot_descend_at_zero_depth() {
+    let c = cat(&[("A", &[], &[])], &[]);
+    let f = checked(&c, &c, &morph(&c, &c, &[("A", "A")], &[], &[]));
+    let input = inst(&c, rows(&[("A", "member", &[])]));
+    let complete = computed(pi(&f, &input, &mut meter()).unwrap());
+    assert_eq!(complete.families.len(), 1);
+    let mut m = Meter::new(MeterLimits { depth: 0, ..big() });
+    let result = pi(&f, &input, &mut m).unwrap();
+    assert!(
+        matches!(&result, Run::Unfinished(stop) if stop.limit == Limit::Depth),
+        "computed={} with peak depth {}",
+        matches!(result, Run::Finished(MapResult::Computed(_))),
+        m.used().depth
+    );
+}
+
+#[test]
+fn review6_sigma_charges_generated_totality_witnesses() {
+    let c = cat(&[("A", &[], &[])], &[]);
+    let d = cat(&[("A", &[], &[("to", "B")]), ("B", &[], &[])], &[]);
+    let f = checked(&c, &d, &morph(&c, &d, &[("A", "A")], &[], &[]));
+    let input = inst(&c, rows(&[("A", "member", &[])]));
+    let full = computed(sigma(&f, &input, &mut meter()).unwrap());
+    assert_eq!(full.chase.rows.len(), 2);
+    let mut m = Meter::new(MeterLimits { nulls: 1, ..big() });
+    let result = sigma(&f, &input, &mut m).unwrap();
+    assert!(
+        matches!(&result, Run::Unfinished(stop) if stop.limit == Limit::Nulls),
+        "computed={} with peak nulls {}",
+        matches!(result, Run::Finished(MapResult::Computed(_))),
+        m.used().nulls
+    );
+}

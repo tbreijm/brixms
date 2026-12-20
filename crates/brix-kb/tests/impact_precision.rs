@@ -245,25 +245,35 @@ fn stable_is_sound_against_independent_recomputation_over_random_edits() {
     assert!(revs > 8, "the walk must actually move the world");
     let (mut stable, mut moved) = (0, 0);
     for entity in ["e1", "e2", "e3"] {
-        for from in 1..revs {
-            let rf = request(&w, from, entity);
-            let rec = record(&dir.0, &rf);
-            for to in from + 1..=revs {
-                let rt = request(&w, to, entity);
-                let c = impact(&dir.0, &rf, rt.pin, &rec);
-                let (b, a) = (c.before.as_ref().unwrap(), c.after.as_ref().unwrap());
+        let endpoints: Vec<_> = (1..=revs)
+            .map(|rev| {
+                let req = request(&w, rev, entity);
+                let record = record(&dir.0, &req);
+                (req, record)
+            })
+            .collect();
+        for (i, (rf, rec)) in endpoints.iter().enumerate() {
+            for (rt, dest) in &endpoints[i + 1..] {
+                let c = impact(&dir.0, rf, rt.pin, rec);
+                assert_eq!(c.before.is_some(), rec.outcome.is_some());
+                assert_eq!(c.after.is_some(), dest.outcome.is_some());
+                let b = c.before.as_ref().map(|r| r.target_id);
+                let a = c.after.as_ref().map(|r| r.target_id);
                 match c.value_impact {
                     ValueImpact::Stable => {
                         stable += 1;
-                        assert_eq!(b.target_id, a.target_id, "{entity} {from}->{to}");
+                        assert_eq!(b, a, "{entity}: {:?} -> {:?}", rf.pin, rt.pin);
                     }
                     ValueImpact::Changed { .. } => {
                         moved += 1;
-                        assert_ne!(b.target_id, a.target_id);
+                        assert_ne!(b, a);
                     }
                     ValueImpact::MayChange { .. } => {}
                     ValueImpact::Unknown { ref reasons } => {
-                        panic!("{entity} {from}->{to}: unexpected Unknown {reasons:?}")
+                        panic!(
+                            "{entity}: {:?} -> {:?}: unexpected Unknown {reasons:?}",
+                            rf.pin, rt.pin
+                        )
                     }
                 }
             }
@@ -303,13 +313,23 @@ fn oracle_decision_impact(
         c.as_ref()
             .map(|c| json!({"target_id": serde_json::to_value(c).unwrap()["target_id"].clone()}))
     };
+    let after_value = match &prod.after {
+        Some(after) => after.target_id,
+        None => {
+            use brix_canon::{CanonWriter, Domain};
+            let mut writer = CanonWriter::new();
+            writer.write_tag("brix.world.decision-outcome@1");
+            writer.write_bool(false);
+            writer.digest(Domain::Value)
+        }
+    };
     let claims = json!({
         "from": point(from), "to": point(to), "identities": [],
         "identities_attested": true, "before_complete": true, "after_complete": true,
         "claims": [{"key": serde_json::to_value(&prod.key).unwrap(),
             "before": target(&prod.before), "after": target(&prod.after),
             "deps": deps,
-            "after_value": serde_json::to_value(prod.after.as_ref().unwrap()).unwrap()["target_id"].clone()}]});
+            "after_value": after_value.to_hex()}]});
     let (a, code) = oracle_ops_support::oracle(
         "impact",
         &[
@@ -381,4 +401,91 @@ fn oracle_impact_agrees_with_the_relation_level_decision_footprint() {
             assert_eq!(rels, BTreeSet::from(["root::blocked".to_string()]));
         }
     }
+}
+
+#[test]
+fn review5_lost_decision_has_one_membership_across_pinned_reports() {
+    use brix_kb::world::impact::decision::{decision_changes, DecisionSubject};
+    use brix_kb::world::impact::transport::Membership;
+    let (dir, mut w) = world("review5membership");
+    w.apply_batch(WorldBatch::new(
+        1,
+        "block",
+        vec![upsert("root::blocked", "e1", &[])],
+    ))
+    .unwrap();
+    let (p, q) = (request(&w, 1, "e1"), request(&w, 2, "e1"));
+    let (a, b) = (record(&dir.0, &p), record(&dir.0, &q));
+    assert!(a.outcome.is_some() && b.outcome.is_none());
+    let subject = DecisionSubject {
+        decide: p.decide.clone(),
+        entity: p.entity.clone(),
+    };
+    let Run::Finished(changes) =
+        decision_changes(&dir.0, p.pin, q.pin, &[subject], &mut meter()).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(changes[0].membership, Membership::Disappeared);
+    let Run::Finished(c) =
+        decision_impact(&dir.0, &p, q.pin, Some(&a), Some(&b), &mut meter()).unwrap()
+    else {
+        panic!()
+    };
+    eprintln!(
+        "decision_impact: membership={:?}, refs=({:?},{:?}), destination={:?}",
+        c.membership,
+        c.before.is_some(),
+        c.after.is_some(),
+        c.destination
+    );
+    assert_eq!(c.membership, changes[0].membership);
+    assert!(c.after.is_none());
+    assert!(matches!(c.destination, Destination::Pending { .. }));
+}
+
+#[test]
+fn review5_no_source_record_does_not_assert_both_members() {
+    use brix_kb::world::impact::transport::Membership;
+    let (dir, mut w) = world("review5missing");
+    w.apply_batch(WorldBatch::new(
+        1,
+        "block",
+        vec![upsert("root::blocked", "e1", &[])],
+    ))
+    .unwrap();
+    let (p, q) = (request(&w, 1, "e1"), request(&w, 2, "e1"));
+    let Run::Finished(c) = decision_impact(&dir.0, &p, q.pin, None, None, &mut meter()).unwrap()
+    else {
+        panic!()
+    };
+    assert!(
+        !(c.membership == Membership::PresentBoth && c.before.is_none()),
+        "neither source record nor source ClaimRef"
+    );
+}
+
+#[test]
+fn review5_uncertified_precision_must_not_erase_a_real_hit() {
+    use brix_kb::world::decision_deps::verify_decision_deps;
+    use brix_kb::world::impact::classify::classify;
+    use brix_kb::world::impact::decision::{adapt_precise, world_delta};
+    let (dir, mut w) = world("review5narrow");
+    w.apply_batch(WorldBatch::new(
+        1,
+        "block",
+        vec![upsert("root::blocked", "e1", &[])],
+    ))
+    .unwrap();
+    let (p, q) = (request(&w, 1, "e1"), request(&w, 2, "e1"));
+    let a = record(&dir.0, &p);
+    let Run::Finished(v) = verify_decision_deps(&dir.0, &p, &a, &mut meter()).unwrap() else {
+        panic!()
+    };
+    let d = world_delta(&dir.0, p.pin, q.pin).unwrap();
+    let c = impact(&dir.0, &p, q.pin, &a);
+    assert!(matches!(c.value_impact, ValueImpact::Changed { .. }));
+    let footprint = BTreeSet::from(["root::candidates".to_owned(), "root::weights".to_owned()]);
+    let narrowed = adapt_precise(&v, Some(&footprint));
+    assert_ne!(classify(&narrowed, &d), ValueImpact::Stable);
 }

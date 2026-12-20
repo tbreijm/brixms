@@ -14,17 +14,20 @@
 //! production wire shapes (digests as lowercase hex, `{"kind":..}` tags) but
 //! shares no code with production.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::dpo::GRows;
+use crate::gate::GSchema;
 use crate::json::{canon, J};
 use crate::matcher::Work;
-use crate::model::{doc_digest, enc_sort, hex, Digest32, Sort};
+use crate::model::{doc_digest, enc_sort, hex, Attr, Digest32, Sort};
 
 type D = Digest32;
 type Fields = BTreeMap<String, String>;
 type Env = BTreeMap<String, String>;
 type RowId = (String, String);
+type Births = BTreeMap<String, D>;
 
 #[derive(Debug)]
 pub enum Stop {
@@ -358,13 +361,36 @@ struct FdDiff {
     b: String,
 }
 
+fn compare_field(sort: &Sort, a: &str, ab: Option<&D>, b: &str, bb: Option<&D>) -> Ordering {
+    if ab.is_some() || bb.is_some() {
+        return ab.cmp(&bb);
+    }
+    if *sort == Sort::Attr(Attr::Int) {
+        return a
+            .parse::<i64>()
+            .ok()
+            .cmp(&b.parse::<i64>().ok())
+            .then(a.cmp(b));
+    }
+    a.cmp(b)
+}
+
+fn representative(live: &Births, a: &str, b: &str) -> (String, String) {
+    if live.get(a) > live.get(b) {
+        (b.to_owned(), a.to_owned())
+    } else {
+        (a.to_owned(), b.to_owned())
+    }
+}
+
 /// Every key-FD disagreement between `rows` and the rows already present:
 /// the least pair of two rigid values (a clash) and the least pair with a live
 /// null (a queued equality).
 fn existing_diffs(
     rows: &[(RowId, Fields)],
     lookup: &dyn Fn(&RowId) -> Option<Fields>,
-    nulls: &BTreeSet<String>,
+    nulls: &Births,
+    schema: &GSchema,
 ) -> (Option<FdDiff>, Option<FdDiff>) {
     let (mut rigid, mut soft): (Option<FdDiff>, Option<FdDiff>) = (None, None);
     for (id, fields) in rows {
@@ -373,7 +399,13 @@ fn existing_diffs(
             let Some(e) = have.get(f).filter(|e| *e != v) else {
                 continue;
             };
-            let (a, b) = order_pair(e.clone(), v.clone());
+            let sort = schema.field_sort(&id.0, f);
+            let cmp = |a: &str, b: &str| compare_field(&sort, a, nulls.get(a), b, nulls.get(b));
+            let (a, b) = if cmp(e, v).is_gt() {
+                (v.clone(), e.clone())
+            } else {
+                (e.clone(), v.clone())
+            };
             let d = FdDiff {
                 relation: id.0.clone(),
                 key: id.1.clone(),
@@ -381,12 +413,18 @@ fn existing_diffs(
                 a,
                 b,
             };
-            let slot = if nulls.contains(&d.a) || nulls.contains(&d.b) {
+            let slot = if nulls.contains_key(&d.a) || nulls.contains_key(&d.b) {
                 &mut soft
             } else {
                 &mut rigid
             };
-            if slot.as_ref().is_none_or(|old| d < *old) {
+            if slot.as_ref().is_none_or(|old| {
+                (&d.relation, &d.key, &d.field)
+                    .cmp(&(&old.relation, &old.key, &old.field))
+                    .then_with(|| cmp(&d.a, &old.a))
+                    .then_with(|| cmp(&d.b, &old.b))
+                    .is_lt()
+            }) {
                 *slot = Some(d);
             }
         }
@@ -440,7 +478,8 @@ fn substitute(
     victim: &str,
     rep: &str,
     dest: &BTreeMap<RowId, Fields>,
-    nulls: &BTreeSet<String>,
+    nulls: &Births,
+    schema: &GSchema,
 ) -> (Vec<Staged>, Option<Collision>) {
     for row in &mut rows {
         if row.id.1 == victim {
@@ -468,6 +507,9 @@ fn substitute(
             let from_rows = same.iter().filter_map(|r| r.fields.get(field));
             let have = retained.and_then(|r| r.get(field));
             let values: BTreeSet<_> = from_rows.chain(have).collect();
+            let sort = schema.field_sort(&id.0, field);
+            let mut values: Vec<_> = values.into_iter().collect();
+            values.sort_by(|a, b| compare_field(&sort, a, nulls.get(*a), b, nulls.get(*b)));
             let mut values = values.into_iter();
             let (a, b) = (values.next()?, values.next()?);
             let mut origins = BTreeSet::new();
@@ -492,7 +534,7 @@ fn substitute(
                 a: a.clone(),
                 b: b.clone(),
                 origins,
-                mergeable: nulls.contains(a) || nulls.contains(b),
+                mergeable: nulls.contains_key(a) || nulls.contains_key(b),
             })
         })
     });
@@ -516,7 +558,17 @@ fn substitute(
 
 // The second component identifies a provisional existential independently
 // of the physical name in the first component.
-type HeadTerm = (String, Option<String>);
+type HeadTerm = (String, Option<(String, D)>);
+
+fn compare_terms(a: &HeadTerm, b: &HeadTerm, sort: &Sort, live: &Births) -> Ordering {
+    fn birth<'a>(term: &'a HeadTerm, live: &'a Births) -> Option<&'a D> {
+        term.1
+            .as_ref()
+            .map(|(_, birth)| birth)
+            .or_else(|| live.get(&term.0))
+    }
+    compare_field(sort, &a.0, birth(a, live), &b.0, birth(b, live)).then(a.cmp(b))
+}
 type HeadRow = (u64, String, HeadTerm, BTreeMap<String, HeadTerm>);
 
 enum HeadClosure {
@@ -528,7 +580,8 @@ enum HeadClosure {
 
 fn close_head(
     mut occurrences: Vec<HeadRow>,
-    live: &BTreeSet<String>,
+    live: &Births,
+    schema: &GSchema,
     existing: &dyn Fn(&RowId) -> Option<Fields>,
     work: &mut Work,
     unions: &mut Work,
@@ -542,7 +595,11 @@ fn close_head(
         if !work.charge(cost) {
             return Err(Stop::Work);
         }
-        occurrences.sort_by(|a, b| (&a.1, &a.2, a.0).cmp(&(&b.1, &b.2, b.0)));
+        occurrences.sort_by(|a, b| {
+            a.1.cmp(&b.1)
+                .then_with(|| compare_terms(&a.2, &b.2, &Sort::Key(a.1.clone()), live))
+                .then(a.0.cmp(&b.0))
+        });
         let mut equality = None;
         let mut rows = Vec::new();
         for group in occurrences.chunk_by(|a, b| a.1 == b.1 && a.2 == b.2) {
@@ -564,7 +621,9 @@ fn close_head(
                 if let Some(value) = retained.as_ref().and_then(|r| r.get(field)) {
                     values.push(((value.clone(), None), None));
                 }
-                values.sort();
+                let sort = schema.field_sort(relation, field);
+                values
+                    .sort_by(|(a, ai), (b, bi)| compare_terms(a, b, &sort, live).then(ai.cmp(bi)));
                 values.dedup_by(|a, b| a.0 == b.0);
                 let (a, a_label) = &values[0];
                 if let Some((b, b_label)) = values.get(1) {
@@ -579,7 +638,7 @@ fn close_head(
                         equality = Some((b.clone(), a.clone()));
                     } else if a.1.is_some() {
                         equality = Some((a.clone(), b.clone()));
-                    } else if live.contains(&a.0) || live.contains(&b.0) {
+                    } else if live.contains_key(&a.0) || live.contains_key(&b.0) {
                         return Ok(HeadClosure::Equate(d));
                     } else {
                         return Ok(HeadClosure::Clash(d, [*a_label, *b_label]));
@@ -597,7 +656,7 @@ fn close_head(
             if !unions.charge(1) {
                 return Err(Stop::Unions);
             }
-            eliminated.extend(victim.1.iter().cloned());
+            eliminated.extend(victim.1.iter().map(|(slot, _)| slot.clone()));
             for (_, _, key, fields) in &mut occurrences {
                 if *key == victim {
                     *key = rep.clone();
@@ -698,6 +757,7 @@ enum Cand {
 }
 
 pub struct Chase<'a> {
+    schema: &'a GSchema,
     st: Vec<St>,
     tgds: Vec<Tgd>,
     egds: Vec<Egd>,
@@ -707,9 +767,10 @@ pub struct Chase<'a> {
     staged: Vec<Staged>,
     dest: &'a BTreeMap<RowId, Fields>,
     bindings: BTreeMap<D, String>,
+    target_binding_sorts: BTreeMap<D, String>,
     unused_target_bindings: BTreeSet<D>,
     adoptions: &'a [Adoption],
-    nulls: BTreeSet<String>,
+    nulls: Births,
     next_idx: u64,
     denied_emitted: usize,
     denied: usize,
@@ -750,6 +811,7 @@ impl<'a> Chase<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         spec: &J,
+        schema: &'a GSchema,
         origin: &BTreeMap<RowId, Fields>,
         dest: &'a BTreeMap<RowId, Fields>,
         bindings: &[J],
@@ -885,7 +947,7 @@ impl<'a> Chase<'a> {
             .map(|t| (t.birth, st[t.tgd].head_relation.clone()))
             .collect();
         let mut bmap = BTreeMap::new();
-        let mut unused_target_bindings = BTreeSet::new();
+        let mut target_binding_sorts = BTreeMap::new();
         for b in bindings {
             let null = b.get("null").unwrap_or(&J::Null);
             let birth = unhex(&s_of(null.get("birth"), "binding birth")?)?;
@@ -897,15 +959,14 @@ impl<'a> Chase<'a> {
                     return bad("binding sort is not the class's key sort");
                 }
             } else {
-                if !same_sort
-                    || !matches!(
-                        crate::model::dec_sort(sort, "$.binding.null.sort"),
-                        Ok(Sort::Key(_))
-                    )
-                {
+                let Ok(Sort::Key(relation)) = crate::model::dec_sort(sort, "$.binding.null.sort")
+                else {
                     return bad("target binding sort is not a key sort");
+                };
+                if !same_sort {
+                    return bad("target binding value and null have different sorts");
                 }
-                unused_target_bindings.insert(birth);
+                target_binding_sorts.insert(birth, relation);
             }
             if bmap
                 .insert(birth, s_of(value.get("text"), "binding text")?)
@@ -943,6 +1004,7 @@ impl<'a> Chase<'a> {
         denials.sort_by_key(|d| d.id);
         let n = trigs.len();
         Ok(Chase {
+            schema,
             st,
             tgds: tgds_sorted,
             egds: egds_sorted,
@@ -952,9 +1014,10 @@ impl<'a> Chase<'a> {
             staged: Vec::new(),
             dest,
             bindings: bmap,
-            unused_target_bindings,
+            unused_target_bindings: target_binding_sorts.keys().copied().collect(),
+            target_binding_sorts,
             adoptions,
-            nulls: BTreeSet::new(),
+            nulls: BTreeMap::new(),
             next_idx: 0,
             denied_emitted: 0,
             denied: 0,
@@ -1110,7 +1173,7 @@ impl<'a> Chase<'a> {
                     if va == vb {
                         continue;
                     }
-                    if (self.nulls.contains(&va) || self.nulls.contains(&vb))
+                    if (self.nulls.contains_key(&va) || self.nulls.contains_key(&vb))
                         && !self.unions.charge(1)
                     {
                         return Err(Stop::Unions);
@@ -1196,7 +1259,7 @@ impl<'a> Chase<'a> {
     fn egd_event(&mut self, i: usize, env: Env, a: String, b: String) -> J {
         let id = self.egds[i].id;
         let body = self.egds[i].body.clone();
-        let (an, bn) = (self.nulls.contains(&a), self.nulls.contains(&b));
+        let (an, bn) = (self.nulls.contains_key(&a), self.nulls.contains_key(&b));
         let (x, y) = order_pair(a, b);
         if !an && !bn {
             let mut origins = BTreeSet::new();
@@ -1215,12 +1278,11 @@ impl<'a> Chase<'a> {
                 origins,
             );
         }
-        let rep = if self.nulls.contains(&x) && !self.nulls.contains(&y) {
-            y.clone()
+        let (rep, victim) = if self.nulls.contains_key(&x) && !self.nulls.contains_key(&y) {
+            (y.clone(), x.clone())
         } else {
-            x.clone()
+            (x.clone(), y.clone())
         };
-        let victim = if rep == x { y.clone() } else { x.clone() };
         self.nulls.remove(&victim);
         let (rows, collision) = substitute(
             std::mem::take(&mut self.staged),
@@ -1228,6 +1290,7 @@ impl<'a> Chase<'a> {
             &rep,
             self.dest,
             &self.nulls,
+            self.schema,
         );
         self.staged = rows;
         self.pending = collision;
@@ -1249,11 +1312,7 @@ impl<'a> Chase<'a> {
         if !self.unions.charge(1) {
             return Err(Stop::Unions);
         }
-        let (rep, victim) = if self.nulls.contains(&d.a) && !self.nulls.contains(&d.b) {
-            (d.b.clone(), d.a.clone())
-        } else {
-            (d.a.clone(), d.b.clone())
-        };
+        let (rep, victim) = representative(&self.nulls, &d.a, &d.b);
         self.nulls.remove(&victim);
         let (rows, collision) = substitute(
             std::mem::take(&mut self.staged),
@@ -1261,6 +1320,7 @@ impl<'a> Chase<'a> {
             &rep,
             self.dest,
             &self.nulls,
+            self.schema,
         );
         self.staged = rows;
         self.pending = collision;
@@ -1292,7 +1352,12 @@ impl<'a> Chase<'a> {
             return Ok(None);
         }
         let probe = [(row.clone(), head.clone())];
-        let (rigid, soft) = existing_diffs(&probe, &|_| Some(existing.clone()), &self.nulls);
+        let (rigid, soft) = existing_diffs(
+            &probe,
+            &|_| Some(existing.clone()),
+            &self.nulls,
+            self.schema,
+        );
         if let Some(d) = rigid {
             let mut origins = self.origins_of(row);
             origins.extend(extra);
@@ -1334,7 +1399,7 @@ impl<'a> Chase<'a> {
             .collect();
         let mut full = env.clone();
         let mut births: Vec<(String, D, String)> = Vec::new();
-        let mut fresh = BTreeSet::new();
+        let mut fresh = Births::new();
         let mut support = BTreeSet::from([Origin::Derived {
             constraint: id,
             event: k,
@@ -1342,10 +1407,30 @@ impl<'a> Chase<'a> {
         for (slot, prefix) in &exists {
             let birth = target_null(&id, slot, &frontier);
             let key = if let Some(bound) = self.bindings.get(&birth) {
+                let relation = self
+                    .target_binding_sorts
+                    .get(&birth)
+                    .ok_or_else(|| Stop::Invalid("expected a target binding".into()))?;
+                let mut inferred = BTreeSet::new();
+                for a in &head {
+                    if matches!(&a.key, Term::Var(v) if v == slot) {
+                        inferred.insert(a.relation.clone());
+                    }
+                    for (field, term) in &a.fields {
+                        if matches!(term, Term::Var(v) if v == slot) {
+                            if let Sort::Key(to) = self.schema.field_sort(&a.relation, field) {
+                                inferred.insert(to);
+                            }
+                        }
+                    }
+                }
+                if inferred.len() != 1 || !inferred.contains(relation) {
+                    return bad("binding sort does not match the target slot key sort");
+                }
                 support.insert(Origin::Binding { birth });
                 bound.clone()
             } else {
-                fresh.insert(slot.clone());
+                fresh.insert(slot.clone(), birth);
                 generated_key(prefix, &birth)
             };
             full.insert(slot.clone(), key.clone());
@@ -1355,7 +1440,7 @@ impl<'a> Chase<'a> {
             let value =
                 value_of(t, &full).ok_or_else(|| Stop::Invalid("unbound head term".into()))?;
             let slot = match t {
-                Term::Var(v) if fresh.contains(v) => Some(v.clone()),
+                Term::Var(v) => fresh.get(v).map(|birth| (v.clone(), *birth)),
                 _ => None,
             };
             Ok((value, slot))
@@ -1382,8 +1467,14 @@ impl<'a> Chase<'a> {
                 .or_else(|| self.dest.get(r))
                 .cloned()
         };
-        let (rows, merged) = match close_head(occ, &self.nulls, &find_row, self.work, self.unions)?
-        {
+        let (rows, merged) = match close_head(
+            occ,
+            &self.nulls,
+            self.schema,
+            &find_row,
+            self.work,
+            self.unions,
+        )? {
             HeadClosure::Rows(rows, merged) => (rows, merged),
             HeadClosure::Equate(diff) => return self.fd_equate(diff),
             HeadClosure::Clash(d, labels) => {
@@ -1424,8 +1515,8 @@ impl<'a> Chase<'a> {
         };
         births.retain(|(slot, _, _)| !merged.contains(slot));
         for (slot, birth, key) in &births {
-            if fresh.contains(slot) {
-                self.nulls.insert(key.clone());
+            if fresh.contains_key(slot) {
+                self.nulls.insert(key.clone(), *birth);
             } else {
                 self.unused_target_bindings.remove(birth);
             }
@@ -1596,7 +1687,7 @@ impl<'a> Chase<'a> {
                     Some(f) => Ok(conflict(&row, &f, &head)),
                     None => {
                         self.credit()?;
-                        self.nulls.insert(row.1.clone());
+                        self.nulls.insert(row.1.clone(), birth);
                         self.add(&row, &head, k, vec![src_origin]);
                         Ok(ev("fire", "row", &row, vec![("mode", J::s("generated"))]))
                     }

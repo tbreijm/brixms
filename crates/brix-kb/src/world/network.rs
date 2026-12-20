@@ -4389,6 +4389,10 @@ impl WorldNetwork {
         limits: &NetworkLimits,
         base: Option<&BaseLookup<'_>>,
     ) -> Result<NetworkDeltaReport, WorldError> {
+        if self.virtual_relations.is_empty() {
+            return Ok(self.finish_batch(ctx));
+        }
+        let mut decisions = ctx.decisions.clone();
         let mut total_work = ctx.total_work;
         let mut total_matches = ctx.total_matches;
         let mut total_expressions = ctx.total_expressions;
@@ -4410,11 +4414,20 @@ impl WorldNetwork {
             total_matches = next_ctx.total_matches;
             total_expressions = next_ctx.total_expressions;
             self.seed_winner_scan_records(&next_ctx)?;
+            for (key, track) in &next_ctx.decisions {
+                decisions
+                    .entry(key.clone())
+                    .and_modify(|net| net.last = track.last.clone())
+                    .or_insert_with(|| track.clone());
+            }
             let next_report = self.finish_batch(next_ctx);
             self.current_revision = prior_revision;
             stage_report = next_report.clone();
             merge_stage_report(&mut final_report, next_report);
         }
+        final_report.settlements.clear();
+        final_report.removed_settlements.clear();
+        report_settlement_delta(&mut final_report, decisions);
         Ok(final_report)
     }
 
@@ -6323,28 +6336,7 @@ impl WorldNetwork {
         } = ctx;
         diagnostics.work_units = total_work;
         diagnostics.matches = total_matches;
-        for ((decide, entity), track) in decisions {
-            match track.last {
-                Some(decision) => {
-                    if track.prior.as_ref() != Some(&decision_tuple(&decision)) {
-                        report
-                            .settlements
-                            .entry(decide)
-                            .or_default()
-                            .insert(entity, decision);
-                    }
-                }
-                None => {
-                    if track.prior.is_some() {
-                        report
-                            .removed_settlements
-                            .entry(decide)
-                            .or_default()
-                            .insert(entity);
-                    }
-                }
-            }
-        }
+        report_settlement_delta(&mut report, decisions);
         report.diagnostics = diagnostics;
         self.current_revision += 1;
         report
@@ -7371,24 +7363,40 @@ fn charge_aggregate_tree_work(
     Ok(())
 }
 
+fn report_settlement_delta(
+    report: &mut NetworkDeltaReport,
+    decisions: BTreeMap<(String, String), DecisionTrack>,
+) {
+    for ((decide, entity), track) in decisions {
+        match track.last {
+            Some(decision) => {
+                if track.prior.as_ref() != Some(&decision_tuple(&decision)) {
+                    report
+                        .settlements
+                        .entry(decide)
+                        .or_default()
+                        .insert(entity, decision);
+                }
+            }
+            None => {
+                if track.prior.is_some() {
+                    report
+                        .removed_settlements
+                        .entry(decide)
+                        .or_default()
+                        .insert(entity);
+                }
+            }
+        }
+    }
+}
+
 fn merge_stage_report(into: &mut NetworkDeltaReport, next: NetworkDeltaReport) {
     into.intermediate_deltas_count += next.intermediate_deltas_count;
     into.derived_tuples_inserted += next.derived_tuples_inserted;
     into.derived_tuples_retracted += next.derived_tuples_retracted;
     into.candidates_inserted += next.candidates_inserted;
     into.candidates_retracted += next.candidates_retracted;
-    for (decide, mut entities) in next.settlements {
-        into.settlements
-            .entry(decide)
-            .or_default()
-            .append(&mut entities);
-    }
-    for (decide, entities) in next.removed_settlements {
-        into.removed_settlements
-            .entry(decide)
-            .or_default()
-            .extend(entities);
-    }
     for (op, count) in next.diagnostics.operator_work {
         *into.diagnostics.operator_work.entry(op).or_default() += count;
     }

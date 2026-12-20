@@ -538,3 +538,93 @@ fn test_nothing_but_responses_on_stdout() {
     assert_eq!(resp["schema"], "brix.serve@1");
     s.finish();
 }
+
+#[test]
+fn review5_check_preflights_standalone_decide_in_cli_and_serve() {
+    let source =
+        "decide per for v in [1] { propose ok priority 1 when div_floor(v, 0) > 0 = true }\n";
+    let path = std::env::temp_dir().join(format!("brix-r5-standalone-{}.brix", std::process::id()));
+    std::fs::write(&path, source).unwrap();
+    let mut server = ServeSession::spawn();
+    let mut results = Vec::new();
+    for method in ["run", "check"] {
+        let out = Command::new(brix_bin())
+            .arg(method)
+            .arg(&path)
+            .arg("--json")
+            .output()
+            .unwrap();
+        let reply = server.call(method, json!(method), json!({"program":{"source":source}}));
+        let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(reply["result"], result);
+        assert_eq!(reply["exit_code"], out.status.code().unwrap());
+        results.push(reply);
+    }
+    assert_eq!(server.finish(), 0);
+    std::fs::remove_file(path).unwrap();
+    for r in results {
+        assert_eq!(r["exit_code"], 1, "{r}");
+        assert_eq!(r["result"]["status"], "unknown");
+        assert_eq!(r["result"]["ok"], false);
+        assert!(r["result"]["diagnostics"][0]
+            .as_str()
+            .unwrap()
+            .contains("DivisionByZero"));
+    }
+}
+
+#[test]
+fn review6_kb_show_uses_head_only_when_revision_is_omitted() {
+    let dir = std::env::temp_dir().join(format!(
+        "brix_history_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut s = ServeSession::spawn();
+    let shard = |x: &str| json!({"source": json!({"schema":"brix.input@1","values":{"x":{"type":"int","value":x}}}).to_string()});
+    let source = "input x: Int\npropose yes() priority 1 when true = x\ncommit result from (yes)";
+    let init = s.call(
+        "kb.init",
+        json!(1),
+        json!({"dir":dir,"program":{"source":source},"inputs":[shard("10")]}),
+    );
+    assert_eq!(init["exit_code"], 0);
+    let next = s.call(
+        "kb.assert",
+        json!(2),
+        json!({"dir":dir,"inputs":[shard("20")]}),
+    );
+    assert_eq!(next["exit_code"], 0);
+    let one = s.call("kb.show", json!(3), json!({"dir":dir,"rev":1}));
+    let negative = s.call("kb.show", json!(4), json!({"dir":dir,"rev":-1}));
+    let string = s.call("kb.show", json!(5), json!({"dir":dir,"rev":"1"}));
+    let head = s.call("kb.show", json!(6), json!({"dir":dir}));
+    assert_eq!(s.finish(), 0);
+    let cli = Command::new(brix_bin())
+        .args(["kb", "show"])
+        .arg(&dir)
+        .args(["--rev=-1", "--json"])
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(cli.status.code(), Some(2));
+    assert_eq!(one["result"]["result"]["decision"]["value"]["value"], "10");
+    assert_eq!(head["result"]["result"]["decision"]["value"]["value"], "20");
+    for resp in [&negative, &string] {
+        eprintln!(
+            "id={} ok={} exit={} revision={} value={}",
+            resp["id"],
+            resp["ok"],
+            resp["exit_code"],
+            resp["result"]["revision"]["seq"],
+            resp["result"]["result"]["decision"]["value"]["value"]
+        );
+    }
+    for resp in [&negative, &string] {
+        assert_eq!(resp["ok"], false);
+        assert_eq!(resp["error"]["code"], "invalid-params");
+    }
+}

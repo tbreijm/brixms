@@ -152,6 +152,7 @@ fn dir_simple(k: &str, target: &str, value: &str) -> (RowId, Rows1) {
 }
 
 struct W {
+    schema: Schema,
     fx: Fx,
     p: Pin,
     rows: Rows,
@@ -173,6 +174,7 @@ fn world(rows: Vec<(RowId, Rows1)>) -> W {
     W {
         fx,
         p,
+        schema: policy().schema,
         rows: rows.into_iter().collect(),
     }
 }
@@ -270,6 +272,7 @@ fn chase_input<'a>(
     gref: &'a brix_kb::world::transition_contract::Ref,
 ) -> ChaseInput<'a> {
     ChaseInput {
+        schema: &w.schema,
         st: &goal.spec.st,
         origin: &w.rows,
         dest: &w.rows,
@@ -1356,6 +1359,7 @@ fn plan_bytes_are_identical_across_declaration_order_budget_and_engine() {
         W {
             fx,
             p: head,
+            schema: policy().schema,
             rows: golden_rows().into_iter().collect(),
         }
     };
@@ -1951,6 +1955,7 @@ fn review2_continue_temporary_denial() {
     let w = W {
         fx,
         p: v2::apply_unit(&root, &req, budget()).unwrap().child,
+        schema: pol.schema,
         rows: rows.into_iter().collect(),
     };
     let mut goal = goal_of(&w, vec![studio()], vec![], vec![], vec![]);
@@ -2041,6 +2046,7 @@ fn oracle_migration_fixture(
             ),
             ("origin", "brix.oracle.rows@1", rows_json(&w.rows)),
             ("dest", "brix.oracle.rows@1", rows_json(&w.rows)),
+            ("schema", "brix.oracle.schema@1", json!(w.schema)),
             (
                 "intent",
                 "brix.oracle.intent@1",
@@ -3699,5 +3705,130 @@ fn round4_migration_rekey_does_not_drop_rigid_disagreement() {
     assert!(
         out.log.events.iter().any(|e| matches!(e, MEvent::Clash { cause: ClashCause::KeyFd { field, .. }, a, b, .. } if field == "y" && a == "left" && b == "right")),
         "the mandatory y equality must clash: {:?}", out.log.events
+    );
+}
+
+#[test]
+fn review5_provisional_equate_uses_the_least_birth() {
+    use brix_kb::world::categorical::migrate_chase::target_birth;
+    let w = world(vec![(id("succ", "s"), fields(&[("value", "ok")]))]);
+    let mut t = mirror_tgd();
+    t.head = vec![
+        atom("mirror", v("k"), &[("value", v("n"))]),
+        atom("mirror", v("k"), &[("value", v("z"))]),
+    ];
+    t.exists = fields(&[("n", "zzz-"), ("z", "aaa-")]);
+    let frontier = fields(&[("k", "s")]);
+    let (least, other) = (0..64)
+        .find_map(|i| {
+            t.name = format!("representative_{i}");
+            let rule = t.id().unwrap();
+            let a = target_birth(rule, "n", &frontier).unwrap();
+            let b = target_birth(rule, "z", &frontier).unwrap();
+            (a < b).then_some((a, b))
+        })
+        .expect("choose two births whose physical name order reverses their digest order");
+    let g = goal_of(&w, vec![], vec![t], vec![], vec![]);
+    let goal_ref = doc_ref(&g).unwrap();
+    let input = chase_input(&g, &w, &goal_ref);
+    let log = migrate_chase(&input, &mut big()).unwrap().log;
+    let [MEvent::TgdFire { births, .. }] = log.events.as_slice() else {
+        panic!("{log:?}")
+    };
+    assert!(accepts(&g, &w, &log));
+    assert!(r3o_verifies(&g, &w, &json!(log), &json!([])));
+    assert_eq!(births.len(), 1);
+    assert_eq!(
+        births[0].birth, least,
+        "physical prefix selected the wrong birth: {other:?}"
+    );
+}
+
+#[test]
+fn review5_target_binding_preserves_key_sort() {
+    use brix_kb::world::categorical::execute::Bind;
+    use brix_kb::world::categorical::migrate_chase::target_birth;
+    use brix_kb::world::transition_contract::{Const, Null, Sort};
+    let w = world(vec![dir_simple("d", "s", "ok")]);
+    let mut t = mirror_tgd();
+    t.head[0].key = v("target");
+    t.exists = fields(&[("target", "mirror-")]);
+    let birth = target_birth(t.id().unwrap(), "target", &fields(&[("v", "ok")])).unwrap();
+    let g = goal_of(&w, vec![studio()], vec![t], vec![], vec![]);
+    let make_binding = |relation: &str| {
+        let sort = Sort::Key {
+            relation: relation.into(),
+        };
+        Bind {
+            null: Null {
+                birth,
+                sort: sort.clone(),
+            },
+            value: Const::new(sort, "m").unwrap(),
+        }
+    };
+    let root = w.fx.root();
+    let correct = [make_binding("mirror")];
+    let wrong = [make_binding("succ")];
+    let control = plot(&root, &g, w.p, &correct, &mut big(), budget());
+    assert!(
+        matches!(control, Ok(Run::Finished(Plot::Ready(_)))),
+        "{control:?}"
+    );
+    let result = plot(&root, &g, w.p, &wrong, &mut big(), budget());
+    assert!(
+        !matches!(result, Ok(Run::Finished(Plot::Ready(_)))),
+        "a succ key cannot bind a mirror existential"
+    );
+}
+
+#[test]
+fn review6_integer_fd_witness_uses_numeric_order() {
+    let fx = Fx::new();
+    let root = fx.root();
+    let mut typed = policy();
+    typed
+        .schema
+        .relations
+        .get_mut("mirror")
+        .unwrap()
+        .attributes
+        .insert("value".into(), AttrType::Int);
+    let genesis = v2::init(&root, "typed", &typed).unwrap();
+    let seed = [dir_simple("d", "s", "ok")];
+    let req = v2::preview_unit(
+        &root,
+        genesis,
+        vec![add_rule(&seed)],
+        "seed",
+        Purpose::Direct,
+        budget(),
+    )
+    .unwrap();
+    let p = v2::apply_unit(&root, &req, budget()).unwrap().child;
+    let w = W {
+        fx,
+        p,
+        schema: typed.schema,
+        rows: seed.into_iter().collect(),
+    };
+    let mut t = mirror_tgd();
+    t.head = ["2", "10", "3"]
+        .into_iter()
+        .map(|n| atom("mirror", v("k"), &[("value", c(n))]))
+        .collect();
+    let g = goal_of(&w, vec![studio()], vec![t], vec![], vec![]);
+    let Plot::Contradicted { log, contradiction } = plot_at(&w, &g) else {
+        panic!("same Int field cannot take three distinct values")
+    };
+    let MEvent::Clash { a, b, .. } = &contradiction.clash else {
+        panic!("{log:?}")
+    };
+    assert!(accepts(&g, &w, &log));
+    assert!(r3o_verifies(&g, &w, &json!(log), &json!([])));
+    assert_eq!(
+        (a.as_str(), b.as_str()),
+        ("2", "3"),
+        "canonical Int witness must be ordered numerically"
     );
 }

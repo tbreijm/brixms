@@ -1739,7 +1739,10 @@ fn replayed_clash(
     log: &brix_kb::world::categorical::migrate_chase::MigrateLog,
 ) -> MEvent {
     let origin = fin(rows_at(root, p, &mut big()).unwrap());
+    let (store, _) =
+        brix_kb::world::categorical::match_search::PinnedStore::open_proof_world(root).unwrap();
     let input = ChaseInput {
+        schema: store.catalogue().schema(),
         st: &goal.spec.st,
         origin: &origin,
         dest: &origin,
@@ -1830,7 +1833,10 @@ fn same_successor_key_with_two_rigid_motifs_is_a_named_contradiction() {
     // Tampering: the verifier refuses a log whose clash lost an origin, was
     // downgraded to the old blocked-conflict event, or changed its scope flag.
     let origin_rows = fin(rows_at(&root, p, &mut big()).unwrap());
+    let (store, _) =
+        brix_kb::world::categorical::match_search::PinnedStore::open_proof_world(&root).unwrap();
     let input = ChaseInput {
+        schema: store.catalogue().schema(),
         st: &goal.spec.st,
         origin: &origin_rows,
         dest: &origin_rows,
