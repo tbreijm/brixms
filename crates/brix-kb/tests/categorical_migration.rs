@@ -249,6 +249,7 @@ fn seeded(policy: &ProofPolicyV2, uses: &[(&str, &str, &str)]) -> World {
         enrolled: vec![],
         spec_ref: None,
         spec: MigrationSpec {
+            egd_order: Default::default(),
             revise: vec![],
             retire: vec![],
             target_tgds: vec![],
@@ -394,6 +395,7 @@ fn substituted_valid_plan_cannot_choose_other_operator_key() {
     let b = Goal {
         spec_ref: None,
         spec: MigrationSpec {
+            egd_order: Default::default(),
             revise: vec![],
             retire: vec![],
             target_tgds: vec![],
@@ -1474,6 +1476,7 @@ fn pc_world(update: Grant) -> (Fx, Goal, Pin) {
         enrolled: vec![],
         spec_ref: None,
         spec: MigrationSpec {
+            egd_order: Default::default(),
             retire: vec![],
             target_tgds: vec![],
             egds: vec![],
@@ -1986,6 +1989,7 @@ fn mgoal(w: &MWorld, st: Vec<StTgd>) -> Goal {
         enrolled: vec![],
         spec_ref: None,
         spec: MigrationSpec {
+            egd_order: Default::default(),
             revise: vec![],
             retire: vec![],
             target_tgds: vec![],
@@ -3312,6 +3316,7 @@ fn vml_fixture(
     let rows: Rows = ["t1", "t2"].iter().map(|t| track_row(t)).collect();
     let gref = doc_ref(&goal).unwrap();
     let input = ChaseInput {
+        egd_order: goal.spec.egd_order,
         schema: &mc_schema(),
         st: &goal.spec.st,
         origin: &rows,
@@ -3338,6 +3343,7 @@ fn vml(
     log: &MigrateLog,
 ) -> bool {
     let input = ChaseInput {
+        egd_order: goal.spec.egd_order,
         schema: &mc_schema(),
         st: &goal.spec.st,
         origin: rows,

@@ -1017,6 +1017,10 @@ fn plan_op(fx: &Fixture, verify: bool) -> Result<Answer, OErr> {
         None | Some(J::Null) => None,
         Some(c) => Some(c),
     };
+    if let Some(spec) = goal.get("spec") {
+        crate::migrate::typed_egd_order(spec)
+            .map_err(|why| OErr::new("$.goal.spec.egd_order", why))?;
+    }
     let st_empty =
         !matches!(goal.get("spec").and_then(|s| s.get("st")), Some(J::Arr(a)) if !a.is_empty());
     pin_is_rooted(fx, &it.target)?;

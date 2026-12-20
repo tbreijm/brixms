@@ -10,7 +10,7 @@ use brix_kb::world::categorical::migrate_chase::{
     KeyPolicy, MEvent, MigrateError, MigrateLog, Mode, Origin, StTgd,
 };
 use brix_kb::world::categorical::migrate_constraints::{
-    Constraints, Denial, PAtom, PTerm, TargetEgd, TargetTgd,
+    Constraints, Denial, EgdOrder, PAtom, PTerm, TargetEgd, TargetTgd,
 };
 use brix_kb::world::categorical::plot::{Blocker, Goal, MigrationSpec};
 use brix_kb::world::transition_contract::{doc_ref, Limit, Meter, MeterLimits, Pin, Run};
@@ -158,9 +158,13 @@ struct W {
     rows: Rows,
 }
 fn world(rows: Vec<(RowId, Rows1)>) -> W {
+    world_with_policy(rows, policy())
+}
+
+fn world_with_policy(rows: Vec<(RowId, Rows1)>, policy: ProofPolicyV2) -> W {
     let fx = Fx::new();
     let root = fx.root();
-    let g = v2::init(&root, "w", &policy()).unwrap();
+    let g = v2::init(&root, "w", &policy).unwrap();
     let req = v2::preview_unit(
         &root,
         g,
@@ -174,7 +178,7 @@ fn world(rows: Vec<(RowId, Rows1)>) -> W {
     W {
         fx,
         p,
-        schema: policy().schema,
+        schema: policy.schema,
         rows: rows.into_iter().collect(),
     }
 }
@@ -191,6 +195,7 @@ fn goal_of(
         enrolled: vec![],
         spec_ref: None,
         spec: MigrationSpec {
+            egd_order: Default::default(),
             retire: vec![],
             revise: vec![],
             target_tgds: tgds,
@@ -272,6 +277,7 @@ fn chase_input<'a>(
     gref: &'a brix_kb::world::transition_contract::Ref,
 ) -> ChaseInput<'a> {
     ChaseInput {
+        egd_order: goal.spec.egd_order,
         schema: &w.schema,
         st: &goal.spec.st,
         origin: &w.rows,
@@ -3831,4 +3837,146 @@ fn review6_integer_fd_witness_uses_numeric_order() {
         ("2", "3"),
         "canonical Int witness must be ordered numerically"
     );
+}
+
+#[test]
+fn egd_birth_order_is_bound_to_the_expected_goal_and_replayed_by_both_verifiers() {
+    let w = world(vec![dir("d1", "-", "-", "g", "1", "2")]);
+    let legacy = goal_of(
+        &w,
+        vec![merge_a(), merge_b_skolem()],
+        vec![],
+        vec![one_row_per_group()],
+        vec![],
+    );
+    let mut typed = legacy.clone();
+    typed.spec.egd_order = EgdOrder::BirthV2;
+    typed.spec_ref = Some(typed.spec.spec_ref().unwrap());
+
+    let old = golden_plan(&w, &legacy, 10_000_000);
+    let new = golden_plan(&w, &typed, 10_000_000);
+    assert_ne!(old.goal, new.goal);
+    assert_eq!(json!(typed)["spec"]["egd_order"], "birth_v2");
+    assert!(json!(legacy)["spec"].get("egd_order").is_none());
+    assert_eq!(
+        brix_kb::world::transition_contract::decode_doc_canonical::<Goal>(
+            &brix_kb::world::transition_contract::encode_doc(&typed).unwrap(),
+            &brix_kb::world::transition_contract::WireLimits::V1,
+        )
+        .unwrap(),
+        typed
+    );
+
+    let old_log = &old.migration.as_ref().unwrap().log;
+    let new_log = &new.migration.as_ref().unwrap().log;
+    let birth_and_key = |rule: &StTgd, prefix: &str| {
+        use brix_kb::world::categorical::migrate_chase::{birth_of, generated_key};
+        let birth = birth_of(rule.id().unwrap(), &rule.slot, &id("dir", "d1")).unwrap();
+        (birth, generated_key(prefix, &birth))
+    };
+    let (a_birth, a_key) = birth_and_key(&merge_a(), "ma-");
+    let (b_birth, b_key) = birth_and_key(&merge_b_skolem(), "mb-");
+    assert!(a_key < b_key && b_birth < a_birth);
+    for (goal, plan, log, least, greatest) in [
+        (&legacy, &old, old_log, &a_key, &b_key),
+        (&typed, &new, new_log, &b_key, &a_key),
+    ] {
+        let Some(MEvent::Equate {
+            a,
+            b,
+            representative,
+            ..
+        }) = log.events.last()
+        else {
+            panic!("expected an EGD equating the two generated rows");
+        };
+        assert_eq!((a, b, representative), (least, greatest, least));
+        assert!(accepts(goal, &w, log));
+        assert!(r3o_verifies(goal, &w, &json!(log), &json!([])));
+        fin(verify_plan(
+            &w.fx.root(),
+            goal,
+            &intent(goal),
+            w.p,
+            plan,
+            &mut big(),
+            budget(),
+        )
+        .unwrap());
+        let (answer, code) = oracle_plan_op("verify_plan", goal, &w, Some(json!(plan)));
+        assert_eq!(code, 0, "{answer}");
+        assert_eq!(oracle_ops_support::result_of(&answer)["verified"], true);
+    }
+
+    // Moving the old event sequence under the new header cannot change the
+    // order derived from the independently expected goal.
+    let old_order = MigrateLog {
+        events: old_log.events.clone(),
+        ..new_log.clone()
+    };
+    assert!(!accepts(&typed, &w, &old_order));
+    assert!(!r3o_verifies(&typed, &w, &json!(old_order), &json!([])));
+
+    let root = w.fx.root();
+    let result = drive(&root, &typed, &intent(&typed), &mut big(), budget(), 4).unwrap();
+    assert!(matches!(result.outcome, DriveOutcome::Satisfied(_)));
+    let head = current_base(&root).unwrap();
+    let rows = fin(brix_kb::world::categorical::execute::rows_at(&root, head, &mut big()).unwrap());
+    assert_eq!(
+        rows[&id("msucc", &b_key)],
+        fields(&[("group", "g"), ("x", "1"), ("y", "2")])
+    );
+    assert!(!rows.contains_key(&id("msucc", &a_key)));
+}
+
+#[test]
+fn egd_birth_order_uses_numeric_rigid_witnesses_and_requires_same_sort() {
+    let mut typed = policy();
+    typed
+        .schema
+        .relations
+        .get_mut("mirror")
+        .unwrap()
+        .attributes
+        .insert("value".into(), AttrType::Int);
+    let w = world_with_policy(
+        vec![
+            dir_simple("d", "s", "ok"),
+            (id("mirror", "m"), fields(&[("value", "10")])),
+            (id("mirror", "n"), fields(&[("value", "2")])),
+        ],
+        typed,
+    );
+    let egd = TargetEgd {
+        name: "same-number".into(),
+        body: vec![
+            atom("mirror", c("m"), &[("value", v("x"))]),
+            atom("mirror", c("n"), &[("value", v("y"))]),
+        ],
+        a: v("x"),
+        b: v("y"),
+    };
+    let mut goal = goal_of(&w, vec![studio()], vec![], vec![egd], vec![]);
+    goal.spec.egd_order = EgdOrder::BirthV2;
+    let log = r3o_log(plot_at(&w, &goal));
+    let Some(MEvent::Clash { a, b, .. }) = log.events.last() else {
+        panic!("different rigid values must clash");
+    };
+    assert_eq!((a.as_str(), b.as_str()), ("2", "10"));
+    assert!(accepts(&goal, &w, &log));
+    assert!(r3o_verifies(&goal, &w, &json!(log), &json!([])));
+
+    goal.spec.egds[0].body[0].key = v("key");
+    goal.spec.egds[0].a = v("key");
+    let err = plot(&w.fx.root(), &goal, w.p, &[], &mut big(), budget()).unwrap_err();
+    assert!(err.to_string().contains("different sorts"), "{err}");
+    let header = MigrateLog {
+        goal: goal.goal_ref().unwrap(),
+        ..log
+    };
+    assert!(!accepts(&goal, &w, &header));
+    let (answer, code) = oracle_replay(&goal, &w, &json!(header), &json!(w.p));
+    assert_eq!(code, 2, "{answer}");
+    assert_eq!(answer["status"], "invalid");
+    assert_eq!(current_base(&w.fx.root()).unwrap(), w.p);
 }

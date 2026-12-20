@@ -29,7 +29,8 @@
 
 use super::execute::Bind;
 use super::migrate_constraints::{
-    atom_row, match_indexed, match_scan, resolve, Constraints, Env, Fields, PTerm, TargetTgd,
+    atom_row, match_indexed, match_scan, resolve, Constraints, EgdOrder, Env, Fields, PTerm,
+    TargetTgd,
 };
 use crate::world::transition_contract::{
     compare_const_text, digest_hex, doc_digest, doc_ref, Attr, Const, InputError, Limit, Meter,
@@ -598,6 +599,7 @@ pub fn generated_key(prefix: &str, birth: &D) -> String {
 
 /// The chase inputs. `dest` is the destination at the pin being planned.
 pub struct ChaseInput<'a> {
+    pub egd_order: EgdOrder,
     pub schema: &'a Schema,
     pub st: &'a [StTgd],
     pub origin: &'a Rows,
@@ -896,6 +898,32 @@ fn compare_values(
     match (a_birth, b_birth) {
         (None, None) => compare_const_text(sort, a, b),
         _ => a_birth.cmp(&b_birth),
+    }
+}
+
+/// In the typed order a rigid value sorts before a null. Two nulls
+/// sort by birth, independent of the generated prefixes.
+fn order_egd_pair(sort: Option<&Sort>, live: &Births, a: String, b: String) -> (String, String) {
+    let Some(sort) = sort else {
+        return order_pair(a, b);
+    };
+    if compare_values(sort, &a, live.get(&a), &b, live.get(&b)).is_gt() {
+        (b, a)
+    } else {
+        (a, b)
+    }
+}
+
+fn egd_representative(
+    sort: Option<&Sort>,
+    live: &Births,
+    lesser: &str,
+    greater: &str,
+) -> (String, String) {
+    if sort.is_none() && live.contains_key(lesser) && !live.contains_key(greater) {
+        (greater.to_owned(), lesser.to_owned())
+    } else {
+        (lesser.to_owned(), greater.to_owned())
     }
 }
 
@@ -1377,6 +1405,7 @@ struct Engine<'a, 'b> {
     adopted: BTreeMap<D, &'b Resolved>,
     /// Constraint ids, in canonical (id) order.
     tgd_ids: Vec<(D, usize)>,
+    egd_sorts: Vec<Option<Sort>>,
     egd_ids: Vec<(D, usize)>,
     denial_ids: Vec<(D, usize)>,
     /// Target-TGD triggers parked on a generated-key collision.
@@ -1417,6 +1446,10 @@ impl<'a, 'b> Engine<'a, 'b> {
                 .map(|(i, t)| Ok((t.id()?, i)))
                 .collect()
         })?;
+        let egd_sorts = inp
+            .egd_order
+            .sorts(inp.schema, c.egds)
+            .map_err(MigrateError::Input)?;
         Ok(Self {
             inp,
             done: vec![false; trigs.len()],
@@ -1433,6 +1466,7 @@ impl<'a, 'b> Engine<'a, 'b> {
             bound: bind_map(inp.bindings),
             adopted: inp.adoptions.iter().map(|a| (a.birth, a)).collect(),
             tgd_ids,
+            egd_sorts,
             egd_ids,
             denial_ids,
             blocked: BTreeSet::new(),
@@ -1861,7 +1895,8 @@ impl<'a, 'b> Engine<'a, 'b> {
         let egd = &inp.constraints.egds[i];
         let id = egd.id()?;
         let (an, bn) = (self.nulls.contains_key(&a), self.nulls.contains_key(&b));
-        let (x, y) = order_pair(a, b);
+        let sort = self.egd_sorts[i].as_ref();
+        let (x, y) = order_egd_pair(sort, &self.nulls, a, b);
         if !an && !bn {
             let mut origins = BTreeSet::new();
             for atom in &egd.body {
@@ -1880,12 +1915,7 @@ impl<'a, 'b> Engine<'a, 'b> {
             );
             return Ok(());
         }
-        // Preserve the published declared-EGD order of the v1 migration log.
-        let (rep, victim) = if self.nulls.contains_key(&x) && !self.nulls.contains_key(&y) {
-            (y.clone(), x.clone())
-        } else {
-            (x.clone(), y.clone())
-        };
+        let (rep, victim) = egd_representative(sort, &self.nulls, &x, &y);
         m.charge(Limit::Unions, 1)
             .map_err(|l| self.stopped(l, Phase::Rebuild, Some(id)))?;
         self.events.push(MEvent::Equate {
@@ -2277,6 +2307,7 @@ pub struct Replayed {
 }
 
 struct Replay<'a, 'b> {
+    egd_sorts: Vec<Option<Sort>>,
     inp: &'b ChaseInput<'a>,
     trigs: Vec<Trigger>,
     done: Vec<bool>,
@@ -2580,7 +2611,8 @@ impl<'a, 'b> Replay<'a, 'b> {
         let inp = self.inp;
         let egd = &inp.constraints.egds[i];
         let (an, bn) = (self.nulls.contains_key(&a), self.nulls.contains_key(&b));
-        let (x, y) = order_pair(a, b);
+        let sort = self.egd_sorts[i].as_ref();
+        let (x, y) = order_egd_pair(sort, &self.nulls, a, b);
         if !an && !bn {
             let mut origins = BTreeSet::new();
             for atom in &egd.body {
@@ -2598,12 +2630,7 @@ impl<'a, 'b> Replay<'a, 'b> {
                 origins,
             );
         }
-        // Preserve the published declared-EGD order of the v1 migration log.
-        let (rep, victim) = if self.nulls.contains_key(&x) && !self.nulls.contains_key(&y) {
-            (y.clone(), x.clone())
-        } else {
-            (x.clone(), y.clone())
-        };
+        let (rep, victim) = egd_representative(sort, &self.nulls, &x, &y);
         self.nulls.remove(&victim);
         let (rows, collision) = substitute(
             std::mem::take(&mut self.staged),
@@ -2953,7 +2980,12 @@ pub fn verify_migrate_run(
     let trigs = triggers(inp.st, inp.origin)?;
     let (classes, rels) = class_tables(inp.st, &trigs);
     check_assignment(&classes, &rels, inp.bindings, inp.adoptions).map_err(MigrateError::Input)?;
+    let egd_sorts = inp
+        .egd_order
+        .sorts(inp.schema, inp.constraints.egds)
+        .map_err(MigrateError::Input)?;
     let mut rep = Replay {
+        egd_sorts,
         inp,
         done: vec![false; trigs.len()],
         trigs,

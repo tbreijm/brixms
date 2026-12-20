@@ -2696,6 +2696,7 @@ fn review3_completion_requires_finish_replay() {
         enrolled: vec![],
         spec_ref: None,
         spec: MigrationSpec {
+            egd_order: Default::default(),
             rewires: vec![Rewire {
                 victim: id("motif", "m1"),
                 into: id("motif", "m2"),

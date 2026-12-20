@@ -12,11 +12,11 @@
 //! linear scan, used by the log verifier). They share only [`unify`], the
 //! one-atom-one-row definition of a match.
 
-use super::Catalogue;
+use super::{pattern::attr_sort, Catalogue};
 use crate::world::transition_contract::{
     doc_digest, Const, InputError, Limit, Meter, Sort, WireDoc, D,
 };
-use crate::world::transition_preview::RowId;
+use crate::world::transition_preview::{RowId, Schema};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -67,6 +67,107 @@ pub struct TargetEgd {
 }
 impl WireDoc for TargetEgd {
     const FORMAT: &'static str = "brix.world.migration-target-egd@1";
+}
+
+/// Ordering of the witnesses and representatives of declared EGDs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EgdOrder {
+    /// An omitted coordinate preserves the historical physical-key order.
+    #[default]
+    #[serde(skip)]
+    Legacy,
+    /// F1 constant order and full logical birth identity.
+    BirthV2,
+}
+
+impl EgdOrder {
+    pub fn is_legacy(&self) -> bool {
+        matches!(self, Self::Legacy)
+    }
+
+    pub(super) fn sorts(
+        self,
+        schema: &Schema,
+        egds: &[TargetEgd],
+    ) -> Result<Vec<Option<Sort>>, String> {
+        egds.iter()
+            .map(|egd| match self {
+                Self::Legacy => Ok(None),
+                Self::BirthV2 => egd.value_sort(schema).map(Some),
+            })
+            .collect()
+    }
+}
+
+impl TargetEgd {
+    /// Both sides of an F1 equality must have a unique common sort. Variables
+    /// derive it from their body occurrences. Bare literals take the other
+    /// side's sort, with Str used when both sides are bare literals.
+    fn value_sort(&self, schema: &Schema) -> Result<Sort, String> {
+        let invalid = |why: &str| format!("target egd `{}`: {why}", self.name);
+        let operand_sort = |term: &PTerm| -> Result<Option<Sort>, String> {
+            let PTerm::Var { .. } = term else {
+                return Ok(None);
+            };
+            let mut found = None;
+            let mut visit = |sort: Sort| {
+                if found.as_ref().is_some_and(|have| *have != sort) {
+                    return Err(invalid("equated variable occurs at different sorts"));
+                }
+                found = Some(sort);
+                Ok(())
+            };
+            for atom in &self.body {
+                let relation = schema
+                    .relations
+                    .get(&atom.relation)
+                    .ok_or_else(|| invalid("unknown relation in the body"))?;
+                if &atom.key == term {
+                    visit(Sort::Key {
+                        relation: atom.relation.clone(),
+                    })?;
+                }
+                for (field, value) in &atom.fields {
+                    if value == term {
+                        let sort = if let Some(target) = relation.arrows.get(field) {
+                            Sort::Key {
+                                relation: target.clone(),
+                            }
+                        } else {
+                            relation
+                                .attributes
+                                .get(field)
+                                .copied()
+                                .map(attr_sort)
+                                .ok_or_else(|| invalid("unknown field in the body"))?
+                        };
+                        visit(sort)?;
+                    }
+                }
+            }
+            found
+                .map(Some)
+                .ok_or_else(|| invalid("equated variable is unbound"))
+        };
+        let left = operand_sort(&self.a)?;
+        let right = operand_sort(&self.b)?;
+        if let (Some(a), Some(b)) = (&left, &right) {
+            if a != b {
+                return Err(invalid("the equated terms have different sorts"));
+            }
+        }
+        let sort = left.or(right).unwrap_or(Sort::Attr {
+            ty: crate::world::transition_contract::Attr::Str,
+        });
+        for term in [&self.a, &self.b] {
+            if let PTerm::Const { value } = term {
+                Const::new(sort.clone(), value.clone())
+                    .map_err(|why| invalid(&format!("invalid equality constant: {why}")))?;
+            }
+        }
+        Ok(sort)
+    }
 }
 
 /// A body that must have no match in the final target.

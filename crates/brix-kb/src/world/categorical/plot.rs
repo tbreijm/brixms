@@ -878,6 +878,12 @@ fn sorted<T: Ord + Clone + Serialize, S: serde::Serializer>(
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MigrationSpec {
+    /// Optional ordering profile, retained as part of the goal's identity.
+    #[serde(
+        default,
+        skip_serializing_if = "super::migrate_constraints::EgdOrder::is_legacy"
+    )]
+    pub egd_order: super::migrate_constraints::EgdOrder,
     #[serde(serialize_with = "sorted")]
     pub rewires: Vec<Rewire>,
     /// Same-key attribute revisions. Absent in every earlier goal.
@@ -966,6 +972,9 @@ impl MigrationSpec {
     pub fn check_typed(&self, cat: &super::Catalogue) -> Result<(), InputError> {
         self.constraints()
             .check_typed(cat)
+            .map_err(|why| InputError::new("$.goal.spec", why))?;
+        self.egd_order
+            .sorts(cat.schema(), &self.egds)
             .map_err(|why| InputError::new("$.goal.spec", why))?;
         for (i, rule) in self.st.iter().enumerate() {
             rule.check_typed(cat)

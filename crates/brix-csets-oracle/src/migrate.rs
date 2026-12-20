@@ -97,6 +97,7 @@ struct Tgd {
     exists: BTreeMap<String, String>,
 }
 struct Egd {
+    sort: Option<Sort>,
     id: D,
     name: String,
     body: Vec<Atom>,
@@ -794,6 +795,68 @@ fn unhex(s: &str) -> Result<D, Stop> {
     Ok(out)
 }
 
+/// The expected spec, rather than the claimed log, selects the order.
+pub(crate) fn typed_egd_order(spec: &J) -> Result<bool, &'static str> {
+    match spec.get("egd_order") {
+        None => Ok(false),
+        Some(J::Str(tag)) if tag == "birth_v2" => Ok(true),
+        _ => Err("unknown declared-EGD order"),
+    }
+}
+
+fn equality_sort(schema: &GSchema, egd: &Egd) -> Result<Sort, Stop> {
+    let get = |term: &Term| -> Result<Option<Sort>, Stop> {
+        let Term::Var(_) = term else {
+            return Ok(None);
+        };
+        let mut sorts = Vec::new();
+        for atom in &egd.body {
+            if schema.arrows(&atom.relation).is_none() {
+                return bad("unknown relation in the declared EGD");
+            }
+            if &atom.key == term {
+                sorts.push(Sort::Key(atom.relation.clone()));
+            }
+            for (f, t) in &atom.fields {
+                if t == term {
+                    let is_arrow = schema
+                        .arrows(&atom.relation)
+                        .is_some_and(|a| a.contains_key(f));
+                    if !is_arrow && !schema.has_attribute(&atom.relation, f) {
+                        return bad("unknown field in the declared EGD");
+                    }
+                    sorts.push(schema.field_sort(&atom.relation, f));
+                }
+            }
+        }
+        sorts.sort_by(crate::model::cmp_sort);
+        sorts.dedup();
+        if sorts.len() != 1 {
+            return bad("equated variable needs one declared sort");
+        }
+        Ok(sorts.pop())
+    };
+    let a = get(&egd.a)?;
+    let b = get(&egd.b)?;
+    if a.is_some() && b.is_some() && a != b {
+        return bad("the equated terms have different sorts");
+    }
+    let sort = a.or(b).unwrap_or(Sort::Attr(Attr::Str));
+    for term in [&egd.a, &egd.b] {
+        let Term::Const(text) = term else { continue };
+        let valid = match sort {
+            Sort::Attr(Attr::Int) => crate::model::canonical_i64(text).is_ok(),
+            Sort::Attr(Attr::Bool) => matches!(text.as_str(), "true" | "false"),
+            Sort::Attr(Attr::Date) => crate::model::valid_date(text),
+            Sort::Attr(Attr::Str) | Sort::Key(_) => true,
+        };
+        if !valid {
+            return bad("invalid constant in the declared EGD");
+        }
+    }
+    Ok(sort)
+}
+
 fn vars(atoms: &[Atom]) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for a in atoms {
@@ -820,6 +883,7 @@ impl<'a> Chase<'a> {
         firings: &'a mut Work,
         unions: &'a mut Work,
     ) -> Result<Chase<'a>, Stop> {
+        let typed_egd_order = typed_egd_order(spec).map_err(|why| Stop::Invalid(why.into()))?;
         let st: Vec<St> = list(spec, "st")
             .iter()
             .map(st_of)
@@ -842,13 +906,18 @@ impl<'a> Chase<'a> {
         }
         let mut egds = Vec::new();
         for e in list(spec, "egds") {
-            egds.push(Egd {
+            let mut egd = Egd {
+                sort: None,
                 id: doc_digest("brix.world.migration-target-egd@1", e),
                 name: s_of(e.get("name"), "name")?,
                 body: atoms_of(e.get("body"), "body")?,
                 a: term_of(e.get("a").unwrap_or(&J::Null))?,
                 b: term_of(e.get("b").unwrap_or(&J::Null))?,
-            });
+            };
+            if typed_egd_order {
+                egd.sort = Some(equality_sort(schema, &egd)?);
+            }
+            egds.push(egd);
         }
         let mut denials = Vec::new();
         for d in list(spec, "denials") {
@@ -1260,7 +1329,16 @@ impl<'a> Chase<'a> {
         let id = self.egds[i].id;
         let body = self.egds[i].body.clone();
         let (an, bn) = (self.nulls.contains_key(&a), self.nulls.contains_key(&b));
-        let (x, y) = order_pair(a, b);
+        let sort = self.egds[i].sort.as_ref();
+        let (x, y) = if let Some(sort) = sort {
+            if compare_field(sort, &a, self.nulls.get(&a), &b, self.nulls.get(&b)).is_gt() {
+                (b, a)
+            } else {
+                (a, b)
+            }
+        } else {
+            order_pair(a, b)
+        };
         if !an && !bn {
             let mut origins = BTreeSet::new();
             for atom in &body {
@@ -1278,11 +1356,12 @@ impl<'a> Chase<'a> {
                 origins,
             );
         }
-        let (rep, victim) = if self.nulls.contains_key(&x) && !self.nulls.contains_key(&y) {
-            (y.clone(), x.clone())
-        } else {
-            (x.clone(), y.clone())
-        };
+        let (rep, victim) =
+            if sort.is_none() && self.nulls.contains_key(&x) && !self.nulls.contains_key(&y) {
+                (y.clone(), x.clone())
+            } else {
+                (x.clone(), y.clone())
+            };
         self.nulls.remove(&victim);
         let (rows, collision) = substitute(
             std::mem::take(&mut self.staged),

@@ -611,6 +611,7 @@ fn run(studio: &Path, scratch: &Path) {
         enrolled: vec![],
         spec_ref: None,
         spec: MigrationSpec {
+            egd_order: Default::default(),
             st: vec![],
             rewires: vec![Rewire {
                 victim: row(MOTIFS, OLD),

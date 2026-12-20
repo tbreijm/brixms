@@ -154,6 +154,7 @@ fn plot_contradicted_exits_one_with_both_origins_and_leaves_the_tree_unchanged()
         enrolled: vec![],
         spec_ref: None,
         spec: MigrationSpec {
+            egd_order: Default::default(),
             st: vec![studio()],
             ..Default::default()
         },
