@@ -598,6 +598,13 @@ fn required_u64_field(params: &Value, field: &str) -> Result<u64, DispatchError>
     ))
 }
 
+fn optional_revision_field(params: &Value, field: &str) -> Result<Option<u64>, DispatchError> {
+    params
+        .get(field)
+        .map(|_| required_u64_field(params, field))
+        .transpose()
+}
+
 /// `entity` (ADR-0043): absent or null means a commit-pool candidate;
 /// otherwise a non-negative integer element index into a `decide` block.
 fn optional_entity_field(params: &Value) -> Result<Option<usize>, DispatchError> {
@@ -821,10 +828,7 @@ fn dispatch_kb(op_name: &str, params: &Value) -> Result<(u8, Value), DispatchErr
         "log" => KbOp::Log { dir, package_paths },
         "show" => KbOp::Show {
             dir,
-            rev: params
-                .get("rev")
-                .map(|_| required_u64_field(params, "rev"))
-                .transpose()?,
+            rev: optional_revision_field(params, "rev")?,
             package_paths,
         },
         "diff" => KbOp::Diff {
@@ -986,8 +990,8 @@ fn dispatch_world(op_name: &str, params: &Value) -> Result<(u8, Value), Dispatch
                 .and_then(Value::as_str)
                 .map(|s| s.to_string());
             let limit = optional_u64_field(params, "limit").and_then(|n| usize::try_from(n).ok());
-            let rev = optional_u64_field(params, "rev")
-                .or_else(|| optional_u64_field(params, "revision"));
+            let rev = optional_revision_field(params, "rev")?
+                .or(optional_revision_field(params, "revision")?);
             let expect_digest = params
                 .get("expect_digest")
                 .or_else(|| params.get("expect_revision_digest"))
@@ -1039,7 +1043,7 @@ fn dispatch_world(op_name: &str, params: &Value) -> Result<(u8, Value), Dispatch
             }
         }
         "show" => {
-            let rev = optional_u64_field(params, "rev");
+            let rev = optional_revision_field(params, "rev")?;
             WorldOp::Show { dir, rev, replay }
         }
         "explain" => {
@@ -1060,7 +1064,7 @@ fn dispatch_world(op_name: &str, params: &Value) -> Result<(u8, Value), Dispatch
                 .get("decide")
                 .and_then(Value::as_str)
                 .map(|s| s.to_string());
-            let rev = optional_u64_field(params, "rev");
+            let rev = optional_revision_field(params, "rev")?;
             WorldOp::Explain {
                 dir,
                 entity,
@@ -1075,8 +1079,8 @@ fn dispatch_world(op_name: &str, params: &Value) -> Result<(u8, Value), Dispatch
                 Err(_) => required_str_field(params, "bundle")?,
             };
             let out = PathBuf::from(out_str);
-            let from_checkpoint = optional_u64_field(params, "from_checkpoint")
-                .or_else(|| optional_u64_field(params, "checkpoint"));
+            let from_checkpoint = optional_revision_field(params, "from_checkpoint")?
+                .or(optional_revision_field(params, "checkpoint")?);
             WorldOp::Audit {
                 dir,
                 out,

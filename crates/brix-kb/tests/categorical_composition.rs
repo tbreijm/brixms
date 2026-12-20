@@ -715,3 +715,50 @@ fn review6_composition_and_replay_cannot_finish_at_zero_work() {
         matches!(apply, Ok(Composition::Composed(_))),
     );
 }
+
+#[test]
+fn review7_composition_and_replay_charge_bytes_before_materializing_rows() {
+    let schema = schema();
+    let rows = Rows::new();
+    let steps = [add_r("a", "1"), add_r("b", "2")];
+    let mut ample = Meter::new(MeterLimits {
+        work: 100_000,
+        bytes: 10_000,
+        firings: 100,
+        unions: 100,
+        rows: 100,
+        nulls: 100,
+        depth: 100,
+        matches: 100,
+        attempts: 100,
+    });
+    let checked = compose_sequence(&schema, &rows, &steps, &[], Some(&mut ample)).unwrap();
+    assert!(matches!(&checked, Composition::Composed(unit) if unit.result.len() == 2));
+    assert!(ample.used().bytes > 0);
+    for (bytes, complete) in [
+        (0, false),
+        (ample.used().bytes - 1, false),
+        (ample.used().bytes, true),
+    ] {
+        let limits = MeterLimits {
+            bytes,
+            ..*ample.limits()
+        };
+        let compose = compose_sequence(&schema, &rows, &steps, &[], Some(&mut Meter::new(limits)));
+        let replay = verify_composition(
+            &schema,
+            &rows,
+            &checked,
+            &steps,
+            &[],
+            Some(&mut Meter::new(limits)),
+        );
+        if complete {
+            assert_eq!(compose.unwrap(), checked);
+            replay.unwrap();
+        } else {
+            assert_eq!(compose, Err(Limit::Bytes));
+            assert_eq!(replay, Err(ReplayError::Limit(Limit::Bytes)));
+        }
+    }
+}

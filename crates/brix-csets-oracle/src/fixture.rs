@@ -721,6 +721,7 @@ fn verify_chase_log(fx: &Fixture) -> Result<Answer, OErr> {
 fn verify_migration_log(fx: &Fixture) -> Result<Answer, OErr> {
     let log = fx.input("log", "brix.world.chase-log@1")?;
     let goal = fx.input("goal", "brix.world.migration-goal@1")?;
+    expected_migration_spec(goal)?;
     let origin = ground(fx.input("origin", "brix.oracle.rows@1")?)?;
     let it = decode_intent(fx.input("intent", "brix.oracle.intent@1")?)?;
     pin_is_rooted(fx, &it.target)?;
@@ -877,6 +878,22 @@ fn pin_is_rooted(fx: &Fixture, target: &J) -> Result<(), OErr> {
     Ok(())
 }
 
+fn expected_migration_spec(goal: &J) -> Result<&J, OErr> {
+    let path = "$.goal.spec_ref";
+    let spec = goal
+        .get("spec")
+        .ok_or_else(|| OErr::new("$.goal.spec", "missing field"))?;
+    if let Some(reference) = goal.get("spec_ref").filter(|r| !matches!(r, J::Null)) {
+        let reference = crate::model::dec_ref(reference, path)?;
+        let format = "brix.world.migration-spec@1";
+        if reference.format != format || reference.digest != doc_digest(format, spec) {
+            return Err(OErr::new(path, "spec does not match its content address"));
+        }
+    }
+    crate::migrate::typed_egd_order(spec).map_err(|why| OErr::new("$.goal.spec.egd_order", why))?;
+    Ok(spec)
+}
+
 fn goal_ref_j(goal: &J) -> J {
     J::obj(vec![
         ("format", J::s("brix.world.migration-goal@1")),
@@ -999,6 +1016,7 @@ impl PlanRows {
 fn plan_op(fx: &Fixture, verify: bool) -> Result<Answer, OErr> {
     use crate::plan::{decode_gates, diagnose, plot, MigOut, PlanIn, PlotOut};
     let goal = fx.input("goal", "brix.world.migration-goal@1")?;
+    let spec = expected_migration_spec(goal)?;
     let it = decode_intent(fx.input("intent", "brix.oracle.intent@1")?)?;
     let schema = crate::gate::GSchema::decode(fx.input("schema", "brix.oracle.schema@1")?)?;
     let pi = fx.input("plan_inputs", "brix.oracle.plan@1")?;
@@ -1017,12 +1035,7 @@ fn plan_op(fx: &Fixture, verify: bool) -> Result<Answer, OErr> {
         None | Some(J::Null) => None,
         Some(c) => Some(c),
     };
-    if let Some(spec) = goal.get("spec") {
-        crate::migrate::typed_egd_order(spec)
-            .map_err(|why| OErr::new("$.goal.spec.egd_order", why))?;
-    }
-    let st_empty =
-        !matches!(goal.get("spec").and_then(|s| s.get("st")), Some(J::Arr(a)) if !a.is_empty());
+    let st_empty = !matches!(spec.get("st"), Some(J::Arr(a)) if !a.is_empty());
     pin_is_rooted(fx, &it.target)?;
     let mut work = Work::new(fx.lim.work);
     let mut firings = Work::new(fx.lim.firings);
@@ -1098,9 +1111,6 @@ fn plan_op(fx: &Fixture, verify: bool) -> Result<Answer, OErr> {
     }
     if !st_empty {
         use crate::migrate::Chase;
-        let spec = goal
-            .get("spec")
-            .ok_or_else(|| OErr::new("$.goal.spec", "missing field"))?;
         let run = (|| -> Result<MigOut, Stop> {
             let mut chase = Chase::new(
                 spec,

@@ -29,14 +29,14 @@
 
 use super::execute::Bind;
 use super::migrate_constraints::{
-    atom_row, match_indexed, match_scan, resolve, Constraints, EgdOrder, Env, Fields, PTerm,
-    TargetTgd,
+    atom_row, field_sort, match_indexed, match_scan, resolve, Constraints, EgdOrder, Env, Fields,
+    PTerm, TargetTgd,
 };
 use crate::world::transition_contract::{
-    compare_const_text, digest_hex, doc_digest, doc_ref, Attr, Const, InputError, Limit, Meter,
-    Pin, Ref, Sort, Value, WireDoc, D,
+    compare_const_text, digest_hex, doc_digest, doc_ref, Const, InputError, Limit, Meter, Pin, Ref,
+    Sort, Value, WireDoc, D,
 };
-use crate::world::transition_preview::{AttrType, RowId, Rows, Schema};
+use crate::world::transition_preview::{RowId, Rows, Schema};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -777,36 +777,47 @@ pub fn target_birth(rule: D, slot: &str, frontier: &Env) -> Result<D, InputError
     })
 }
 
-fn order_pair(x: String, y: String) -> (String, String) {
-    if x <= y {
-        (x, y)
-    } else {
-        (y, x)
-    }
+/// A declared equality operand retains its sort and its kind. A literal in
+/// the rule is rigid even when it spells the name of a live null.
+struct EgdValue {
+    text: String,
+    sort: Sort,
+    birth: Option<D>,
 }
 
-/// The least field both rows define with different values: `(field, a, b)`
-/// with `a <= b` (F1 value order). Absent fields are not a difference.
-/// The violated witness of one EGD with the least canonical encoded Match
-/// bytes (`chase::egd_order_key`), shared by the producer and the scan verifier.
+/// The violated witness of one EGD with the least canonical Match bytes.
 fn least_violation(
     id: D,
-    a: &PTerm,
-    b: &PTerm,
+    egd: &super::migrate_constraints::TargetEgd,
+    sorts: &(Sort, Sort),
     envs: Vec<Env>,
-) -> Result<Option<(Env, String, String)>, MigrateError> {
-    type Pick = ((D, Vec<u8>), (Env, String, String));
+    live: &Births,
+) -> Result<Option<(Env, EgdValue, EgdValue)>, MigrateError> {
+    let value = |term: &PTerm, sort: &Sort, env: &Env| {
+        let text = resolve(term, env)?;
+        let birth = match term {
+            PTerm::Var { .. } => live.get(sort, &text).copied(),
+            PTerm::Const { .. } => None,
+        };
+        Some(EgdValue {
+            text,
+            sort: sort.clone(),
+            birth,
+        })
+    };
+    type Pick = ((D, Vec<u8>), (Env, EgdValue, EgdValue));
     let mut best: Option<Pick> = None;
     for env in envs {
-        let (Some(x), Some(y)) = (resolve(a, &env), resolve(b, &env)) else {
+        let (Some(a), Some(b)) = (value(&egd.a, &sorts.0, &env), value(&egd.b, &sorts.1, &env))
+        else {
             continue;
         };
-        if x == y {
+        if a.text == b.text && a.birth == b.birth {
             continue;
         }
         let key = super::chase::egd_order_key(id, &env)?;
         if best.as_ref().is_none_or(|(old, _)| key < *old) {
-            best = Some((key, (env, x, y)));
+            best = Some((key, (env, a, b)));
         }
     }
     Ok(best.map(|(_, v)| v))
@@ -865,27 +876,46 @@ impl Collision {
     }
 }
 
-type Births = BTreeMap<String, D>;
+/// A physical spelling identifies a live null only within its position's
+/// declared sort. In particular Key(R) and Str have separate namespaces.
+#[derive(Default)]
+struct Births(BTreeMap<Sort, BTreeMap<String, D>>);
 
-fn field_sort(schema: &Schema, relation: &str, field: &str) -> Sort {
-    if let Some(rel) = schema.relations.get(relation) {
-        if let Some(target) = rel.arrows.get(field) {
-            return Sort::Key {
-                relation: target.clone(),
-            };
-        }
-        if let Some(ty) = rel.attributes.get(field) {
-            return Sort::Attr {
-                ty: match ty {
-                    AttrType::Str => Attr::Str,
-                    AttrType::Int => Attr::Int,
-                    AttrType::Bool => Attr::Bool,
-                    AttrType::Date => Attr::Date,
-                },
-            };
+impl Births {
+    fn get(&self, sort: &Sort, text: &str) -> Option<&D> {
+        self.0.get(sort)?.get(text)
+    }
+
+    fn insert(&mut self, sort: Sort, text: String, birth: D) {
+        self.0.entry(sort).or_default().insert(text, birth);
+    }
+
+    fn remove(&mut self, sort: &Sort, text: &str) {
+        if let Some(values) = self.0.get_mut(sort) {
+            values.remove(text);
         }
     }
-    Sort::Attr { ty: Attr::Str }
+
+    fn register_target(
+        &mut self,
+        tgd: &TargetTgd,
+        schema: &Schema,
+        births: &[TargetBirth],
+        fresh: &BTreeMap<String, D>,
+    ) {
+        let surviving: BTreeMap<_, _> = births
+            .iter()
+            .filter(|birth| fresh.contains_key(&birth.slot))
+            .map(|birth| (&birth.slot, birth))
+            .collect();
+        for (term, sort) in tgd.head.iter().flat_map(|atom| atom.positions(schema)) {
+            if let PTerm::Var { name } = term {
+                if let Some(birth) = surviving.get(name) {
+                    self.insert(sort, birth.key.clone(), birth.birth);
+                }
+            }
+        }
+    }
 }
 
 fn compare_values(
@@ -903,36 +933,55 @@ fn compare_values(
 
 /// In the typed order a rigid value sorts before a null. Two nulls
 /// sort by birth, independent of the generated prefixes.
-fn order_egd_pair(sort: Option<&Sort>, live: &Births, a: String, b: String) -> (String, String) {
-    let Some(sort) = sort else {
-        return order_pair(a, b);
+fn order_egd_pair(order: EgdOrder, a: EgdValue, b: EgdValue) -> (EgdValue, EgdValue) {
+    let cmp = match order {
+        EgdOrder::Legacy => a.text.cmp(&b.text),
+        EgdOrder::BirthV2 => compare_values(
+            &a.sort,
+            &a.text,
+            a.birth.as_ref(),
+            &b.text,
+            b.birth.as_ref(),
+        ),
     };
-    if compare_values(sort, &a, live.get(&a), &b, live.get(&b)).is_gt() {
+    if cmp.is_gt() {
         (b, a)
     } else {
         (a, b)
     }
 }
 
-fn egd_representative(
-    sort: Option<&Sort>,
-    live: &Births,
-    lesser: &str,
-    greater: &str,
-) -> (String, String) {
-    if sort.is_none() && live.contains_key(lesser) && !live.contains_key(greater) {
-        (greater.to_owned(), lesser.to_owned())
+struct Substitution {
+    sort: Sort,
+    victim: String,
+    representative: String,
+}
+
+fn egd_substitution(lesser: &EgdValue, greater: &EgdValue) -> Substitution {
+    let (rep, victim) = if lesser.birth.is_some() && greater.birth.is_none() {
+        (greater, lesser)
     } else {
-        (lesser.to_owned(), greater.to_owned())
+        (lesser, greater)
+    };
+    Substitution {
+        sort: victim.sort.clone(),
+        victim: victim.text.clone(),
+        representative: rep.text.clone(),
     }
 }
 
 /// A rigid value wins over a null, and the least birth wins between nulls.
-fn fd_sides(nulls: &Births, a: &str, b: &str) -> (String, String) {
-    if nulls.get(a) > nulls.get(b) {
-        (b.to_owned(), a.to_owned())
+fn fd_substitution(nulls: &Births, schema: &Schema, diff: &FdDiff) -> Substitution {
+    let sort = field_sort(schema, &diff.relation, &diff.field);
+    let (rep, victim) = if nulls.get(&sort, &diff.a) > nulls.get(&sort, &diff.b) {
+        (&diff.b, &diff.a)
     } else {
-        (a.to_owned(), b.to_owned())
+        (&diff.a, &diff.b)
+    };
+    Substitution {
+        sort,
+        victim: victim.clone(),
+        representative: rep.clone(),
     }
 }
 
@@ -955,7 +1004,9 @@ fn existing_diffs(
                 continue;
             };
             let sort = field_sort(schema, &r.id.relation, f);
-            let cmp = |a: &str, b: &str| compare_values(&sort, a, nulls.get(a), b, nulls.get(b));
+            let cmp = |a: &str, b: &str| {
+                compare_values(&sort, a, nulls.get(&sort, a), b, nulls.get(&sort, b))
+            };
             let (a, b) = if cmp(e, v).is_gt() {
                 (v.clone(), e.clone())
             } else {
@@ -968,7 +1019,7 @@ fn existing_diffs(
                 a,
                 b,
             };
-            let slot = if nulls.contains_key(&d.a) || nulls.contains_key(&d.b) {
+            let slot = if nulls.get(&sort, &d.a).is_some() || nulls.get(&sort, &d.b).is_some() {
                 &mut soft
             } else {
                 &mut rigid
@@ -991,19 +1042,22 @@ fn existing_diffs(
 /// rows. While a merge is pending, retain all occurrences for the next rewrite.
 fn substitute(
     mut rows: Vec<Staged>,
-    victim: &str,
-    rep: &str,
+    substitution: &Substitution,
     dest: &Rows,
     nulls: &Births,
     schema: &Schema,
 ) -> (Vec<Staged>, Option<Collision>) {
     for row in &mut rows {
-        if row.id.key == victim {
-            row.id.key = rep.to_owned();
+        if row.id.key == substitution.victim
+            && matches!(&substitution.sort, Sort::Key { relation } if relation == &row.id.relation)
+        {
+            row.id.key.clone_from(&substitution.representative);
         }
-        for value in row.fields.values_mut() {
-            if value == victim {
-                *value = rep.to_owned();
+        for (field, value) in &mut row.fields {
+            if *value == substitution.victim
+                && field_sort(schema, &row.id.relation, field) == substitution.sort
+            {
+                value.clone_from(&substitution.representative);
             }
         }
     }
@@ -1043,7 +1097,7 @@ fn substitute(
             let sort = field_sort(schema, &id.relation, field);
             let mut values: Vec<_> = values.into_iter().collect();
             values.sort_by(|(a, _), (b, _)| {
-                compare_values(&sort, a, nulls.get(*a), b, nulls.get(*b))
+                compare_values(&sort, a, nulls.get(&sort, a), b, nulls.get(&sort, b))
             });
             let mut values = values.into_iter();
             if let (Some((a, mut origins)), Some((b, other))) = (values.next(), values.next()) {
@@ -1057,7 +1111,7 @@ fn substitute(
                     a: a.to_owned(),
                     b: b.to_owned(),
                     origins,
-                    mergeable: nulls.contains_key(a) || nulls.contains_key(b),
+                    mergeable: nulls.get(&sort, a).is_some() || nulls.get(&sort, b).is_some(),
                 });
                 break;
             }
@@ -1127,20 +1181,20 @@ impl HeadValue {
         Self { text, slot: None }
     }
 
-    fn birth<'a>(&'a self, live: &'a Births) -> Option<&'a D> {
+    fn birth<'a>(&'a self, sort: &Sort, live: &'a Births) -> Option<&'a D> {
         self.slot
             .as_ref()
             .map(|(_, birth)| birth)
-            .or_else(|| live.get(&self.text))
+            .or_else(|| live.get(sort, &self.text))
     }
 
     fn compare(&self, other: &Self, sort: &Sort, live: &Births) -> Ordering {
         compare_values(
             sort,
             &self.text,
-            self.birth(live),
+            self.birth(sort, live),
             &other.text,
-            other.birth(live),
+            other.birth(sort, live),
         )
         .then_with(|| self.cmp(other))
     }
@@ -1171,7 +1225,7 @@ enum HeadRows {
 fn head_rows(
     tgd: &TargetTgd,
     env: &Env,
-    fresh: &Births,
+    fresh: &BTreeMap<String, D>,
     live: &Births,
     schema: &Schema,
     existing: &dyn Fn(&RowId) -> Option<Fields>,
@@ -1284,7 +1338,8 @@ fn head_rows(
                         (_, true) => equality = Some((b, a)),
                         (true, false) => equality = Some((a, b)),
                         (false, false)
-                            if live.contains_key(&a.text) || live.contains_key(&b.text) =>
+                            if live.get(&sort, &a.text).is_some()
+                                || live.get(&sort, &b.text).is_some() =>
                         {
                             return Ok(HeadRows::Equate(diff));
                         }
@@ -1405,7 +1460,7 @@ struct Engine<'a, 'b> {
     adopted: BTreeMap<D, &'b Resolved>,
     /// Constraint ids, in canonical (id) order.
     tgd_ids: Vec<(D, usize)>,
-    egd_sorts: Vec<Option<Sort>>,
+    egd_sorts: Vec<(Sort, Sort)>,
     egd_ids: Vec<(D, usize)>,
     denial_ids: Vec<(D, usize)>,
     /// Target-TGD triggers parked on a generated-key collision.
@@ -1456,7 +1511,7 @@ impl<'a, 'b> Engine<'a, 'b> {
             trigs,
             produced: BTreeMap::new(),
             origins: BTreeMap::new(),
-            nulls: BTreeMap::new(),
+            nulls: Births::default(),
             events: Vec::new(),
             open: Vec::new(),
             conflicts: BTreeSet::new(),
@@ -1848,7 +1903,13 @@ impl<'a, 'b> Engine<'a, 'b> {
                     });
                 } else {
                     self.credit(ti, m)?;
-                    self.nulls.insert(row.key.clone(), birth);
+                    self.nulls.insert(
+                        Sort::Key {
+                            relation: row.relation.clone(),
+                        },
+                        row.key.clone(),
+                        birth,
+                    );
                     self.stage(row.clone(), &head, ev_idx, [src_origin]);
                     self.events.push(MEvent::Fire {
                         rule,
@@ -1869,13 +1930,13 @@ impl<'a, 'b> Engine<'a, 'b> {
         &self,
         view: &BTreeMap<RowId, Fields>,
         m: &mut Meter,
-    ) -> Result<Option<(usize, Env, String, String)>, MigrateError> {
+    ) -> Result<Option<(usize, Env, EgdValue, EgdValue)>, MigrateError> {
         use crate::world::transition_contract::Phase;
         for (id, i) in &self.egd_ids {
             let e = &self.inp.constraints.egds[*i];
             let envs = match_indexed(&e.body, view, &Env::new(), m)
                 .map_err(|l| self.stopped(l, Phase::Equality, Some(*id)))?;
-            if let Some(found) = least_violation(*id, &e.a, &e.b, envs)? {
+            if let Some(found) = least_violation(*id, e, &self.egd_sorts[*i], envs, &self.nulls)? {
                 return Ok(Some((*i, found.0, found.1, found.2)));
             }
         }
@@ -1886,18 +1947,16 @@ impl<'a, 'b> Engine<'a, 'b> {
         &mut self,
         i: usize,
         env: Env,
-        a: String,
-        b: String,
+        a: EgdValue,
+        b: EgdValue,
         m: &mut Meter,
     ) -> Result<(), MigrateError> {
         use crate::world::transition_contract::Phase;
         let inp = self.inp;
         let egd = &inp.constraints.egds[i];
         let id = egd.id()?;
-        let (an, bn) = (self.nulls.contains_key(&a), self.nulls.contains_key(&b));
-        let sort = self.egd_sorts[i].as_ref();
-        let (x, y) = order_egd_pair(sort, &self.nulls, a, b);
-        if !an && !bn {
+        let (x, y) = order_egd_pair(self.inp.egd_order, a, b);
+        if x.birth.is_none() && y.birth.is_none() {
             let mut origins = BTreeSet::new();
             for atom in &egd.body {
                 if let Some(r) = atom_row(atom, &env) {
@@ -1909,29 +1968,28 @@ impl<'a, 'b> Engine<'a, 'b> {
                     constraint: id,
                     witness: env,
                 },
-                x,
-                y,
+                x.text,
+                y.text,
                 origins,
             );
             return Ok(());
         }
-        let (rep, victim) = egd_representative(sort, &self.nulls, &x, &y);
+        let substitution = egd_substitution(&x, &y);
         m.charge(Limit::Unions, 1)
             .map_err(|l| self.stopped(l, Phase::Rebuild, Some(id)))?;
         self.events.push(MEvent::Equate {
             constraint: id,
             witness: env,
-            a: x,
-            b: y,
-            representative: rep.clone(),
+            a: x.text,
+            b: y.text,
+            representative: substitution.representative.clone(),
         });
-        self.rebuild_after_union(victim, rep, m)
+        self.rebuild_after_union(substitution, m)
     }
 
     fn rebuild_after_union(
         &mut self,
-        mut victim: String,
-        mut rep: String,
+        mut substitution: Substitution,
         m: &mut Meter,
     ) -> Result<(), MigrateError> {
         let mut staged = std::mem::take(&mut self.produced)
@@ -1944,11 +2002,10 @@ impl<'a, 'b> Engine<'a, 'b> {
             })
             .collect();
         loop {
-            self.nulls.remove(&victim);
+            self.nulls.remove(&substitution.sort, &substitution.victim);
             let (rows, collision) = substitute(
                 staged,
-                &victim,
-                &rep,
+                &substitution,
                 self.inp.dest,
                 &self.nulls,
                 self.inp.schema,
@@ -1958,7 +2015,7 @@ impl<'a, 'b> Engine<'a, 'b> {
                 .filter(|c| c.mergeable)
                 .and_then(Collision::diff)
             {
-                (victim, rep) = self.record_fd(d, m)?;
+                substitution = self.record_fd(d, m)?;
                 staged = rows;
                 continue;
             }
@@ -2023,17 +2080,17 @@ impl<'a, 'b> Engine<'a, 'b> {
         }
         if let Some(d) = soft {
             self.done[ti] = false;
-            let (victim, rep) = self.record_fd(d, m)?;
-            self.rebuild_after_union(victim, rep, m)?;
+            let substitution = self.record_fd(d, m)?;
+            self.rebuild_after_union(substitution, m)?;
             return Ok(true);
         }
         Ok(false)
     }
 
     /// Record one key-FD equality and return the substitution it induces.
-    fn record_fd(&mut self, d: FdDiff, m: &mut Meter) -> Result<(String, String), MigrateError> {
+    fn record_fd(&mut self, d: FdDiff, m: &mut Meter) -> Result<Substitution, MigrateError> {
         use crate::world::transition_contract::Phase;
-        let (rep, victim) = fd_sides(&self.nulls, &d.a, &d.b);
+        let substitution = fd_substitution(&self.nulls, self.inp.schema, &d);
         m.charge(Limit::Unions, 1)
             .map_err(|l| self.stopped(l, Phase::Rebuild, None))?;
         self.events.push(MEvent::FdEquate {
@@ -2042,9 +2099,9 @@ impl<'a, 'b> Engine<'a, 'b> {
             field: d.field,
             a: d.a,
             b: d.b,
-            representative: rep.clone(),
+            representative: substitution.representative.clone(),
         });
-        Ok((victim, rep))
+        Ok(substitution)
     }
 
     /// One firing of the constraint/ST scheduler; false when saturated.
@@ -2131,7 +2188,7 @@ impl<'a, 'b> Engine<'a, 'b> {
         let frontier = frontier_of(tgd, &env);
         let mut full = env.clone();
         let mut births = Vec::new();
-        let mut fresh = Births::new();
+        let mut fresh = BTreeMap::new();
         let mut bound_births: Vec<D> = Vec::new();
         for (slot, prefix) in &tgd.exists {
             m.charge(Limit::Nulls, 1)
@@ -2181,8 +2238,8 @@ impl<'a, 'b> Engine<'a, 'b> {
         let (rows, merged) = match head {
             HeadRows::Closed { rows, merged } => (rows, merged),
             HeadRows::Equate(d) => {
-                let (victim, rep) = self.record_fd(d, m)?;
-                return self.rebuild_after_union(victim, rep, m);
+                let substitution = self.record_fd(d, m)?;
+                return self.rebuild_after_union(substitution, m);
             }
             HeadRows::Clash(c) => {
                 let origins = head_clash_origins(id, ev_idx, support, &c, |r| self.origins_of(r));
@@ -2220,9 +2277,7 @@ impl<'a, 'b> Engine<'a, 'b> {
             }
         };
         births.retain(|b| !merged.contains(&b.slot));
-        for b in births.iter().filter(|b| fresh.contains_key(&b.slot)) {
-            self.nulls.insert(b.key.clone(), b.birth);
-        }
+        self.nulls.register_target(tgd, inp.schema, &births, &fresh);
         for r in &rows {
             self.stage(r.id.clone(), &r.fields, ev_idx, support.iter().cloned());
         }
@@ -2307,7 +2362,7 @@ pub struct Replayed {
 }
 
 struct Replay<'a, 'b> {
-    egd_sorts: Vec<Option<Sort>>,
+    egd_sorts: Vec<(Sort, Sort)>,
     inp: &'b ChaseInput<'a>,
     trigs: Vec<Trigger>,
     done: Vec<bool>,
@@ -2447,8 +2502,10 @@ impl<'a, 'b> Replay<'a, 'b> {
             for (id, i) in &egd_ids {
                 let e = &cons.egds[*i];
                 let envs = match_scan(&e.body, r, &Env::new(), m).map_err(MigrateError::Limit)?;
-                if let Some((env, a, b)) = least_violation(*id, &e.a, &e.b, envs)? {
-                    if self.nulls.contains_key(&a) || self.nulls.contains_key(&b) {
+                if let Some((env, a, b)) =
+                    least_violation(*id, e, &self.egd_sorts[*i], envs, &self.nulls)?
+                {
+                    if a.birth.is_some() || b.birth.is_some() {
                         m.charge(Limit::Unions, 1).map_err(MigrateError::Limit)?;
                     }
                     self.next_idx += 1;
@@ -2584,13 +2641,12 @@ impl<'a, 'b> Replay<'a, 'b> {
 
     /// One queued key-FD equality (replay): the same step as `fd_merge`.
     fn fd_event(&mut self, d: FdDiff, m: &mut Meter) -> Result<MEvent, MigrateError> {
-        let (rep, victim) = fd_sides(&self.nulls, &d.a, &d.b);
+        let substitution = fd_substitution(&self.nulls, self.inp.schema, &d);
         m.charge(Limit::Unions, 1).map_err(MigrateError::Limit)?;
-        self.nulls.remove(&victim);
+        self.nulls.remove(&substitution.sort, &substitution.victim);
         let (rows, collision) = substitute(
             std::mem::take(&mut self.staged),
-            &victim,
-            &rep,
+            &substitution,
             self.inp.dest,
             &self.nulls,
             self.inp.schema,
@@ -2603,17 +2659,15 @@ impl<'a, 'b> Replay<'a, 'b> {
             field: d.field,
             a: d.a,
             b: d.b,
-            representative: rep,
+            representative: substitution.representative,
         })
     }
 
-    fn egd_event(&mut self, id: D, i: usize, env: Env, a: String, b: String) -> MEvent {
+    fn egd_event(&mut self, id: D, i: usize, env: Env, a: EgdValue, b: EgdValue) -> MEvent {
         let inp = self.inp;
         let egd = &inp.constraints.egds[i];
-        let (an, bn) = (self.nulls.contains_key(&a), self.nulls.contains_key(&b));
-        let sort = self.egd_sorts[i].as_ref();
-        let (x, y) = order_egd_pair(sort, &self.nulls, a, b);
-        if !an && !bn {
+        let (x, y) = order_egd_pair(self.inp.egd_order, a, b);
+        if x.birth.is_none() && y.birth.is_none() {
             let mut origins = BTreeSet::new();
             for atom in &egd.body {
                 if let Some(r) = atom_row(atom, &env) {
@@ -2625,17 +2679,16 @@ impl<'a, 'b> Replay<'a, 'b> {
                     constraint: id,
                     witness: env,
                 },
-                x,
-                y,
+                x.text,
+                y.text,
                 origins,
             );
         }
-        let (rep, victim) = egd_representative(sort, &self.nulls, &x, &y);
-        self.nulls.remove(&victim);
+        let substitution = egd_substitution(&x, &y);
+        self.nulls.remove(&substitution.sort, &substitution.victim);
         let (rows, collision) = substitute(
             std::mem::take(&mut self.staged),
-            &victim,
-            &rep,
+            &substitution,
             self.inp.dest,
             &self.nulls,
             self.inp.schema,
@@ -2645,9 +2698,9 @@ impl<'a, 'b> Replay<'a, 'b> {
         MEvent::Equate {
             constraint: id,
             witness: env,
-            a: x,
-            b: y,
-            representative: rep,
+            a: x.text,
+            b: y.text,
+            representative: substitution.representative,
         }
     }
 
@@ -2665,7 +2718,7 @@ impl<'a, 'b> Replay<'a, 'b> {
         let frontier = frontier_of(tgd, &env);
         let mut full = env.clone();
         let mut births = Vec::new();
-        let mut fresh = Births::new();
+        let mut fresh = BTreeMap::new();
         let mut bound_births: Vec<D> = Vec::new();
         for (slot, prefix) in &tgd.exists {
             m.charge(Limit::Nulls, 1).map_err(MigrateError::Limit)?;
@@ -2738,9 +2791,7 @@ impl<'a, 'b> Replay<'a, 'b> {
             }
         };
         births.retain(|b| !merged.contains(&b.slot));
-        for b in births.iter().filter(|b| fresh.contains_key(&b.slot)) {
-            self.nulls.insert(b.key.clone(), b.birth);
-        }
+        self.nulls.register_target(tgd, inp.schema, &births, &fresh);
         for r in &rows {
             self.add(&r.id, &r.fields, k, support.iter().cloned().collect());
         }
@@ -2941,7 +2992,13 @@ impl<'a, 'b> Replay<'a, 'b> {
                             },
                             None => {
                                 m.charge(Limit::Firings, 1).map_err(MigrateError::Limit)?;
-                                self.nulls.insert(row.key.clone(), birth);
+                                self.nulls.insert(
+                                    Sort::Key {
+                                        relation: row.relation.clone(),
+                                    },
+                                    row.key.clone(),
+                                    birth,
+                                );
                                 self.add(&row, &head, k, vec![src_origin]);
                                 MEvent::Fire {
                                     rule,
@@ -2990,7 +3047,7 @@ pub fn verify_migrate_run(
         done: vec![false; trigs.len()],
         trigs,
         staged: Vec::new(),
-        nulls: BTreeMap::new(),
+        nulls: Births::default(),
         next_idx: 0,
         denied_emitted: 0,
         pending_clash: None,

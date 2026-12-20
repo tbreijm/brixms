@@ -15,6 +15,7 @@ use brix_canon::{CanonWriter, Domain};
 
 use super::super::transition_contract::{AtStep, Id, Lease, Limit, Meter, Rule2, D};
 use super::super::transition_preview::{check_gates, PreviewError, Rows, Schema, Violation};
+use super::delta::row_bytes;
 use super::dpo::{apply_rule2, deleted_ids, write_ids, DpoRefusal};
 
 type GuardFn = dyn Fn(&Rows, &Rows) -> Result<(), BTreeSet<Id>>;
@@ -49,10 +50,12 @@ impl Guard {
     }
 }
 
+const ROWS_DIGEST_TAG: &str = "brix.world.compose.rows@1";
+
 /// Canonical digest of a row set (the `before`/`after` of an [`AtStep`]).
 pub fn rows_digest(rows: &Rows) -> D {
     let mut w = CanonWriter::new();
-    w.write_tag("brix.world.compose.rows@1");
+    w.write_tag(ROWS_DIGEST_TAG);
     w.write_uint(rows.len() as u64);
     for (id, fields) in rows {
         w.write_str(&id.relation);
@@ -162,6 +165,16 @@ impl<'m> Applier<'m> {
         Ok(())
     }
 
+    fn charge_snapshot(&mut self, rows: &Rows) -> Result<(), Limit> {
+        if let Some(meter) = self.meter.as_deref_mut() {
+            meter.charge(Limit::Bytes, ROWS_DIGEST_TAG.len() as u64 + 2)?;
+            for (id, fields) in rows {
+                meter.charge(Limit::Bytes, row_bytes(id, Some(fields)))?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn apply(
         &mut self,
         schema: &Schema,
@@ -170,14 +183,15 @@ impl<'m> Applier<'m> {
     ) -> Result<Result<Rows, DpoRefusal>, Limit> {
         if let Some(m) = self.meter.as_deref_mut() {
             m.charge(Limit::Work, 1)?;
-            for fields in base.values().chain(
+            for (id, fields) in base.iter().chain(
                 rule.left
                     .iter()
                     .chain(&rule.interface)
                     .chain(&rule.right)
-                    .map(|row| &row.fields),
+                    .map(|row| (&row.id, &row.fields)),
             ) {
                 m.charge(Limit::Work, 1 + fields.len() as u64)?;
+                m.charge(Limit::Bytes, row_bytes(id, Some(fields)))?;
             }
             let deleted = deleted_ids(rule);
             let added: BTreeSet<_> = rule.right.iter().map(|r| r.id.clone()).collect();
@@ -221,6 +235,7 @@ pub(super) fn compose_with(
     guards: &[Guard],
 ) -> Result<Composition, Limit> {
     ap.charge_work(1 + rows.len() as u64)?;
+    ap.charge_snapshot(rows)?;
     let mut cur = rows.clone();
     let mut trace = Vec::new();
     let mut intermediates = Vec::new();
@@ -287,6 +302,7 @@ pub(super) fn compose_with(
                 ));
             }
         }
+        ap.charge_snapshot(&next)?;
         let after_digest = rows_digest(&next);
         trace.push(AtStep {
             step,

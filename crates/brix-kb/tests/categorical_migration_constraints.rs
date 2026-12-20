@@ -2395,6 +2395,16 @@ fn oracle_plan_op(
     w: &W,
     plan: Option<serde_json::Value>,
 ) -> (serde_json::Value, i32) {
+    oracle_plan_with_spec(op, goal, w, plan, None)
+}
+
+fn oracle_plan_with_spec(
+    op: &str,
+    goal: &Goal,
+    w: &W,
+    plan: Option<serde_json::Value>,
+    prior_spec: Option<&MigrationSpec>,
+) -> (serde_json::Value, i32) {
     use oracle_ops_support::{oracle, rows_json};
     use serde_json::json;
     let arr = rows_json(&w.rows)["rows"].clone();
@@ -2410,11 +2420,7 @@ fn oracle_plan_op(
             json!({"bindings": [], "adoption_refs": [], "adoptions": [],
                    "target": serde_json::to_value(w.p).unwrap()}),
         ),
-        (
-            "schema",
-            "brix.oracle.schema@1",
-            serde_json::to_value(schema()).unwrap(),
-        ),
+        ("schema", "brix.oracle.schema@1", json!(w.schema)),
         (
             "plan_inputs",
             "brix.oracle.plan@1",
@@ -2424,6 +2430,9 @@ fn oracle_plan_op(
     ];
     if let Some(p) = plan {
         inputs.push(("plan", "brix.world.migration-plan@1", p));
+    }
+    if let Some(spec) = prior_spec {
+        inputs.push(("prior_spec", "brix.world.migration-spec@1", json!(spec)));
     }
     oracle(op, &inputs)
 }
@@ -3979,4 +3988,163 @@ fn egd_birth_order_uses_numeric_rigid_witnesses_and_requires_same_sort() {
     assert_eq!(code, 2, "{answer}");
     assert_eq!(answer["status"], "invalid");
     assert_eq!(current_base(&w.fx.root()).unwrap(), w.p);
+}
+
+#[test]
+fn review7_key_equate_preserves_a_rigid_string_with_the_same_spelling() {
+    use brix_kb::world::categorical::execute::verify_migration_log;
+    use brix_kb::world::categorical::migrate_chase::{birth_of, generated_key};
+
+    let rule = st_rule(
+        "copy",
+        "succ",
+        KeyPolicy::Skolem {
+            prefix: "new-".into(),
+        },
+        &[("value", from("value"))],
+    );
+    let birth = birth_of(rule.id().unwrap(), &rule.slot, &id("dir", "d1")).unwrap();
+    let spelling = generated_key("new-", &birth);
+    for order in [EgdOrder::BirthV2, EgdOrder::Legacy] {
+        let w = world(vec![dir_simple("d1", "-", &spelling)]);
+        let root = w.fx.root();
+        let fixed_key = TargetEgd {
+            name: "fixed-key".into(),
+            body: vec![atom("succ", v("k"), &[])],
+            a: v("k"),
+            b: c("z"),
+        };
+        let fixed_value = TargetEgd {
+            name: "fixed-label".into(),
+            body: vec![atom("succ", v("k"), &[("value", v("s"))])],
+            a: v("s"),
+            b: c(&spelling),
+        };
+        let mut goal = goal_of(
+            &w,
+            vec![rule.clone()],
+            vec![],
+            vec![fixed_key, fixed_value],
+            vec![],
+        );
+        goal.spec.egd_order = order;
+        goal.spec_ref = Some(goal.spec.spec_ref().unwrap());
+
+        let plan = golden_plan(&w, &goal, 10_000_000);
+        let log = &plan.migration.as_ref().unwrap().log;
+        assert!(
+            matches!(
+                log.events.as_slice(),
+                [MEvent::Fire { .. }, MEvent::Equate { representative, .. }] if representative == "z"
+            ),
+            "{:?}",
+            log.events
+        );
+        let row = id("succ", "z");
+        let value = fields(&[("value", &spelling)]);
+        assert!(plan
+            .steps
+            .iter()
+            .any(|s| s.body.rule.right.get(&row) == Some(&value)));
+        fin(verify_migration_log(&root, &goal, &intent(&goal), w.p, log, &[], &mut big()).unwrap());
+        assert!(r3o_verifies(&goal, &w, &json!(log), &json!([])));
+
+        let (reply, code) = oracle_plan_op("plot", &goal, &w, None);
+        assert_eq!(code, 0, "{reply}");
+        let result = oracle_ops_support::result_of(&reply);
+        assert_eq!(result["outcome"], "ready", "{result}");
+        assert_eq!(result["steps"], json!(plan.steps));
+
+        // Construct the ground model independently of either plan.
+        let req = v2::preview_unit(
+            &root,
+            w.p,
+            vec![add_rule(&[(row, value)])],
+            "ground-model",
+            Purpose::Direct,
+            budget(),
+        )
+        .unwrap();
+        let child = v2::apply_unit(&root, &req, budget()).unwrap().child;
+        assert!(matches!(
+            fin(check_goal(&root, &goal, child, &[], &mut big()).unwrap()),
+            Finish::Satisfied(_)
+        ));
+    }
+}
+
+#[test]
+fn review7_oracle_checks_the_inline_spec_when_a_prior_spec_is_retained() {
+    let w = world(golden_rows());
+    let mut goal = golden_goal(&w, 0);
+    let prior = goal.spec.clone();
+    goal.spec.egd_order = EgdOrder::BirthV2;
+    goal.spec_ref = Some(goal.spec.spec_ref().unwrap());
+    let plan = golden_plan(&w, &goal, 10_000_000);
+    let (fresh, code) = oracle_plan_with_spec("plot", &goal, &w, None, Some(&prior));
+    assert_eq!(code, 0, "{fresh}");
+    assert_eq!(oracle_ops_support::result_of(&fresh)["outcome"], "ready");
+
+    let mut stale = goal;
+    stale.spec_ref = Some(prior.spec_ref().unwrap());
+    let (refused, code) = oracle_plan_with_spec("plot", &stale, &w, None, Some(&prior));
+    assert_eq!(code, 2, "{refused}");
+    assert_eq!(refused["status"], "invalid");
+    let (refused, code) =
+        oracle_plan_with_spec("verify_plan", &stale, &w, Some(json!(plan)), Some(&prior));
+    assert_eq!(code, 2, "{refused}");
+    assert_eq!(refused["status"], "invalid");
+}
+
+#[test]
+fn review7_key_equate_updates_a_typed_arrow_and_preserves_a_scalar() {
+    use brix_kb::world::categorical::migrate_chase::{generated_key, target_birth};
+
+    let make = TargetTgd {
+        name: "make-and-link".into(),
+        body: vec![atom("dir", c("d1"), &[])],
+        head: vec![
+            atom("succ", v("n"), &[("value", c("made"))]),
+            atom("link", c("edge"), &[("to", v("n"))]),
+        ],
+        exists: fields(&[("n", "target-")]),
+    };
+    let birth = target_birth(make.id().unwrap(), "n", &BTreeMap::new()).unwrap();
+    let spelling = generated_key("target-", &birth);
+    let mut typed = policy();
+    let link = typed.schema.relations.get_mut("link").unwrap();
+    link.attributes.remove("to");
+    link.arrows.insert("to".into(), "succ".into());
+    let w = world_with_policy(vec![dir_simple("d1", "-", &spelling)], typed);
+    let copy_label = st_rule(
+        "label",
+        "mirror",
+        KeyPolicy::Source { field: None },
+        &[("value", from("value"))],
+    );
+    let fixed_key = TargetEgd {
+        name: "fixed-key".into(),
+        body: vec![atom("succ", v("key"), &[])],
+        a: v("key"),
+        b: c("z"),
+    };
+    let mut goal = goal_of(&w, vec![copy_label], vec![make], vec![fixed_key], vec![]);
+    goal.spec.egd_order = EgdOrder::BirthV2;
+    let plan = golden_plan(&w, &goal, 10_000_000);
+    let log = &plan.migration.as_ref().unwrap().log;
+    assert!(r3o_verifies(&goal, &w, &json!(log), &json!([])));
+    let (answer, code) = oracle_plan_op("plot", &goal, &w, None);
+    assert_eq!(code, 0, "{answer}");
+    let result = oracle_ops_support::result_of(&answer);
+    assert_eq!(result["outcome"], "ready", "{result}");
+    assert_eq!(result["steps"], json!(plan.steps));
+
+    let root = w.fx.root();
+    let done = drive(&root, &goal, &intent(&goal), &mut big(), budget(), 4).unwrap();
+    assert!(matches!(done.outcome, DriveOutcome::Satisfied(_)));
+    let head = current_base(&root).unwrap();
+    let rows = fin(brix_kb::world::categorical::execute::rows_at(&root, head, &mut big()).unwrap());
+    assert_eq!(rows[&id("link", "edge")], fields(&[("to", "z")]));
+    assert_eq!(rows[&id("mirror", "d1")], fields(&[("value", &spelling)]));
+    assert!(!rows.contains_key(&id("succ", &spelling)));
 }

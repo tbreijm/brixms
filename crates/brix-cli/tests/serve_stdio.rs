@@ -628,3 +628,71 @@ fn review6_kb_show_uses_head_only_when_revision_is_omitted() {
         assert_eq!(resp["error"]["code"], "invalid-params");
     }
 }
+
+#[test]
+fn review7_world_reads_require_well_typed_revision_selectors() {
+    let dir = std::env::temp_dir().join(format!(
+        "brix_world_history_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut server = ServeSession::spawn();
+    let fixture = repo_root().join("examples/world-atlas");
+    let init = server.call(
+        "world.init",
+        json!(1),
+        json!({"dir":dir,"program":{"path":fixture.join("atlas.brix")}}),
+    );
+    assert_eq!(init["exit_code"], 0, "{init}");
+    for (id, name) in [(2, "seed.json"), (3, "retract.json")] {
+        let batch =
+            serde_json::from_slice::<Value>(&std::fs::read(fixture.join(name)).unwrap()).unwrap();
+        let reply = server.call("world.batch", json!(id), json!({"dir":dir,"batch":batch}));
+        assert_eq!(reply["exit_code"], 0, "{reply}");
+    }
+    let methods = [
+        ("world.show", "rev", json!({"dir":dir})),
+        (
+            "world.query",
+            "rev",
+            json!({"dir":dir,"relation":"atlas::lines"}),
+        ),
+        (
+            "world.query",
+            "revision",
+            json!({"dir":dir,"relation":"atlas::lines"}),
+        ),
+        (
+            "world.explain",
+            "rev",
+            json!({"dir":dir,"entity":"o1","decide":"atlas::availability"}),
+        ),
+    ];
+    let mut id = 4;
+    for (method, selector, request) in methods {
+        let head = server.call(method, json!(id), request.clone());
+        id += 1;
+        let mut numeric = request.clone();
+        numeric[selector] = json!(1);
+        let old = server.call(method, json!(id), numeric);
+        id += 1;
+        assert_eq!(head["exit_code"], 0, "{head}");
+        assert_eq!(old["exit_code"], 0, "{old}");
+        assert_ne!(head["result"], old["result"], "{method}");
+        for invalid in [json!("1"), json!(-1), json!(null)] {
+            let mut request = request.clone();
+            request[selector] = invalid;
+            let response = server.call(method, json!(id), request);
+            id += 1;
+            assert_eq!(
+                response["error"]["code"], "invalid-params",
+                "{method}: {response}"
+            );
+        }
+    }
+    assert_eq!(server.finish(), 0);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

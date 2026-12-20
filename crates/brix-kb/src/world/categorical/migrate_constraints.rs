@@ -40,6 +40,41 @@ pub struct PAtom {
     pub fields: BTreeMap<String, PTerm>,
 }
 
+pub(super) fn field_sort(schema: &Schema, relation: &str, field: &str) -> Sort {
+    if let Some(relation) = schema.relations.get(relation) {
+        if let Some(target) = relation.arrows.get(field) {
+            return Sort::Key {
+                relation: target.clone(),
+            };
+        }
+        if let Some(ty) = relation.attributes.get(field) {
+            return attr_sort(*ty);
+        }
+    }
+    Sort::Attr {
+        ty: crate::world::transition_contract::Attr::Str,
+    }
+}
+
+impl PAtom {
+    pub(super) fn positions<'a>(
+        &'a self,
+        schema: &'a Schema,
+    ) -> impl Iterator<Item = (&'a PTerm, Sort)> + 'a {
+        std::iter::once((
+            &self.key,
+            Sort::Key {
+                relation: self.relation.clone(),
+            },
+        ))
+        .chain(
+            self.fields
+                .iter()
+                .map(|(field, term)| (term, field_sort(schema, &self.relation, field))),
+        )
+    }
+}
+
 /// `body -> exists exists. head`. Every `exists` variable maps to the key
 /// prefix of its Skolem keys and may occur only in the head.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -90,17 +125,48 @@ impl EgdOrder {
         self,
         schema: &Schema,
         egds: &[TargetEgd],
-    ) -> Result<Vec<Option<Sort>>, String> {
+    ) -> Result<Vec<(Sort, Sort)>, String> {
         egds.iter()
             .map(|egd| match self {
-                Self::Legacy => Ok(None),
-                Self::BirthV2 => egd.value_sort(schema).map(Some),
+                Self::Legacy => Ok(egd.legacy_sorts(schema)),
+                Self::BirthV2 => {
+                    let sort = egd.value_sort(schema)?;
+                    Ok((sort.clone(), sort))
+                }
             })
             .collect()
     }
 }
 
 impl TargetEgd {
+    /// Legacy rule bodies can join across opaque text positions. Use the
+    /// first checked occurrence of each operand to recover the sort of the
+    /// value used in this equality. Bare constants use the other side's sort.
+    fn legacy_sorts(&self, schema: &Schema) -> (Sort, Sort) {
+        let find = |term: &PTerm| {
+            if matches!(term, PTerm::Const { .. }) {
+                return None;
+            }
+            self.body
+                .iter()
+                .flat_map(|atom| atom.positions(schema))
+                .find_map(|(occurrence, sort)| (term == occurrence).then_some(sort))
+        };
+        let left = find(&self.a);
+        let right = find(&self.b);
+        let fallback = left
+            .as_ref()
+            .or(right.as_ref())
+            .cloned()
+            .unwrap_or(Sort::Attr {
+                ty: crate::world::transition_contract::Attr::Str,
+            });
+        (
+            left.unwrap_or_else(|| fallback.clone()),
+            right.unwrap_or(fallback),
+        )
+    }
+
     /// Both sides of an F1 equality must have a unique common sort. Variables
     /// derive it from their body occurrences. Bare literals take the other
     /// side's sort, with Str used when both sides are bare literals.

@@ -52,6 +52,9 @@ These arguments concern the ordered equality and replay comparison. Applying
 them to the whole migration implementation requires showing that row matching
 preserves the typed constant and null identities, that substitution rewrites
 exactly their occurrences, and that the scheduler enumerates all prior
-eligible events. Migration currently tracks established nulls by their
-physical spellings. Refinement of that representation to the abstract F1
-values, and a proof of the full scheduler and provenance rules, remain open.
+eligible events. Migration now qualifies established nulls by both their
+declared sort and their physical spelling. The row representation and
+matcher's projection to abstract F1 values still require a refinement
+argument, including the distinction between an occurrence of a null and a
+rigid value of the same sort and spelling. A proof of the full scheduler
+and provenance rules remains open.
