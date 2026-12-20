@@ -1746,6 +1746,7 @@ fn replayed_clash(
     let (store, _) =
         brix_kb::world::categorical::match_search::PinnedStore::open_proof_world(root).unwrap();
     let input = ChaseInput {
+        refutation_profile: goal.spec.refutation_profile,
         egd_order: goal.spec.egd_order,
         schema: store.catalogue().schema(),
         st: &goal.spec.st,
@@ -1841,6 +1842,7 @@ fn same_successor_key_with_two_rigid_motifs_is_a_named_contradiction() {
     let (store, _) =
         brix_kb::world::categorical::match_search::PinnedStore::open_proof_world(&root).unwrap();
     let input = ChaseInput {
+        refutation_profile: goal.spec.refutation_profile,
         egd_order: goal.spec.egd_order,
         schema: store.catalogue().schema(),
         st: &goal.spec.st,

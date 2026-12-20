@@ -883,6 +883,7 @@ pub enum RefutationProfile {
     #[serde(skip)]
     Legacy,
     LeanFdV1,
+    LeanTraceV1,
 }
 
 impl RefutationProfile {
@@ -997,6 +998,16 @@ impl MigrationSpec {
         for (i, rule) in self.st.iter().enumerate() {
             rule.check_typed(cat)
                 .map_err(|why| InputError::new(format!("$.goal.spec.st[{i}]"), why))?;
+        }
+        if self.refutation_profile == RefutationProfile::LeanTraceV1 {
+            if !self.revise.is_empty() || !self.retire.is_empty() || !self.rewires.is_empty() {
+                return Err(InputError::new(
+                    "$.goal.spec",
+                    "Lean trace requires source rules without revise, retire or rewire clauses",
+                ));
+            }
+            super::migrate_chase::check_trace_fragment(cat.schema(), &self.st, self.constraints())
+                .map_err(|why| InputError::new("$.goal.spec", why))?;
         }
         Ok(())
     }

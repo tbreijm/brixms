@@ -278,6 +278,7 @@ fn chase_input<'a>(
     gref: &'a brix_kb::world::transition_contract::Ref,
 ) -> ChaseInput<'a> {
     ChaseInput {
+        refutation_profile: goal.spec.refutation_profile,
         egd_order: goal.spec.egd_order,
         schema: &w.schema,
         st: &goal.spec.st,
@@ -4273,4 +4274,261 @@ fn lean_fd_profile_refuses_other_clash_kinds_on_both_paths() {
     for error in [plot_error, verify_error] {
         assert!(error.to_string().contains("outside the Lean FD"), "{error}");
     }
+}
+
+#[test]
+fn lean_trace_profile_keeps_a_rigid_key_guard_distinct_from_a_generated_label() {
+    use brix_kb::world::categorical::execute::{verify_migration_log, verify_plan};
+    use brix_kb::world::categorical::migrate_chase::{birth_of, generated_key};
+    use brix_kb::world::categorical::plot::RefutationProfile;
+
+    let rule = st_rule(
+        "exists_successor",
+        "succ",
+        KeyPolicy::Skolem {
+            prefix: "trace-".into(),
+        },
+        &[("value", from("value"))],
+    );
+    let birth = birth_of(rule.id().unwrap(), &rule.slot, &id("dir", "d1")).unwrap();
+    let spelling = generated_key("trace-", &birth);
+    let w = world(vec![
+        dir_simple("d1", "-", "required"),
+        (id("succ", "anchor"), fields(&[("value", "anchor")])),
+        (
+            id("succ", &format!("{spelling}-1")),
+            fields(&[("value", "occupied")]),
+        ),
+    ]);
+    let forbid_alias = TargetEgd {
+        name: "alias_would_force_anchor_to_move".into(),
+        body: vec![
+            atom("succ", c(&spelling), &[]),
+            atom("succ", v("k"), &[("value", c("anchor"))]),
+        ],
+        a: v("k"),
+        b: c("other"),
+    };
+    let mut goal = goal_of(&w, vec![rule], vec![], vec![forbid_alias], vec![]);
+    goal.spec.refutation_profile = RefutationProfile::LeanTraceV1;
+    goal.spec.egd_order = EgdOrder::BirthV2;
+    goal.spec_ref = Some(goal.spec.spec_ref().unwrap());
+    let root = w.fx.root();
+    let plan = golden_plan(&w, &goal, 10_000_000);
+    let log = &plan.migration.as_ref().unwrap().log;
+    let expected = id("succ", &format!("{spelling}-2"));
+    assert!(matches!(log.events.as_slice(), [MEvent::Fire { row, .. }] if row == &expected));
+    fin(verify_migration_log(&root, &goal, &intent(&goal), w.p, log, &[], &mut big()).unwrap());
+    fin(verify_plan(
+        &root,
+        &goal,
+        &intent(&goal),
+        w.p,
+        &plan,
+        &mut big(),
+        budget(),
+    )
+    .unwrap());
+
+    let done = drive(&root, &goal, &intent(&goal), &mut big(), budget(), 4).unwrap();
+    assert!(matches!(done.outcome, DriveOutcome::Satisfied(_)));
+    let rows = fin(brix_kb::world::categorical::execute::rows_at(
+        &root,
+        current_base(&root).unwrap(),
+        &mut big(),
+    )
+    .unwrap());
+    assert_eq!(rows[&expected], fields(&[("value", "required")]));
+    assert_eq!(rows[&id("succ", "anchor")], fields(&[("value", "anchor")]));
+    assert!(!rows.contains_key(&id("succ", &spelling)));
+}
+
+#[test]
+fn lean_trace_profile_certifies_a_dependent_equality_chain() {
+    use brix_kb::world::categorical::execute::verify_migration_log;
+    use brix_kb::world::categorical::plot::RefutationProfile;
+
+    let w = world(vec![dir_simple("d1", "-", "A"), dir_simple("d2", "-", "B")]);
+    let rule = st_rule(
+        "exists_successor",
+        "succ",
+        KeyPolicy::Skolem {
+            prefix: "trace-".into(),
+        },
+        &[("value", from("value"))],
+    );
+    let first = TargetEgd {
+        name: "fix_the_a_key".into(),
+        body: vec![atom("succ", v("a"), &[("value", c("A"))])],
+        a: v("a"),
+        b: c("fixed"),
+    };
+    let second = TargetEgd {
+        name: "b_follows_fixed_a".into(),
+        body: vec![
+            atom("succ", c("fixed"), &[("value", c("A"))]),
+            atom("succ", v("b"), &[("value", c("B"))]),
+        ],
+        a: v("b"),
+        b: c("fixed"),
+    };
+    let (first_id, second_id) = (first.id().unwrap(), second.id().unwrap());
+    let mut goal = goal_of(&w, vec![rule], vec![], vec![second, first], vec![]);
+    goal.spec.refutation_profile = RefutationProfile::LeanTraceV1;
+    goal.spec.egd_order = EgdOrder::BirthV2;
+    let gref = goal.goal_ref().unwrap();
+    let raw = migrate_chase(&chase_input(&goal, &w, &gref), &mut big())
+        .unwrap()
+        .log;
+    let equates: Vec<_> = raw
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            MEvent::Equate {
+                constraint,
+                representative,
+                ..
+            } if representative == "fixed" => Some(*constraint),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(equates, [first_id, second_id]);
+    assert!(matches!(raw.events.last(), Some(MEvent::Clash {
+        cause: ClashCause::KeyFd { relation, key, field }, a, b, under_inputs: false, ..
+    }) if (relation.as_str(), key.as_str(), field.as_str(), a.as_str(), b.as_str())
+        == ("succ", "fixed", "value", "A", "B")));
+
+    let root = w.fx.root();
+    let plotted = plot(&root, &goal, w.p, &[], &mut big(), budget());
+    let verified = verify_migration_log(&root, &goal, &intent(&goal), w.p, &raw, &[], &mut big());
+    if cfg!(feature = "lean-chase-refutation") {
+        let Plot::Contradicted { log, contradiction } = fin(plotted.unwrap()) else {
+            panic!("the two guarded equalities force a contradiction");
+        };
+        assert_eq!(log, raw);
+        assert_eq!(Some(&contradiction.clash), log.events.last());
+        fin(verified.unwrap());
+        let mut missing = raw.clone();
+        missing.events.retain(|event| {
+            !matches!(event,
+            MEvent::Equate { constraint, .. } if *constraint == first_id)
+        });
+        assert!(!accepts(&goal, &w, &missing));
+    } else {
+        for error in [plotted.unwrap_err(), verified.unwrap_err()] {
+            assert!(
+                error.to_string().contains("checker is unavailable"),
+                "{error}"
+            );
+        }
+    }
+    assert_eq!(current_base(&root).unwrap(), w.p);
+}
+
+#[cfg(feature = "lean-chase-refutation")]
+#[test]
+fn lean_trace_profile_certifies_a_clash_at_an_existential_key() {
+    use brix_kb::world::categorical::execute::verify_migration_log;
+    use brix_kb::world::categorical::plot::RefutationProfile;
+
+    let w = world(vec![dir_simple("d1", "-", "A"), dir_simple("d2", "-", "B")]);
+    let rule = st_rule(
+        "exists_successor",
+        "succ",
+        KeyPolicy::Skolem {
+            prefix: "trace-".into(),
+        },
+        &[("value", from("value"))],
+    );
+    let identify = TargetEgd {
+        name: "a_and_b_share_a_key".into(),
+        body: vec![
+            atom("succ", v("a"), &[("value", c("A"))]),
+            atom("succ", v("b"), &[("value", c("B"))]),
+        ],
+        a: v("a"),
+        b: v("b"),
+    };
+    let mut goal = goal_of(&w, vec![rule], vec![], vec![identify], vec![]);
+    goal.spec.refutation_profile = RefutationProfile::LeanTraceV1;
+    goal.spec.egd_order = EgdOrder::BirthV2;
+    let Plot::Contradicted { log, .. } = plot_at(&w, &goal) else {
+        panic!("the two source witnesses cannot share one key");
+    };
+    assert!(
+        matches!(log.events.as_slice(), [
+        MEvent::Fire { .. }, MEvent::Fire { .. },
+        MEvent::Equate { representative, .. },
+        MEvent::Clash { cause: ClashCause::KeyFd { key, .. }, under_inputs: false, .. },
+    ] if representative == key && key.starts_with("trace-")),
+        "{:?}",
+        log.events
+    );
+    fin(verify_migration_log(
+        &w.fx.root(),
+        &goal,
+        &intent(&goal),
+        w.p,
+        &log,
+        &[],
+        &mut big(),
+    )
+    .unwrap());
+}
+
+#[cfg(feature = "lean-chase-refutation")]
+#[test]
+fn lean_trace_profile_requires_source_support_for_each_egd_guard() {
+    use brix_kb::world::categorical::execute::verify_migration_log;
+    use brix_kb::world::categorical::plot::RefutationProfile;
+
+    let w = world(vec![
+        dir_simple("d1", "-", "A"),
+        dir_simple("d2", "-", "B"),
+        (id("mirror", "ambient"), fields(&[("value", "guard")])),
+    ]);
+    let rule = st_rule(
+        "exists_successor",
+        "succ",
+        KeyPolicy::Skolem {
+            prefix: "trace-".into(),
+        },
+        &[("value", from("value"))],
+    );
+    let conditional = TargetEgd {
+        name: "conditioned_on_an_ambient_row".into(),
+        body: vec![
+            atom("mirror", c("ambient"), &[("value", c("guard"))]),
+            atom("succ", v("k"), &[]),
+        ],
+        a: v("k"),
+        b: c("fixed"),
+    };
+    let mut goal = goal_of(&w, vec![rule], vec![], vec![conditional], vec![]);
+    goal.spec.refutation_profile = RefutationProfile::LeanTraceV1;
+    goal.spec.egd_order = EgdOrder::BirthV2;
+    let gref = goal.goal_ref().unwrap();
+    let raw = migrate_chase(&chase_input(&goal, &w, &gref), &mut big())
+        .unwrap()
+        .log;
+    assert!(matches!(
+        raw.events.last(),
+        Some(MEvent::Clash {
+            under_inputs: false,
+            ..
+        })
+    ));
+    assert!(accepts(&goal, &w, &raw));
+    let root = w.fx.root();
+    let errors = [
+        plot(&root, &goal, w.p, &[], &mut big(), budget()).unwrap_err(),
+        verify_migration_log(&root, &goal, &intent(&goal), w.p, &raw, &[], &mut big()).unwrap_err(),
+    ];
+    for error in errors {
+        assert!(
+            error.to_string().contains("Lean checker did not accept"),
+            "{error}"
+        );
+    }
+    assert_eq!(current_base(&root).unwrap(), w.p);
 }

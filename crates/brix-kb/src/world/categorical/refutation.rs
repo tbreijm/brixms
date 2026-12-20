@@ -1,10 +1,13 @@
-//! Proof bridge for the original-goal key-FD fragment. The executable is
+//! Proof bridge for original-goal migration refutations. The executable is
 //! built from the kernel-checked Lean source and is part of the Rust build.
 
 use super::migrate_chase::MigrateLog;
 use super::plot::{Goal, RefutationProfile};
 use crate::world::transition_contract::Meter;
 use crate::world::transition_preview::{Rows, Schema};
+
+#[cfg(feature = "lean-chase-refutation")]
+mod trace;
 
 pub(super) enum Error {
     #[cfg(feature = "lean-chase-refutation")]
@@ -21,7 +24,7 @@ pub(super) fn check(
 ) -> Result<(), Error> {
     use super::migrate_chase::MEvent;
 
-    if goal.spec.refutation_profile != RefutationProfile::LeanFdV1
+    if goal.spec.refutation_profile == RefutationProfile::Legacy
         || !matches!(log.events.last(), Some(MEvent::Clash { .. }))
     {
         return Ok(());
@@ -29,13 +32,17 @@ pub(super) fn check(
 
     #[cfg(feature = "lean-chase-refutation")]
     {
-        proved::check(goal, origin, schema, log, meter)
+        match goal.spec.refutation_profile {
+            RefutationProfile::Legacy => Ok(()),
+            RefutationProfile::LeanFdV1 => proved::check(goal, origin, schema, log, meter),
+            RefutationProfile::LeanTraceV1 => trace::check(goal, origin, schema, log, meter),
+        }
     }
     #[cfg(not(feature = "lean-chase-refutation"))]
     {
         let _ = (origin, schema, meter);
         Err(Error::Refused(
-            "the Lean FD refutation checker is unavailable in this build",
+            "the Lean refutation checker is unavailable in this build",
         ))
     }
 }
@@ -52,14 +59,14 @@ mod proved {
     use super::super::migrate_constraints::PTerm;
     use super::{Error, Goal, Meter, MigrateLog, Rows, Schema};
     use crate::world::transition_contract::{Limit, D};
-    use crate::world::transition_preview::AttrType;
+    use crate::world::transition_preview::{AttrType, RowId};
 
     const CHECKER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/brix-chase-refutation.bin"));
 
     #[derive(Serialize)]
-    struct Cell<'a> {
-        field: &'a str,
-        value: &'a str,
+    pub(super) struct Cell<'a> {
+        pub(super) field: &'a str,
+        pub(super) value: &'a str,
     }
 
     #[derive(Serialize)]
@@ -140,7 +147,7 @@ mod proved {
     }
 
     #[derive(Serialize)]
-    struct SourcePremise<'a> {
+    pub(super) struct SourcePremise<'a> {
         rule: SourceRule<'a>,
         source: Row<'a>,
     }
@@ -168,17 +175,13 @@ mod proved {
         clash: Clash<'a>,
     }
 
-    fn source<'a>(
+    pub(super) fn source<'a>(
         goal: &'a Goal,
         origin: &'a Rows,
-        from: &'a Origin,
+        rule: D,
+        source: &'a RowId,
         meter: &mut Meter,
     ) -> Result<SourcePremise<'a>, Error> {
-        let Origin::Source { rule, source } = from else {
-            return Err(Error::Refused(
-                "refutation support is outside the pinned-source fragment",
-            ));
-        };
         let row = origin.get(source).ok_or(Error::Refused(
             "refutation source is absent from the pinned input",
         ))?;
@@ -189,7 +192,7 @@ mod proved {
             if candidate
                 .id()
                 .map_err(|_| Error::Refused("invalid source rule"))?
-                != *rule
+                != rule
             {
                 continue;
             }
@@ -197,7 +200,7 @@ mod proved {
                 .charge(Limit::Work, 1 + row.len() as u64)
                 .map_err(Error::Limit)?;
             return Ok(SourcePremise {
-                rule: SourceRule::read(*rule, candidate),
+                rule: SourceRule::read(rule, candidate),
                 source: Row {
                     relation: &source.relation,
                     key: &source.key,
@@ -284,14 +287,21 @@ mod proved {
                 "Lean FD refutation currently covers rigid Str fields",
             ));
         }
-        let [left, right] = origins.as_slice() else {
+        let [Origin::Source {
+            rule: left_rule,
+            source: left,
+        }, Origin::Source {
+            rule: right_rule,
+            source: right,
+        }] = origins.as_slice()
+        else {
             return Err(Error::Refused(
                 "Lean FD refutation requires two source-rule premises",
             ));
         };
         let problem = Problem {
-            left: source(goal, origin, left, meter)?,
-            right: source(goal, origin, right, meter)?,
+            left: source(goal, origin, *left_rule, left, meter)?,
+            right: source(goal, origin, *right_rule, right, meter)?,
             key_egds: unit_key_egds(goal, meter)?,
             clash: Clash {
                 relation,
@@ -324,10 +334,10 @@ mod proved {
     }
 
     fn checked() -> Error {
-        Error::Refused("the embedded Lean FD checker did not accept the refutation")
+        Error::Refused("the embedded Lean checker did not accept the refutation")
     }
 
-    fn check_problem(problem: &Problem<'_>, meter: &mut Meter) -> Result<(), Error> {
+    pub(super) fn check_problem(problem: &impl Serialize, meter: &mut Meter) -> Result<(), Error> {
         let mut json = MeteredJson {
             bytes: Vec::new(),
             meter,

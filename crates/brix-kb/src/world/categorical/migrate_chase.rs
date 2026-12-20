@@ -32,6 +32,7 @@ use super::migrate_constraints::{
     atom_row, field_sort, match_indexed, match_scan, resolve, Constraints, EgdOrder, Env, Fields,
     PTerm, TargetTgd,
 };
+use super::plot::RefutationProfile;
 use crate::world::transition_contract::{
     compare_const_text, digest_hex, doc_digest, doc_ref, Const, InputError, Limit, Meter, Pin, Ref,
     Sort, Value, WireDoc, D,
@@ -599,6 +600,7 @@ pub fn generated_key(prefix: &str, birth: &D) -> String {
 
 /// The chase inputs. `dest` is the destination at the pin being planned.
 pub struct ChaseInput<'a> {
+    pub refutation_profile: RefutationProfile,
     pub egd_order: EgdOrder,
     pub schema: &'a Schema,
     pub st: &'a [StTgd],
@@ -611,6 +613,115 @@ pub struct ChaseInput<'a> {
     pub adoption_refs: &'a [Ref],
     /// Declared target constraints (slice 5a); `Constraints::NONE` for none.
     pub constraints: Constraints<'a>,
+}
+
+pub(super) fn check_trace_fragment(
+    schema: &Schema,
+    st: &[StTgd],
+    constraints: Constraints<'_>,
+) -> Result<(), String> {
+    check_trace_source_rules(schema, st, constraints)?;
+    for egd in constraints.egds {
+        egd.trace_sorts(schema)?;
+    }
+    Ok(())
+}
+
+fn check_trace_source_rules(
+    schema: &Schema,
+    st: &[StTgd],
+    constraints: Constraints<'_>,
+) -> Result<(), String> {
+    use crate::world::transition_preview::AttrType;
+
+    if !constraints.tgds.is_empty() || !constraints.denials.is_empty() {
+        return Err("Lean trace requires source rules and key EGDs".into());
+    }
+    for rule in st {
+        let relation = schema
+            .relations
+            .get(&rule.head_relation)
+            .ok_or("Lean trace source rule has an unknown head relation")?;
+        if matches!(rule.key, KeyPolicy::Operator)
+            || rule
+                .fields
+                .keys()
+                .any(|f| relation.attributes.get(f) != Some(&AttrType::Str))
+        {
+            return Err(format!(
+                "source rule `{}`: Lean trace requires source or Skolem keys and Str head fields",
+                rule.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// In the trace fragment a printed key stands for a null only while it is
+/// live. Reserve every rigid key literal and allocate away from occupied rows
+/// so scanned and indexed joins both preserve that distinction.
+fn trace_reservations(
+    inp: &ChaseInput<'_>,
+    meter: &mut Meter,
+) -> Result<Option<BTreeSet<RowId>>, MigrateError> {
+    if inp.refutation_profile != RefutationProfile::LeanTraceV1 {
+        return Ok(None);
+    }
+    if !inp.bindings.is_empty() || !inp.adoptions.is_empty() || !inp.adoption_refs.is_empty() {
+        return Err(MigrateError::Input(
+            "Lean trace requires an unbound intent".into(),
+        ));
+    }
+    check_trace_source_rules(inp.schema, inp.st, inp.constraints).map_err(MigrateError::Input)?;
+    let mut keys = BTreeSet::new();
+    for egd in inp.constraints.egds {
+        for atom in &egd.body {
+            meter
+                .charge(Limit::Work, 1 + atom.fields.len() as u64)
+                .map_err(MigrateError::Limit)?;
+        }
+        let sorts = egd.trace_sorts(inp.schema).map_err(MigrateError::Input)?;
+        let terms = egd
+            .body
+            .iter()
+            .map(|atom| (atom.relation.as_str(), &atom.key));
+        for (relation, term) in terms.chain([(sorts.equality, &egd.a), (sorts.equality, &egd.b)]) {
+            if let PTerm::Const { value } = term {
+                keys.insert(RowId {
+                    relation: relation.into(),
+                    key: value.clone(),
+                });
+            }
+        }
+    }
+    Ok(Some(keys))
+}
+
+fn generated_source_row(
+    relation: &str,
+    prefix: &str,
+    birth: &D,
+    reserved: Option<&BTreeSet<RowId>>,
+    occupied: impl Fn(&RowId) -> bool,
+    meter: &mut Meter,
+) -> Result<RowId, Limit> {
+    let base = generated_key(prefix, birth);
+    let mut row = RowId {
+        relation: relation.into(),
+        key: base.clone(),
+    };
+    let Some(reserved) = reserved else {
+        return Ok(row);
+    };
+    let mut suffix = 0u64;
+    loop {
+        meter.charge(Limit::Work, 1)?;
+        if !reserved.contains(&row) && !occupied(&row) {
+            return Ok(row);
+        }
+        suffix = suffix.checked_add(1).ok_or(Limit::Work)?;
+        row.key = format!("{base}-{suffix}");
+    }
 }
 
 fn bind_map(b: &[Bind]) -> BTreeMap<D, String> {
@@ -1461,6 +1572,7 @@ struct Engine<'a, 'b> {
     /// Constraint ids, in canonical (id) order.
     tgd_ids: Vec<(D, usize)>,
     egd_sorts: Vec<(Sort, Sort)>,
+    trace_reserved: Option<BTreeSet<RowId>>,
     egd_ids: Vec<(D, usize)>,
     denial_ids: Vec<(D, usize)>,
     /// Target-TGD triggers parked on a generated-key collision.
@@ -1468,7 +1580,7 @@ struct Engine<'a, 'b> {
 }
 
 impl<'a, 'b> Engine<'a, 'b> {
-    fn new(inp: &'b ChaseInput<'a>) -> Result<Self, MigrateError> {
+    fn new(inp: &'b ChaseInput<'a>, meter: &mut Meter) -> Result<Self, MigrateError> {
         inp.constraints.admit().map_err(MigrateError::Input)?;
         let trigs = triggers(inp.st, inp.origin)?;
         let (classes, rels) = class_tables(inp.st, &trigs);
@@ -1506,6 +1618,7 @@ impl<'a, 'b> Engine<'a, 'b> {
             .sorts(inp.schema, c.egds)
             .map_err(MigrateError::Input)?;
         Ok(Self {
+            trace_reserved: trace_reservations(inp, meter)?,
             inp,
             done: vec![false; trigs.len()],
             trigs,
@@ -1884,10 +1997,15 @@ impl<'a, 'b> Engine<'a, 'b> {
             }
             KeyPolicy::Skolem { prefix } => {
                 m.charge(Limit::Nulls, 1).map_err(MigrateError::Limit)?;
-                let row = RowId {
-                    relation: rel.clone(),
-                    key: generated_key(prefix, &birth),
-                };
+                let row = generated_source_row(
+                    &rel,
+                    prefix,
+                    &birth,
+                    self.trace_reserved.as_ref(),
+                    |id| self.produced.contains_key(id) || self.inp.dest.contains_key(id),
+                    m,
+                )
+                .map_err(MigrateError::Limit)?;
                 if let Some(f) = self.lookup(&row) {
                     self.conflicts.insert(MConflict {
                         row: row.clone(),
@@ -2320,7 +2438,7 @@ impl<'a, 'b> Engine<'a, 'b> {
 /// Production chase: C-6 scheduling, one event at a time, indexed matching.
 /// The verifier re-derives every event independently.
 pub fn migrate_chase(inp: &ChaseInput, m: &mut Meter) -> Result<MigrateOut, MigrateError> {
-    let mut eng = Engine::new(inp)?;
+    let mut eng = Engine::new(inp, m)?;
     while eng.contradiction.is_none() && eng.step(m)? {}
     if eng.contradiction.is_none() {
         eng.deny(m)?;
@@ -2363,6 +2481,7 @@ pub struct Replayed {
 
 struct Replay<'a, 'b> {
     egd_sorts: Vec<(Sort, Sort)>,
+    trace_reserved: Option<BTreeSet<RowId>>,
     inp: &'b ChaseInput<'a>,
     trigs: Vec<Trigger>,
     done: Vec<bool>,
@@ -2977,10 +3096,18 @@ impl<'a, 'b> Replay<'a, 'b> {
                         birth,
                     },
                     KeyPolicy::Skolem { prefix } => {
-                        let row = RowId {
-                            relation: rel,
-                            key: generated_key(prefix, &birth),
-                        };
+                        let row = generated_source_row(
+                            &rel,
+                            prefix,
+                            &birth,
+                            self.trace_reserved.as_ref(),
+                            |id| {
+                                self.staged.iter().any(|row| row.id == *id)
+                                    || self.inp.dest.contains_key(id)
+                            },
+                            m,
+                        )
+                        .map_err(MigrateError::Limit)?;
                         match self.find_row(&row) {
                             Some(f) => MEvent::Conflict {
                                 rule,
@@ -3042,6 +3169,7 @@ pub fn verify_migrate_run(
         .sorts(inp.schema, inp.constraints.egds)
         .map_err(MigrateError::Input)?;
     let mut rep = Replay {
+        trace_reserved: trace_reservations(inp, m)?,
         egd_sorts,
         inp,
         done: vec![false; trigs.len()],

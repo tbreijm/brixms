@@ -3320,6 +3320,7 @@ fn vml_fixture(
     let rows: Rows = ["t1", "t2"].iter().map(|t| track_row(t)).collect();
     let gref = doc_ref(&goal).unwrap();
     let input = ChaseInput {
+        refutation_profile: goal.spec.refutation_profile,
         egd_order: goal.spec.egd_order,
         schema: &mc_schema(),
         st: &goal.spec.st,
@@ -3347,6 +3348,7 @@ fn vml(
     log: &MigrateLog,
 ) -> bool {
     let input = ChaseInput {
+        refutation_profile: goal.spec.refutation_profile,
         egd_order: goal.spec.egd_order,
         schema: &mc_schema(),
         st: &goal.spec.st,

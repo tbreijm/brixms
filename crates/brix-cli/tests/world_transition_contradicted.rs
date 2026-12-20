@@ -188,27 +188,29 @@ fn plot_contradicted_exits_one_with_both_origins_and_leaves_the_tree_unchanged()
     assert_eq!(residual["clash"]["origins"], residual["origins"]);
     assert_eq!(residual["constraints_unexamined"], false);
     assert_eq!(out["body"]["run"]["committed"], json!([]));
-    goal.spec.refutation_profile = RefutationProfile::LeanFdV1;
-    let goal_doc: Value = serde_json::from_slice(&encode_doc(&goal).unwrap()).unwrap();
-    let (code, checked) = run(
-        &root,
-        &scratch,
-        "plot",
-        &json!({"goal": goal_doc, "target": seeded, "bindings": []}),
-    );
-    assert_eq!(code, 1, "{checked}");
-    if cfg!(feature = "lean-chase-refutation") {
-        assert_eq!(
-            checked["body"]["error"]["reason"], "contradicted",
-            "{checked}"
+    for profile in [RefutationProfile::LeanFdV1, RefutationProfile::LeanTraceV1] {
+        goal.spec.refutation_profile = profile;
+        let goal_doc: Value = serde_json::from_slice(&encode_doc(&goal).unwrap()).unwrap();
+        let (code, checked) = run(
+            &root,
+            &scratch,
+            "plot",
+            &json!({"goal": goal_doc, "target": seeded, "bindings": []}),
         );
-        assert_eq!(checked["body"]["residual"]["clash"], residual["clash"]);
-    } else {
-        assert_eq!(checked["body"]["error"]["reason"], "refused", "{checked}");
-        assert!(
-            checked.to_string().contains("checker is unavailable"),
-            "{checked}"
-        );
+        assert_eq!(code, 1, "{checked}");
+        if cfg!(feature = "lean-chase-refutation") {
+            assert_eq!(
+                checked["body"]["error"]["reason"], "contradicted",
+                "{checked}"
+            );
+            assert_eq!(checked["body"]["residual"]["clash"], residual["clash"]);
+        } else {
+            assert_eq!(checked["body"]["error"]["reason"], "refused", "{checked}");
+            assert!(
+                checked.to_string().contains("checker is unavailable"),
+                "{checked}"
+            );
+        }
     }
     assert_eq!(tree(&root), before, "a contradiction publishes nothing");
     let _ = fs::remove_dir_all(&scratch);

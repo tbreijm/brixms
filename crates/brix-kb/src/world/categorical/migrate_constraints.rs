@@ -138,7 +138,62 @@ impl EgdOrder {
     }
 }
 
+/// Key variables in a trace rule belong to a single relation. Field guards
+/// test rigid strings, which are never substituted during a key equality.
+pub(super) struct TraceEgdSorts<'a> {
+    #[cfg(feature = "lean-chase-refutation")]
+    pub variables: BTreeMap<&'a str, &'a str>,
+    pub equality: &'a str,
+}
+
 impl TargetEgd {
+    pub(super) fn trace_sorts(&self, schema: &Schema) -> Result<TraceEgdSorts<'_>, String> {
+        use crate::world::transition_preview::AttrType;
+
+        let invalid = |why: &str| format!("target egd `{}`: {why}", self.name);
+        let mut variables = BTreeMap::new();
+        for atom in &self.body {
+            let rel = schema
+                .relations
+                .get(&atom.relation)
+                .ok_or_else(|| invalid("unknown body relation"))?;
+            if atom.fields.iter().any(|(field, term)| {
+                rel.attributes.get(field) != Some(&AttrType::Str)
+                    || !matches!(term, PTerm::Const { .. })
+            }) {
+                return Err(invalid("Lean trace body fields require literal Str guards"));
+            }
+            if let PTerm::Var { name } = &atom.key {
+                let relation = atom.relation.as_str();
+                if variables
+                    .insert(name.as_str(), relation)
+                    .is_some_and(|old| old != relation)
+                {
+                    return Err(invalid("Lean trace key variable occurs at different sorts"));
+                }
+            }
+        }
+        let mut equality = None;
+        for term in [&self.a, &self.b] {
+            if let PTerm::Var { name } = term {
+                let sort = variables
+                    .get(name.as_str())
+                    .copied()
+                    .ok_or_else(|| invalid("Lean trace equality variable has no key position"))?;
+                if equality.replace(sort).is_some_and(|old| old != sort) {
+                    return Err(invalid("Lean trace equality terms have different sorts"));
+                }
+            }
+        }
+        let equality =
+            equality.ok_or_else(|| invalid("Lean trace equality needs a key variable"))?;
+        Ok(TraceEgdSorts {
+            #[cfg(feature = "lean-chase-refutation")]
+            variables,
+            equality,
+        })
+    }
+
     /// Legacy rule bodies can join across opaque text positions. Use the
     /// first checked occurrence of each operand to recover the sort of the
     /// value used in this equality. Bare constants use the other side's sort.
