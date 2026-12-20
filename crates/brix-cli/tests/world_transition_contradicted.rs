@@ -2,7 +2,7 @@
 //! one successor key to two rigid values. The CLI must exit 1, carry BOTH
 //! origins and the `under_inputs` scope on the wire, and change nothing.
 use brix_kb::world::categorical::migrate_chase::{HeadVal, KeyPolicy, StTgd};
-use brix_kb::world::categorical::plot::{Goal, MigrationSpec};
+use brix_kb::world::categorical::plot::{Goal, MigrationSpec, RefutationProfile};
 use brix_kb::world::transition_contract::encode_doc;
 use brix_kb::world::transition_preview::proof_publication::v2::{
     self, Grant, ProofPolicyV2, Purpose, RelationActions,
@@ -148,12 +148,13 @@ fn plot_contradicted_exits_one_with_both_origins_and_leaves_the_tree_unchanged()
     )
     .unwrap();
     let seeded = v2::apply_unit(&root, &req, budget).unwrap().child;
-    let goal = Goal {
+    let mut goal = Goal {
         origin: seeded,
         dest_origin: seeded,
         enrolled: vec![],
         spec_ref: None,
         spec: MigrationSpec {
+            refutation_profile: Default::default(),
             egd_order: Default::default(),
             st: vec![studio()],
             ..Default::default()
@@ -187,6 +188,28 @@ fn plot_contradicted_exits_one_with_both_origins_and_leaves_the_tree_unchanged()
     assert_eq!(residual["clash"]["origins"], residual["origins"]);
     assert_eq!(residual["constraints_unexamined"], false);
     assert_eq!(out["body"]["run"]["committed"], json!([]));
+    goal.spec.refutation_profile = RefutationProfile::LeanFdV1;
+    let goal_doc: Value = serde_json::from_slice(&encode_doc(&goal).unwrap()).unwrap();
+    let (code, checked) = run(
+        &root,
+        &scratch,
+        "plot",
+        &json!({"goal": goal_doc, "target": seeded, "bindings": []}),
+    );
+    assert_eq!(code, 1, "{checked}");
+    if cfg!(feature = "lean-chase-refutation") {
+        assert_eq!(
+            checked["body"]["error"]["reason"], "contradicted",
+            "{checked}"
+        );
+        assert_eq!(checked["body"]["residual"]["clash"], residual["clash"]);
+    } else {
+        assert_eq!(checked["body"]["error"]["reason"], "refused", "{checked}");
+        assert!(
+            checked.to_string().contains("checker is unavailable"),
+            "{checked}"
+        );
+    }
     assert_eq!(tree(&root), before, "a contradiction publishes nothing");
     let _ = fs::remove_dir_all(&scratch);
 }

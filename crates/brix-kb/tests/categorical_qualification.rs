@@ -217,6 +217,7 @@ fn qualification_child() {
         enrolled: vec![],
         spec_ref: None,
         spec: MigrationSpec {
+            refutation_profile: Default::default(),
             egd_order: Default::default(),
             rewires,
             ..Default::default()

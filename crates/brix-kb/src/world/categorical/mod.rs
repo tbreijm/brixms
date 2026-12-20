@@ -26,6 +26,7 @@ pub mod morphism;
 pub mod pattern;
 pub mod pi;
 pub mod plot;
+mod refutation;
 pub mod sigma;
 pub mod template;
 pub mod template_plot;

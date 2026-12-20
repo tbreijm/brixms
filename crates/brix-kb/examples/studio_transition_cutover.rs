@@ -611,6 +611,7 @@ fn run(studio: &Path, scratch: &Path) {
         enrolled: vec![],
         spec_ref: None,
         spec: MigrationSpec {
+            refutation_profile: Default::default(),
             egd_order: Default::default(),
             st: vec![],
             rewires: vec![Rewire {

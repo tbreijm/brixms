@@ -1362,6 +1362,26 @@ impl Simulator for WorldSim {
 // plot
 // ---------------------------------------------------------------------------
 
+fn check_refutation(
+    ctx: &Ctx,
+    goal: &Goal,
+    origin: &Rows,
+    log: &MigrateLog,
+    meter: &mut Meter,
+) -> Result<Run<()>, ExecError> {
+    use super::refutation::{self, Error};
+    match refutation::check(goal, origin, ctx.store.catalogue().schema(), log, meter) {
+        Ok(()) => Ok(Run::Finished(())),
+        #[cfg(feature = "lean-chase-refutation")]
+        Err(Error::Limit(limit)) => Ok(Run::Unfinished(stop_at(
+            limit,
+            Phase::Equality,
+            &ctx.goal_ref,
+        ))),
+        Err(Error::Refused(why)) => Err(ExecError::Refused(why.into())),
+    }
+}
+
 /// Plot the next units from the exact pin `now`.
 pub fn plot(
     root: &Path,
@@ -1411,6 +1431,13 @@ pub fn plot_with(
         };
     if let Some(mig) = &inputs.migration {
         if let Some(contradiction) = &mig.contradiction {
+            finished!(check_refutation(
+                &ctx,
+                goal,
+                &inputs.origin,
+                &mig.log,
+                meter
+            )?);
             return Ok(Run::Finished(Plot::Contradicted {
                 log: mig.log.clone(),
                 contradiction: contradiction.clone(),
@@ -2171,7 +2198,7 @@ pub fn verify_migration_log(
         constraints: goal.spec.constraints(),
     };
     match verify_migrate_log(&input, log, meter) {
-        Ok(_) => Ok(Run::Finished(())),
+        Ok(_) => check_refutation(&ctx, goal, &inputs.origin, log, meter),
         Err(MigrateError::Limit(limit)) => Ok(Run::Unfinished(stop_at(
             limit,
             Phase::TargetBody,

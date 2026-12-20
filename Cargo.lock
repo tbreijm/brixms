@@ -135,6 +135,7 @@ dependencies = [
  "serde",
  "serde_json",
  "soc-core",
+ "tempfile",
 ]
 
 [[package]]

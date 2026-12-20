@@ -875,9 +875,27 @@ fn sorted<T: Ord + Clone + Serialize, S: serde::Serializer>(
     v.serialize(s)
 }
 
+/// The expected goal decides whether a migration refutation requires a proof.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefutationProfile {
+    #[default]
+    #[serde(skip)]
+    Legacy,
+    LeanFdV1,
+}
+
+impl RefutationProfile {
+    fn is_legacy(&self) -> bool {
+        matches!(self, Self::Legacy)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MigrationSpec {
+    #[serde(default, skip_serializing_if = "RefutationProfile::is_legacy")]
+    pub refutation_profile: RefutationProfile,
     /// Optional ordering profile, retained as part of the goal's identity.
     #[serde(
         default,

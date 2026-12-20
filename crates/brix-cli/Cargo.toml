@@ -10,6 +10,9 @@ repository.workspace = true
 name = "brix"
 path = "src/main.rs"
 
+[features]
+lean-chase-refutation = ["brix-kb/lean-chase-refutation"]
+
 [dependencies]
 brix-syntax = { path = "../brix-syntax" }
 brix-lower = { path = "../brix-lower" }

@@ -883,6 +883,12 @@ fn expected_migration_spec(goal: &J) -> Result<&J, OErr> {
     let spec = goal
         .get("spec")
         .ok_or_else(|| OErr::new("$.goal.spec", "missing field"))?;
+    if spec.get("refutation_profile").is_some() {
+        return Err(OErr::new(
+            "$.goal.spec.refutation_profile",
+            "this oracle does not issue Lean refutations",
+        ));
+    }
     if let Some(reference) = goal.get("spec_ref").filter(|r| !matches!(r, J::Null)) {
         let reference = crate::model::dec_ref(reference, path)?;
         let format = "brix.world.migration-spec@1";

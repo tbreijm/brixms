@@ -195,6 +195,7 @@ fn goal_of(
         enrolled: vec![],
         spec_ref: None,
         spec: MigrationSpec {
+            refutation_profile: Default::default(),
             egd_order: Default::default(),
             retire: vec![],
             revise: vec![],
@@ -4147,4 +4148,129 @@ fn review7_key_equate_updates_a_typed_arrow_and_preserves_a_scalar() {
     assert_eq!(rows[&id("link", "edge")], fields(&[("to", "z")]));
     assert_eq!(rows[&id("mirror", "d1")], fields(&[("value", &spelling)]));
     assert!(!rows.contains_key(&id("succ", &spelling)));
+}
+
+#[test]
+fn lean_fd_profile_checks_plot_and_log_at_the_original_pin() {
+    use brix_kb::world::categorical::execute::verify_migration_log;
+    use brix_kb::world::categorical::plot::RefutationProfile;
+
+    let w = world(vec![dir_simple("d1", "s", "A"), dir_simple("d2", "s", "B")]);
+    let root = w.fx.root();
+    let mut goal = goal_of(&w, vec![studio()], vec![], vec![], vec![]);
+    goal.spec.refutation_profile = RefutationProfile::LeanFdV1;
+    let gref = goal.goal_ref().unwrap();
+    let log = migrate_chase(&chase_input(&goal, &w, &gref), &mut big())
+        .unwrap()
+        .log;
+    assert!(matches!(
+        log.events.last(),
+        Some(MEvent::Clash {
+            under_inputs: false,
+            ..
+        })
+    ));
+    let plotted = plot(&root, &goal, w.p, &[], &mut big(), budget());
+    let verified = verify_migration_log(&root, &goal, &intent(&goal), w.p, &log, &[], &mut big());
+    if cfg!(feature = "lean-chase-refutation") {
+        let Plot::Contradicted {
+            log: checked,
+            contradiction,
+        } = fin(plotted.unwrap())
+        else {
+            panic!("expected proof-backed contradiction");
+        };
+        assert_eq!(checked, log);
+        assert_eq!(Some(&contradiction.clash), log.events.last());
+        fin(verified.unwrap());
+    } else {
+        for error in [plotted.unwrap_err(), verified.unwrap_err()] {
+            assert!(
+                error.to_string().contains("checker is unavailable"),
+                "{error}"
+            );
+        }
+    }
+    assert_eq!(current_base(&root).unwrap(), w.p);
+}
+
+#[cfg(feature = "lean-chase-refutation")]
+#[test]
+fn lean_fd_profile_certifies_keys_forced_by_an_original_egd() {
+    use brix_kb::world::categorical::execute::verify_migration_log;
+    use brix_kb::world::categorical::plot::RefutationProfile;
+
+    let w = world(vec![dir_simple("d1", "-", "A"), dir_simple("d2", "-", "B")]);
+    let st = st_rule(
+        "exists_successor",
+        "succ",
+        KeyPolicy::Skolem {
+            prefix: "generated-".into(),
+        },
+        &[("value", from("value"))],
+    );
+    let fixed = TargetEgd {
+        name: "only_key".into(),
+        body: vec![atom("succ", v("k"), &[])],
+        a: v("k"),
+        b: c("fixed"),
+    };
+    let mut goal = goal_of(&w, vec![st], vec![], vec![fixed], vec![]);
+    goal.spec.refutation_profile = RefutationProfile::LeanFdV1;
+    let Plot::Contradicted { log, contradiction } = plot_at(&w, &goal) else {
+        panic!("one required key with distinct rigid values is inconsistent");
+    };
+    assert!(matches!(
+        contradiction.clash,
+        MEvent::Clash { cause: ClashCause::KeyFd { ref key, .. }, under_inputs: false, .. } if key == "fixed"
+    ));
+    assert!(log
+        .events
+        .iter()
+        .any(|e| matches!(e, MEvent::Equate { .. })));
+    fin(verify_migration_log(
+        &w.fx.root(),
+        &goal,
+        &intent(&goal),
+        w.p,
+        &log,
+        &[],
+        &mut big(),
+    )
+    .unwrap());
+}
+
+#[cfg(feature = "lean-chase-refutation")]
+#[test]
+fn lean_fd_profile_refuses_other_clash_kinds_on_both_paths() {
+    use brix_kb::world::categorical::execute::verify_migration_log;
+    use brix_kb::world::categorical::plot::RefutationProfile;
+
+    let w = world(vec![dir_simple("d1", "s", "A")]);
+    let impossible = TargetEgd {
+        name: "a-different-string".into(),
+        body: vec![atom("succ", v("k"), &[("value", v("x"))])],
+        a: v("x"),
+        b: c("B"),
+    };
+    let mut goal = goal_of(&w, vec![studio()], vec![], vec![impossible], vec![]);
+    goal.spec.refutation_profile = RefutationProfile::LeanFdV1;
+    let gref = goal.goal_ref().unwrap();
+    let log = migrate_chase(&chase_input(&goal, &w, &gref), &mut big())
+        .unwrap()
+        .log;
+    assert!(matches!(
+        log.events.last(),
+        Some(MEvent::Clash {
+            cause: ClashCause::Egd { .. },
+            ..
+        })
+    ));
+    let root = w.fx.root();
+    let plot_error = plot(&root, &goal, w.p, &[], &mut big(), budget()).unwrap_err();
+    let verify_error =
+        verify_migration_log(&root, &goal, &intent(&goal), w.p, &log, &[], &mut big()).unwrap_err();
+    for error in [plot_error, verify_error] {
+        assert!(error.to_string().contains("outside the Lean FD"), "{error}");
+    }
 }

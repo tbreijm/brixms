@@ -355,6 +355,7 @@ impl Studio {
 
 fn goal_at(p: Pin) -> Goal {
     let spec = MigrationSpec {
+        refutation_profile: Default::default(),
         egd_order: Default::default(),
         st: vec![],
         rewires: vec![Rewire {
@@ -1724,6 +1725,7 @@ fn st_goal(p: Pin, tgd: &StTgd) -> Goal {
         enrolled: vec![],
         spec_ref: None,
         spec: MigrationSpec {
+            refutation_profile: Default::default(),
             egd_order: Default::default(),
             st: vec![tgd.clone()],
             ..Default::default()
