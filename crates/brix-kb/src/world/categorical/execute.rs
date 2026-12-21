@@ -1426,6 +1426,32 @@ pub fn plot_with(
     if let Err(limit) = meter.charge(Limit::Work, 1) {
         return Ok(Run::Unfinished(stop_at(limit, Phase::Plot, &ctx.goal_ref)));
     }
+    if !binds.is_empty()
+        && goal
+            .spec
+            .target_tgds
+            .iter()
+            .any(|rule| !rule.exists.is_empty())
+        && v2::finish_binding(root, now).ok() == Some(v2::FinishBinding::Goal(ctx.goal_ref.clone()))
+    {
+        if let Eligible::PublishedFinish(parent) =
+            finished!(published_finish_gate(root, intent, now, meter)?)
+        {
+            if finished!(target_bindings_realized(
+                &ctx, goal, parent, now, assign, meter
+            )?) {
+                // A fresh restricted chase would skip the already realized
+                // target firings, so it cannot rediscover their birth IDs.
+                if let Finish::Satisfied(check) =
+                    finished!(check_goal_with(root, goal, now, intent, docs, meter)?)
+                {
+                    return Ok(Run::Finished(Plot::Satisfied(completion_at(
+                        now, *check, docs,
+                    ))));
+                }
+            }
+        }
+    }
     let inputs = finished!(read_inputs(&ctx, goal, now, assign, true, meter)?);
     let schema = ctx.store.catalogue().schema();
     let (demanded, open_classes, mig_conflicts): (&[Demanded], &[NullClass], &[MConflict]) =
@@ -1864,10 +1890,80 @@ pub fn check_goal_with(
     }))))
 }
 
+/// Reconstruct the jointly demanded rows for bound target firings at the
+/// authenticated Finish parent and check their realization at its child.
+/// The reconstructed row producers follow the canonical equality rewrites.
+fn target_bindings_realized(
+    ctx: &Ctx,
+    goal: &Goal,
+    parent: Pin,
+    child: Pin,
+    assign: Assign<'_>,
+    meter: &mut Meter,
+) -> Result<Run<bool>, ExecError> {
+    let inputs = finished!(read_inputs(ctx, goal, parent, assign, true, meter)?);
+    let Some(migration) = inputs.migration else {
+        return Ok(Run::Finished(false));
+    };
+    if migration.contradiction.is_some() {
+        return Ok(Run::Finished(false));
+    }
+    let bound: BTreeSet<_> = assign.bindings.iter().map(|bind| bind.null.birth).collect();
+    let mut firings = BTreeSet::new();
+    for (index, event) in migration.log.events.iter().enumerate() {
+        let births: &[_] = match event {
+            MEvent::TgdFire { births, .. } => births,
+            _ => &[],
+        };
+        if let Err(limit) = meter.charge(Limit::Work, 1 + births.len() as u64) {
+            return Ok(Run::Unfinished(stop_at(
+                limit,
+                Phase::Finish,
+                &ctx.goal_ref,
+            )));
+        }
+        if births.iter().any(|birth| bound.contains(&birth.birth)) {
+            firings.insert(index as u64);
+        }
+    }
+    if firings.is_empty() {
+        return Ok(Run::Finished(false));
+    }
+    let rows = finished!(scan(ctx, child, meter)?);
+    let mut witnessed = BTreeSet::new();
+    for row in &migration.demanded {
+        if let Err(limit) = meter.charge(
+            Limit::Work,
+            1 + row.producers.len() as u64 + row.fields.len() as u64,
+        ) {
+            return Ok(Run::Unfinished(stop_at(
+                limit,
+                Phase::Finish,
+                &ctx.goal_ref,
+            )));
+        }
+        let mut producers = row.producers.intersection(&firings).peekable();
+        if producers.peek().is_none() {
+            continue;
+        }
+        let realized = rows.get(&row.id).is_some_and(|have| {
+            row.fields
+                .iter()
+                .all(|(field, value)| have.get(field) == Some(value))
+        });
+        if !realized {
+            return Ok(Run::Finished(false));
+        }
+        witnessed.extend(producers.copied());
+    }
+    Ok(Run::Finished(witnessed == firings))
+}
+
 /// Whether a completion for `expected` may exist at `target`.
 #[derive(Debug, PartialEq, Eq)]
 enum Eligible {
     Yes,
+    PublishedFinish(Pin),
     No(String),
 }
 
@@ -1884,20 +1980,23 @@ fn published_finish_gate(
     meter: &mut Meter,
 ) -> Result<Run<Eligible>, ExecError> {
     let mut budget: Budget = meter.kernel_budget();
-    let replayed = v2::replay_target_binding(root, target, &mut budget);
+    let replayed = v2::replay_target_binding_with_parent(root, target, &mut budget);
     meter.restore_kernel_budget(budget);
     Ok(Run::Finished(match replayed {
-        Ok(v2::ReplayedBinding::NoFinish) => Eligible::Yes,
-        Ok(v2::ReplayedBinding::Unbound) => {
+        Ok((v2::ReplayedBinding::NoFinish, _)) => Eligible::Yes,
+        Ok((v2::ReplayedBinding::Unbound, _)) => {
             Eligible::No("the published finish is unbound to any goal".into())
         }
-        Ok(v2::ReplayedBinding::Intent(i)) if i.goal != expected.goal => {
+        Ok((v2::ReplayedBinding::Intent(i), _)) if i.goal != expected.goal => {
             Eligible::No("the published finish names another goal".into())
         }
-        Ok(v2::ReplayedBinding::Intent(i)) if i != *expected => {
+        Ok((v2::ReplayedBinding::Intent(i), _)) if i != *expected => {
             Eligible::No("the published finish carries a different intent".into())
         }
-        Ok(v2::ReplayedBinding::Intent(_)) => Eligible::Yes,
+        Ok((v2::ReplayedBinding::Intent(_), Some(parent))) => Eligible::PublishedFinish(parent),
+        Ok((v2::ReplayedBinding::Intent(_), None)) => {
+            Eligible::No("the published finish has no verified parent".into())
+        }
         Err(PreviewError::BudgetExceeded) => {
             return Ok(Run::Unfinished(stop_at(
                 Limit::Work,
@@ -1918,9 +2017,16 @@ pub enum Complete {
     Ineligible(String),
 }
 
-/// The ONLY way a [`Completion`] is issued: the ground check at `target` plus
-/// the same published-edge gate `verify_completion` applies. Everything this
-/// returns as `Satisfied` verifies at the same pin.
+fn completion_at(target: Pin, check: FinishCheck, docs: &[AdoptionDoc]) -> Completion {
+    Completion {
+        target,
+        check,
+        adoption_docs: sorted_docs(docs),
+    }
+}
+
+/// Issue a completion using the ground check at `target` and the same
+/// published-edge gate `verify_completion` applies.
 pub fn complete(
     root: &Path,
     goal: &Goal,
@@ -1935,11 +2041,9 @@ pub fn complete(
             Finish::Satisfied(check) => {
                 match finished!(published_finish_gate(root, intent, target, meter)?) {
                     Eligible::No(why) => Complete::Ineligible(why),
-                    Eligible::Yes => Complete::Satisfied(Box::new(Completion {
-                        target,
-                        check: *check,
-                        adoption_docs: sorted_docs(docs),
-                    })),
+                    Eligible::Yes | Eligible::PublishedFinish(_) => {
+                        Complete::Satisfied(Box::new(completion_at(target, *check, docs)))
+                    }
                 }
             }
         },

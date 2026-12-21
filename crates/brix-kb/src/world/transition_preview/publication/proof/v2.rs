@@ -1490,14 +1490,24 @@ pub fn replay_target_binding(
     pin: Base,
     budget: &mut Budget,
 ) -> Result<ReplayedBinding, PreviewError> {
+    replay_target_binding_with_parent(root, pin, budget).map(|(binding, _)| binding)
+}
+
+/// The verified parent is needed to reconstruct the target bindings that
+/// were still active when this Finish published.
+pub(crate) fn replay_target_binding_with_parent(
+    root: &Path,
+    pin: Base,
+    budget: &mut Budget,
+) -> Result<(ReplayedBinding, Option<Base>), PreviewError> {
     let world = WorldSession::open_transition_for_views(root)?;
     let Ok(policy) = load_v2(&world) else {
-        return Ok(ReplayedBinding::NoFinish);
+        return Ok((ReplayedBinding::NoFinish, None));
     };
     let program = policy.digest()?;
     let snap = pinned_snapshot_with_program(&world, pin, &policy.schema, program)?;
     if snap.revision.transition_digest.is_none() {
-        return Ok(ReplayedBinding::NoFinish);
+        return Ok((ReplayedBinding::NoFinish, None));
     }
     let (record, record_digest) = retained_record(&world, &snap.revision)?;
     let receipt = ProofPublicationReceipt {
@@ -1510,13 +1520,14 @@ pub fn replay_target_binding(
         is_idempotent_replay: false,
     };
     verify_committed(&world, &policy, &receipt, budget)?;
-    Ok(match &record.request.purpose {
+    let binding = match &record.request.purpose {
         Purpose::Finish { goal, .. } => match &goal.intent {
             Some(i) => ReplayedBinding::Intent(i.clone()),
             None => ReplayedBinding::Unbound,
         },
         _ => ReplayedBinding::NoFinish,
-    })
+    };
+    Ok((binding, Some(receipt.parent)))
 }
 
 fn check_finish(

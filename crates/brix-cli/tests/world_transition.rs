@@ -3936,3 +3936,98 @@ fn r3_cli_doc_body_refuses_dropped_member() {
     );
     assert_eq!(current_base(&w.root).unwrap(), w.seeded);
 }
+
+#[test]
+fn execute_continuation_completes_the_published_target_binding() {
+    use brix_kb::world::categorical::execute::Bind;
+    use brix_kb::world::categorical::execute::Plan;
+    use brix_kb::world::categorical::migrate_chase::{KeyPolicy, MEvent, StTgd};
+    use brix_kb::world::categorical::migrate_constraints::{
+        PAtom, PTerm, TargetBirthProfile, TargetTgd,
+    };
+    use brix_kb::world::transition_contract::{Const, Null, Sort};
+
+    let mut w = world(permissive(), &[], &[], false);
+    w.goal.spec.target_births = TargetBirthProfile::TypedV1;
+    w.goal.spec.st.push(StTgd {
+        name: "song-from-motif".into(),
+        source_relation: "motif".into(),
+        head_relation: "song".into(),
+        slot: "key".into(),
+        key: KeyPolicy::Source { field: None },
+        fields: BTreeMap::new(),
+    });
+    w.goal.spec.target_tgds.push(TargetTgd {
+        name: "grant-from-song".into(),
+        body: vec![PAtom {
+            relation: "song".into(),
+            key: PTerm::Const {
+                value: "canonical".into(),
+            },
+            fields: BTreeMap::new(),
+        }],
+        head: vec![PAtom {
+            relation: "grant".into(),
+            key: PTerm::Var { name: "g".into() },
+            fields: BTreeMap::from([(
+                "for_row".into(),
+                PTerm::Const {
+                    value: "canonical".into(),
+                },
+            )]),
+        }],
+        exists: flds(&[("g", "grant-")]),
+    });
+    let (_, unbound) = plotted(&w);
+    let original: Plan = serde_json::from_value(unbound["body"].clone()).unwrap();
+    let birth = original
+        .migration
+        .unwrap()
+        .log
+        .events
+        .into_iter()
+        .find_map(|e| match e {
+            MEvent::TgdFire { births, .. } => Some(births[0].birth),
+            _ => None,
+        })
+        .expect("a target birth to bind");
+    let binding = Bind {
+        null: Null {
+            sort: Sort::Key {
+                relation: "grant".into(),
+            },
+            birth,
+        },
+        value: Const::key("grant", "approved"),
+    };
+    let bindings = json!([binding]);
+    let mut bound_plot = plot_input(&w, w.seeded);
+    bound_plot["bindings"] = bindings.clone();
+    let ready = run(&w, "plot", &bound_plot, &[]);
+    assert_eq!(ready.code, 0, "{}", ready.json);
+    let bound_artifact = &ready.value()["artifact"];
+    assert_eq!(bound_artifact["body"]["units"].as_array().unwrap().len(), 1);
+    let mut request = exec_input(&w, w.seeded, bound_artifact, 2);
+    request["intent"]["bindings"] = bindings.clone();
+    let applied = run(&w, "execute-next", &request, &[]);
+    assert_eq!(applied.code, 0, "{}", applied.json);
+    assert_eq!(applied.value()["receipts"].as_array().unwrap().len(), 1);
+    let child = current_base(&w.root).unwrap();
+    let completion = &applied.value()["completion"];
+    assert!(completion.is_object(), "{}", applied.json);
+    let verified = run(
+        &w,
+        "verify-completion",
+        &json!({"goal": goal_doc(&w),
+        "target": child, "intent": request["intent"], "completion": completion}),
+        &[],
+    );
+    assert_eq!(verified.code, 0, "{}", verified.json);
+    let mut replot = plot_input(&w, child);
+    replot["bindings"] = bindings;
+    let finished = run(&w, "plot", &replot, &[]);
+    assert_eq!(finished.code, 0, "{}", finished.json);
+    assert_eq!(finished.value()["kind"], "satisfied");
+    assert_eq!(&finished.value()["completion"], completion);
+    assert_eq!(current_base(&w.root).unwrap(), child);
+}

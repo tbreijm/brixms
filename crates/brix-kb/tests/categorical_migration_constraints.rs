@@ -3026,11 +3026,28 @@ fn review3_rebind_colliding_target_birth() {
         },
         value: Const::new(sort, "free").unwrap(),
     };
-    let r = plot(&w.fx.root(), &g, w.p, &[bind], &mut big(), budget());
+    let root = w.fx.root();
+    let mut bound = intent(&g);
+    bound.bindings.push(bind);
+    let r = plot(&root, &g, w.p, &bound.bindings, &mut big(), budget());
     assert!(
         matches!(&r,Ok(Run::Finished(Plot::Ready(p))) if p.steps.iter().any(|s|s.body.rule.right.contains_key(&id("mirror","free")))),
         "rebind explicitly to a free key: {r:?}"
     );
+    let report = drive(&root, &g, &bound, &mut big(), budget(), 4).unwrap();
+    assert_eq!(report.committed.len(), 1);
+    let DriveOutcome::Satisfied(completion) = report.outcome else {
+        panic!("the published target binding should complete the legacy goal");
+    };
+    fin(brix_kb::world::categorical::execute::verify_completion(
+        &root,
+        &g,
+        &bound,
+        report.committed[0].child,
+        &completion,
+        &mut big(),
+    )
+    .unwrap());
 }
 
 #[test]
@@ -4742,9 +4759,7 @@ fn writable_path_equality_rewrites_a_live_endpoint_and_replays() {
 
 #[test]
 fn typed_target_births_bind_replay_and_use_the_logical_frontier() {
-    use brix_kb::world::categorical::execute::{
-        complete, execute_next, verify_completion, verify_migration_log, Bind, Complete,
-    };
+    use brix_kb::world::categorical::execute::{verify_completion, verify_migration_log, Bind};
     use brix_kb::world::categorical::migrate_chase::{
         birth_of, generated_key, target_birth, TargetBirth,
     };
@@ -4914,24 +4929,24 @@ fn typed_target_births_bind_replay_and_use_the_logical_frontier() {
     ));
 
     assert_eq!(bound_plan.units.len(), 1);
-    let child = fin(execute_next(
-        &root,
-        &renamed,
-        &bound,
-        w.p,
-        &bound_plan,
-        &mut big(),
-        budget(),
-    )
-    .unwrap())
-    .child;
+    let report = drive(&root, &renamed, &bound, &mut big(), budget(), 4).unwrap();
+    assert_eq!(report.committed.len(), 1);
+    let child = report.committed[0].child;
     assert_eq!(current_base(&root).unwrap(), child);
-    let Complete::Satisfied(completion) =
-        fin(complete(&root, &renamed, child, &bound, &[], &mut big()).unwrap())
-    else {
+    let DriveOutcome::Satisfied(completion) = report.outcome else {
         panic!("the published unit should complete the exact bound goal")
     };
     fin(verify_completion(&root, &renamed, &bound, child, &completion, &mut big()).unwrap());
+    let retry = drive(&root, &renamed, &bound, &mut big(), budget(), 0).unwrap();
+    assert!(retry.committed.is_empty());
+    assert!(matches!(retry.outcome, DriveOutcome::Satisfied(c) if c == completion));
+    let mut different = bound.bindings.clone();
+    different[0].value = Const::key("link", "different-key");
+    assert!(!matches!(
+        plot(&root, &renamed, child, &different, &mut big(), budget()),
+        Ok(Run::Finished(Plot::Satisfied(_)))
+    ));
+    assert_eq!(current_base(&root).unwrap(), child);
     let published =
         fin(brix_kb::world::categorical::execute::rows_at(&root, child, &mut big()).unwrap());
     assert_eq!(
