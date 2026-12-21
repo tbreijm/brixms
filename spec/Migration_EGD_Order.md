@@ -10,8 +10,10 @@ The spec digest covers the ordering field. The goal digest covers the inline
 spec, and the bound intent names the resulting goal. A goal with a retained
 `spec_ref` must reference the new spec digest when changing the order. The
 producer, plan verifier, log verifier, and oracle all derive the order from
-the expected goal. Existing plans continue to replay at their original goal.
-Changing the profile requires replotting under the new goal and intent.
+the expected goal. Plans replay against their original goal. Replay also checks the typed
+judgment and will reject a historical event that conflated a null with a
+rigid term or skipped a required equation. Changing the ordering profile
+requires replotting under the new goal and intent.
 
 ## Judgment
 
@@ -58,3 +60,22 @@ matcher's projection to abstract F1 values still require a refinement
 argument, including the distinction between an occurrence of a null and a
 rigid value of the same sort and spelling. A proof of the full scheduler
 and provenance rules remains open.
+
+## Writable catalogue equations
+
+The writable chase checks fully defined catalogue paths after key-FD
+closure and before declared EGDs. It records both paths and their source
+row. A rigid disagreement yields `clash` with cause `equation`. An
+identification yields `path_equate` and restarts equality selection after
+substitution. Replay re-derives the witnesses and priority. A path whose
+arrow or target row is missing supplies no equation witness.
+
+## Symbolic labels
+
+Both ordering profiles reserve rigid spellings at their declared sorts.
+When legacy rules join or copy opaque text across sorts, allocation checks
+all relevant rigid spellings. If a candidate aliases a rigid spelling, the
+producer and replay try deterministic numeric suffixes. The original
+birth identifier is unchanged. An incompatible row occupying the original
+generated key keeps the existing binding-conflict behavior in historical
+profiles. The independent F8 oracle derives these same judgments.

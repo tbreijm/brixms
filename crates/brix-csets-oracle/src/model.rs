@@ -48,6 +48,18 @@ pub enum Sort {
     Attr(Attr),
 }
 
+impl Ord for Sort {
+    fn cmp(&self, other: &Self) -> Ordering {
+        cmp_sort(self, other)
+    }
+}
+
+impl PartialOrd for Sort {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 /// F1: `Key(relation)` before `Attr`; relation names by raw UTF-8; within
 /// `Attr`, `Str < Int < Bool < Date`.
 pub fn cmp_sort(a: &Sort, b: &Sort) -> Ordering {

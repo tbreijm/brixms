@@ -17,7 +17,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::dpo::GRows;
+use crate::dpo::{CatalogueEquation, GRows};
 use crate::gate::GSchema;
 use crate::json::{canon, J};
 use crate::matcher::Work;
@@ -375,10 +375,31 @@ enum Cause {
         key: String,
         field: String,
     },
+    Equation {
+        witness: EquationWitness,
+    },
     Egd {
         constraint: D,
         witness: Env,
     },
+}
+
+struct EquationWitness {
+    equation: D,
+    source: RowId,
+    left: Vec<RowId>,
+    right: Vec<RowId>,
+}
+
+impl EquationWitness {
+    fn json(&self) -> J {
+        J::obj(vec![
+            ("equation", d_j(&self.equation)),
+            ("source", row_j(&self.source)),
+            ("left", J::Arr(self.left.iter().map(row_j).collect())),
+            ("right", J::Arr(self.right.iter().map(row_j).collect())),
+        ])
+    }
 }
 
 struct Collision {
@@ -489,6 +510,7 @@ fn cause_j(c: &Cause) -> J {
                 ("field", J::s(field)),
             ],
         ),
+        Cause::Equation { witness } => J::kind("equation", vec![("witness", witness.json())]),
         Cause::Egd {
             constraint,
             witness,
@@ -763,6 +785,18 @@ fn target_null(rule: &D, slot: &str, frontier: &Env) -> D {
     )
 }
 
+fn equation_id((source, left, right): &CatalogueEquation) -> D {
+    let path = |arrows: &[String]| J::Arr(arrows.iter().map(|name| J::s(name)).collect());
+    doc_digest(
+        "brix.world.path-equation@1",
+        &J::obj(vec![
+            ("source", J::s(source)),
+            ("left", path(left)),
+            ("right", path(right)),
+        ]),
+    )
+}
+
 fn generated_key(prefix: &str, birth: &D) -> String {
     format!("{prefix}{}", hex(birth))
 }
@@ -788,6 +822,9 @@ enum Cand {
 
 pub struct Chase<'a> {
     typed_egd_order: bool,
+    rigid_labels: BTreeMap<Sort, BTreeSet<String>>,
+    mixed_sorts: bool,
+    equations: Vec<(D, &'a CatalogueEquation)>,
     schema: &'a GSchema,
     st: Vec<St>,
     tgds: Vec<Tgd>,
@@ -1127,6 +1164,89 @@ impl<'a> Chase<'a> {
                 return bad("binding and adoption disagree on a class");
             }
         }
+        let uses_mixed_sorts = |atoms: Vec<&Atom>| {
+            let mut seen = BTreeMap::new();
+            for (term, sort) in atoms.into_iter().flat_map(|a| a.terms(schema)) {
+                if let Term::Var(name) = term {
+                    if seen
+                        .insert(name, sort.clone())
+                        .is_some_and(|old| old != sort)
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+        let mixed_sorts = egds.iter().any(|e| e.sorts.0 != e.sorts.1)
+            || tgds
+                .iter()
+                .any(|r| uses_mixed_sorts(r.body.iter().chain(&r.head).collect()))
+            || egds
+                .iter()
+                .any(|r| uses_mixed_sorts(r.body.iter().collect()))
+            || denials
+                .iter()
+                .any(|r| uses_mixed_sorts(r.body.iter().collect()));
+        let mut rigid_labels: BTreeMap<Sort, BTreeSet<String>> = BTreeMap::new();
+        if st
+            .iter()
+            .any(|rule| matches!(rule.key, KeyPolicy::Skolem(_)))
+            || tgds.iter().any(|rule| !rule.exists.is_empty())
+        {
+            let mut record = |sort, text: &String| {
+                rigid_labels.entry(sort).or_default().insert(text.clone());
+            };
+            for ((rel, key), fields) in dest {
+                if !work.charge(1 + fields.len() as u64) {
+                    return Err(Stop::Work);
+                }
+                record(Sort::Key(rel.clone()), key);
+                for (field, value) in fields {
+                    record(schema.field_sort(rel, field), value);
+                }
+            }
+            for t in &trigs {
+                let rel = &st[t.tgd].head_relation;
+                if !work.charge(1 + t.head.len() as u64) {
+                    return Err(Stop::Work);
+                }
+                if let Some(key) = &t.key {
+                    record(Sort::Key(rel.clone()), key);
+                }
+                for (field, value) in &t.head {
+                    record(schema.field_sort(rel, field), value);
+                }
+            }
+            let atoms = tgds
+                .iter()
+                .flat_map(|r| r.body.iter().chain(&r.head))
+                .chain(egds.iter().flat_map(|r| &r.body))
+                .chain(denials.iter().flat_map(|r| &r.body));
+            let terms = atoms.flat_map(|a| a.terms(schema)).chain(
+                egds.iter()
+                    .flat_map(|r| [(&r.a, r.sorts.0.clone()), (&r.b, r.sorts.1.clone())]),
+            );
+            for (term, sort) in terms {
+                if !work.charge(1) {
+                    return Err(Stop::Work);
+                }
+                if let Term::Const(text) = term {
+                    record(sort, text);
+                }
+            }
+            for (birth, value) in &bmap {
+                if let Some(relation) = classes
+                    .get(birth)
+                    .or_else(|| target_binding_sorts.get(birth))
+                {
+                    record(Sort::Key(relation.clone()), value);
+                }
+            }
+            for a in adoptions {
+                record(Sort::Key(classes[&a.birth].clone()), &a.value);
+            }
+        }
         let mut egd_order: Vec<usize> = (0..egds.len()).collect();
         egd_order.sort_by_key(|i| egds[*i].id);
         let mut egds_sorted = Vec::new();
@@ -1142,9 +1262,21 @@ impl<'a> Chase<'a> {
             tgds_sorted.push(taken[i].take().unwrap());
         }
         denials.sort_by_key(|d| d.id);
+        let mut equations = Vec::new();
+        for equation in &schema.equations {
+            if !work.charge((1 + equation.1.len() + equation.2.len()) as u64) {
+                return Err(Stop::Work);
+            }
+            equations.push((equation_id(equation), equation));
+        }
+        equations.sort_by_key(|(id, _)| *id);
+        equations.dedup_by_key(|(id, _)| *id);
         let n = trigs.len();
         Ok(Chase {
             typed_egd_order,
+            rigid_labels,
+            mixed_sorts,
+            equations,
             schema,
             st,
             tgds: tgds_sorted,
@@ -1169,6 +1301,63 @@ impl<'a> Chase<'a> {
             firings,
             unions,
         })
+    }
+
+    fn allocate_label(&mut self, base: String, sorts: &BTreeSet<Sort>) -> Result<String, Stop> {
+        let occupied = |chase: &Self, key: &str| {
+            sorts.iter().any(|s| match s {
+                Sort::Key(relation) => chase
+                    .find_row(&(relation.clone(), key.to_owned()))
+                    .is_some(),
+                Sort::Attr(_) => false,
+            })
+        };
+        let rigid = |text: &str| {
+            if self.mixed_sorts {
+                self.rigid_labels
+                    .values()
+                    .any(|values| values.contains(text))
+            } else {
+                sorts.iter().any(|s| {
+                    self.rigid_labels
+                        .get(s)
+                        .is_some_and(|values| values.contains(text))
+                })
+            }
+        };
+        if !rigid(&base) || occupied(self, &base) {
+            return Ok(base);
+        }
+        if !self.work.charge(1) {
+            return Err(Stop::Work);
+        }
+        for suffix in 1u64..=u64::MAX {
+            if !self.work.charge(1) {
+                return Err(Stop::Work);
+            }
+            let candidate = format!("{base}-{suffix}");
+            if !rigid(&candidate) && !occupied(self, &candidate) {
+                return Ok(candidate);
+            }
+        }
+        Err(Stop::Work)
+    }
+
+    fn rigid_guards_match(&mut self, body: &[Atom]) -> Result<bool, Stop> {
+        if self.nulls.0.is_empty() {
+            return Ok(true);
+        }
+        for atom in body {
+            if !self.work.charge(1 + atom.fields.len() as u64) {
+                return Err(Stop::Work);
+            }
+            if atom.terms(self.schema).any(|(term, sort)| {
+                matches!(term, Term::Const(text) if self.nulls.get(&sort, text).is_some())
+            }) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn find_row(&self, id: &RowId) -> Option<Fields> {
@@ -1262,6 +1451,128 @@ impl<'a> Chase<'a> {
         }
     }
 
+    fn walk(
+        &mut self,
+        rows: &[(RowId, Fields)],
+        source: &RowId,
+        path: &[String],
+    ) -> Result<Option<Vec<RowId>>, Stop> {
+        let mut at = source.clone();
+        let mut visited = vec![at.clone()];
+        for step in path {
+            if !self.work.charge(1) {
+                return Err(Stop::Work);
+            }
+            let get = |id: &RowId| {
+                rows.binary_search_by(|(row, _)| row.cmp(id))
+                    .ok()
+                    .map(|i| &rows[i].1)
+            };
+            let Some(relation) = self.schema.arrows(&at.0).and_then(|a| a.get(step)) else {
+                return bad("ill-typed catalogue equation");
+            };
+            let Some(key) = get(&at).and_then(|fields| fields.get(step)) else {
+                return Ok(None);
+            };
+            at = (relation.clone(), key.clone());
+            if get(&at).is_none() {
+                return Ok(None);
+            }
+            visited.push(at.clone());
+        }
+        Ok(Some(visited))
+    }
+
+    fn next_equation(&mut self, rows: &[(RowId, Fields)]) -> Result<Option<EquationWitness>, Stop> {
+        for index in 0..self.equations.len() {
+            if !self.work.charge(1) {
+                return Err(Stop::Work);
+            }
+            let (equation, (source, left, right)) = self.equations[index];
+            for (row, _) in rows {
+                if !self.work.charge(1) {
+                    return Err(Stop::Work);
+                }
+                if &row.0 != source {
+                    continue;
+                }
+                if let (Some(left), Some(right)) =
+                    (self.walk(rows, row, left)?, self.walk(rows, row, right)?)
+                {
+                    if left.last() != right.last() {
+                        return Ok(Some(EquationWitness {
+                            equation,
+                            source: row.clone(),
+                            left,
+                            right,
+                        }));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn equation_event(&mut self, witness: EquationWitness) -> Result<J, Stop> {
+        let left = witness.left.last().unwrap();
+        let right = witness.right.last().unwrap();
+        if left.0 != right.0 {
+            return bad("nonparallel catalogue equation");
+        }
+        let sort = Sort::Key(left.0.clone());
+        let birth = |key| self.nulls.get(&sort, key);
+        let (a, b) =
+            if compare_field(&sort, &left.1, birth(&left.1), &right.1, birth(&right.1)).is_gt() {
+                (right.1.clone(), left.1.clone())
+            } else {
+                (left.1.clone(), right.1.clone())
+            };
+        let origins: BTreeSet<_> = witness
+            .left
+            .iter()
+            .chain(&witness.right)
+            .flat_map(|row| self.origins_of(row))
+            .collect();
+        if birth(&a).is_none() && birth(&b).is_none() {
+            return Ok(self.clash_event(Cause::Equation { witness }, a, b, origins));
+        }
+        if !self.unions.charge(1) {
+            return Err(Stop::Unions);
+        }
+        // The ordering puts a rigid endpoint first, then compares live births.
+        self.nulls.remove(&sort, &b);
+        for row in &mut self.staged {
+            if (row.id.0 == left.0 && row.id.1 == b)
+                || row
+                    .fields
+                    .iter()
+                    .any(|(f, text)| text == &b && self.schema.field_sort(&row.id.0, f) == sort)
+            {
+                row.origins.extend(origins.iter().cloned());
+            }
+        }
+        let (rows, pending) = substitute(
+            std::mem::take(&mut self.staged),
+            &b,
+            &a,
+            &sort,
+            self.dest,
+            &self.nulls,
+            self.schema,
+        );
+        self.staged = rows;
+        self.pending = pending;
+        Ok(J::kind(
+            "path_equate",
+            vec![
+                ("witness", witness.json()),
+                ("a", J::s(&a)),
+                ("b", J::s(&b)),
+                ("representative", J::s(&a)),
+            ],
+        ))
+    }
+
     /// Derive (and apply) the unique next event, or `None` at saturation.
     pub fn step(&mut self) -> Result<Option<J>, Stop> {
         if self.clash.is_some() {
@@ -1291,20 +1602,34 @@ impl<'a> Chase<'a> {
             let ev = self.clash_event(c.cause, c.a, c.b, c.origins);
             return Ok(Some(ev));
         }
-        let constrained = !self.egds.is_empty() || !self.tgds.is_empty();
+        let constrained =
+            !self.egds.is_empty() || !self.tgds.is_empty() || !self.equations.is_empty();
         let mut rows: Option<Vec<(RowId, Fields)>> = None;
         if constrained {
-            let r = self.rows();
+            let mut r = self.rows();
+            if !self.equations.is_empty() {
+                r.sort_by(|(a, _), (b, _)| a.cmp(b));
+            }
             if !self.work.charge(1 + r.len() as u64 / 8) {
                 return Err(Stop::Work);
             }
             rows = Some(r);
         }
+        if let Some(r) = &rows {
+            if let Some(witness) = self.next_equation(r)? {
+                self.next_idx += 1;
+                return self.equation_event(witness).map(Some);
+            }
+        }
         // (3) violated declared EGDs, least constraint id first.
         if let Some(r) = &rows {
             for i in 0..self.egds.len() {
-                let e = &self.egds[i];
-                for env in scan(&e.body, r, &Env::new(), self.work)? {
+                let body = self.egds[i].body.clone();
+                for env in scan(&body, r, &Env::new(), self.work)? {
+                    if !self.rigid_guards_match(&body)? {
+                        continue;
+                    }
+                    let e = &self.egds[i];
                     let (Some(a), Some(b)) = (
                         read_operand(&e.a, &e.sorts.0, &env, &self.nulls),
                         read_operand(&e.b, &e.sorts.1, &env, &self.nulls),
@@ -1348,10 +1673,14 @@ impl<'a> Chase<'a> {
                     (t.body.clone(), t.head.clone(), t.id, !t.exists.is_empty())
                 };
                 for env in scan(&body, r, &Env::new(), self.work)? {
-                    if self.blocked.contains(&(i, env.clone())) {
+                    if self.blocked.contains(&(i, env.clone()))
+                        || !self.rigid_guards_match(&body)?
+                    {
                         continue;
                     }
-                    if scan(&head, r, &env, self.work)?.is_empty() {
+                    if scan(&head, r, &env, self.work)?.is_empty()
+                        || !self.rigid_guards_match(&head)?
+                    {
                         cands.push(((ex, id, env.values().cloned().collect()), Cand::Tgd(i, env)));
                         break;
                     }
@@ -1374,9 +1703,13 @@ impl<'a> Chase<'a> {
                 let mut all: Vec<(D, String, Env)> = Vec::new();
                 if !self.denials.is_empty() {
                     let r = self.rows();
-                    for d in &self.denials {
-                        for env in scan(&d.body, &r, &Env::new(), self.work)? {
-                            all.push((d.id, d.name.clone(), env));
+                    for index in 0..self.denials.len() {
+                        let body = self.denials[index].body.clone();
+                        for env in scan(&body, &r, &Env::new(), self.work)? {
+                            if self.rigid_guards_match(&body)? {
+                                let d = &self.denials[index];
+                                all.push((d.id, d.name.clone(), env));
+                            }
                         }
                     }
                 }
@@ -1589,7 +1922,14 @@ impl<'a> Chase<'a> {
                 bound.clone()
             } else {
                 fresh.insert(slot.clone(), birth);
-                generated_key(prefix, &birth)
+                let sorts = head
+                    .iter()
+                    .flat_map(|atom| atom.terms(self.schema))
+                    .filter_map(|(term, sort)| {
+                        matches!(term, Term::Var(v) if v == slot).then_some(sort)
+                    })
+                    .collect();
+                self.allocate_label(generated_key(prefix, &birth), &sorts)?
             };
             full.insert(slot.clone(), key.clone());
             births.push((slot.clone(), birth, key));
@@ -1848,7 +2188,11 @@ impl<'a> Chase<'a> {
                 ],
             )),
             KeyPolicy::Skolem(prefix) => {
-                let row = (rel, generated_key(&prefix, &birth));
+                let key = self.allocate_label(
+                    generated_key(&prefix, &birth),
+                    &BTreeSet::from([Sort::Key(rel.clone())]),
+                )?;
+                let row = (rel, key);
                 match self.find_row(&row) {
                     Some(f) => Ok(conflict(&row, &f, &head)),
                     None => {

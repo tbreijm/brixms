@@ -4037,7 +4037,8 @@ fn review7_key_equate_preserves_a_rigid_string_with_the_same_spelling() {
         assert!(
             matches!(
                 log.events.as_slice(),
-                [MEvent::Fire { .. }, MEvent::Equate { representative, .. }] if representative == "z"
+                [MEvent::Fire { row, .. }, MEvent::Equate { representative, .. }]
+                    if row.key == spelling && representative == "z"
             ),
             "{:?}",
             log.events
@@ -4531,4 +4532,208 @@ fn lean_trace_profile_requires_source_support_for_each_egd_guard() {
         );
     }
     assert_eq!(current_base(&root).unwrap(), w.p);
+}
+
+#[test]
+fn a_rigid_key_guard_cannot_match_a_generated_label_in_either_equality_order() {
+    use brix_kb::world::categorical::execute::verify_migration_log;
+    use brix_kb::world::categorical::migrate_chase::{birth_of, generated_key};
+
+    let rule = st_rule(
+        "exists_successor",
+        "succ",
+        KeyPolicy::Skolem {
+            prefix: "guard-".into(),
+        },
+        &[("value", from("value"))],
+    );
+    let birth = birth_of(rule.id().unwrap(), &rule.slot, &id("dir", "d1")).unwrap();
+    let literal = generated_key("guard-", &birth);
+    let guard = TargetEgd {
+        name: "rigid_key_guard".into(),
+        body: vec![atom("succ", c(&literal), &[("value", v("s"))])],
+        a: v("s"),
+        b: c("other"),
+    };
+    for order in [EgdOrder::Legacy, EgdOrder::BirthV2] {
+        let w = world(vec![dir_simple("d1", "-", "required")]);
+        let mut goal = goal_of(&w, vec![rule.clone()], vec![], vec![guard.clone()], vec![]);
+        goal.spec.egd_order = order;
+        let root = w.fx.root();
+        let plan = golden_plan(&w, &goal, 10_000_000);
+        let log = &plan.migration.as_ref().unwrap().log;
+        let expected = id("succ", &format!("{literal}-1"));
+        assert!(matches!(log.events.as_slice(), [MEvent::Fire { row, .. }] if row == &expected));
+        fin(verify_migration_log(&root, &goal, &intent(&goal), w.p, log, &[], &mut big()).unwrap());
+        assert!(r3o_verifies(&goal, &w, &json!(log), &json!([])));
+        let (reply, code) = oracle_plan_op("plot", &goal, &w, None);
+        assert_eq!(code, 0, "{reply}");
+        assert_eq!(oracle_ops_support::result_of(&reply)["outcome"], "ready");
+
+        let mut former = log.clone();
+        let MEvent::Fire { row, .. } = &mut former.events[0] else {
+            unreachable!()
+        };
+        row.key.clone_from(&literal);
+        former.events.push(MEvent::Clash {
+            cause: ClashCause::Egd {
+                constraint: guard.id().unwrap(),
+                witness: fields(&[("s", "required")]),
+            },
+            a: "other".into(),
+            b: "required".into(),
+            origins: vec![source(&rule, "d1")],
+            under_inputs: false,
+        });
+        assert!(
+            verify_migration_log(&root, &goal, &intent(&goal), w.p, &former, &[], &mut big())
+                .is_err()
+        );
+        assert!(!r3o_verifies(&goal, &w, &json!(former), &json!([])));
+        let done = drive(&root, &goal, &intent(&goal), &mut big(), budget(), 4).unwrap();
+        assert!(matches!(done.outcome, DriveOutcome::Satisfied(_)));
+    }
+}
+
+fn path_equation_policy() -> ProofPolicyV2 {
+    use brix_kb::world::transition_preview::PathEquation;
+
+    let mut p = policy();
+    let succ = p.schema.relations.get_mut("succ").unwrap();
+    succ.arrows.insert("left".into(), "mirror".into());
+    succ.arrows.insert("right".into(), "mirror".into());
+    p.schema.equations.push(PathEquation {
+        source: "succ".into(),
+        left: vec!["left".into()],
+        right: vec!["right".into()],
+    });
+    p
+}
+
+#[test]
+fn writable_chase_checks_defined_path_equations_before_declared_egds() {
+    use brix_kb::world::categorical::execute::verify_migration_log;
+
+    for (right, competing) in [("a", false), ("b", false), ("b", true), ("absent", false)] {
+        let w = world_with_policy(
+            vec![
+                dir_simple("d1", "s", "required"),
+                (id("mirror", "a"), fields(&[("value", "one")])),
+                (id("mirror", "b"), fields(&[("value", "two")])),
+            ],
+            path_equation_policy(),
+        );
+        let mut rule = studio();
+        rule.fields
+            .insert("left".into(), HeadVal::Const { value: "a".into() });
+        rule.fields.insert(
+            "right".into(),
+            HeadVal::Const {
+                value: right.into(),
+            },
+        );
+        let declared = TargetEgd {
+            name: "after_catalogue_equations".into(),
+            body: vec![atom("succ", v("k"), &[("value", v("s"))])],
+            a: v("s"),
+            b: c("other"),
+        };
+        let egds = competing.then(|| declared.clone()).into_iter().collect();
+        let goal = goal_of(&w, vec![rule.clone()], vec![], egds, vec![]);
+        let gref = goal.goal_ref().unwrap();
+        let log = migrate_chase(&chase_input(&goal, &w, &gref), &mut big())
+            .unwrap()
+            .log;
+        let root = w.fx.root();
+        fin(
+            verify_migration_log(&root, &goal, &intent(&goal), w.p, &log, &[], &mut big()).unwrap(),
+        );
+        assert!(r3o_verifies(&goal, &w, &json!(log), &json!([])));
+        if right == "b" {
+            assert!(
+                matches!(log.events.as_slice(), [MEvent::Fire { .. }, MEvent::Clash {
+                cause: ClashCause::Equation { witness }, a, b, origins, ..
+            }] if witness.source == id("succ", "s")
+                && witness.left == [id("succ", "s"), id("mirror", "a")]
+                && witness.right == [id("succ", "s"), id("mirror", "b")]
+                && a == "a" && b == "b" && origins.contains(&source(&rule, "d1")))
+            );
+            let Plot::Contradicted { log: plotted, .. } = plot_at(&w, &goal) else {
+                panic!("a fully defined rigid disagreement must contradict");
+            };
+            assert_eq!(plotted, log);
+            let mut incomplete = log.clone();
+            incomplete.events.pop();
+            assert!(!accepts(&goal, &w, &incomplete));
+            assert!(!r3o_verifies(&goal, &w, &json!(incomplete), &json!([])));
+        } else {
+            assert!(matches!(log.events.as_slice(), [MEvent::Fire { .. }]));
+            if right == "a" {
+                assert!(matches!(plot_at(&w, &goal), Plot::Ready(_)));
+            }
+        }
+        assert_eq!(current_base(&root).unwrap(), w.p);
+    }
+}
+
+#[test]
+fn writable_path_equality_rewrites_a_live_endpoint_and_replays() {
+    use brix_kb::world::categorical::execute::verify_migration_log;
+
+    let w = world_with_policy(
+        vec![
+            dir_simple("d1", "-", "required"),
+            (id("mirror", "a"), fields(&[("value", "one")])),
+        ],
+        path_equation_policy(),
+    );
+    let remember_source = st_rule(
+        "copy-source",
+        "link",
+        KeyPolicy::Source { field: None },
+        &[("to", from("value"))],
+    );
+    let make = TargetTgd {
+        name: "make-parallel-paths".into(),
+        body: vec![atom("dir", c("d1"), &[])],
+        head: vec![
+            atom(
+                "succ",
+                c("s"),
+                &[
+                    ("value", c("required")),
+                    ("left", c("a")),
+                    ("right", v("n")),
+                ],
+            ),
+            atom("mirror", v("n"), &[("value", c("one"))]),
+        ],
+        exists: fields(&[("n", "path-")]),
+    };
+    let goal = goal_of(&w, vec![remember_source], vec![make], vec![], vec![]);
+    let root = w.fx.root();
+    let plan = golden_plan(&w, &goal, 10_000_000);
+    let log = &plan.migration.as_ref().unwrap().log;
+    assert!(
+        matches!(log.events.as_slice(), [MEvent::Fire { .. }, MEvent::TgdFire { .. },
+            MEvent::PathEquate { witness, a, b, representative }]
+            if witness.source == id("succ", "s") && a == "a" && b.starts_with("path-") && representative == "a"
+        ),
+        "{:?}",
+        log.events
+    );
+    fin(verify_migration_log(&root, &goal, &intent(&goal), w.p, log, &[], &mut big()).unwrap());
+    assert!(r3o_verifies(&goal, &w, &json!(log), &json!([])));
+    let done = drive(&root, &goal, &intent(&goal), &mut big(), budget(), 4).unwrap();
+    assert!(matches!(done.outcome, DriveOutcome::Satisfied(_)));
+    let rows = fin(brix_kb::world::categorical::execute::rows_at(
+        &root,
+        current_base(&root).unwrap(),
+        &mut big(),
+    )
+    .unwrap());
+    assert_eq!(
+        rows[&id("succ", "s")],
+        fields(&[("value", "required"), ("left", "a"), ("right", "a")])
+    );
 }

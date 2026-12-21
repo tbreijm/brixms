@@ -45,7 +45,7 @@ pub struct OSchema {
     /// relation -> (attributes, arrows)
     pub rels: BTreeMap<String, RelDef>,
     /// (source relation, left path, right path)
-    pub eqs: Vec<(String, Vec<String>, Vec<String>)>,
+    pub eqs: Vec<CatalogueEquation>,
 }
 
 impl OSchema {
@@ -86,32 +86,40 @@ impl OSchema {
             }
             out.rels.insert(name.clone(), (attrs, arrows));
         }
-        if let Some(J::Arr(eqs)) = j.get("equations") {
-            for e in eqs {
-                let strs = |k: &str| -> Result<Vec<String>, OErr> {
-                    let Some(J::Arr(items)) = e.get(k) else {
-                        return Err(OErr::new("$.equations", format!("{k} must be an array")));
-                    };
-                    items
-                        .iter()
-                        .map(|item| match item {
-                            J::Str(value) => Ok(value.clone()),
-                            _ => Err(OErr::new(
-                                "$.equations",
-                                format!("{k} path element must be a string"),
-                            )),
-                        })
-                        .collect()
-                };
-                let src = match e.get("source") {
-                    Some(J::Str(s)) => s.clone(),
-                    _ => return Err(OErr::new("$.equations", "equation needs a source")),
-                };
-                out.eqs.push((src, strs("left")?, strs("right")?));
-            }
-        }
+        out.eqs = decode_equations(&j)?;
         Ok(out)
     }
+}
+
+pub(crate) type CatalogueEquation = (String, Vec<String>, Vec<String>);
+
+pub(crate) fn decode_equations(j: &J) -> Result<Vec<CatalogueEquation>, OErr> {
+    let mut out = Vec::new();
+    if let Some(J::Arr(eqs)) = j.get("equations") {
+        for e in eqs {
+            let strs = |k: &str| -> Result<Vec<String>, OErr> {
+                let Some(J::Arr(items)) = e.get(k) else {
+                    return Err(OErr::new("$.equations", format!("{k} must be an array")));
+                };
+                items
+                    .iter()
+                    .map(|item| match item {
+                        J::Str(value) => Ok(value.clone()),
+                        _ => Err(OErr::new(
+                            "$.equations",
+                            format!("{k} path element must be a string"),
+                        )),
+                    })
+                    .collect()
+            };
+            let src = match e.get("source") {
+                Some(J::Str(s)) => s.clone(),
+                _ => return Err(OErr::new("$.equations", "equation needs a source")),
+            };
+            out.push((src, strs("left")?, strs("right")?));
+        }
+    }
+    Ok(out)
 }
 
 fn attr_ok(t: Attr, v: &str) -> bool {

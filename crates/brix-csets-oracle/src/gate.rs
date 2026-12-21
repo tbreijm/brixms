@@ -16,7 +16,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use crate::dpo::GRows;
+use crate::dpo::{decode_equations, CatalogueEquation, GRows};
 use crate::json::{OErr, J};
 use crate::matcher::Work;
 use crate::model::{canonical_i64, valid_date};
@@ -32,6 +32,7 @@ enum Ty {
 /// The schema part a gate reads: key field, attribute types, arrows.
 pub struct GSchema {
     relations: BTreeMap<String, GRel>,
+    pub(crate) equations: Vec<CatalogueEquation>,
 }
 
 struct GRel {
@@ -142,7 +143,10 @@ impl GSchema {
                 },
             );
         }
-        Ok(GSchema { relations })
+        Ok(GSchema {
+            relations,
+            equations: decode_equations(j)?,
+        })
     }
 }
 

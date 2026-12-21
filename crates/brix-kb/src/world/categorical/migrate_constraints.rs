@@ -143,7 +143,10 @@ impl EgdOrder {
 pub(super) struct TraceEgdSorts<'a> {
     #[cfg(feature = "lean-chase-refutation")]
     pub variables: BTreeMap<&'a str, &'a str>,
+    #[cfg(feature = "lean-chase-refutation")]
     pub equality: &'a str,
+    #[cfg(not(feature = "lean-chase-refutation"))]
+    _equality: &'a str,
 }
 
 impl TargetEgd {
@@ -190,7 +193,10 @@ impl TargetEgd {
         Ok(TraceEgdSorts {
             #[cfg(feature = "lean-chase-refutation")]
             variables,
+            #[cfg(feature = "lean-chase-refutation")]
             equality,
+            #[cfg(not(feature = "lean-chase-refutation"))]
+            _equality: equality,
         })
     }
 
@@ -417,7 +423,7 @@ impl Constraints<'_> {
         Ok(())
     }
 
-    fn atoms(&self) -> impl Iterator<Item = &PAtom> {
+    pub(super) fn atoms(&self) -> impl Iterator<Item = &PAtom> {
         self.tgds
             .iter()
             .flat_map(|t| t.body.iter().chain(t.head.iter()))

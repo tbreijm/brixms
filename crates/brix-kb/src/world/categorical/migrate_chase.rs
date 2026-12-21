@@ -30,17 +30,19 @@
 use super::execute::Bind;
 use super::migrate_constraints::{
     atom_row, field_sort, match_indexed, match_scan, resolve, Constraints, EgdOrder, Env, Fields,
-    PTerm, TargetTgd,
+    PAtom, PTerm, TargetTgd,
 };
 use super::plot::RefutationProfile;
 use crate::world::transition_contract::{
     compare_const_text, digest_hex, doc_digest, doc_ref, Const, InputError, Limit, Meter, Pin, Ref,
     Sort, Value, WireDoc, D,
 };
-use crate::world::transition_preview::{RowId, Rows, Schema};
+use crate::world::transition_preview::{PathEquation, RowId, Rows, Schema};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+
+mod equations;
 
 pub const ADOPTION_FORMAT: &str = "brix.world.binding-adoption@1";
 
@@ -295,6 +297,26 @@ pub enum Origin {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EquationWitness {
+    #[serde(with = "digest_hex")]
+    pub equation: D,
+    pub source: RowId,
+    pub left: Vec<RowId>,
+    pub right: Vec<RowId>,
+}
+
+impl EquationWitness {
+    fn origins(&self, mut origins_of: impl FnMut(&RowId) -> BTreeSet<Origin>) -> BTreeSet<Origin> {
+        self.left
+            .iter()
+            .chain(&self.right)
+            .flat_map(&mut origins_of)
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ClashCause {
     /// Key-induced equality (C-5): one row, one field, two rigid values.
@@ -303,6 +325,8 @@ pub enum ClashCause {
         key: String,
         field: String,
     },
+    /// A fully defined catalogue equation equates distinct rigid endpoints.
+    Equation { witness: EquationWitness },
     /// A declared target EGD equates two distinct rigid values.
     Egd {
         #[serde(with = "digest_hex")]
@@ -350,6 +374,13 @@ pub enum MEvent {
         relation: String,
         key: String,
         field: String,
+        a: String,
+        b: String,
+        representative: String,
+    },
+    /// A fully defined catalogue equation identifies its endpoints.
+    PathEquate {
+        witness: EquationWitness,
         a: String,
         b: String,
         representative: String,
@@ -657,70 +688,168 @@ fn check_trace_source_rules(
     Ok(())
 }
 
-/// In the trace fragment a printed key stands for a null only while it is
-/// live. Reserve every rigid key literal and allocate away from occupied rows
-/// so scanned and indexed joins both preserve that distinction.
-fn trace_reservations(
-    inp: &ChaseInput<'_>,
-    meter: &mut Meter,
-) -> Result<Option<BTreeSet<RowId>>, MigrateError> {
-    if inp.refutation_profile != RefutationProfile::LeanTraceV1 {
-        return Ok(None);
-    }
-    if !inp.bindings.is_empty() || !inp.adoptions.is_empty() || !inp.adoption_refs.is_empty() {
-        return Err(MigrateError::Input(
-            "Lean trace requires an unbound intent".into(),
-        ));
-    }
-    check_trace_source_rules(inp.schema, inp.st, inp.constraints).map_err(MigrateError::Input)?;
-    let mut keys = BTreeSet::new();
-    for egd in inp.constraints.egds {
-        for atom in &egd.body {
-            meter
-                .charge(Limit::Work, 1 + atom.fields.len() as u64)
-                .map_err(MigrateError::Limit)?;
-        }
-        let sorts = egd.trace_sorts(inp.schema).map_err(MigrateError::Input)?;
-        let terms = egd
-            .body
-            .iter()
-            .map(|atom| (atom.relation.as_str(), &atom.key));
-        for (relation, term) in terms.chain([(sorts.equality, &egd.a), (sorts.equality, &egd.b)]) {
-            if let PTerm::Const { value } = term {
-                keys.insert(RowId {
-                    relation: relation.into(),
-                    key: value.clone(),
-                });
-            }
-        }
-    }
-    Ok(Some(keys))
+/// A live null label must be disjoint from rigid values that a rule can
+/// test, project or copy into a key position. Physical occupation of the
+/// original generated key retains its existing conflict semantics.
+struct ReservedLabels {
+    rigid: BTreeMap<Sort, BTreeSet<String>>,
+    mixed_sorts: bool,
+    avoid_occupied: bool,
 }
 
-fn generated_source_row(
-    relation: &str,
-    prefix: &str,
-    birth: &D,
-    reserved: Option<&BTreeSet<RowId>>,
-    occupied: impl Fn(&RowId) -> bool,
-    meter: &mut Meter,
-) -> Result<RowId, Limit> {
-    let base = generated_key(prefix, birth);
-    let mut row = RowId {
-        relation: relation.into(),
-        key: base.clone(),
-    };
-    let Some(reserved) = reserved else {
-        return Ok(row);
-    };
-    let mut suffix = 0u64;
-    loop {
-        meter.charge(Limit::Work, 1)?;
-        if !reserved.contains(&row) && !occupied(&row) {
-            return Ok(row);
+impl ReservedLabels {
+    fn new(
+        inp: &ChaseInput<'_>,
+        trigs: &[Trigger],
+        egd_sorts: &[(Sort, Sort)],
+        meter: &mut Meter,
+    ) -> Result<Self, MigrateError> {
+        let avoid_occupied = inp.refutation_profile == RefutationProfile::LeanTraceV1;
+        if avoid_occupied {
+            if !inp.bindings.is_empty()
+                || !inp.adoptions.is_empty()
+                || !inp.adoption_refs.is_empty()
+            {
+                return Err(MigrateError::Input(
+                    "Lean trace requires an unbound intent".into(),
+                ));
+            }
+            check_trace_fragment(inp.schema, inp.st, inp.constraints)
+                .map_err(MigrateError::Input)?;
         }
-        suffix = suffix.checked_add(1).ok_or(Limit::Work)?;
-        row.key = format!("{base}-{suffix}");
+        let schema = inp.schema;
+        let uses_mixed_sorts = |atoms: Vec<&PAtom>| {
+            let mut sorts = BTreeMap::new();
+            atoms
+                .into_iter()
+                .flat_map(|atom| atom.positions(schema))
+                .any(|(term, sort)| {
+                    matches!(term, PTerm::Var { name }
+                    if sorts.insert(name, sort.clone()).is_some_and(|prior| prior != sort))
+                })
+        };
+        let c = inp.constraints;
+        let mixed_sorts = egd_sorts.iter().any(|(a, b)| a != b)
+            || c.tgds
+                .iter()
+                .any(|r| uses_mixed_sorts(r.body.iter().chain(&r.head).collect()))
+            || c.egds
+                .iter()
+                .any(|r| uses_mixed_sorts(r.body.iter().collect()))
+            || c.denials
+                .iter()
+                .any(|r| uses_mixed_sorts(r.body.iter().collect()));
+        let mut rigid: BTreeMap<Sort, BTreeSet<String>> = BTreeMap::new();
+        if inp
+            .st
+            .iter()
+            .any(|r| matches!(r.key, KeyPolicy::Skolem { .. }))
+            || inp.constraints.tgds.iter().any(|r| !r.exists.is_empty())
+        {
+            let mut add = |sort, text: &String| {
+                rigid.entry(sort).or_default().insert(text.clone());
+            };
+            for (id, fields) in inp.dest {
+                meter
+                    .charge(Limit::Work, 1 + fields.len() as u64)
+                    .map_err(MigrateError::Limit)?;
+                add(
+                    Sort::Key {
+                        relation: id.relation.clone(),
+                    },
+                    &id.key,
+                );
+                for (field, value) in fields {
+                    add(field_sort(schema, &id.relation, field), value);
+                }
+            }
+            let adoption_keys: BTreeMap<_, _> =
+                inp.adoptions.iter().map(|a| (a.birth, &a.value)).collect();
+            for trigger in trigs {
+                let relation = &inp.st[trigger.tgd].head_relation;
+                meter
+                    .charge(Limit::Work, 1 + trigger.head.len() as u64)
+                    .map_err(MigrateError::Limit)?;
+                for value in trigger
+                    .key
+                    .iter()
+                    .chain(adoption_keys.get(&trigger.birth).copied())
+                {
+                    add(
+                        Sort::Key {
+                            relation: relation.clone(),
+                        },
+                        value,
+                    );
+                }
+                for (field, value) in &trigger.head {
+                    add(field_sort(schema, relation, field), value);
+                }
+            }
+            let terms = inp
+                .constraints
+                .atoms()
+                .flat_map(|atom| atom.positions(schema))
+                .chain(
+                    inp.constraints
+                        .egds
+                        .iter()
+                        .zip(egd_sorts)
+                        .flat_map(|(egd, (a, b))| [(&egd.a, a.clone()), (&egd.b, b.clone())]),
+                );
+            for (term, sort) in terms {
+                meter.charge(Limit::Work, 1).map_err(MigrateError::Limit)?;
+                if let PTerm::Const { value } = term {
+                    add(sort, value);
+                }
+            }
+            for binding in inp.bindings {
+                add(binding.value.sort.clone(), &binding.value.text);
+            }
+        }
+        Ok(Self {
+            rigid,
+            mixed_sorts,
+            avoid_occupied,
+        })
+    }
+
+    fn is_rigid(&self, sorts: &[Sort], key: &str) -> bool {
+        if self.mixed_sorts {
+            // Legacy rules can copy rigid text across sort boundaries. Keep
+            // those possible copies away from any fresh symbolic label.
+            self.rigid.values().any(|values| values.contains(key))
+        } else {
+            sorts.iter().any(|sort| {
+                self.rigid
+                    .get(sort)
+                    .is_some_and(|values| values.contains(key))
+            })
+        }
+    }
+
+    fn generate(
+        &self,
+        prefix: &str,
+        birth: &D,
+        sorts: &[Sort],
+        occupied: impl Fn(&str) -> bool,
+        meter: &mut Meter,
+    ) -> Result<String, Limit> {
+        let base = generated_key(prefix, birth);
+        if !self.avoid_occupied && (!self.is_rigid(sorts, &base) || occupied(&base)) {
+            return Ok(base);
+        }
+        let mut key = base.clone();
+        let mut suffix = 0u64;
+        loop {
+            meter.charge(Limit::Work, 1)?;
+            if !self.is_rigid(sorts, &key) && !occupied(&key) {
+                return Ok(key);
+            }
+            suffix = suffix.checked_add(1).ok_or(Limit::Work)?;
+            key = format!("{base}-{suffix}");
+        }
     }
 }
 
@@ -810,39 +939,49 @@ pub fn check_target_bindings(
 fn target_key(
     inp: &ChaseInput<'_>,
     tgd: &TargetTgd,
-    slot: &str,
-    prefix: &str,
-    birth: &D,
+    (slot, prefix, birth): (&str, &str, &D),
+    reserved: &ReservedLabels,
+    occupied: impl Fn(&RowId) -> bool,
+    meter: &mut Meter,
 ) -> Result<(String, bool), MigrateError> {
+    let mut sorts: Vec<_> = tgd
+        .head
+        .iter()
+        .flat_map(|atom| atom.positions(inp.schema))
+        .filter_map(|(term, sort)| {
+            matches!(term, PTerm::Var { name } if name == slot).then_some(sort)
+        })
+        .collect();
+    sorts.sort();
+    sorts.dedup();
+    let keys: Vec<_> = sorts
+        .iter()
+        .filter_map(|sort| match sort {
+            Sort::Key { relation } => Some(relation),
+            Sort::Attr { .. } => None,
+        })
+        .collect();
     let Some(binding) = inp.bindings.iter().find(|b| b.null.birth == *birth) else {
-        return Ok((generated_key(prefix, birth), false));
+        let key = reserved
+            .generate(
+                prefix,
+                birth,
+                &sorts,
+                |key| {
+                    keys.iter().any(|&relation| {
+                        occupied(&RowId {
+                            relation: relation.clone(),
+                            key: key.into(),
+                        })
+                    })
+                },
+                meter,
+            )
+            .map_err(MigrateError::Limit)?;
+        return Ok((key, false));
     };
-    let slot_term = PTerm::Var {
-        name: slot.to_owned(),
-    };
-    let mut keys = BTreeSet::new();
-    for atom in &tgd.head {
-        if atom.key == slot_term {
-            keys.insert(atom.relation.as_str());
-        }
-        for (field, term) in &atom.fields {
-            if *term == slot_term {
-                if let Some(target) = inp
-                    .schema
-                    .relations
-                    .get(&atom.relation)
-                    .and_then(|relation| relation.arrows.get(field))
-                {
-                    keys.insert(target.as_str());
-                }
-            }
-        }
-    }
     if let Sort::Key { relation } = &binding.null.sort {
-        if binding.null.sort == binding.value.sort
-            && keys.len() == 1
-            && keys.contains(relation.as_str())
-        {
+        if binding.null.sort == binding.value.sort && keys.as_slice() == [relation] {
             return Ok((binding.value.text.clone(), true));
         }
     }
@@ -903,6 +1042,8 @@ fn least_violation(
     sorts: &(Sort, Sort),
     envs: Vec<Env>,
     live: &Births,
+    schema: &Schema,
+    meter: &mut Meter,
 ) -> Result<Option<(Env, EgdValue, EgdValue)>, MigrateError> {
     let value = |term: &PTerm, sort: &Sort, env: &Env| {
         let text = resolve(term, env)?;
@@ -918,6 +1059,12 @@ fn least_violation(
     };
     type Pick = ((D, Vec<u8>), (Env, EgdValue, EgdValue));
     let mut best: Option<Pick> = None;
+    if !live
+        .rigid_guards_match(schema, &egd.body, meter)
+        .map_err(MigrateError::Limit)?
+    {
+        return Ok(None);
+    }
     for env in envs {
         let (Some(a), Some(b)) = (value(&egd.a, &sorts.0, &env), value(&egd.b, &sorts.1, &env))
         else {
@@ -1004,7 +1151,33 @@ impl Births {
     fn remove(&mut self, sort: &Sort, text: &str) {
         if let Some(values) = self.0.get_mut(sort) {
             values.remove(text);
+            if values.is_empty() {
+                self.0.remove(sort);
+            }
         }
+    }
+
+    /// A rigid pattern literal cannot match a live null. Variable joins over
+    /// opaque text retain their existing semantics. Allocation reserves across
+    /// sorts when rules compare or copy values between them.
+    fn rigid_guards_match(
+        &self,
+        schema: &Schema,
+        atoms: &[PAtom],
+        meter: &mut Meter,
+    ) -> Result<bool, Limit> {
+        if self.0.is_empty() {
+            return Ok(true);
+        }
+        for atom in atoms {
+            meter.charge(Limit::Work, 1 + atom.fields.len() as u64)?;
+            if atom.positions(schema).any(|(term, sort)| {
+                matches!(term, PTerm::Const { value } if self.get(&sort, value).is_some())
+            }) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn register_target(
@@ -1066,6 +1239,16 @@ struct Substitution {
     sort: Sort,
     victim: String,
     representative: String,
+}
+
+impl Substitution {
+    fn affects(&self, id: &RowId, fields: &Fields, schema: &Schema) -> bool {
+        (id.key == self.victim
+            && matches!(&self.sort, Sort::Key { relation } if relation == &id.relation))
+            || fields.iter().any(|(field, value)| {
+                *value == self.victim && field_sort(schema, &id.relation, field) == self.sort
+            })
+    }
 }
 
 fn egd_substitution(lesser: &EgdValue, greater: &EgdValue) -> Substitution {
@@ -1572,7 +1755,8 @@ struct Engine<'a, 'b> {
     /// Constraint ids, in canonical (id) order.
     tgd_ids: Vec<(D, usize)>,
     egd_sorts: Vec<(Sort, Sort)>,
-    trace_reserved: Option<BTreeSet<RowId>>,
+    reserved: ReservedLabels,
+    equations: Vec<(D, &'a PathEquation)>,
     egd_ids: Vec<(D, usize)>,
     denial_ids: Vec<(D, usize)>,
     /// Target-TGD triggers parked on a generated-key collision.
@@ -1618,7 +1802,8 @@ impl<'a, 'b> Engine<'a, 'b> {
             .sorts(inp.schema, c.egds)
             .map_err(MigrateError::Input)?;
         Ok(Self {
-            trace_reserved: trace_reservations(inp, meter)?,
+            reserved: ReservedLabels::new(inp, &trigs, &egd_sorts, meter)?,
+            equations: equations::catalogue_equations(inp.schema, meter)?,
             inp,
             done: vec![false; trigs.len()],
             trigs,
@@ -1997,15 +2182,28 @@ impl<'a, 'b> Engine<'a, 'b> {
             }
             KeyPolicy::Skolem { prefix } => {
                 m.charge(Limit::Nulls, 1).map_err(MigrateError::Limit)?;
-                let row = generated_source_row(
-                    &rel,
-                    prefix,
-                    &birth,
-                    self.trace_reserved.as_ref(),
-                    |id| self.produced.contains_key(id) || self.inp.dest.contains_key(id),
-                    m,
-                )
-                .map_err(MigrateError::Limit)?;
+                let key = self
+                    .reserved
+                    .generate(
+                        prefix,
+                        &birth,
+                        &[Sort::Key {
+                            relation: rel.clone(),
+                        }],
+                        |key| {
+                            let id = RowId {
+                                relation: rel.clone(),
+                                key: key.into(),
+                            };
+                            self.produced.contains_key(&id) || self.inp.dest.contains_key(&id)
+                        },
+                        m,
+                    )
+                    .map_err(MigrateError::Limit)?;
+                let row = RowId {
+                    relation: rel.clone(),
+                    key,
+                };
                 if let Some(f) = self.lookup(&row) {
                     self.conflicts.insert(MConflict {
                         row: row.clone(),
@@ -2054,11 +2252,52 @@ impl<'a, 'b> Engine<'a, 'b> {
             let e = &self.inp.constraints.egds[*i];
             let envs = match_indexed(&e.body, view, &Env::new(), m)
                 .map_err(|l| self.stopped(l, Phase::Equality, Some(*id)))?;
-            if let Some(found) = least_violation(*id, e, &self.egd_sorts[*i], envs, &self.nulls)? {
+            if let Some(found) = least_violation(
+                *id,
+                e,
+                &self.egd_sorts[*i],
+                envs,
+                &self.nulls,
+                self.inp.schema,
+                m,
+            )? {
                 return Ok(Some((*i, found.0, found.1, found.2)));
             }
         }
         Ok(None)
+    }
+
+    fn apply_equation(
+        &mut self,
+        found: equations::Violation,
+        m: &mut Meter,
+    ) -> Result<(), MigrateError> {
+        use crate::world::transition_contract::Phase;
+        let equations::Violation { witness, a, b } = found;
+        let origins = witness.origins(|row| self.origins_of(row));
+        let (x, y) = order_egd_pair(EgdOrder::BirthV2, a, b);
+        if x.birth.is_none() && y.birth.is_none() {
+            self.emit_clash(ClashCause::Equation { witness }, x.text, y.text, origins);
+            return Ok(());
+        }
+        let substitution = egd_substitution(&x, &y);
+        m.charge(Limit::Unions, 1)
+            .map_err(|limit| self.stopped(limit, Phase::Equality, Some(witness.equation)))?;
+        for (row, demanded) in &self.produced {
+            if substitution.affects(row, &demanded.fields, self.inp.schema) {
+                self.origins
+                    .entry(row.clone())
+                    .or_default()
+                    .extend(origins.iter().cloned());
+            }
+        }
+        self.events.push(MEvent::PathEquate {
+            witness,
+            a: x.text,
+            b: y.text,
+            representative: substitution.representative.clone(),
+        });
+        self.rebuild_after_union(substitution, m)
     }
 
     fn apply_egd(
@@ -2227,11 +2466,26 @@ impl<'a, 'b> Engine<'a, 'b> {
         use crate::world::transition_contract::Phase;
         let cons = self.inp.constraints;
         let mut view: Option<BTreeMap<RowId, Fields>> = None;
-        if !cons.egds.is_empty() || !cons.tgds.is_empty() {
+        if !cons.egds.is_empty() || !cons.tgds.is_empty() || !self.equations.is_empty() {
             let v = self.view();
             m.charge(Limit::Work, 1 + v.len() as u64 / 8)
                 .map_err(|l| self.stopped(l, Phase::Equality, None))?;
             view = Some(v);
+        }
+        if let Some(rows) = &view {
+            if let Some(found) = equations::next(
+                self.inp.schema,
+                &self.equations,
+                rows.keys(),
+                |id| rows.get(id),
+                &self.nulls,
+                m,
+            )
+            .map_err(|limit| self.stopped(limit, Phase::Equality, None))?
+            {
+                self.apply_equation(found, m)?;
+                return Ok(true);
+            }
         }
         if !cons.egds.is_empty() {
             let v = view.as_ref().expect("view built");
@@ -2268,12 +2522,22 @@ impl<'a, 'b> Engine<'a, 'b> {
                 let envs = match_indexed(&tgd.body, v, &Env::new(), m)
                     .map_err(|l| self.stopped(l, Phase::TargetBody, Some(*id)))?;
                 for env in envs {
-                    if self.blocked.contains(&(*i, env.clone())) {
+                    if self.blocked.contains(&(*i, env.clone()))
+                        || !self
+                            .nulls
+                            .rigid_guards_match(self.inp.schema, &tgd.body, m)
+                            .map_err(MigrateError::Limit)?
+                    {
                         continue;
                     }
                     let ext = match_indexed(&tgd.head, v, &env, m)
                         .map_err(|l| self.stopped(l, Phase::HeadExtension, Some(*id)))?;
-                    if ext.is_empty() {
+                    if ext.is_empty()
+                        || !self
+                            .nulls
+                            .rigid_guards_match(self.inp.schema, &tgd.head, m)
+                            .map_err(MigrateError::Limit)?
+                    {
                         consider(
                             (!tgd.exists.is_empty(), *id, env.values().cloned().collect()),
                             Cand::Tgd(*i, env),
@@ -2312,7 +2576,14 @@ impl<'a, 'b> Engine<'a, 'b> {
             m.charge(Limit::Nulls, 1)
                 .map_err(|l| self.stopped(l, Phase::TargetBody, Some(id)))?;
             let birth = target_birth(id, slot, &frontier)?;
-            let (key, is_bound) = target_key(inp, tgd, slot, prefix, &birth)?;
+            let (key, is_bound) = target_key(
+                inp,
+                tgd,
+                (slot, prefix, &birth),
+                &self.reserved,
+                |row| self.produced.contains_key(row) || self.inp.dest.contains_key(row),
+                m,
+            )?;
             if is_bound {
                 bound_births.push(birth);
             } else {
@@ -2420,6 +2691,13 @@ impl<'a, 'b> Engine<'a, 'b> {
             let envs = match_indexed(&d.body, &v, &Env::new(), m)
                 .map_err(|l| self.stopped(l, Phase::TargetBody, Some(id)))?;
             for env in envs {
+                if !self
+                    .nulls
+                    .rigid_guards_match(self.inp.schema, &d.body, m)
+                    .map_err(MigrateError::Limit)?
+                {
+                    continue;
+                }
                 self.denied.push(Denied {
                     constraint: id,
                     name: d.name.clone(),
@@ -2481,7 +2759,8 @@ pub struct Replayed {
 
 struct Replay<'a, 'b> {
     egd_sorts: Vec<(Sort, Sort)>,
-    trace_reserved: Option<BTreeSet<RowId>>,
+    reserved: ReservedLabels,
+    equations: Vec<(D, &'a PathEquation)>,
     inp: &'b ChaseInput<'a>,
     trigs: Vec<Trigger>,
     done: Vec<bool>,
@@ -2602,11 +2881,35 @@ impl<'a, 'b> Replay<'a, 'b> {
         }
         let cons = self.inp.constraints;
         let mut rows: Option<Vec<(RowId, Fields)>> = None;
-        if !cons.egds.is_empty() || !cons.tgds.is_empty() {
-            let r = self.rows();
+        if !cons.egds.is_empty() || !cons.tgds.is_empty() || !self.equations.is_empty() {
+            let mut r = self.rows();
+            if !self.equations.is_empty() {
+                r.sort_by(|(a, _), (b, _)| a.cmp(b));
+            }
             m.charge(Limit::Work, 1 + r.len() as u64 / 8)
                 .map_err(MigrateError::Limit)?;
             rows = Some(r);
+        }
+        if let Some(rows) = &rows {
+            let lookup = |id: &RowId| {
+                rows.binary_search_by(|(row, _)| row.cmp(id))
+                    .ok()
+                    .map(|i| &rows[i].1)
+            };
+            if let Some(found) = equations::next(
+                self.inp.schema,
+                &self.equations,
+                rows.iter().map(|(id, _)| id),
+                lookup,
+                &self.nulls,
+                m,
+            )
+            .map_err(MigrateError::Limit)?
+            {
+                let event = self.equation_event(found, m)?;
+                self.next_idx += 1;
+                return Ok(Some(event));
+            }
         }
         // Constraint ids in canonical order (recomputed, not shared state).
         let sorted = |ids: Vec<D>| {
@@ -2621,9 +2924,15 @@ impl<'a, 'b> Replay<'a, 'b> {
             for (id, i) in &egd_ids {
                 let e = &cons.egds[*i];
                 let envs = match_scan(&e.body, r, &Env::new(), m).map_err(MigrateError::Limit)?;
-                if let Some((env, a, b)) =
-                    least_violation(*id, e, &self.egd_sorts[*i], envs, &self.nulls)?
-                {
+                if let Some((env, a, b)) = least_violation(
+                    *id,
+                    e,
+                    &self.egd_sorts[*i],
+                    envs,
+                    &self.nulls,
+                    self.inp.schema,
+                    m,
+                )? {
                     if a.birth.is_some() || b.birth.is_some() {
                         m.charge(Limit::Unions, 1).map_err(MigrateError::Limit)?;
                     }
@@ -2654,12 +2963,21 @@ impl<'a, 'b> Replay<'a, 'b> {
             for (id, i) in &tgd_ids {
                 let tgd = &cons.tgds[*i];
                 for env in match_scan(&tgd.body, r, &Env::new(), m).map_err(MigrateError::Limit)? {
-                    if self.blocked.contains(&(*i, env.clone())) {
+                    if self.blocked.contains(&(*i, env.clone()))
+                        || !self
+                            .nulls
+                            .rigid_guards_match(self.inp.schema, &tgd.body, m)
+                            .map_err(MigrateError::Limit)?
+                    {
                         continue;
                     }
-                    if match_scan(&tgd.head, r, &env, m)
-                        .map_err(MigrateError::Limit)?
-                        .is_empty()
+                    let extensions =
+                        match_scan(&tgd.head, r, &env, m).map_err(MigrateError::Limit)?;
+                    if extensions.is_empty()
+                        || !self
+                            .nulls
+                            .rigid_guards_match(self.inp.schema, &tgd.head, m)
+                            .map_err(MigrateError::Limit)?
                     {
                         cands.push((
                             (!tgd.exists.is_empty(), *id, env.values().cloned().collect()),
@@ -2696,7 +3014,13 @@ impl<'a, 'b> Replay<'a, 'b> {
                         for env in match_scan(&cons.denials[i].body, &r, &Env::new(), m)
                             .map_err(MigrateError::Limit)?
                         {
-                            all.push((id, env));
+                            if self
+                                .nulls
+                                .rigid_guards_match(self.inp.schema, &cons.denials[i].body, m)
+                                .map_err(MigrateError::Limit)?
+                            {
+                                all.push((id, env));
+                            }
                         }
                     }
                 }
@@ -2782,6 +3106,42 @@ impl<'a, 'b> Replay<'a, 'b> {
         })
     }
 
+    fn equation_event(
+        &mut self,
+        found: equations::Violation,
+        m: &mut Meter,
+    ) -> Result<MEvent, MigrateError> {
+        let equations::Violation { witness, a, b } = found;
+        let origins = witness.origins(|row| self.origins_of(row));
+        let (x, y) = order_egd_pair(EgdOrder::BirthV2, a, b);
+        if x.birth.is_none() && y.birth.is_none() {
+            return Ok(self.clash_event(ClashCause::Equation { witness }, x.text, y.text, origins));
+        }
+        m.charge(Limit::Unions, 1).map_err(MigrateError::Limit)?;
+        let subst = egd_substitution(&x, &y);
+        self.nulls.remove(&subst.sort, &subst.victim);
+        for row in &mut self.staged {
+            if subst.affects(&row.id, &row.fields, self.inp.schema) {
+                row.origins.extend(origins.iter().cloned());
+            }
+        }
+        let (rows, collision) = substitute(
+            std::mem::take(&mut self.staged),
+            &subst,
+            self.inp.dest,
+            &self.nulls,
+            self.inp.schema,
+        );
+        self.staged = rows;
+        self.pending_clash = collision;
+        Ok(MEvent::PathEquate {
+            witness,
+            a: x.text,
+            b: y.text,
+            representative: subst.representative,
+        })
+    }
+
     fn egd_event(&mut self, id: D, i: usize, env: Env, a: EgdValue, b: EgdValue) -> MEvent {
         let inp = self.inp;
         let egd = &inp.constraints.egds[i];
@@ -2842,7 +3202,14 @@ impl<'a, 'b> Replay<'a, 'b> {
         for (slot, prefix) in &tgd.exists {
             m.charge(Limit::Nulls, 1).map_err(MigrateError::Limit)?;
             let birth = target_birth(id, slot, &frontier)?;
-            let (key, is_bound) = target_key(inp, tgd, slot, prefix, &birth)?;
+            let (key, is_bound) = target_key(
+                inp,
+                tgd,
+                (slot, prefix, &birth),
+                &self.reserved,
+                |id| self.staged.iter().any(|row| row.id == *id) || self.inp.dest.contains_key(id),
+                m,
+            )?;
             if is_bound {
                 bound_births.push(birth);
             } else {
@@ -3096,18 +3463,26 @@ impl<'a, 'b> Replay<'a, 'b> {
                         birth,
                     },
                     KeyPolicy::Skolem { prefix } => {
-                        let row = generated_source_row(
-                            &rel,
-                            prefix,
-                            &birth,
-                            self.trace_reserved.as_ref(),
-                            |id| {
-                                self.staged.iter().any(|row| row.id == *id)
-                                    || self.inp.dest.contains_key(id)
-                            },
-                            m,
-                        )
-                        .map_err(MigrateError::Limit)?;
+                        let key = self
+                            .reserved
+                            .generate(
+                                prefix,
+                                &birth,
+                                &[Sort::Key {
+                                    relation: rel.clone(),
+                                }],
+                                |key| {
+                                    let id = RowId {
+                                        relation: rel.clone(),
+                                        key: key.into(),
+                                    };
+                                    self.staged.iter().any(|row| row.id == id)
+                                        || self.inp.dest.contains_key(&id)
+                                },
+                                m,
+                            )
+                            .map_err(MigrateError::Limit)?;
+                        let row = RowId { relation: rel, key };
                         match self.find_row(&row) {
                             Some(f) => MEvent::Conflict {
                                 rule,
@@ -3169,7 +3544,8 @@ pub fn verify_migrate_run(
         .sorts(inp.schema, inp.constraints.egds)
         .map_err(MigrateError::Input)?;
     let mut rep = Replay {
-        trace_reserved: trace_reservations(inp, m)?,
+        reserved: ReservedLabels::new(inp, &trigs, &egd_sorts, m)?,
+        equations: equations::catalogue_equations(inp.schema, m)?,
         egd_sorts,
         inp,
         done: vec![false; trigs.len()],

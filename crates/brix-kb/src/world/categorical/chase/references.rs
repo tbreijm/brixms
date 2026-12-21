@@ -1,6 +1,5 @@
 //! Reference totality and path equations on a symbolic chase target.
 
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 use super::{
@@ -9,11 +8,7 @@ use super::{
 };
 use crate::world::transition_preview::{PathEquation, Schema};
 
-#[derive(Serialize, Deserialize)]
-#[serde(transparent)]
-struct EquationDoc(PathEquation);
-
-impl WireDoc for EquationDoc {
+impl WireDoc for PathEquation {
     const FORMAT: &'static str = "brix.world.path-equation@1";
 }
 
@@ -35,7 +30,7 @@ pub(super) fn admit(
             return Ok(Run::Unfinished(stop(limit, vec![])));
         }
         checked.push(CheckedEquation {
-            id: doc_digest(&EquationDoc(paths.clone()))?,
+            id: doc_digest(paths)?,
             paths: paths.clone(),
         });
     }
