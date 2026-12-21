@@ -21,7 +21,9 @@ use crate::dpo::{CatalogueEquation, GRows};
 use crate::gate::GSchema;
 use crate::json::{canon, J};
 use crate::matcher::Work;
-use crate::model::{doc_digest, enc_sort, hex, Attr, Digest32, Sort};
+use crate::model::{
+    doc_digest, enc_sort, hex, valid_const, Attr, Const, Digest32, Null, Sort, Value,
+};
 
 type D = Digest32;
 type Fields = BTreeMap<String, String>;
@@ -134,6 +136,49 @@ struct Tgd {
     body: Vec<Atom>,
     head: Vec<Atom>,
     exists: BTreeMap<String, String>,
+}
+impl Tgd {
+    fn typed_frontier(&self, schema: &GSchema) -> Result<BTreeMap<String, Sort>, Stop> {
+        let mut sorts = BTreeMap::new();
+        for atom in self.body.iter().chain(&self.head) {
+            let Some(arrows) = schema.arrows(&atom.relation) else {
+                return bad(format!("target tgd `{}`: unknown relation", self.name));
+            };
+            if atom.fields.keys().any(|name| {
+                !arrows.contains_key(name) && !schema.has_attribute(&atom.relation, name)
+            }) {
+                return bad(format!("target tgd `{}`: unknown field", self.name));
+            }
+            for (term, sort) in atom.terms(schema) {
+                match term {
+                    Term::Var(name) => {
+                        if sorts
+                            .insert(name.clone(), sort.clone())
+                            .is_some_and(|prior| prior != sort)
+                        {
+                            return bad(format!(
+                                "target tgd `{}`: variable `{name}` has different sorts",
+                                self.name
+                            ));
+                        }
+                    }
+                    Term::Const(text) => {
+                        valid_const(&Const {
+                            sort,
+                            text: text.clone(),
+                        })
+                        .map_err(|why| {
+                            Stop::Invalid(format!("target tgd `{}`: {why}", self.name))
+                        })?;
+                    }
+                }
+            }
+        }
+        let body = vars(&self.body);
+        let head = vars(&self.head);
+        sorts.retain(|name, _| body.contains(name) && head.contains(name));
+        Ok(sorts)
+    }
 }
 struct Egd {
     sorts: (Sort, Sort),
@@ -822,6 +867,7 @@ enum Cand {
 
 pub struct Chase<'a> {
     typed_egd_order: bool,
+    frontiers: BTreeMap<D, BTreeMap<String, Sort>>,
     rigid_labels: BTreeMap<Sort, BTreeSet<String>>,
     mixed_sorts: bool,
     equations: Vec<(D, &'a CatalogueEquation)>,
@@ -868,6 +914,14 @@ pub(crate) fn typed_egd_order(spec: &J) -> Result<bool, &'static str> {
         None => Ok(false),
         Some(J::Str(tag)) if tag == "birth_v2" => Ok(true),
         _ => Err("unknown declared-EGD order"),
+    }
+}
+
+pub(crate) fn typed_target_births(spec: &J) -> Result<bool, &'static str> {
+    match spec.get("target_births") {
+        None => Ok(false),
+        Some(J::Str(tag)) if tag == "typed_v1" => Ok(true),
+        _ => Err("unknown target birth profile"),
     }
 }
 
@@ -987,6 +1041,7 @@ impl<'a> Chase<'a> {
         unions: &'a mut Work,
     ) -> Result<Chase<'a>, Stop> {
         let typed_egd_order = typed_egd_order(spec).map_err(|why| Stop::Invalid(why.into()))?;
+        let typed_births = typed_target_births(spec).map_err(|why| Stop::Invalid(why.into()))?;
         let st: Vec<St> = list(spec, "st")
             .iter()
             .map(st_of)
@@ -1012,7 +1067,7 @@ impl<'a> Chase<'a> {
             let body = atoms_of(e.get("body"), "body")?;
             let a = term_of(e.get("a").unwrap_or(&J::Null))?;
             let b = term_of(e.get("b").unwrap_or(&J::Null))?;
-            let sorts = if typed_egd_order {
+            let sorts = if typed_births || typed_egd_order {
                 let sort = equality_sort(schema, &body, &a, &b)?;
                 (sort.clone(), sort)
             } else {
@@ -1074,6 +1129,12 @@ impl<'a> Chase<'a> {
         for d in &denials {
             if !names.insert(d.name.clone()) || d.body.is_empty() {
                 return bad(format!("denial `{}`: malformed", d.name));
+            }
+        }
+        let mut frontiers = BTreeMap::new();
+        if typed_births {
+            for rule in &tgds {
+                frontiers.insert(rule.id, rule.typed_frontier(schema)?);
             }
         }
         // Triggers.
@@ -1274,6 +1335,7 @@ impl<'a> Chase<'a> {
         let n = trigs.len();
         Ok(Chase {
             typed_egd_order,
+            frontiers,
             rigid_labels,
             mixed_sorts,
             equations,
@@ -1888,6 +1950,31 @@ impl<'a> Chase<'a> {
             .filter(|(n, _)| head_vars.contains(*n))
             .map(|(n, v)| (n.clone(), v.clone()))
             .collect();
+        let typed = if let Some(signature) = self.frontiers.get(&id) {
+            if !self.work.charge(1 + signature.len() as u64) {
+                return Err(Stop::Work);
+            }
+            let mut values = BTreeMap::new();
+            for (name, sort) in signature {
+                let text = env
+                    .get(name)
+                    .ok_or_else(|| Stop::Invalid("missing frontier value".into()))?;
+                let value = match self.nulls.get(sort, text) {
+                    Some(&birth) => Value::Null(Null {
+                        sort: sort.clone(),
+                        birth,
+                    }),
+                    None => Value::Const(Const {
+                        sort: sort.clone(),
+                        text: text.clone(),
+                    }),
+                };
+                values.insert(name.clone(), value);
+            }
+            Some(values)
+        } else {
+            None
+        };
         let mut full = env.clone();
         let mut births: Vec<(String, D, String)> = Vec::new();
         let mut fresh = BTreeMap::new();
@@ -1896,7 +1983,10 @@ impl<'a> Chase<'a> {
             event: k,
         }]);
         for (slot, prefix) in &exists {
-            let birth = target_null(&id, slot, &frontier);
+            let birth = match &typed {
+                Some(values) => crate::chase::birth(id, slot, values),
+                None => target_null(&id, slot, &frontier),
+            };
             let key = if let Some(bound) = self.bindings.get(&birth) {
                 let relation = self
                     .target_binding_sorts

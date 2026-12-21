@@ -356,6 +356,7 @@ impl Studio {
 fn goal_at(p: Pin) -> Goal {
     let spec = MigrationSpec {
         refutation_profile: Default::default(),
+        target_births: Default::default(),
         egd_order: Default::default(),
         st: vec![],
         rewires: vec![Rewire {
@@ -1726,6 +1727,7 @@ fn st_goal(p: Pin, tgd: &StTgd) -> Goal {
         spec_ref: None,
         spec: MigrationSpec {
             refutation_profile: Default::default(),
+            target_births: Default::default(),
             egd_order: Default::default(),
             st: vec![tgd.clone()],
             ..Default::default()
@@ -1747,6 +1749,7 @@ fn replayed_clash(
         brix_kb::world::categorical::match_search::PinnedStore::open_proof_world(root).unwrap();
     let input = ChaseInput {
         refutation_profile: goal.spec.refutation_profile,
+        target_births: goal.spec.target_births,
         egd_order: goal.spec.egd_order,
         schema: store.catalogue().schema(),
         st: &goal.spec.st,
@@ -1843,6 +1846,7 @@ fn same_successor_key_with_two_rigid_motifs_is_a_named_contradiction() {
         brix_kb::world::categorical::match_search::PinnedStore::open_proof_world(&root).unwrap();
     let input = ChaseInput {
         refutation_profile: goal.spec.refutation_profile,
+        target_births: goal.spec.target_births,
         egd_order: goal.spec.egd_order,
         schema: store.catalogue().schema(),
         st: &goal.spec.st,

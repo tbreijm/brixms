@@ -563,6 +563,7 @@ fn resolve_adoptions(
         );
         let input = ChaseInput {
             refutation_profile: goal.spec.refutation_profile,
+            target_births: goal.spec.target_births,
             egd_order: goal.spec.egd_order,
             schema: ctx.store.catalogue().schema(),
             st: &goal.spec.st,
@@ -760,6 +761,7 @@ fn read_inputs(
             );
             let input = ChaseInput {
                 refutation_profile: goal.spec.refutation_profile,
+                target_births: goal.spec.target_births,
                 egd_order: goal.spec.egd_order,
                 schema: ctx.store.catalogue().schema(),
                 st: &goal.spec.st,
@@ -2059,6 +2061,7 @@ pub fn verify_plan(
             );
             let input = ChaseInput {
                 refutation_profile: goal.spec.refutation_profile,
+                target_births: goal.spec.target_births,
                 egd_order: goal.spec.egd_order,
                 schema: ctx.store.catalogue().schema(),
                 st: &goal.spec.st,
@@ -2189,6 +2192,7 @@ pub fn verify_migration_log(
     );
     let input = ChaseInput {
         refutation_profile: goal.spec.refutation_profile,
+        target_births: goal.spec.target_births,
         egd_order: goal.spec.egd_order,
         schema: ctx.store.catalogue().schema(),
         st: &goal.spec.st,

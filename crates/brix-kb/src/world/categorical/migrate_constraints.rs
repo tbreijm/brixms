@@ -308,9 +308,71 @@ impl WireDoc for Denial {
     const FORMAT: &'static str = "brix.world.migration-denial@1";
 }
 
+/// Wire identity used for the births of declared target TGDs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetBirthProfile {
+    #[default]
+    #[serde(skip)]
+    Legacy,
+    TypedV1,
+}
+
+impl TargetBirthProfile {
+    pub fn is_legacy(&self) -> bool {
+        matches!(self, Self::Legacy)
+    }
+
+    pub(super) fn frontiers(
+        self,
+        schema: &Schema,
+        constraints: Constraints<'_>,
+    ) -> Result<Vec<BTreeMap<String, Sort>>, String> {
+        if self.is_legacy() {
+            return Ok(Vec::new());
+        }
+        // A cross-sort equality could otherwise turn a live key into
+        // apparently rigid text in the frontier of a later firing.
+        for equality in constraints.egds {
+            equality.value_sort(schema)?;
+        }
+        constraints
+            .tgds
+            .iter()
+            .map(|rule| rule.frontier_sorts(schema))
+            .collect()
+    }
+}
+
 impl TargetTgd {
     pub fn id(&self) -> Result<D, InputError> {
         doc_digest(self)
+    }
+
+    fn frontier_sorts(&self, schema: &Schema) -> Result<BTreeMap<String, Sort>, String> {
+        let body = vars(&self.body);
+        let head = vars(&self.head);
+        let mut sorts = BTreeMap::new();
+        for (term, sort) in self
+            .body
+            .iter()
+            .chain(&self.head)
+            .flat_map(|atom| atom.positions(schema))
+        {
+            if let PTerm::Var { name } = term {
+                if sorts
+                    .insert(name.clone(), sort.clone())
+                    .is_some_and(|prior| prior != sort)
+                {
+                    return Err(format!(
+                        "target tgd `{}`: `typed_v1` variable `{name}` occurs at different sorts",
+                        self.name
+                    ));
+                }
+            }
+        }
+        sorts.retain(|name, _| body.contains(name) && head.contains(name));
+        Ok(sorts)
     }
 }
 impl TargetEgd {

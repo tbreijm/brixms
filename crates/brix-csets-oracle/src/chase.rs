@@ -161,7 +161,7 @@ fn head_seed(rule: &Rule, trigger: &Match) -> Map<Value> {
         .collect()
 }
 
-fn birth(rule: Digest32, slot: &str, frontier: &Map<Value>) -> Digest32 {
+pub(crate) fn birth(rule: Digest32, slot: &str, frontier: &Map<Value>) -> Digest32 {
     doc_digest(
         "brix.world.chase-null@1",
         &J::obj(vec![

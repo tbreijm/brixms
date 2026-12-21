@@ -79,3 +79,23 @@ producer and replay try deterministic numeric suffixes. The original
 birth identifier is unchanged. An incompatible row occupying the original
 generated key keeps the existing binding-conflict behavior in historical
 profiles. The independent F8 oracle derives these same judgments.
+
+## Target-TGD birth identity
+
+Set `"target_births": "typed_v1"` in `body.spec` to use the frozen C-6
+birth encoding for declared target TGDs. At each firing, the preimage is a
+`brix.world.chase-null@1` document with `frontier`, `rule` and `slot`. The
+frontier contains the body variables that reach the head. Each value carries
+its declared sort and either its rigid text or the birth ID of its current
+live representative. The row label used to carry a live key never enters
+that preimage. A different generated label for the same representative
+therefore gives the same target birth.
+
+The typed profile requires one sort across each target-TGD variable's
+occurrences and a common sort for each declared equality's operands. The
+separate `egd_order` coordinate still chooses ordering. The goal and any
+retained `spec_ref` cover both settings. Omission of `target_births` keeps
+the historical `brix.world.migrate-target-null@1` string-frontier encoding.
+To change birth profiles, replot under the new goal and use the new birth
+IDs when binding target classes. The producer, plan and log verifiers, and
+independent F8 oracle derive the profile from the expected goal.

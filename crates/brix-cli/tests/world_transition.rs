@@ -366,6 +366,7 @@ fn world(policy: ProofPolicyV2, uses: &[(&str, &str, &str)], victims: &[&str], r
         spec_ref: None,
         spec: MigrationSpec {
             refutation_profile: Default::default(),
+            target_births: Default::default(),
             egd_order: Default::default(),
             rewires,
             ..Default::default()

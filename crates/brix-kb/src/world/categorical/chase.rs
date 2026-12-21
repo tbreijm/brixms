@@ -432,11 +432,11 @@ fn check_inputs(goal: &ReadOnlyGoal, spec: &CheckedReadOnlySpec) -> Result<Ref, 
     })
 }
 #[derive(Serialize, Deserialize)]
-struct NullDoc {
-    frontier: BTreeMap<String, Value>,
+pub(super) struct NullDoc {
+    pub(super) frontier: BTreeMap<String, Value>,
     #[serde(with = "tc::digest_hex")]
-    rule: D,
-    slot: String,
+    pub(super) rule: D,
+    pub(super) slot: String,
 }
 impl WireDoc for NullDoc {
     const FORMAT: &'static str = "brix.world.chase-null@1";
@@ -882,7 +882,10 @@ fn independent_finish(
 /// canonical encoding. For the log and null preimage, compact JSON uses the
 /// same escaping and tokens; sorting keys changes order, not length.
 /// Only an interruption from this counting sink is a byte stop.
-fn encode_generated_doc<T: WireDoc>(body: &T, m: &Meter) -> Result<Run<Vec<u8>>, InputError> {
+pub(super) fn encode_generated_doc<T: WireDoc>(
+    body: &T,
+    m: &Meter,
+) -> Result<Run<Vec<u8>>, InputError> {
     struct BoundedSize {
         remaining: usize,
         exhausted: bool,

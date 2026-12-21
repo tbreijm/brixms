@@ -903,6 +903,11 @@ pub struct MigrationSpec {
         skip_serializing_if = "super::migrate_constraints::EgdOrder::is_legacy"
     )]
     pub egd_order: super::migrate_constraints::EgdOrder,
+    #[serde(
+        default,
+        skip_serializing_if = "super::migrate_constraints::TargetBirthProfile::is_legacy"
+    )]
+    pub target_births: super::migrate_constraints::TargetBirthProfile,
     #[serde(serialize_with = "sorted")]
     pub rewires: Vec<Rewire>,
     /// Same-key attribute revisions. Absent in every earlier goal.
@@ -995,6 +1000,9 @@ impl MigrationSpec {
         self.egd_order
             .sorts(cat.schema(), &self.egds)
             .map_err(|why| InputError::new("$.goal.spec", why))?;
+        self.target_births
+            .frontiers(cat.schema(), self.constraints())
+            .map_err(|why| InputError::new("$.goal.spec.target_births", why))?;
         for (i, rule) in self.st.iter().enumerate() {
             rule.check_typed(cat)
                 .map_err(|why| InputError::new(format!("$.goal.spec.st[{i}]"), why))?;

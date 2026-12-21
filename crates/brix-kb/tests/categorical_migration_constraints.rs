@@ -196,6 +196,7 @@ fn goal_of(
         spec_ref: None,
         spec: MigrationSpec {
             refutation_profile: Default::default(),
+            target_births: Default::default(),
             egd_order: Default::default(),
             retire: vec![],
             revise: vec![],
@@ -279,6 +280,7 @@ fn chase_input<'a>(
 ) -> ChaseInput<'a> {
     ChaseInput {
         refutation_profile: goal.spec.refutation_profile,
+        target_births: goal.spec.target_births,
         egd_order: goal.spec.egd_order,
         schema: &w.schema,
         st: &goal.spec.st,
@@ -4736,4 +4738,249 @@ fn writable_path_equality_rewrites_a_live_endpoint_and_replays() {
         rows[&id("succ", "s")],
         fields(&[("value", "required"), ("left", "a"), ("right", "a")])
     );
+}
+
+#[test]
+fn typed_target_births_bind_replay_and_use_the_logical_frontier() {
+    use brix_kb::world::categorical::execute::{
+        complete, execute_next, verify_completion, verify_migration_log, Bind, Complete,
+    };
+    use brix_kb::world::categorical::migrate_chase::{
+        birth_of, generated_key, target_birth, TargetBirth,
+    };
+    use brix_kb::world::categorical::migrate_constraints::TargetBirthProfile;
+    use brix_kb::world::transition_contract::{Const, Null, Sort, Value};
+
+    let mut policy = policy();
+    let link = policy.schema.relations.get_mut("link").unwrap();
+    link.attributes.remove("to");
+    link.attributes.insert("note".into(), AttrType::Str);
+    link.arrows.insert("to".into(), "succ".into());
+    let source_rule = st_rule(
+        "exists-succ",
+        "succ",
+        KeyPolicy::Skolem {
+            prefix: "frontier-".into(),
+        },
+        &[("value", from("value"))],
+    );
+    let target_rule = TargetTgd {
+        name: "link-successor".into(),
+        body: vec![atom("succ", v("k"), &[("value", v("text"))])],
+        head: vec![atom("link", v("l"), &[("to", v("k")), ("note", v("text"))])],
+        exists: fields(&[("l", "link-")]),
+    };
+    let source = id("dir", "d1");
+    let parent_birth = birth_of(source_rule.id().unwrap(), &source_rule.slot, &source).unwrap();
+    let spelling = generated_key("frontier-", &parent_birth);
+    let rule_id = target_rule.id().unwrap();
+    let key_sort = Sort::Key {
+        relation: "succ".into(),
+    };
+    let hash_of = |key| {
+        let body = json!({"frontier": {"k": key, "text": Value::Const(Const::str("note"))},
+            "rule": rule_id.to_hex(), "slot": "l"});
+        oracle_ops_support::object("brix.world.chase-null@1", &body).0["digest"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let generated = |log: &MigrateLog| -> TargetBirth {
+        log.events
+            .iter()
+            .find_map(|e| match e {
+                MEvent::TgdFire { births, .. } => births.first().cloned(),
+                _ => None,
+            })
+            .expect("one target birth")
+    };
+    let w = world_with_policy(vec![dir_simple("d1", "-", "note")], policy.clone());
+    let legacy = goal_of(
+        &w,
+        vec![source_rule.clone()],
+        vec![target_rule.clone()],
+        vec![],
+        vec![],
+    );
+    assert!(json!(legacy)["spec"].get("target_births").is_none());
+    let mut typed = legacy.clone();
+    typed.spec.target_births = TargetBirthProfile::TypedV1;
+    typed.spec_ref = Some(typed.spec.spec_ref().unwrap());
+    assert_eq!(json!(typed)["spec"]["target_births"], "typed_v1");
+    let old = golden_plan(&w, &legacy, 10_000_000);
+    let new = golden_plan(&w, &typed, 10_000_000);
+    let old_log = &old.migration.as_ref().unwrap().log;
+    let new_log = &new.migration.as_ref().unwrap().log;
+    let old_birth = generated(old_log);
+    let typed_birth = generated(new_log);
+    assert_ne!(old_log.goal, new_log.goal);
+    assert_ne!(old_birth.birth, typed_birth.birth);
+    assert_eq!(
+        old_birth.birth,
+        target_birth(rule_id, "l", &fields(&[("k", &spelling), ("text", "note")])).unwrap()
+    );
+    assert_eq!(
+        typed_birth.birth.to_hex(),
+        hash_of(Value::Null(Null {
+            sort: key_sort.clone(),
+            birth: parent_birth
+        }))
+    );
+    let root = w.fx.root();
+    for (goal, plan, log) in [(&legacy, &old, old_log), (&typed, &new, new_log)] {
+        fin(verify_migration_log(&root, goal, &intent(goal), w.p, log, &[], &mut big()).unwrap());
+        assert!(r3o_verifies(goal, &w, &json!(log), &json!([])));
+        fin(verify_plan(&root, goal, &intent(goal), w.p, plan, &mut big(), budget()).unwrap());
+        let (answer, code) = oracle_plan_op("verify_plan", goal, &w, Some(json!(plan)));
+        assert_eq!(code, 0, "{answer}");
+        assert_eq!(oracle_ops_support::result_of(&answer)["verified"], true);
+    }
+
+    let mut tiny = Meter::new(MeterLimits {
+        bytes: 0,
+        ..*big().limits()
+    });
+    let gref = typed.goal_ref().unwrap();
+    let stop = migrate_chase(&chase_input(&typed, &w, &gref), &mut tiny).unwrap_err();
+    assert!(
+        matches!(stop, MigrateError::Stopped { limit: Limit::Bytes, constraint: Some(rule), partial, .. }
+        if rule == rule_id && matches!(partial.events.as_slice(), [MEvent::Fire { .. }]))
+    );
+
+    let old_in_new = MigrateLog {
+        events: old_log.events.clone(),
+        ..new_log.clone()
+    };
+    assert!(verify_migration_log(
+        &root,
+        &typed,
+        &intent(&typed),
+        w.p,
+        &old_in_new,
+        &[],
+        &mut big()
+    )
+    .is_err());
+    assert!(!r3o_verifies(&typed, &w, &json!(old_in_new), &json!([])));
+    let mut old_spec = typed.clone();
+    old_spec.spec_ref = Some(legacy.spec.spec_ref().unwrap());
+    assert!(plot(&root, &old_spec, w.p, &[], &mut big(), budget()).is_err());
+    let (answer, code) = oracle_plan_op("plot", &old_spec, &w, None);
+    assert_eq!(code, 2, "{answer}");
+
+    let mut renamed = typed;
+    renamed.spec.denials.push(Denial {
+        name: "reserved-key".into(),
+        body: vec![atom("succ", c(&spelling), &[])],
+    });
+    renamed.spec_ref = Some(renamed.spec.spec_ref().unwrap());
+    let alternate = golden_plan(&w, &renamed, 10_000_000);
+    let alternate_log = &alternate.migration.as_ref().unwrap().log;
+    assert!(
+        matches!(&alternate_log.events[0], MEvent::Fire { row, .. } if row.key == format!("{spelling}-1"))
+    );
+    assert_eq!(generated(alternate_log), typed_birth);
+    assert!(r3o_verifies(
+        &renamed,
+        &w,
+        &json!(alternate_log),
+        &json!([])
+    ));
+
+    let rebound = Bind {
+        null: Null {
+            sort: Sort::Key {
+                relation: "link".into(),
+            },
+            birth: typed_birth.birth,
+        },
+        value: Const::key("link", "operator-key"),
+    };
+    let mut bound = intent(&renamed);
+    bound.bindings.push(rebound);
+    let Plot::Ready(bound_plan) =
+        fin(plot(&root, &renamed, w.p, &bound.bindings, &mut big(), budget()).unwrap())
+    else {
+        panic!("the typed birth identifies the bound target class after relabelling");
+    };
+    let bound_log = &bound_plan.migration.as_ref().unwrap().log;
+    assert_eq!(generated(bound_log).key, "operator-key");
+    fin(verify_migration_log(&root, &renamed, &bound, w.p, bound_log, &[], &mut big()).unwrap());
+    assert!(r3o_verifies(
+        &renamed,
+        &w,
+        &json!(bound_log),
+        &json!(bound.bindings)
+    ));
+
+    assert_eq!(bound_plan.units.len(), 1);
+    let child = fin(execute_next(
+        &root,
+        &renamed,
+        &bound,
+        w.p,
+        &bound_plan,
+        &mut big(),
+        budget(),
+    )
+    .unwrap())
+    .child;
+    assert_eq!(current_base(&root).unwrap(), child);
+    let Complete::Satisfied(completion) =
+        fin(complete(&root, &renamed, child, &bound, &[], &mut big()).unwrap())
+    else {
+        panic!("the published unit should complete the exact bound goal")
+    };
+    fin(verify_completion(&root, &renamed, &bound, child, &completion, &mut big()).unwrap());
+    let published =
+        fin(brix_kb::world::categorical::execute::rows_at(&root, child, &mut big()).unwrap());
+    assert_eq!(
+        published[&id("link", "operator-key")],
+        fields(&[("to", &format!("{spelling}-1")), ("note", "note")])
+    );
+
+    // A concrete key with the exact former spelling has a different identity.
+    let rigid = world_with_policy(
+        vec![
+            dir_simple("d1", "-", "note"),
+            (id("succ", &spelling), fields(&[("value", "note")])),
+        ],
+        policy,
+    );
+    let mut goal = goal_of(&rigid, vec![source_rule], vec![target_rule], vec![], vec![]);
+    goal.spec.target_births = TargetBirthProfile::TypedV1;
+    let plan = golden_plan(&rigid, &goal, 10_000_000);
+    let log = &plan.migration.as_ref().unwrap().log;
+    let rigid_birth = generated(log);
+    assert_ne!(rigid_birth.birth, typed_birth.birth);
+    assert_eq!(
+        rigid_birth.birth.to_hex(),
+        hash_of(Value::Const(Const::new(key_sort, spelling).unwrap()))
+    );
+    assert!(r3o_verifies(&goal, &rigid, &json!(log), &json!([])));
+}
+
+#[test]
+fn typed_target_birth_profile_refuses_inconsistent_frontier_sorts_before_firing() {
+    use brix_kb::world::categorical::migrate_constraints::TargetBirthProfile;
+
+    let w = world(vec![dir_simple("d1", "s", "note")]);
+    let target = TargetTgd {
+        name: "text-key-copy".into(),
+        body: vec![atom("succ", v("k"), &[])],
+        head: vec![atom("mirror", v("m"), &[("value", v("k"))])],
+        exists: fields(&[("m", "mirror-")]),
+    };
+    let mut goal = goal_of(&w, vec![studio()], vec![target], vec![], vec![]);
+    assert!(matches!(plot_at(&w, &goal), Plot::Ready(_)));
+    let (answer, code) = oracle_plan_op("plot", &goal, &w, None);
+    assert_eq!(code, 0, "{answer}");
+    assert_eq!(oracle_ops_support::result_of(&answer)["outcome"], "ready");
+    goal.spec.target_births = TargetBirthProfile::TypedV1;
+    let error = plot(&w.fx.root(), &goal, w.p, &[], &mut big(), budget()).unwrap_err();
+    assert!(error.to_string().contains("different sorts"), "{error}");
+    let (answer, code) = oracle_plan_op("plot", &goal, &w, None);
+    assert_eq!(code, 2, "{answer}");
+    assert_eq!(answer["status"], "invalid", "{answer}");
+    assert_eq!(current_base(&w.fx.root()).unwrap(), w.p);
 }

@@ -155,6 +155,7 @@ fn plot_contradicted_exits_one_with_both_origins_and_leaves_the_tree_unchanged()
         spec_ref: None,
         spec: MigrationSpec {
             refutation_profile: Default::default(),
+            target_births: Default::default(),
             egd_order: Default::default(),
             st: vec![studio()],
             ..Default::default()

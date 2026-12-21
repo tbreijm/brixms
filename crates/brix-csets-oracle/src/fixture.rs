@@ -897,6 +897,8 @@ fn expected_migration_spec(goal: &J) -> Result<&J, OErr> {
         }
     }
     crate::migrate::typed_egd_order(spec).map_err(|why| OErr::new("$.goal.spec.egd_order", why))?;
+    crate::migrate::typed_target_births(spec)
+        .map_err(|why| OErr::new("$.goal.spec.target_births", why))?;
     Ok(spec)
 }
 

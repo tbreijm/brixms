@@ -27,15 +27,16 @@
 //!   other witness is refused (the binding would name a class that did not
 //!   fire).
 
+use super::chase::{encode_generated_doc, NullDoc};
 use super::execute::Bind;
 use super::migrate_constraints::{
     atom_row, field_sort, match_indexed, match_scan, resolve, Constraints, EgdOrder, Env, Fields,
-    PAtom, PTerm, TargetTgd,
+    PAtom, PTerm, TargetBirthProfile, TargetTgd,
 };
 use super::plot::RefutationProfile;
 use crate::world::transition_contract::{
-    compare_const_text, digest_hex, doc_digest, doc_ref, Const, InputError, Limit, Meter, Pin, Ref,
-    Sort, Value, WireDoc, D,
+    compare_const_text, digest_hex, doc_digest, doc_digest_of_bytes, doc_ref, Const, InputError,
+    Limit, Meter, Null, Pin, Ref, Run, Sort, Value, WireDoc, D,
 };
 use crate::world::transition_preview::{PathEquation, RowId, Rows, Schema};
 use serde::{Deserialize, Serialize};
@@ -180,17 +181,6 @@ impl StTgd {
         }
         Ok(out)
     }
-}
-
-#[derive(Serialize, Deserialize)]
-struct NullDoc {
-    frontier: BTreeMap<String, Value>,
-    #[serde(with = "digest_hex")]
-    rule: D,
-    slot: String,
-}
-impl WireDoc for NullDoc {
-    const FORMAT: &'static str = "brix.world.chase-null@1";
 }
 
 /// Goal-stable birth: a digest of (rule, slot, frontier) only. Never a pin,
@@ -633,6 +623,7 @@ pub fn generated_key(prefix: &str, birth: &D) -> String {
 pub struct ChaseInput<'a> {
     pub refutation_profile: RefutationProfile,
     pub egd_order: EgdOrder,
+    pub target_births: TargetBirthProfile,
     pub schema: &'a Schema,
     pub st: &'a [StTgd],
     pub origin: &'a Rows,
@@ -1017,8 +1008,7 @@ impl WireDoc for TargetNullDoc {
     const FORMAT: &'static str = "brix.world.migrate-target-null@1";
 }
 
-/// Goal-stable birth of a target-TGD existential: rule, slot and the frontier
-/// (the body variables that reach the head). Never a pin or a counter.
+/// Historical string-frontier birth of a target-TGD existential.
 pub fn target_birth(rule: D, slot: &str, frontier: &Env) -> Result<D, InputError> {
     doc_digest(&TargetNullDoc {
         frontier: frontier.clone(),
@@ -1462,6 +1452,64 @@ fn frontier_of(tgd: &super::migrate_constraints::TargetTgd, env: &Env) -> Env {
         .collect()
 }
 
+enum TargetFrontier {
+    Legacy(Env),
+    Typed(BTreeMap<String, Value>),
+}
+
+impl TargetFrontier {
+    fn from_witness(
+        tgd: &TargetTgd,
+        sorts: Option<&BTreeMap<String, Sort>>,
+        witness: &Env,
+        live: &Births,
+        meter: &mut Meter,
+    ) -> Result<Self, MigrateError> {
+        let Some(sorts) = sorts else {
+            return Ok(Self::Legacy(frontier_of(tgd, witness)));
+        };
+        meter
+            .charge(Limit::Work, 1 + sorts.len() as u64)
+            .map_err(MigrateError::Limit)?;
+        let mut typed = BTreeMap::new();
+        for (name, sort) in sorts {
+            let text = witness.get(name).ok_or_else(|| {
+                MigrateError::Input(format!(
+                    "target tgd `{}`: missing frontier variable `{name}`",
+                    tgd.name
+                ))
+            })?;
+            let value = match live.get(sort, text) {
+                Some(&birth) => Value::Null(Null {
+                    sort: sort.clone(),
+                    birth,
+                }),
+                None => Value::Const(Const::new(sort.clone(), text.as_str()).map_err(|why| {
+                    MigrateError::Input(format!("target tgd `{}`: {why}", tgd.name))
+                })?),
+            };
+            typed.insert(name.clone(), value);
+        }
+        Ok(Self::Typed(typed))
+    }
+
+    fn birth(&self, rule: D, slot: &str, meter: &Meter) -> Result<D, MigrateError> {
+        let frontier = match self {
+            Self::Legacy(frontier) => return Ok(target_birth(rule, slot, frontier)?),
+            Self::Typed(frontier) => frontier,
+        };
+        let doc = NullDoc {
+            frontier: frontier.clone(),
+            rule,
+            slot: slot.into(),
+        };
+        match encode_generated_doc(&doc, meter)? {
+            Run::Finished(bytes) => Ok(doc_digest_of_bytes(NullDoc::FORMAT, &bytes)),
+            Run::Unfinished(stop) => Err(MigrateError::Limit(stop.limit)),
+        }
+    }
+}
+
 /// Head terms keep a provisional existential distinct from a literal or live
 /// value with the same spelling until the head is logically closed.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1756,6 +1804,7 @@ struct Engine<'a, 'b> {
     tgd_ids: Vec<(D, usize)>,
     egd_sorts: Vec<(Sort, Sort)>,
     reserved: ReservedLabels,
+    frontiers: Vec<BTreeMap<String, Sort>>,
     equations: Vec<(D, &'a PathEquation)>,
     egd_ids: Vec<(D, usize)>,
     denial_ids: Vec<(D, usize)>,
@@ -1803,6 +1852,10 @@ impl<'a, 'b> Engine<'a, 'b> {
             .map_err(MigrateError::Input)?;
         Ok(Self {
             reserved: ReservedLabels::new(inp, &trigs, &egd_sorts, meter)?,
+            frontiers: inp
+                .target_births
+                .frontiers(inp.schema, c)
+                .map_err(MigrateError::Input)?,
             equations: equations::catalogue_equations(inp.schema, meter)?,
             inp,
             done: vec![false; trigs.len()],
@@ -2567,7 +2620,8 @@ impl<'a, 'b> Engine<'a, 'b> {
         let id = tgd.id()?;
         m.charge(Limit::Firings, 1)
             .map_err(|l| self.stopped(l, Phase::TargetBody, Some(id)))?;
-        let frontier = frontier_of(tgd, &env);
+        let frontier =
+            TargetFrontier::from_witness(tgd, self.frontiers.get(i), &env, &self.nulls, m)?;
         let mut full = env.clone();
         let mut births = Vec::new();
         let mut fresh = BTreeMap::new();
@@ -2575,7 +2629,12 @@ impl<'a, 'b> Engine<'a, 'b> {
         for (slot, prefix) in &tgd.exists {
             m.charge(Limit::Nulls, 1)
                 .map_err(|l| self.stopped(l, Phase::TargetBody, Some(id)))?;
-            let birth = target_birth(id, slot, &frontier)?;
+            let birth = match frontier.birth(id, slot, m) {
+                Err(MigrateError::Limit(limit)) => {
+                    return Err(self.stopped(limit, Phase::TargetBody, Some(id)))
+                }
+                result => result?,
+            };
             let (key, is_bound) = target_key(
                 inp,
                 tgd,
@@ -2760,6 +2819,7 @@ pub struct Replayed {
 struct Replay<'a, 'b> {
     egd_sorts: Vec<(Sort, Sort)>,
     reserved: ReservedLabels,
+    frontiers: Vec<BTreeMap<String, Sort>>,
     equations: Vec<(D, &'a PathEquation)>,
     inp: &'b ChaseInput<'a>,
     trigs: Vec<Trigger>,
@@ -3194,14 +3254,15 @@ impl<'a, 'b> Replay<'a, 'b> {
         let tgd = &inp.constraints.tgds[i];
         let id = tgd.id()?;
         m.charge(Limit::Firings, 1).map_err(MigrateError::Limit)?;
-        let frontier = frontier_of(tgd, &env);
+        let frontier =
+            TargetFrontier::from_witness(tgd, self.frontiers.get(i), &env, &self.nulls, m)?;
         let mut full = env.clone();
         let mut births = Vec::new();
         let mut fresh = BTreeMap::new();
         let mut bound_births: Vec<D> = Vec::new();
         for (slot, prefix) in &tgd.exists {
             m.charge(Limit::Nulls, 1).map_err(MigrateError::Limit)?;
-            let birth = target_birth(id, slot, &frontier)?;
+            let birth = frontier.birth(id, slot, m)?;
             let (key, is_bound) = target_key(
                 inp,
                 tgd,
@@ -3545,6 +3606,10 @@ pub fn verify_migrate_run(
         .map_err(MigrateError::Input)?;
     let mut rep = Replay {
         reserved: ReservedLabels::new(inp, &trigs, &egd_sorts, m)?,
+        frontiers: inp
+            .target_births
+            .frontiers(inp.schema, inp.constraints)
+            .map_err(MigrateError::Input)?,
         equations: equations::catalogue_equations(inp.schema, m)?,
         egd_sorts,
         inp,

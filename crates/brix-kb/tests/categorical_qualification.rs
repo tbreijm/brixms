@@ -218,6 +218,7 @@ fn qualification_child() {
         spec_ref: None,
         spec: MigrationSpec {
             refutation_profile: Default::default(),
+            target_births: Default::default(),
             egd_order: Default::default(),
             rewires,
             ..Default::default()

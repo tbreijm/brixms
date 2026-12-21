@@ -2697,6 +2697,7 @@ fn review3_completion_requires_finish_replay() {
         spec_ref: None,
         spec: MigrationSpec {
             refutation_profile: Default::default(),
+            target_births: Default::default(),
             egd_order: Default::default(),
             rewires: vec![Rewire {
                 victim: id("motif", "m1"),
