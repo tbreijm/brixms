@@ -25,4 +25,5 @@ pub mod model;
 pub mod morphism;
 pub mod pi;
 pub mod plan;
+pub mod policy;
 pub mod sigma;

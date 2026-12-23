@@ -275,7 +275,7 @@ impl ProofPolicyV2 {
         out
     }
 
-    pub(super) fn validate(&self) -> Result<(), PreviewError> {
+    pub(in crate::world) fn validate(&self) -> Result<(), PreviewError> {
         if self.format != POLICY_TAG {
             return Err(PreviewError::InvalidSchema);
         }
