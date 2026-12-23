@@ -222,6 +222,11 @@ impl<'a> ReadView<'a> {
             gaps: Vec::new(),
         }
     }
+    /// The judged rows, for an evaluator that runs a checker over them and
+    /// then replays every read of that run through this view.
+    pub(crate) fn rows(&self) -> &'a Rows {
+        self.rows
+    }
     /// Positive row lookup; a missing key is logged as the lookup it was.
     pub fn get(&mut self, relation: &str, key: &str) -> Option<&'a Map<String>> {
         let id = Id {
@@ -291,6 +296,16 @@ pub trait ClaimEvaluator {
     /// Every claim key that exists at these rows, or `None` when the claim
     /// space cannot be enumerated (no registry-wide statement is possible).
     fn enumerate(&self, rows: &Rows) -> Option<Vec<ClaimKey>>;
+    /// Named scopes of registered claims this evaluator does not cover. A
+    /// RegisteredWorld inventory is incomplete while any is named.
+    fn uncovered(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// False when a value of this evaluator is a standing fact that must never
+    /// be issued as a grade at a destination.
+    fn grades_destination(&self) -> bool {
+        true
+    }
     fn evaluate(&self, key: &ClaimKey, view: &mut ReadView<'_>) -> Evaluated;
     /// Identity coordinates the evaluation depends on (program, policy...).
     fn idents(&self) -> Vec<DepIdentity> {

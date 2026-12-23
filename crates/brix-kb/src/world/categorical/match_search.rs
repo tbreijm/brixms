@@ -795,6 +795,14 @@ impl PinnedStore {
         }
     }
 
+    /// The authenticated proof world behind this store, if it is one.
+    pub(in crate::world) fn proof_world(&self) -> Option<&WorldSession> {
+        match &self.source {
+            Source::ProofWorld(world) => Some(world),
+            _ => None,
+        }
+    }
+
     /// Open a managed world through its authenticated proof policy and obtain
     /// the world identities from the retained manifest and admitted catalogue.
     pub fn open_proof_world(root: &Path) -> Result<(Self, WorldIds), PreviewError> {
