@@ -25,7 +25,6 @@ use super::dpo::{apply_rule2, DpoRefusal};
 use super::independence::{qualify_sequence, SequenceVerdict};
 use super::match_search::{find, Instance};
 use super::template::{instantiate_detailed, CheckedTemplate};
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 /// How the schedule wants an operation's ForEach expansion ordered.
@@ -45,35 +44,9 @@ pub struct TemplateOp {
     pub order: ExpansionOrder,
 }
 
-/// A named residual of a plot that cannot be a full ground plan.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum TemplateObligation {
-    /// The expansion needs an unallocated pin in a Fresh key.
-    FutureParent {
-        template: Ref,
-        #[serde(with = "digest_vec")]
-        prerequisite_steps: Vec<D>,
-        slot: String,
-    },
-}
-
-mod digest_vec {
-    use super::D;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-    pub fn serialize<S: Serializer>(v: &[D], s: S) -> Result<S::Ok, S::Error> {
-        v.iter().map(D::to_hex).collect::<Vec<_>>().serialize(s)
-    }
-    pub fn deserialize<'de, De: Deserializer<'de>>(de: De) -> Result<Vec<D>, De::Error> {
-        Vec::<String>::deserialize(de)?
-            .iter()
-            .map(|t| {
-                crate::world::transition_contract::parse_digest_hex(t)
-                    .map_err(serde::de::Error::custom)
-            })
-            .collect()
-    }
-}
+/// A named residual of a plot that cannot be a full ground plan. This plot
+/// only ever produces [`TemplateObligation::FutureParent`].
+pub use super::super::transition_contract::Obligation as TemplateObligation;
 
 /// One generated key together with the actual pin it hashed.
 #[derive(Clone, Debug, PartialEq, Eq)]

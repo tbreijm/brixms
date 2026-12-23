@@ -1445,7 +1445,7 @@ fn review2_pi_empty_carrier_dependencies() {
         side: ReadSide::Source,
         at: Point::Published(one.origin),
     };
-    assert_eq!(one.deps.loci, [locus.clone()]);
+    assert_eq!(one.deps.loci, std::slice::from_ref(&locus));
     assert_eq!(one.families[0].reads.loci, [locus]);
     assert_ne!(one.deps.subject, one.families[0].reads.subject);
     assert_eq!(empty.deps.scans[0].mode, ReadMode::Negative);

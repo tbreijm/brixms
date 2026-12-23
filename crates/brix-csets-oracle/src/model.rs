@@ -1327,6 +1327,567 @@ pub fn dec_rule2(j: &J, path: &str) -> Result<Rule2, OErr> {
 }
 
 // ---------------------------------------------------------------------------
+// F3 obligations and conflicts
+// ---------------------------------------------------------------------------
+
+/// A published row identity (`Id`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Id {
+    pub relation: String,
+    pub key: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TriggerId {
+    pub constraint: Digest32,
+    pub binding: Map<Value>,
+    pub source: Option<Pin>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Cause {
+    Frame {
+        pin: Pin,
+        row: Id,
+    },
+    Trigger(TriggerId),
+    KeyFd {
+        relation: String,
+        field: String,
+    },
+    Equation {
+        schema: Digest32,
+        equation: Digest32,
+    },
+    Prior {
+        event: u64,
+    },
+    SourceObligation {
+        obligation: Ref,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bind {
+    pub null: Null,
+    pub value: Const,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceRow {
+    pub pin: Pin,
+    pub id: Id,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConflictScope {
+    OriginalGoal,
+    UnderInputs {
+        goal: Ref,
+        target: Pin,
+        bindings: Vec<Bind>,
+        adoptions: Vec<Ref>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Conflict {
+    pub cause: Cause,
+    pub trigger: Option<TriggerId>,
+    pub a: Const,
+    pub b: Const,
+    pub origins: Vec<Cause>,
+    /// A set: any order here, canonical order on the wire.
+    pub events: Vec<u64>,
+    /// A set, as `events`.
+    pub support: Vec<SourceRow>,
+    pub scope: ConflictScope,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Head {
+    pub exists: Map<Sort>,
+    pub rows: Map<Atom>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Authorization,
+    Integrity,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Obligation {
+    Tgd(TriggerId),
+    Unify {
+        cause: Cause,
+        a: Value,
+        b: Value,
+    },
+    Egd(Box<Conflict>),
+    Denial(TriggerId),
+    Frame(SourceRow),
+    Dangling {
+        row: RowKey,
+        field: String,
+        target: RowKey,
+    },
+    Retire(Id),
+    Successor {
+        old: SourceRow,
+        required: Head,
+    },
+    Binding {
+        null: Null,
+        uses: Vec<RowKey>,
+    },
+    ForeignEdit(Id),
+    Gate {
+        name: String,
+        subject: Option<Id>,
+        role: Role,
+    },
+    Premise {
+        name: String,
+        scope: String,
+    },
+    /// `rows` is a set ordered by `(relation, key)` on the wire.
+    Unit {
+        reason: String,
+        rows: Vec<Id>,
+    },
+    FutureParent {
+        template: Ref,
+        prerequisite_steps: Vec<Digest32>,
+        slot: String,
+    },
+}
+
+fn opt<T>(o: &Option<T>, f: impl Fn(&T) -> J) -> J {
+    o.as_ref().map_or(J::Null, f)
+}
+
+fn list<T>(v: &[T], f: impl Fn(&T) -> J) -> J {
+    J::Arr(v.iter().map(f).collect())
+}
+
+/// `Set<T>` other than `Id`/`RowKey`: canonical member bytes order the set.
+fn byte_set<T>(v: &[T], f: impl Fn(&T) -> J) -> J {
+    J::Arr(sort_set_by_canon(v.iter().map(f).collect()))
+}
+
+fn enc_digest(d: &Digest32) -> J {
+    J::Str(hex(d))
+}
+
+pub fn enc_id(i: &Id) -> J {
+    J::obj(vec![("relation", J::s(&i.relation)), ("key", J::s(&i.key))])
+}
+
+fn enc_null(n: &Null) -> J {
+    J::obj(vec![
+        ("sort", enc_sort(&n.sort)),
+        ("birth", enc_digest(&n.birth)),
+    ])
+}
+
+pub fn enc_trigger_id(t: &TriggerId) -> J {
+    J::obj(vec![
+        ("constraint", enc_digest(&t.constraint)),
+        ("binding", mapj(&t.binding, enc_value)),
+        ("source", opt(&t.source, enc_pin)),
+    ])
+}
+
+pub fn enc_cause(c: &Cause) -> J {
+    match c {
+        Cause::Frame { pin, row } => {
+            J::kind("frame", vec![("pin", enc_pin(pin)), ("row", enc_id(row))])
+        }
+        Cause::Trigger(t) => J::kind("trigger", vec![("value", enc_trigger_id(t))]),
+        Cause::KeyFd { relation, field } => J::kind(
+            "key_fd",
+            vec![("relation", J::s(relation)), ("field", J::s(field))],
+        ),
+        Cause::Equation { schema, equation } => J::kind(
+            "equation",
+            vec![
+                ("schema", enc_digest(schema)),
+                ("equation", enc_digest(equation)),
+            ],
+        ),
+        Cause::Prior { event } => J::kind("prior", vec![("event", J::Int(i128::from(*event)))]),
+        Cause::SourceObligation { obligation } => J::kind(
+            "source_obligation",
+            vec![("obligation", enc_ref(obligation))],
+        ),
+    }
+}
+
+pub fn enc_bind(b: &Bind) -> J {
+    J::obj(vec![
+        ("null", enc_null(&b.null)),
+        ("value", enc_const(&b.value)),
+    ])
+}
+
+pub fn enc_source_row(r: &SourceRow) -> J {
+    J::obj(vec![("pin", enc_pin(&r.pin)), ("id", enc_id(&r.id))])
+}
+
+pub fn enc_conflict_scope(s: &ConflictScope) -> J {
+    match s {
+        ConflictScope::OriginalGoal => J::kind("original_goal", vec![]),
+        ConflictScope::UnderInputs {
+            goal,
+            target,
+            bindings,
+            adoptions,
+        } => J::kind(
+            "under_inputs",
+            vec![
+                ("goal", enc_ref(goal)),
+                ("target", enc_pin(target)),
+                ("bindings", list(bindings, enc_bind)),
+                ("adoptions", list(adoptions, enc_ref)),
+            ],
+        ),
+    }
+}
+
+pub fn enc_conflict(c: &Conflict) -> J {
+    J::obj(vec![
+        ("cause", enc_cause(&c.cause)),
+        ("trigger", opt(&c.trigger, enc_trigger_id)),
+        ("a", enc_const(&c.a)),
+        ("b", enc_const(&c.b)),
+        ("origins", list(&c.origins, enc_cause)),
+        ("events", byte_set(&c.events, |e| J::Int(i128::from(*e)))),
+        ("support", byte_set(&c.support, enc_source_row)),
+        ("scope", enc_conflict_scope(&c.scope)),
+    ])
+}
+
+pub fn enc_head(h: &Head) -> J {
+    J::obj(vec![
+        ("exists", mapj(&h.exists, enc_sort)),
+        ("rows", mapj(&h.rows, enc_atom)),
+    ])
+}
+
+fn enc_id_set(rows: &[Id]) -> J {
+    let mut sorted: Vec<&Id> = rows.iter().collect();
+    sorted.sort_by(|a, b| {
+        (a.relation.as_bytes(), a.key.as_bytes()).cmp(&(b.relation.as_bytes(), b.key.as_bytes()))
+    });
+    sorted.dedup();
+    J::Arr(sorted.into_iter().map(enc_id).collect())
+}
+
+pub fn enc_obligation(o: &Obligation) -> J {
+    let one = |kind: &str, value: J| J::kind(kind, vec![("value", value)]);
+    match o {
+        Obligation::Tgd(t) => one("tgd", enc_trigger_id(t)),
+        Obligation::Unify { cause, a, b } => J::kind(
+            "unify",
+            vec![
+                ("cause", enc_cause(cause)),
+                ("a", enc_value(a)),
+                ("b", enc_value(b)),
+            ],
+        ),
+        Obligation::Egd(c) => one("egd", enc_conflict(c)),
+        Obligation::Denial(t) => one("denial", enc_trigger_id(t)),
+        Obligation::Frame(r) => one("frame", enc_source_row(r)),
+        Obligation::Dangling { row, field, target } => J::kind(
+            "dangling",
+            vec![
+                ("row", enc_rowkey(row)),
+                ("field", J::s(field)),
+                ("target", enc_rowkey(target)),
+            ],
+        ),
+        Obligation::Retire(i) => one("retire", enc_id(i)),
+        Obligation::Successor { old, required } => J::kind(
+            "successor",
+            vec![
+                ("old", enc_source_row(old)),
+                ("required", enc_head(required)),
+            ],
+        ),
+        Obligation::Binding { null, uses } => J::kind(
+            "binding",
+            vec![("null", enc_null(null)), ("uses", list(uses, enc_rowkey))],
+        ),
+        Obligation::ForeignEdit(i) => one("foreign_edit", enc_id(i)),
+        Obligation::Gate {
+            name,
+            subject,
+            role,
+        } => J::kind(
+            "gate",
+            vec![
+                ("name", J::s(name)),
+                ("subject", opt(subject, enc_id)),
+                (
+                    "role",
+                    J::s(match role {
+                        Role::Authorization => "authorization",
+                        Role::Integrity => "integrity",
+                    }),
+                ),
+            ],
+        ),
+        Obligation::Premise { name, scope } => J::kind(
+            "premise",
+            vec![("name", J::s(name)), ("scope", J::s(scope))],
+        ),
+        Obligation::Unit { reason, rows } => J::kind(
+            "unit",
+            vec![("reason", J::s(reason)), ("rows", enc_id_set(rows))],
+        ),
+        Obligation::FutureParent {
+            template,
+            prerequisite_steps,
+            slot,
+        } => J::kind(
+            "future_parent",
+            vec![
+                ("template", enc_ref(template)),
+                ("prerequisite_steps", list(prerequisite_steps, enc_digest)),
+                ("slot", J::s(slot)),
+            ],
+        ),
+    }
+}
+
+fn dec_list<T>(j: &J, path: &str, f: impl Fn(&J, &str) -> Result<T, OErr>) -> Result<Vec<T>, OErr> {
+    array(j, path)?
+        .iter()
+        .enumerate()
+        .map(|(i, x)| f(x, &format!("{path}[{i}]")))
+        .collect()
+}
+
+fn dec_opt<T>(
+    j: &J,
+    path: &str,
+    f: impl Fn(&J, &str) -> Result<T, OErr>,
+) -> Result<Option<T>, OErr> {
+    match j {
+        J::Null => Ok(None),
+        other => f(other, path).map(Some),
+    }
+}
+
+pub fn dec_id(j: &J, path: &str) -> Result<Id, OErr> {
+    let v = exact(j, path, &["relation", "key"])?;
+    Ok(Id {
+        relation: string(v[0], &child(path, "relation"))?,
+        key: string(v[1], &child(path, "key"))?,
+    })
+}
+
+fn dec_null(j: &J, path: &str) -> Result<Null, OErr> {
+    let v = exact(j, path, &["sort", "birth"])?;
+    Ok(Null {
+        sort: dec_sort(v[0], &child(path, "sort"))?,
+        birth: digest(v[1], &child(path, "birth"))?,
+    })
+}
+
+pub fn dec_trigger_id(j: &J, path: &str) -> Result<TriggerId, OErr> {
+    let v = exact(j, path, &["constraint", "binding", "source"])?;
+    Ok(TriggerId {
+        constraint: digest(v[0], &child(path, "constraint"))?,
+        binding: map_of(v[1], &child(path, "binding"), dec_value)?,
+        source: dec_opt(v[2], &child(path, "source"), dec_pin)?,
+    })
+}
+
+pub fn dec_cause(j: &J, path: &str) -> Result<Cause, OErr> {
+    let at = |k: &str| child(path, k);
+    Ok(match kind_of(j, path)? {
+        "frame" => {
+            let v = variant(j, path, &["pin", "row"])?;
+            Cause::Frame {
+                pin: dec_pin(v[0], &at("pin"))?,
+                row: dec_id(v[1], &at("row"))?,
+            }
+        }
+        "trigger" => Cause::Trigger(dec_trigger_id(
+            variant(j, path, &["value"])?[0],
+            &at("value"),
+        )?),
+        "key_fd" => {
+            let v = variant(j, path, &["relation", "field"])?;
+            Cause::KeyFd {
+                relation: string(v[0], &at("relation"))?,
+                field: string(v[1], &at("field"))?,
+            }
+        }
+        "equation" => {
+            let v = variant(j, path, &["schema", "equation"])?;
+            Cause::Equation {
+                schema: digest(v[0], &at("schema"))?,
+                equation: digest(v[1], &at("equation"))?,
+            }
+        }
+        "prior" => Cause::Prior {
+            event: u64_of(variant(j, path, &["event"])?[0], &at("event"))?,
+        },
+        "source_obligation" => Cause::SourceObligation {
+            obligation: dec_ref(variant(j, path, &["obligation"])?[0], &at("obligation"))?,
+        },
+        _ => return Err(OErr::new(at("kind"), "unknown tag")),
+    })
+}
+
+pub fn dec_bind(j: &J, path: &str) -> Result<Bind, OErr> {
+    let v = exact(j, path, &["null", "value"])?;
+    Ok(Bind {
+        null: dec_null(v[0], &child(path, "null"))?,
+        value: dec_const(v[1], &child(path, "value"))?,
+    })
+}
+
+pub fn dec_source_row(j: &J, path: &str) -> Result<SourceRow, OErr> {
+    let v = exact(j, path, &["pin", "id"])?;
+    Ok(SourceRow {
+        pin: dec_pin(v[0], &child(path, "pin"))?,
+        id: dec_id(v[1], &child(path, "id"))?,
+    })
+}
+
+pub fn dec_conflict_scope(j: &J, path: &str) -> Result<ConflictScope, OErr> {
+    let at = |k: &str| child(path, k);
+    match kind_of(j, path)? {
+        "original_goal" => {
+            variant(j, path, &[])?;
+            Ok(ConflictScope::OriginalGoal)
+        }
+        "under_inputs" => {
+            let v = variant(j, path, &["goal", "target", "bindings", "adoptions"])?;
+            Ok(ConflictScope::UnderInputs {
+                goal: dec_ref(v[0], &at("goal"))?,
+                target: dec_pin(v[1], &at("target"))?,
+                bindings: dec_list(v[2], &at("bindings"), dec_bind)?,
+                adoptions: dec_list(v[3], &at("adoptions"), dec_ref)?,
+            })
+        }
+        _ => Err(OErr::new(at("kind"), "unknown tag")),
+    }
+}
+
+pub fn dec_conflict(j: &J, path: &str) -> Result<Conflict, OErr> {
+    let v = exact(
+        j,
+        path,
+        &[
+            "cause", "trigger", "a", "b", "origins", "events", "support", "scope",
+        ],
+    )?;
+    let at = |k: &str| child(path, k);
+    Ok(Conflict {
+        cause: dec_cause(v[0], &at("cause"))?,
+        trigger: dec_opt(v[1], &at("trigger"), dec_trigger_id)?,
+        a: dec_const(v[2], &at("a"))?,
+        b: dec_const(v[3], &at("b"))?,
+        origins: dec_list(v[4], &at("origins"), dec_cause)?,
+        events: dec_set(v[5], &at("events"), u64_of, |e| J::Int(i128::from(*e)))?,
+        support: dec_set(v[6], &at("support"), dec_source_row, enc_source_row)?,
+        scope: dec_conflict_scope(v[7], &at("scope"))?,
+    })
+}
+
+pub fn dec_head(j: &J, path: &str) -> Result<Head, OErr> {
+    let v = exact(j, path, &["exists", "rows"])?;
+    Ok(Head {
+        exists: map_of(v[0], &child(path, "exists"), dec_sort)?,
+        rows: map_of(v[1], &child(path, "rows"), dec_atom)?,
+    })
+}
+
+pub fn dec_obligation(j: &J, path: &str) -> Result<Obligation, OErr> {
+    let at = |k: &str| child(path, k);
+    let one = || -> Result<&J, OErr> { Ok(variant(j, path, &["value"])?[0]) };
+    let vp = at("value");
+    Ok(match kind_of(j, path)? {
+        "tgd" => Obligation::Tgd(dec_trigger_id(one()?, &vp)?),
+        "unify" => {
+            let v = variant(j, path, &["cause", "a", "b"])?;
+            Obligation::Unify {
+                cause: dec_cause(v[0], &at("cause"))?,
+                a: dec_value(v[1], &at("a"))?,
+                b: dec_value(v[2], &at("b"))?,
+            }
+        }
+        "egd" => Obligation::Egd(Box::new(dec_conflict(one()?, &vp)?)),
+        "denial" => Obligation::Denial(dec_trigger_id(one()?, &vp)?),
+        "frame" => Obligation::Frame(dec_source_row(one()?, &vp)?),
+        "dangling" => {
+            let v = variant(j, path, &["row", "field", "target"])?;
+            Obligation::Dangling {
+                row: dec_rowkey(v[0], &at("row"))?,
+                field: string(v[1], &at("field"))?,
+                target: dec_rowkey(v[2], &at("target"))?,
+            }
+        }
+        "retire" => Obligation::Retire(dec_id(one()?, &vp)?),
+        "successor" => {
+            let v = variant(j, path, &["old", "required"])?;
+            Obligation::Successor {
+                old: dec_source_row(v[0], &at("old"))?,
+                required: dec_head(v[1], &at("required"))?,
+            }
+        }
+        "binding" => {
+            let v = variant(j, path, &["null", "uses"])?;
+            Obligation::Binding {
+                null: dec_null(v[0], &at("null"))?,
+                uses: dec_list(v[1], &at("uses"), dec_rowkey)?,
+            }
+        }
+        "foreign_edit" => Obligation::ForeignEdit(dec_id(one()?, &vp)?),
+        "gate" => {
+            let v = variant(j, path, &["name", "subject", "role"])?;
+            Obligation::Gate {
+                name: string(v[0], &at("name"))?,
+                subject: dec_opt(v[1], &at("subject"), dec_id)?,
+                role: match string(v[2], &at("role"))?.as_str() {
+                    "authorization" => Role::Authorization,
+                    "integrity" => Role::Integrity,
+                    _ => return Err(OErr::new(at("role"), "unknown role")),
+                },
+            }
+        }
+        "premise" => {
+            let v = variant(j, path, &["name", "scope"])?;
+            Obligation::Premise {
+                name: string(v[0], &at("name"))?,
+                scope: string(v[1], &at("scope"))?,
+            }
+        }
+        "unit" => {
+            let v = variant(j, path, &["reason", "rows"])?;
+            Obligation::Unit {
+                reason: string(v[0], &at("reason"))?,
+                rows: dec_set(v[1], &at("rows"), dec_id, enc_id)?,
+            }
+        }
+        "future_parent" => {
+            let v = variant(j, path, &["template", "prerequisite_steps", "slot"])?;
+            Obligation::FutureParent {
+                template: dec_ref(v[0], &at("template"))?,
+                prerequisite_steps: dec_list(v[1], &at("prerequisite_steps"), digest)?,
+                slot: string(v[2], &at("slot"))?,
+            }
+        }
+        _ => return Err(OErr::new(at("kind"), "unknown tag")),
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Document-level entry points
 // ---------------------------------------------------------------------------
 
