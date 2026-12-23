@@ -5,7 +5,10 @@ use brix_kb::world::categorical::execute::{
     DriveOutcome, Finish, Plan, Plot,
 };
 use brix_kb::world::categorical::plot::{heights, Blocker, Goal, MigrationSpec, Rewire};
-use brix_kb::world::transition_contract::{doc_ref, Limit, Meter, MeterLimits, Pin, Run};
+use brix_kb::world::transition_contract::{
+    canonical_json, decode_canonical, doc_ref, Atom, Head, Limit, Meter, MeterLimits, Obligation,
+    Pin, RowKey, Run, SourceRow, Stop, Term, Value, WireLimits,
+};
 use brix_kb::world::transition_preview::proof_gate::prop::{
     Formula, ProofLimits, PropOp, PropScalar, PropTerm, Scope, VarRef,
 };
@@ -3952,4 +3955,272 @@ fn review3_binding_order_and_expected_intent() {
     let mut dup = a.clone();
     dup.bindings.push(dup.bindings[0].clone());
     assert!(plot_with(&root, &g, w.p0, &dup, &[], &mut big(), budget()).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// A stopped run reports what it already knows.
+// ---------------------------------------------------------------------------
+
+/// Run once with room to spare, then under smaller and smaller budgets in each
+/// dimension. Every finishing run gives the same answer; every stop is returned
+/// after checking that it names unexamined work and survives the codec.
+fn sweep<T: std::fmt::Debug>(run: impl Fn(&mut Meter) -> Run<T>) -> (T, Vec<Stop>) {
+    let mut full = big();
+    let done = fin(run(&mut full));
+    let used = *full.used();
+    let want = format!("{done:?}");
+    let mut stops = Vec::new();
+    for dim in 0..4 {
+        let need = [used.work, used.bytes, used.matches, used.attempts][dim];
+        let step = (need / 120).max(1);
+        let samples = (0..=need)
+            .step_by(step as usize)
+            .chain(need.saturating_sub(24)..=need);
+        for n in samples {
+            let mut caps = *big().limits();
+            *[
+                &mut caps.work,
+                &mut caps.bytes,
+                &mut caps.matches,
+                &mut caps.attempts,
+            ][dim] = n;
+            match run(&mut Meter::new(caps)) {
+                Run::Finished(value) => assert_eq!(format!("{value:?}"), want),
+                Run::Unfinished(stop) => {
+                    assert!(!stop.unsearched.is_empty(), "{stop:?}");
+                    let bytes = canonical_json(&stop).unwrap();
+                    let read: Stop = decode_canonical(&bytes, &WireLimits::V1).unwrap();
+                    assert_eq!(read, stop);
+                    stops.push(stop);
+                }
+            }
+        }
+    }
+    (done, stops)
+}
+
+/// What one retained `draft` use of song one owes after the rewire. The
+/// successor key is the generated one the finish check names.
+fn successor_of(w: &World, source: &str, song: &str) -> (Obligation, String) {
+    let Finish::Remaining(items) =
+        fin(check_goal(&w.fx.root(), &w.goal, w.genesis_seeded, &[], &mut big()).unwrap())
+    else {
+        panic!("nothing has run yet")
+    };
+    let key = items
+        .iter()
+        .find_map(|i| i.item.strip_prefix("successor:use/"))
+        .expect("a successor item")
+        .to_owned();
+    let owed = Obligation::Successor {
+        old: SourceRow {
+            pin: w.goal.origin,
+            id: id("use", source),
+        },
+        required: Head {
+            exists: BTreeMap::new(),
+            rows: BTreeMap::from([(
+                "successor".into(),
+                Atom {
+                    relation: "use".into(),
+                    key: Term::Const(Const::key("use", key.clone())),
+                    fields: BTreeMap::from([
+                        (
+                            "motif".into(),
+                            Term::Const(Const::key("motif", "canonical")),
+                        ),
+                        ("song".into(), Term::Const(Const::key("song", song))),
+                    ]),
+                },
+            )]),
+        },
+    };
+    (owed, key)
+}
+
+fn row_key(relation: &str, key: &str) -> RowKey {
+    RowKey {
+        relation: relation.into(),
+        key: Value::Const(Const::key(relation, key)),
+    }
+}
+
+#[test]
+fn an_interrupted_finish_check_reports_what_it_judged_unsatisfied() {
+    let w = seeded(&permissive(), &[("a", "draft", "one")]);
+    let root = w.fx.root();
+    let (successor, _) = successor_of(&w, "a", "one");
+    let gone = publish(
+        &root,
+        w.genesis_seeded,
+        vec![del_use("unrelated", "canonical", "one")],
+        "del",
+    );
+    let dangling = Obligation::Dangling {
+        row: row_key("use", "a"),
+        field: "motif".into(),
+        target: row_key("motif", "draft"),
+    };
+    let expected = vec![
+        successor.clone(),
+        dangling.clone(),
+        Obligation::Frame(SourceRow {
+            pin: w.goal.dest_origin,
+            id: id("use", "unrelated"),
+        }),
+        Obligation::Retire(id("motif", "draft")),
+        Obligation::Retire(id("use", "a")),
+    ];
+    let (_, stops) = sweep(|m| check_goal(&root, &w.goal, gone, &[], m).unwrap());
+    for stop in &stops {
+        for o in &stop.outstanding {
+            assert!(expected.contains(o), "unexpected {o:?}");
+        }
+    }
+    assert!(stops.iter().any(|s| s.outstanding == expected));
+    // Each fact appears as soon as it is known, not only with the last one.
+    assert!(stops.iter().any(|s| s.outstanding == expected[..1]));
+    assert!(stops.iter().any(|s| s.outstanding == expected[..2]));
+}
+
+#[test]
+fn every_migration_entry_point_keeps_the_retained_successor_on_a_stop() {
+    let w = seeded(&permissive(), &[("a", "draft", "one")]);
+    let root = w.fx.root();
+    let (successor, _) = successor_of(&w, "a", "one");
+    let pin = w.genesis_seeded;
+    let bound = intent(&w.goal);
+    let plan = ready(&w, pin);
+    let kept = |name: &str, stops: Vec<Stop>| {
+        assert!(
+            stops.iter().any(|s| s.outstanding.contains(&successor)),
+            "{name}"
+        );
+    };
+    kept(
+        "plot",
+        sweep(|m| plot(&root, &w.goal, pin, &[], m, budget()).unwrap()).1,
+    );
+    kept(
+        "verify_plan",
+        sweep(
+            |m| match verify_plan(&root, &w.goal, &bound, pin, &plan, m, budget()).unwrap() {
+                Run::Finished(_) => Run::Finished(()),
+                Run::Unfinished(stop) => Run::Unfinished(stop),
+            },
+        )
+        .1,
+    );
+    // Publication moves the head, so only budgets that stop short are tried.
+    let mut full = big();
+    fin(verify_plan(&root, &w.goal, &bound, pin, &plan, &mut full, budget()).unwrap());
+    let need = full.used().work;
+    let mut stops = Vec::new();
+    for work in (0..need).step_by((need / 60).max(1) as usize) {
+        match execute_next(
+            &root,
+            &w.goal,
+            &bound,
+            pin,
+            &plan,
+            &mut meter(work),
+            budget(),
+        )
+        .unwrap()
+        {
+            Run::Unfinished(stop) => stops.push(stop),
+            Run::Finished(_) => break,
+        }
+    }
+    assert_eq!(current_base(&root).unwrap(), pin);
+    kept("execute_next", stops);
+}
+
+#[test]
+fn a_stop_after_the_sources_are_read_keeps_the_successor_in_every_replay() {
+    use brix_kb::world::categorical::execute::{derive_finish, verify_migration_log};
+    use brix_kb::world::categorical::migrate_chase::{HeadVal, KeyPolicy, StTgd};
+    use brix_kb::world::categorical::migrate_constraints::{Denial, PAtom, PTerm};
+    // A target constraint makes the constraint phase run after the retained
+    // sources are read, so there is work left to interrupt.
+    let mut w = seeded(&permissive(), &[("a", "draft", "one")]);
+    w.goal.spec.st = vec![StTgd {
+        name: "note".into(),
+        source_relation: "song".into(),
+        head_relation: "grant".into(),
+        slot: "k".into(),
+        key: KeyPolicy::Source { field: None },
+        fields: BTreeMap::from([("for_row".into(), HeadVal::SourceKey)]),
+    }];
+    w.goal.spec.denials = vec![Denial {
+        name: "no-absent-motif".into(),
+        body: vec![PAtom {
+            relation: "motif".into(),
+            key: PTerm::Const {
+                value: "absent".into(),
+            },
+            fields: BTreeMap::new(),
+        }],
+    }];
+    let root = w.fx.root();
+    let (successor, _) = successor_of(&w, "a", "one");
+    let pin = w.genesis_seeded;
+    let bound = intent(&w.goal);
+    let plan = ready(&w, pin);
+    let log = plan
+        .migration
+        .as_ref()
+        .expect("a constraint log")
+        .log
+        .clone();
+    let kept = |name: &str, stops: Vec<Stop>| {
+        assert!(
+            stops.iter().any(|s| s.outstanding.contains(&successor)),
+            "{name}"
+        );
+    };
+    kept(
+        "finish_spec",
+        sweep(|m| finish_spec(&root, &w.goal, pin, m).unwrap()).1,
+    );
+    kept(
+        "derive_finish",
+        sweep(|m| derive_finish(&root, &w.goal, pin, &bound, &[], m).unwrap()).1,
+    );
+    kept(
+        "verify_migration_log",
+        sweep(|m| verify_migration_log(&root, &w.goal, &bound, pin, &log, &[], m).unwrap()).1,
+    );
+}
+
+/// The byte budget one short of what `verify_plan` needs stops at its last
+/// charge, after the plan has been derived again.
+#[test]
+fn a_stop_at_the_last_charge_of_a_replay_still_carries_the_successor() {
+    let w = seeded(&permissive(), &[("a", "draft", "one")]);
+    let root = w.fx.root();
+    let (successor, _) = successor_of(&w, "a", "one");
+    let pin = w.genesis_seeded;
+    let bound = intent(&w.goal);
+    let plan = ready(&w, pin);
+    let mut full = big();
+    fin(verify_plan(&root, &w.goal, &bound, pin, &plan, &mut full, budget()).unwrap());
+    let short = || {
+        let mut caps = *big().limits();
+        caps.bytes = full.used().bytes - 1;
+        Meter::new(caps)
+    };
+    let Run::Unfinished(stop) =
+        verify_plan(&root, &w.goal, &bound, pin, &plan, &mut short(), budget()).unwrap()
+    else {
+        panic!("one byte short must stop")
+    };
+    assert_eq!(stop.outstanding, std::slice::from_ref(&successor));
+    let Run::Unfinished(stop) =
+        execute_next(&root, &w.goal, &bound, pin, &plan, &mut short(), budget()).unwrap()
+    else {
+        panic!("one byte short must stop")
+    };
+    assert_eq!(stop.outstanding, std::slice::from_ref(&successor));
+    assert_eq!(current_base(&root).unwrap(), pin);
 }

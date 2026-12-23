@@ -1827,3 +1827,87 @@ fn review2_match_seed_sort_and_empty_frontier() {
         );
     }
 }
+
+#[test]
+fn instantiate_refusal_names_its_kind_and_exactly_the_implicated_rows() {
+    let refused = |ct: &CheckedTemplate, rows: &Rows, q: &Query| {
+        let inst = Instance::from_rows(&cat(), rows).unwrap();
+        let found = find(&inst, ct.left(), q, Engine::Indexed, &mut meter()).unwrap();
+        brix_kb::world::categorical::template::instantiate(
+            &scoped(),
+            rows,
+            ct,
+            q,
+            &Selection::Unique,
+            &found,
+            &mut meter(),
+        )
+        .unwrap_err()
+    };
+    let at_b1 = Query {
+        mode: Mode::Monic,
+        require: Require::Unique,
+        seed: BTreeMap::from([(s("kb"), vconst(Const::key("B", "b1")))]),
+    };
+
+    // Deleting b0 would leave a row pointing at nothing.
+    let delete = template_of(
+        &[("kb", ksort("B"))],
+        &[("b", atom("B", var("kb"), &[]))],
+        &[],
+        vec![],
+    );
+    let at_b0 = Query {
+        seed: BTreeMap::from([(s("kb"), vconst(Const::key("B", "b0")))]),
+        ..at_b1.clone()
+    };
+    let mut rows = base_rows();
+    rows.remove(&rid("A", "a1"));
+    let refusal = refused(&delete, &rows, &at_b0);
+    assert_eq!(serde_json::to_value(refusal.kind).unwrap(), "structural");
+    assert_eq!(
+        refusal.rows,
+        BTreeSet::from([rid("A", "a0"), rid("B", "b0")])
+    );
+
+    // Adding a row under a key that is already taken.
+    let add = match check_template(
+        &cat(),
+        Template {
+            left: Pattern {
+                vars: BTreeMap::from([(s("kb"), ksort("B"))]),
+                rows: BTreeMap::from([(s("b"), atom("B", var("kb"), &[]))]),
+                tests: BTreeSet::new(),
+            },
+            keep: BTreeSet::from([s("b")]),
+            set_attrs: BTreeMap::new(),
+            add: BTreeMap::from([(
+                s("r"),
+                NewRow {
+                    relation: s("R"),
+                    key: KeyExpr::Fresh { slot: s("sl") },
+                    fields: BTreeMap::from([(s("n"), Term::Const(Const::int(1)))]),
+                },
+            )]),
+            preserved_alias_groups: vec![],
+        },
+        &mut meter(),
+    )
+    .unwrap()
+    {
+        Run::Finished(t) => t,
+        _ => panic!(),
+    };
+    let mut rows = base_rows();
+    let taken = expand(&add, &rows, &at_b1, Selection::Unique).unwrap()[0]
+        .right
+        .iter()
+        .find(|r| r.id.relation == "R")
+        .unwrap()
+        .id
+        .clone();
+    rows.insert(taken.clone(), fields(&[("n", "2")]));
+    let refusal = refused(&add, &rows, &at_b1);
+    assert_eq!(serde_json::to_value(refusal.kind).unwrap(), "key_conflict");
+    assert_eq!(refusal.rows, BTreeSet::from([taken]));
+}

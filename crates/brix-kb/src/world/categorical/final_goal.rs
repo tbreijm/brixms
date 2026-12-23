@@ -172,6 +172,17 @@ impl FinalGoal {
     /// Every item judged on `rows`, as `(name, satisfied)`.
     pub fn items(&self, rows: &Rows, meter: &mut Meter) -> Result<Vec<(String, bool)>, Limit> {
         let mut out = Vec::new();
+        self.items_into(rows, meter, &mut out)?;
+        Ok(out)
+    }
+
+    /// As [`FinalGoal::items`]; on a stop `out` keeps the items already judged.
+    pub(crate) fn items_into(
+        &self,
+        rows: &Rows,
+        meter: &mut Meter,
+        out: &mut Vec<(String, bool)>,
+    ) -> Result<(), Limit> {
         if !self.frame.is_empty() {
             meter.charge(Limit::Work, self.frame.len() as u64)?;
             let kept = self.frame.iter().all(|r| {
@@ -224,7 +235,7 @@ impl FinalGoal {
             out.push((st.item.clone(), satisfied));
         }
         if self.tgds.is_empty() && self.egds.is_empty() && self.denials.is_empty() {
-            return Ok(out);
+            return Ok(());
         }
         let scan: Vec<(RowId, Fields)> = rows.iter().map(|(i, f)| (i.clone(), f.clone())).collect();
         for e in &self.egds {
@@ -248,7 +259,7 @@ impl FinalGoal {
                 match_scan(&d.body, &scan, &Env::new(), meter)?.is_empty(),
             ));
         }
-        Ok(out)
+        Ok(())
     }
 
     /// The names of every violated item on `rows`.

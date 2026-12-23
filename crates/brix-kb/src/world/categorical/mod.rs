@@ -30,6 +30,7 @@ mod refutation;
 pub mod sigma;
 pub mod template;
 pub mod template_plot;
+mod witness;
 
 pub use compose::{compose_sequence, Composition, Guard};
 pub use dpo::{apply_rule2, DpoRefusal, DpoStage};

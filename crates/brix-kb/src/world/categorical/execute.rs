@@ -20,6 +20,7 @@ use super::plot::{
     derive_target_with, diff_steps, lower, lower2, obligations, rows_digest, schedule, Blocker,
     Derived, Goal, GroundTarget, PlotError, Schedule, SimError, Simulator, Step, StepEdge, Trial,
 };
+use super::witness::{self, Known};
 use super::{scan_at, PinnedStore};
 use crate::world::transition_contract::{
     doc_digest, doc_ref, encode_doc, Atom, Const, Cursor, InputError, Limit, Meter, Phase, Pin,
@@ -475,15 +476,19 @@ fn refused<T>(why: impl Into<String>) -> Result<T, ExecError> {
 /// The honest frontier of a stop inside the constraint phase: the last
 /// consistent checkpoint (the partial log, content addressed) and the
 /// constraint (with its rule) that was left unexamined.
-fn constraint_stop(
+pub(super) fn constraint_stop(
     limit: Limit,
     phase: Phase,
     constraint: Option<D>,
     partial: &MigrateLog,
     goal: &Ref,
+    (cat, spec_goal, now): (&super::Catalogue, &Goal, &Rows),
 ) -> Result<Stop, ExecError> {
     let mut stop = stop_at(limit, phase, goal);
     stop.checkpoint = Some(doc_ref(partial)?);
+    let mut known = Known::default();
+    witness::migration_log(&mut known, cat, spec_goal, now, partial)?;
+    known.report(&mut stop);
     if let Some(constraint) = constraint {
         stop.unsearched.push(Cursor {
             phase,
@@ -499,7 +504,12 @@ fn constraint_stop(
     Ok(stop)
 }
 
-fn mig_unfinished<T>(e: MigrateError, ctx: &Ctx, phase: Phase) -> Result<Run<T>, ExecError> {
+fn mig_unfinished<T>(
+    e: MigrateError,
+    ctx: &Ctx,
+    (goal, now): (&Goal, &Rows),
+    phase: Phase,
+) -> Result<Run<T>, ExecError> {
     match e {
         MigrateError::Limit(limit) => Ok(Run::Unfinished(stop_at(limit, phase, &ctx.goal_ref))),
         MigrateError::Stopped {
@@ -513,6 +523,7 @@ fn mig_unfinished<T>(e: MigrateError, ctx: &Ctx, phase: Phase) -> Result<Run<T>,
             constraint,
             &partial,
             &ctx.goal_ref,
+            (ctx.store.catalogue(), goal, now),
         )?)),
         MigrateError::Input(why) => refused(why),
     }
@@ -598,7 +609,10 @@ fn resolve_adoptions(
         };
         let replay = match migrate_chase(&input, meter) {
             Ok(o) => o,
-            Err(e) => return mig_unfinished(e, ctx, Phase::TargetBody),
+            Err(e) => {
+                let run = mig_unfinished(e, ctx, (goal, &base_rows), Phase::TargetBody)?;
+                return Ok(witness::at_another_pin(run));
+            }
         };
         if doc_ref(&replay.log)? != doc.log {
             return refused("adoption's historical log does not replay at its base");
@@ -686,6 +700,7 @@ fn read_inputs(
     assign: Assign,
     chase: bool,
     meter: &mut Meter,
+    known: &mut Known,
 ) -> Result<Run<Inputs>, ExecError> {
     // The journal must contain origin and dest_origin as ancestors of `now`.
     for pin in [goal.origin, goal.dest_origin] {
@@ -735,6 +750,12 @@ fn read_inputs(
     let origin = rows_of(goal.origin);
     let now_rows = rows_of(now);
     let frame = rows_of(goal.dest_origin);
+    // A retained source row whose successor is not there yet is still owed.
+    for ob in &obs {
+        if now_rows.get(&ob.successor) != Some(&ob.successor_fields) {
+            known.obligation(witness::successor(ctx.store.catalogue(), ob)?);
+        }
+    }
     let mut resolved = Vec::new();
     let mut migration = None;
     if goal.spec.st.is_empty() {
@@ -765,7 +786,7 @@ fn read_inputs(
         }
         let trigs = match triggers(&goal.spec.st, &origin) {
             Ok(t) => t,
-            Err(e) => return mig_unfinished(e, ctx, Phase::SourceBody),
+            Err(e) => return mig_unfinished(e, ctx, (goal, &now_rows), Phase::SourceBody),
         };
         let (classes, rels) = class_tables(&goal.spec.st, &trigs);
         if let Err(why) = check_assignment(&classes, &rels, assign.bindings, &resolved) {
@@ -794,10 +815,12 @@ fn read_inputs(
                 adoption_refs: assign.adoptions,
                 constraints: goal.spec.constraints(),
             };
-            migration = Some(match migrate_chase(&input, meter) {
+            let out = match migrate_chase(&input, meter) {
                 Ok(o) => o,
-                Err(e) => return mig_unfinished(e, ctx, Phase::TargetBody),
-            });
+                Err(e) => return mig_unfinished(e, ctx, (goal, &now_rows), Phase::TargetBody),
+            };
+            witness::migration_log(known, ctx.store.catalogue(), goal, &now_rows, &out.log)?;
+            migration = Some(out);
         }
     }
     Ok(Run::Finished(Inputs {
@@ -811,7 +834,7 @@ fn read_inputs(
     }))
 }
 
-fn const_atom(
+pub(super) fn const_atom(
     cat: &super::Catalogue,
     id: &crate::world::transition_preview::RowId,
     fields: &std::collections::BTreeMap<String, String>,
@@ -1130,11 +1153,24 @@ fn finish_spec_assigned(
     assign: Assign,
     meter: &mut Meter,
 ) -> Result<Run<(ReadOnlySpec, FinalGoal)>, ExecError> {
+    let mut known = Known::default();
+    let run = finish_spec_known(root, goal, now, assign, meter, &mut known)?;
+    Ok(known.attach(run))
+}
+
+fn finish_spec_known(
+    root: &Path,
+    goal: &Goal,
+    now: Pin,
+    assign: Assign,
+    meter: &mut Meter,
+    known: &mut Known,
+) -> Result<Run<(ReadOnlySpec, FinalGoal)>, ExecError> {
     let ctx = open(root, goal)?;
-    let inputs = finished!(read_inputs(&ctx, goal, now, assign, true, meter)?);
+    let inputs = finished!(read_inputs(&ctx, goal, now, assign, true, meter, known)?);
     let fg = match final_goal(ctx.store.catalogue().schema(), goal, &inputs) {
         Ok(f) => f,
-        Err(e) => return mig_unfinished(e, &ctx, Phase::Finish),
+        Err(e) => return mig_unfinished(e, &ctx, (goal, &inputs.now), Phase::Finish),
     };
     Ok(Run::Finished((build_finish_spec(&ctx, goal, &inputs)?, fg)))
 }
@@ -1180,8 +1216,13 @@ pub fn verify_intent(
         adoptions: &intent.adoptions,
         docs,
     };
-    finished!(read_inputs(&ctx, goal, base, assign, false, meter)?);
-    Ok(Run::Finished(()))
+    let mut known = Known::default();
+    let run = read_inputs(&ctx, goal, base, assign, false, meter, &mut known)?;
+    let run = match run {
+        Run::Finished(_) => Run::Finished(()),
+        Run::Unfinished(stop) => Run::Unfinished(stop),
+    };
+    Ok(known.attach(run))
 }
 
 fn apply_logic(rows: &mut Rows, rule: &Rule) {
@@ -1433,6 +1474,22 @@ pub fn plot_with(
     meter: &mut Meter,
     budget: Budget,
 ) -> Result<Run<Plot>, ExecError> {
+    let mut known = Known::default();
+    let run = plot_known(root, goal, now, intent, docs, meter, budget, &mut known)?;
+    Ok(known.attach(run))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plot_known(
+    root: &Path,
+    goal: &Goal,
+    now: Pin,
+    intent: &BoundIntent,
+    docs: &[AdoptionDoc],
+    meter: &mut Meter,
+    budget: Budget,
+    known: &mut Known,
+) -> Result<Run<Plot>, ExecError> {
     if intent.goal != goal.goal_ref()? {
         return refused("intent names another goal");
     }
@@ -1472,7 +1529,7 @@ pub fn plot_with(
             }
         }
     }
-    let inputs = finished!(read_inputs(&ctx, goal, now, assign, true, meter)?);
+    let inputs = finished!(read_inputs(&ctx, goal, now, assign, true, meter, known)?);
     let schema = ctx.store.catalogue().schema();
     let (demanded, open_classes, mig_conflicts): (&[Demanded], &[NullClass], &[MConflict]) =
         match &inputs.migration {
@@ -1544,7 +1601,7 @@ pub fn plot_with(
     {
         let fg = match final_goal(ctx.store.catalogue().schema(), goal, &inputs) {
             Ok(f) => f,
-            Err(e) => return mig_unfinished(e, &ctx, Phase::Plot),
+            Err(e) => return mig_unfinished(e, &ctx, (goal, &inputs.now), Phase::Plot),
         };
         match fg.violations(&target.rows, meter) {
             Ok(bad) if bad.is_empty() => {}
@@ -1623,7 +1680,7 @@ pub fn plot_with(
         finish: build_finish_spec(&ctx, goal, &inputs)?,
         final_goal: match final_goal(ctx.store.catalogue().schema(), goal, &inputs) {
             Ok(f) => f,
-            Err(e) => return mig_unfinished(e, &ctx, Phase::Plot),
+            Err(e) => return mig_unfinished(e, &ctx, (goal, &inputs.now), Phase::Plot),
         },
     };
     let outcome = schedule(&graph, &mut sim, meter);
@@ -1806,6 +1863,20 @@ pub fn check_goal_with(
     docs: &[AdoptionDoc],
     meter: &mut Meter,
 ) -> Result<Run<Finish>, ExecError> {
+    let mut known = Known::default();
+    let run = check_goal_known(root, goal, target, intent, docs, meter, &mut known)?;
+    Ok(known.attach(run))
+}
+
+fn check_goal_known(
+    root: &Path,
+    goal: &Goal,
+    target: Pin,
+    intent: &BoundIntent,
+    docs: &[AdoptionDoc],
+    meter: &mut Meter,
+    known: &mut Known,
+) -> Result<Run<Finish>, ExecError> {
     if intent.goal != goal.goal_ref()? {
         return refused("intent names another goal");
     }
@@ -1822,7 +1893,9 @@ pub fn check_goal_with(
             &ctx.goal_ref,
         )));
     }
-    let inputs = finished!(read_inputs(&ctx, goal, target, assign, false, meter)?);
+    let inputs = finished!(read_inputs(
+        &ctx, goal, target, assign, false, meter, known
+    )?);
     let schema = ctx.store.catalogue().schema();
     let victims: BTreeSet<_> = goal.spec.rewires.iter().map(|r| r.victim.clone()).collect();
     let mut items: Vec<CheckItem> = Vec::new();
@@ -1846,6 +1919,7 @@ pub fn check_goal_with(
                     key: key.clone(),
                 };
                 if victims.contains(&t) {
+                    known.obligation(witness::dangling(id, arrow, &t));
                     dangling.push(format!("{}/{}.{}", id.relation, id.key, arrow));
                 }
             }
@@ -1860,10 +1934,13 @@ pub fn check_goal_with(
     // publication and replay).
     let fg = match final_goal(ctx.store.catalogue().schema(), goal, &inputs) {
         Ok(f) => f,
-        Err(e) => return mig_unfinished(e, &ctx, Phase::Finish),
+        Err(e) => return mig_unfinished(e, &ctx, (goal, &inputs.now), Phase::Finish),
     };
-    match fg.items(&inputs.now, meter) {
-        Ok(found) => {
+    let mut found = Vec::new();
+    let judged = fg.items_into(&inputs.now, meter, &mut found);
+    witness::unsatisfied_items(known, ctx.store.catalogue(), goal, &fg, &inputs.now, &found)?;
+    match judged {
+        Ok(()) => {
             // The ground frame, retirement, successor and release items come
             // from the same `FinalGoal::items` the staged publisher judges.
             if !found.iter().any(|(item, _)| item == "frame") {
@@ -1921,7 +1998,9 @@ fn target_bindings_realized(
     assign: Assign<'_>,
     meter: &mut Meter,
 ) -> Result<Run<bool>, ExecError> {
-    let inputs = finished!(read_inputs(ctx, goal, parent, assign, true, meter)?);
+    let mut at_parent = Known::default();
+    let run = read_inputs(ctx, goal, parent, assign, true, meter, &mut at_parent)?;
+    let inputs = finished!(witness::at_another_pin(run));
     let Some(migration) = inputs.migration else {
         return Ok(Run::Finished(false));
     };
@@ -2130,6 +2209,31 @@ pub fn verify_plan(
     meter: &mut Meter,
     budget: Budget,
 ) -> Result<Run<VerifiedPlan>, ExecError> {
+    let mut known = Known::default();
+    let run = verify_plan_known(
+        root,
+        goal,
+        expected,
+        expected_target,
+        plan,
+        meter,
+        budget,
+        &mut known,
+    )?;
+    Ok(known.attach(run))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_plan_known(
+    root: &Path,
+    goal: &Goal,
+    expected: &BoundIntent,
+    expected_target: Pin,
+    plan: &Plan,
+    meter: &mut Meter,
+    budget: Budget,
+    known: &mut Known,
+) -> Result<Run<VerifiedPlan>, ExecError> {
     if goal.goal_ref()? != expected.goal {
         return Err(ExecError::Refused("goal is not the expected goal".into()));
     }
@@ -2170,7 +2274,8 @@ pub fn verify_plan(
             expected_target,
             assign,
             false,
-            meter
+            meter,
+            known
         )?);
         if goal.spec.st.is_empty() != plan.migration.is_none() {
             return refused("plan's migration record does not match the goal");
@@ -2199,7 +2304,13 @@ pub fn verify_plan(
                 constraints: goal.spec.constraints(),
             };
             match verify_migrate_log(&input, &rec.log, meter) {
-                Ok(_) => {}
+                Ok(_) => witness::migration_log(
+                    known,
+                    ctx.store.catalogue(),
+                    goal,
+                    &inputs.now,
+                    &rec.log,
+                )?,
                 Err(MigrateError::Limit(limit)) => {
                     return Ok(Run::Unfinished(stop_at(
                         limit,
@@ -2219,6 +2330,7 @@ pub fn verify_plan(
                         constraint,
                         &partial,
                         &expected.goal,
+                        (ctx.store.catalogue(), goal, &inputs.now),
                     )?))
                 }
                 Err(MigrateError::Input(_)) => {
@@ -2276,6 +2388,31 @@ pub fn verify_migration_log(
     docs: &[AdoptionDoc],
     meter: &mut Meter,
 ) -> Result<Run<()>, ExecError> {
+    let mut known = Known::default();
+    let run = verify_migration_log_known(
+        root,
+        goal,
+        expected,
+        expected_target,
+        log,
+        docs,
+        meter,
+        &mut known,
+    )?;
+    Ok(known.attach(run))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_migration_log_known(
+    root: &Path,
+    goal: &Goal,
+    expected: &BoundIntent,
+    expected_target: Pin,
+    log: &MigrateLog,
+    docs: &[AdoptionDoc],
+    meter: &mut Meter,
+    known: &mut Known,
+) -> Result<Run<()>, ExecError> {
     if goal.goal_ref()? != expected.goal {
         return Err(ExecError::Refused("goal is not the expected goal".into()));
     }
@@ -2305,7 +2442,8 @@ pub fn verify_migration_log(
         expected_target,
         assign,
         false,
-        meter
+        meter,
+        known
     )?);
     let dest = comparison_state(
         ctx.store.catalogue().schema(),
@@ -2330,7 +2468,10 @@ pub fn verify_migration_log(
         constraints: goal.spec.constraints(),
     };
     match verify_migrate_log(&input, log, meter) {
-        Ok(_) => check_refutation(&ctx, goal, &inputs.origin, log, meter),
+        Ok(_) => {
+            witness::migration_log(known, ctx.store.catalogue(), goal, &inputs.now, log)?;
+            check_refutation(&ctx, goal, &inputs.origin, log, meter)
+        }
         Err(MigrateError::Limit(limit)) => Ok(Run::Unfinished(stop_at(
             limit,
             Phase::TargetBody,
@@ -2347,6 +2488,7 @@ pub fn verify_migration_log(
             constraint,
             &partial,
             &expected.goal,
+            (ctx.store.catalogue(), goal, &inputs.now),
         )?)),
         Err(MigrateError::Input(_)) => Err(ExecError::Refused(
             "migration log rejected by replay".into(),
@@ -2369,14 +2511,40 @@ pub fn execute_next(
     meter: &mut Meter,
     budget: Budget,
 ) -> Result<Run<ProofPublicationReceipt>, ExecError> {
-    let verified = finished!(verify_plan(
+    let mut known = Known::default();
+    let run = execute_next_known(
         root,
         goal,
         expected,
         expected_target,
         plan,
         meter,
-        budget
+        budget,
+        &mut known,
+    )?;
+    Ok(known.attach(run))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_next_known(
+    root: &Path,
+    goal: &Goal,
+    expected: &BoundIntent,
+    expected_target: Pin,
+    plan: &Plan,
+    meter: &mut Meter,
+    budget: Budget,
+    known: &mut Known,
+) -> Result<Run<ProofPublicationReceipt>, ExecError> {
+    let verified = finished!(verify_plan_known(
+        root,
+        goal,
+        expected,
+        expected_target,
+        plan,
+        meter,
+        budget,
+        known
     )?);
     let plan = verified.plan();
     let Some(first) = plan.units.first() else {
@@ -2411,12 +2579,13 @@ pub fn execute_next(
             adoptions: &expected.adoptions,
             docs: &docs,
         };
-        let (spec, mut final_goal) = finished!(finish_spec_assigned(
+        let (spec, mut final_goal) = finished!(finish_spec_known(
             root,
             goal,
             plan.current,
             assign,
-            meter
+            meter,
+            known
         )?);
         final_goal.intent = Some(expected.clone());
         Purpose::Finish {

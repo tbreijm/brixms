@@ -4,6 +4,7 @@
 //! positive target TGDs, EGDs and denials only. It never writes a world,
 //! issues publication authority, or claims F3 migration completeness.
 use super::pattern::stop;
+use super::witness::{source_set, Known};
 use super::{check_pattern, find, scan_at, Catalogue, CheckedPattern, PinnedStore};
 use crate::world::transition_contract::{self as tc, *};
 use serde::{Deserialize, Serialize};
@@ -565,6 +566,7 @@ fn next_trigger(
     rows: &[SymRow],
     spec: &CheckedReadOnlySpec,
     engine: Engine,
+    pending: &mut Option<(D, Match)>,
     m: &mut Meter,
 ) -> Result<Run<Option<ChaseTrigger>>, InputError> {
     if let Err(l) = m.charge(Limit::Work, 1 + rows.len() as u64) {
@@ -595,6 +597,7 @@ fn next_trigger(
             if !head.is_empty() {
                 continue;
             }
+            *pending = Some((rule.id, witness.clone()));
             if let Err(l) = m.charge(Limit::Firings, 1) {
                 return Ok(Run::Unfinished(stop(l, vec![])));
             }
@@ -723,7 +726,7 @@ fn independent_matches(
         &mut out,
         m,
     ) {
-        return Ok(Run::Unfinished(stop(l, vec![])));
+        return Ok(Run::Unfinished(stop(l, out)));
     }
     out.sort();
     Ok(Run::Finished(out))
@@ -732,6 +735,7 @@ fn independent_next(
     rows: &[SymRow],
     spec: &CheckedReadOnlySpec,
     charge_firing: bool,
+    pending: &mut Option<(D, Match)>,
     m: &mut Meter,
 ) -> Result<Run<Option<ChaseTrigger>>, InputError> {
     for rule in &spec.rules {
@@ -754,6 +758,7 @@ fn independent_next(
             if !heads.is_empty() {
                 continue;
             }
+            *pending = Some((rule.id, witness.clone()));
             if charge_firing {
                 if let Err(l) = m.charge(Limit::Firings, 1) {
                     return Ok(Run::Unfinished(stop(l, vec![])));
@@ -789,16 +794,42 @@ fn independent_next(
     }
     Ok(Run::Finished(None))
 }
+fn denial_issues(index: usize, found: &[Match]) -> impl Iterator<Item = ReadOnlyIssue> + '_ {
+    found.iter().map(move |witness| ReadOnlyIssue::Denial {
+        index,
+        witness: witness.clone(),
+    })
+}
+/// The violations among the matches a stopped enumeration had already found.
+fn equality_issues<'a>(
+    egd: &'a ReadOnlyEgd,
+    index: usize,
+    found: &'a [Match],
+) -> impl Iterator<Item = ReadOnlyIssue> + 'a {
+    found.iter().filter_map(move |witness| {
+        let a = term(&egd.a, &witness.bindings)?;
+        let b = term(&egd.b, &witness.bindings)?;
+        (a != b).then(|| ReadOnlyIssue::Equality {
+            index,
+            witness: witness.clone(),
+            a,
+            b,
+        })
+    })
+}
 fn finish_for_instance(
     instance: &super::Instance,
     spec: &CheckedReadOnlySpec,
-    mut issues: Vec<ReadOnlyIssue>,
+    issues: &mut Vec<ReadOnlyIssue>,
     m: &mut Meter,
 ) -> Result<Run<ReadOnlyFinish>, InputError> {
     for (i, p) in spec.denials.iter().enumerate() {
         let found = match matches_all(instance, p, m)? {
             Run::Finished(v) => v,
-            Run::Unfinished(s) => return Ok(Run::Unfinished(s)),
+            Run::Unfinished(s) => {
+                issues.extend(denial_issues(i, &s.found));
+                return Ok(Run::Unfinished(s));
+            }
         };
         for witness in found {
             issues.push(ReadOnlyIssue::Denial { index: i, witness });
@@ -807,7 +838,10 @@ fn finish_for_instance(
     for (i, p) in spec.equalities.iter().enumerate() {
         let found = match matches_all(instance, p, m)? {
             Run::Finished(v) => v,
-            Run::Unfinished(s) => return Ok(Run::Unfinished(s)),
+            Run::Unfinished(s) => {
+                issues.extend(equality_issues(&spec.spec.equalities[i], i, &s.found));
+                return Ok(Run::Unfinished(s));
+            }
         };
         for witness in found {
             if let Err(l) = m.charge(Limit::Work, 1) {
@@ -830,19 +864,22 @@ fn finish_for_instance(
     Ok(Run::Finished(if issues.is_empty() {
         ReadOnlyFinish::Satisfied
     } else {
-        ReadOnlyFinish::Remaining(issues)
+        ReadOnlyFinish::Remaining(issues.clone())
     }))
 }
 fn independent_finish(
     rows: &[SymRow],
     spec: &CheckedReadOnlySpec,
-    mut issues: Vec<ReadOnlyIssue>,
+    issues: &mut Vec<ReadOnlyIssue>,
     m: &mut Meter,
 ) -> Result<Run<ReadOnlyFinish>, InputError> {
     for (i, p) in spec.denials.iter().enumerate() {
         let found = match independent_matches(rows, p, BTreeMap::new(), m)? {
             Run::Finished(v) => v,
-            Run::Unfinished(s) => return Ok(Run::Unfinished(s)),
+            Run::Unfinished(s) => {
+                issues.extend(denial_issues(i, &s.found));
+                return Ok(Run::Unfinished(s));
+            }
         };
         for witness in found {
             issues.push(ReadOnlyIssue::Denial { index: i, witness });
@@ -851,7 +888,10 @@ fn independent_finish(
     for (i, p) in spec.equalities.iter().enumerate() {
         let found = match independent_matches(rows, p, BTreeMap::new(), m)? {
             Run::Finished(v) => v,
-            Run::Unfinished(s) => return Ok(Run::Unfinished(s)),
+            Run::Unfinished(s) => {
+                issues.extend(equality_issues(&spec.spec.equalities[i], i, &s.found));
+                return Ok(Run::Unfinished(s));
+            }
         };
         for witness in found {
             if let Err(l) = m.charge(Limit::Work, 1) {
@@ -874,7 +914,7 @@ fn independent_finish(
     Ok(Run::Finished(if issues.is_empty() {
         ReadOnlyFinish::Satisfied
     } else {
-        ReadOnlyFinish::Remaining(issues)
+        ReadOnlyFinish::Remaining(issues.clone())
     }))
 }
 
@@ -961,6 +1001,7 @@ struct EqualityCandidate {
 /// created by earlier re-keying. The support includes prior substitutions.
 fn fd_candidate(
     occ: &[Occurrence],
+    seen: &mut Option<EqualityCandidate>,
     m: &mut Meter,
 ) -> Result<Run<Option<EqualityCandidate>>, InputError> {
     type CandidateOrder = (String, Value, String, Value, Value, Vec<u8>);
@@ -1025,6 +1066,7 @@ fn fd_candidate(
                         b,
                     };
                     if best.as_ref().is_none_or(|(old, _)| key < *old) {
+                        *seen = Some(candidate.clone());
                         best = Some((key, candidate));
                     }
                 }
@@ -1037,6 +1079,7 @@ fn fd_candidate(
 // occurrences, instead of using the producer's pairwise traversal.
 fn independent_fd(
     occ: &[Occurrence],
+    seen: &mut Option<EqualityCandidate>,
     m: &mut Meter,
 ) -> Result<Run<Option<EqualityCandidate>>, InputError> {
     type GroupedValue<'a> = (&'a Value, &'a BTreeSet<ReadOnlyOrigin>);
@@ -1086,6 +1129,16 @@ fn independent_fd(
                 if best.as_ref().is_none_or(|old| {
                     (&candidate.0, &candidate.1, &candidate.2) < (&old.0, &old.1, &old.2)
                 }) {
+                    *seen = Some(EqualityCandidate {
+                        cause: ReadOnlyEqualityCause::KeyFd {
+                            relation: relation.clone(),
+                            key: key.clone(),
+                            field: field.clone(),
+                            support: candidate.3.clone(),
+                        },
+                        a: candidate.0.clone(),
+                        b: candidate.1.clone(),
+                    });
                     best = Some(candidate);
                 }
             }
@@ -1134,6 +1187,7 @@ fn egd_candidate(
     occ: &[Occurrence],
     spec: &CheckedReadOnlySpec,
     independent: bool,
+    seen: &mut Option<EqualityCandidate>,
     m: &mut Meter,
 ) -> Result<Run<Option<EqualityCandidate>>, InputError> {
     let _instance_lease = if independent {
@@ -1206,6 +1260,7 @@ fn egd_candidate(
                 b,
             };
             if best.as_ref().is_none_or(|(old, _)| key < *old) {
+                *seen = Some(candidate.clone());
                 best = Some((key, candidate));
             }
         }
@@ -1290,12 +1345,213 @@ fn substitute(occ: &mut [Occurrence], from: &Value, to: &Value, event: u64) {
     }
 }
 
+/// What a run has established so far. A stop reports it.
+#[derive(Default)]
+struct Facts {
+    events: Vec<ReadOnlyEvent>,
+    /// An equality found and not yet applied, or the terminal clash.
+    equality: Option<EqualityCandidate>,
+    /// A violated rule body whose firing is not applied yet.
+    firing: Option<(D, Match)>,
+    issues: Vec<ReadOnlyIssue>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct DenialConstraintDoc {
+    kind: String,
+    body: Pattern,
+}
+impl WireDoc for DenialConstraintDoc {
+    const FORMAT: &'static str = "brix.world.constraint@1";
+}
+
+fn trigger_id(constraint: D, witness: &Match, pin: Pin) -> TriggerId {
+    TriggerId {
+        constraint,
+        binding: witness.bindings.clone(),
+        source: Some(pin),
+    }
+}
+
+fn contract_cause(cause: &ReadOnlyEqualityCause, schema: D, pin: Pin) -> Cause {
+    match cause {
+        ReadOnlyEqualityCause::KeyFd {
+            relation, field, ..
+        } => Cause::KeyFd {
+            relation: relation.clone(),
+            field: field.clone(),
+        },
+        ReadOnlyEqualityCause::PathEquation { equation, .. } => Cause::Equation {
+            schema,
+            equation: *equation,
+        },
+        ReadOnlyEqualityCause::Egd {
+            constraint,
+            witness,
+            ..
+        } => Cause::Trigger(trigger_id(*constraint, witness, pin)),
+    }
+}
+
+/// Two rigid values forced equal are a `Conflict`; an equality with a null is
+/// still an open `Unify`. The clash is scoped to the pinned goal that was
+/// chased, never to the original goal at large.
+fn report_equality(
+    known: &mut Known,
+    eq: &EqualityCandidate,
+    events: &[ReadOnlyEvent],
+    schema: D,
+    goal_ref: &Ref,
+    pin: Pin,
+) -> Result<(), InputError> {
+    let cause = contract_cause(&eq.cause, schema, pin);
+    let (Value::Const(a), Value::Const(b)) = (&eq.a, &eq.b) else {
+        known.obligation(Obligation::Unify {
+            cause,
+            a: eq.a.clone(),
+            b: eq.b.clone(),
+        });
+        return Ok(());
+    };
+    let (ReadOnlyEqualityCause::KeyFd { support, .. }
+    | ReadOnlyEqualityCause::PathEquation { support, .. }
+    | ReadOnlyEqualityCause::Egd { support, .. }) = &eq.cause;
+    let mut origins = Vec::new();
+    let mut numbers = BTreeSet::new();
+    let mut rows = Vec::new();
+    for origin in support {
+        numbers.insert(origin.event);
+        let from = match events.get(origin.event as usize) {
+            Some(ReadOnlyEvent::Keep { pin, row }) => {
+                rows.push(SourceRow {
+                    pin: *pin,
+                    id: row.clone(),
+                });
+                Cause::Frame {
+                    pin: *pin,
+                    row: row.clone(),
+                }
+            }
+            _ => Cause::Prior {
+                event: origin.event,
+            },
+        };
+        if !origins.contains(&from) {
+            origins.push(from);
+        }
+    }
+    if matches!(events.last(), Some(ReadOnlyEvent::Conflict { .. })) {
+        numbers.insert(events.len() as u64 - 1);
+    }
+    known.conflict(Conflict {
+        trigger: match &cause {
+            Cause::Trigger(id) => Some(id.clone()),
+            _ => None,
+        },
+        cause,
+        a: a.clone(),
+        b: b.clone(),
+        origins,
+        events: numbers,
+        support: source_set(rows)?,
+        scope: ConflictScope::UnderInputs {
+            goal: goal_ref.clone(),
+            target: pin,
+            bindings: Vec::new(),
+            adoptions: Vec::new(),
+        },
+    });
+    Ok(())
+}
+
+fn issue_obligation(
+    issue: &ReadOnlyIssue,
+    spec: &CheckedReadOnlySpec,
+    pin: Pin,
+) -> Result<Obligation, InputError> {
+    Ok(match issue {
+        ReadOnlyIssue::DanglingArrow {
+            source,
+            arrow,
+            target,
+        } => Obligation::Dangling {
+            row: source.clone(),
+            field: arrow.clone(),
+            target: target.clone(),
+        },
+        ReadOnlyIssue::Tgd { rule, witness } => Obligation::Tgd(trigger_id(*rule, witness, pin)),
+        ReadOnlyIssue::Denial { index, witness } => {
+            let id = doc_digest(&DenialConstraintDoc {
+                kind: "denial".into(),
+                body: spec.spec.denials[*index].clone(),
+            })?;
+            Obligation::Denial(trigger_id(id, witness, pin))
+        }
+        ReadOnlyIssue::Equality {
+            index,
+            witness,
+            a,
+            b,
+        } => {
+            let id = doc_digest(&EgdConstraintDoc {
+                kind: "egd".into(),
+                body: spec.spec.equalities[*index].clone(),
+            })?;
+            Obligation::Unify {
+                cause: Cause::Trigger(trigger_id(id, witness, pin)),
+                a: a.clone(),
+                b: b.clone(),
+            }
+        }
+    })
+}
+
+impl Facts {
+    fn report<T>(
+        self,
+        run: Run<T>,
+        spec: &CheckedReadOnlySpec,
+        goal_ref: &Ref,
+        pin: Pin,
+    ) -> Result<Run<T>, InputError> {
+        if matches!(run, Run::Finished(_)) {
+            return Ok(run);
+        }
+        let mut known = Known::default();
+        if let Some(eq) = &self.equality {
+            report_equality(&mut known, eq, &self.events, spec.catalogue, goal_ref, pin)?;
+        }
+        if let Some((rule, witness)) = &self.firing {
+            known.obligation(Obligation::Tgd(trigger_id(*rule, witness, pin)));
+        }
+        for issue in &self.issues {
+            known.obligation(issue_obligation(issue, spec, pin)?);
+        }
+        Ok(known.attach(run))
+    }
+}
+
 fn run(
     store: &PinnedStore,
     goal: &ReadOnlyGoal,
     spec: &CheckedReadOnlySpec,
     proposal: Option<&ReadOnlyLog>,
     engine: Engine,
+    m: &mut Meter,
+) -> Result<Run<ReadOnlyResult>, InputError> {
+    let mut facts = Facts::default();
+    let outcome = run_inner(store, goal, spec, proposal, engine, &mut facts, m)?;
+    let goal_ref = check_inputs(goal, spec)?;
+    facts.report(outcome, spec, &goal_ref, goal.pin)
+}
+
+fn run_inner(
+    store: &PinnedStore,
+    goal: &ReadOnlyGoal,
+    spec: &CheckedReadOnlySpec,
+    proposal: Option<&ReadOnlyLog>,
+    engine: Engine,
+    facts: &mut Facts,
     m: &mut Meter,
 ) -> Result<Run<ReadOnlyResult>, InputError> {
     let goal_ref = check_inputs(goal, spec)?;
@@ -1319,12 +1575,13 @@ fn run(
         Err(l) => return Ok(Run::Unfinished(stop(l, vec![]))),
     };
     let mut rows = ground_rows(store.catalogue(), verified.rows())?;
-    let mut events: Vec<ReadOnlyEvent> = verified
+    facts.events = verified
         .rows()
         .keys()
         .cloned()
         .map(|row| ReadOnlyEvent::Keep { pin: goal.pin, row })
         .collect();
+    let events = &mut facts.events;
     if proposal.is_some_and(|p| p.events.get(..events.len()) != Some(events.as_slice())) {
         return Err(InputError::new(
             "$.log.events",
@@ -1351,9 +1608,9 @@ fn run(
     let mut contradiction: Option<ReadOnlyFinish> = None;
     loop {
         let pending_fd = if proposal.is_some() {
-            independent_fd(&occurrences, m)?
+            independent_fd(&occurrences, &mut facts.equality, m)?
         } else {
-            fd_candidate(&occurrences, m)?
+            fd_candidate(&occurrences, &mut facts.equality, m)?
         };
         let fd = match pending_fd {
             Run::Finished(v) => v,
@@ -1381,6 +1638,7 @@ fn run(
                     &occurrences,
                     spec,
                     proposal.is_some(),
+                    &mut facts.equality,
                     m,
                 )? {
                     Run::Finished(v) => v,
@@ -1389,6 +1647,7 @@ fn run(
             }
         }
         if let Some(eq) = equality {
+            facts.equality = Some(eq.clone());
             let event = match (&eq.a, &eq.b) {
                 (Value::Const(a), Value::Const(b)) => ReadOnlyEvent::Conflict {
                     scope: ReadOnlyConflictScope {
@@ -1446,6 +1705,7 @@ fn run(
                     }
                     let from = if a == representative { b } else { a };
                     substitute(&mut occurrences, from, representative, events.len() as u64);
+                    facts.equality = None;
                 }
                 _ => unreachable!(),
             }
@@ -1453,9 +1713,9 @@ fn run(
             continue;
         }
         let candidate = if proposal.is_some() {
-            independent_next(&rows, spec, true, m)?
+            independent_next(&rows, spec, true, &mut facts.firing, m)?
         } else {
-            next_trigger(store.catalogue(), &rows, spec, engine, m)?
+            next_trigger(store.catalogue(), &rows, spec, engine, &mut facts.firing, m)?
         };
         let next = match candidate {
             Run::Finished(v) => v,
@@ -1479,6 +1739,7 @@ fn run(
         leases.push(occ_lease);
         occurrences.extend(staged_head(spec, &event, events.len() as u64)?);
         events.push(event);
+        facts.firing = None;
     }
     if proposal.is_some_and(|p| p.events.len() != events.len()) {
         return Err(InputError::new(
@@ -1489,14 +1750,14 @@ fn run(
     let finish = if let Some(contradiction) = contradiction {
         contradiction
     } else {
-        let issues = match references::missing_targets(store.catalogue(), &rows, m) {
-            Run::Finished(issues) => issues,
+        match references::missing_targets(store.catalogue(), &rows, &mut facts.issues, m) {
+            Run::Finished(()) => (),
             Run::Unfinished(s) => {
                 return Ok(scope_stop(Run::Unfinished(s), goal_ref, Phase::Finish));
             }
-        };
+        }
         let checked_finish = if proposal.is_some() {
-            independent_finish(&rows, spec, issues, m)?
+            independent_finish(&rows, spec, &mut facts.issues, m)?
         } else {
             if let Err(l) = m.charge(Limit::Work, 1 + rows.len() as u64) {
                 return Ok(Run::Unfinished(stop(l, vec![])));
@@ -1506,7 +1767,7 @@ fn run(
                 Err(l) => return Ok(Run::Unfinished(stop(l, vec![]))),
             };
             let instance = super::Instance::new(store.catalogue(), rows.clone())?;
-            finish_for_instance(&instance, spec, issues, m)?
+            finish_for_instance(&instance, spec, &mut facts.issues, m)?
         };
         match checked_finish {
             Run::Finished(v) => v,
@@ -1515,14 +1776,18 @@ fn run(
     };
     let log = ReadOnlyLog {
         goal: goal_ref,
-        events,
+        events: std::mem::take(&mut facts.events),
     };
-    let bytes = match encode_generated_doc(&log, m)? {
-        Run::Finished(bytes) => bytes,
-        Run::Unfinished(s) => return Ok(Run::Unfinished(s)),
+    let interrupted = match encode_generated_doc(&log, m)? {
+        Run::Finished(bytes) => m
+            .charge(Limit::Bytes, bytes.len() as u64)
+            .err()
+            .map(|l| stop(l, vec![])),
+        Run::Unfinished(s) => Some(s),
     };
-    if let Err(l) = m.charge(Limit::Bytes, bytes.len() as u64) {
-        return Ok(Run::Unfinished(stop(l, vec![])));
+    if let Some(s) = interrupted {
+        facts.events = log.events;
+        return Ok(Run::Unfinished(s));
     }
     Ok(Run::Finished(ReadOnlyResult {
         log,
@@ -1564,6 +1829,7 @@ fn check_goal_inner(
     store: &PinnedStore,
     goal: &ReadOnlyGoal,
     spec: &CheckedReadOnlySpec,
+    issues: &mut Vec<ReadOnlyIssue>,
     m: &mut Meter,
 ) -> Result<Run<ReadOnlyFinish>, InputError> {
     check_inputs(goal, spec)?;
@@ -1584,7 +1850,6 @@ fn check_goal_inner(
         Err(l) => return Ok(Run::Unfinished(stop(l, vec![]))),
     };
     let rows = ground_rows(store.catalogue(), verified.rows())?;
-    let mut issues = Vec::new();
     for rule in &spec.rules {
         let bodies = match independent_matches(&rows, &rule.body, BTreeMap::new(), m)? {
             Run::Finished(v) => v,
@@ -1620,9 +1885,8 @@ pub fn check_read_only_goal(
     m: &mut Meter,
 ) -> Result<Run<ReadOnlyFinish>, InputError> {
     let input = check_inputs(goal, spec)?;
-    Ok(scope_stop(
-        check_goal_inner(store, goal, spec, m)?,
-        input,
-        Phase::Finish,
-    ))
+    let mut facts = Facts::default();
+    let outcome = check_goal_inner(store, goal, spec, &mut facts.issues, m)?;
+    let outcome = facts.report(outcome, spec, &input, goal.pin)?;
+    Ok(scope_stop(outcome, input, Phase::Finish))
 }
