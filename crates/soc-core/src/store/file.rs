@@ -1571,8 +1571,11 @@ impl FileNodeStore {
             let idx_path = published.with_extension("idx");
             let mut sorted = pending.entries.clone();
             let idx_tmp = self.write_idx_tmp(&idx_path, &mut sorted, &chain, pending.format)?;
-            fs::rename(&pending.path, &published)?;
+            // Index first: readers discover packs by listing `.pack` files, so a
+            // pack must never be visible before the index they need to open it.
+            // An index without its pack is ignored.
             fs::rename(&idx_tmp, &idx_path)?;
+            fs::rename(&pending.path, &published)?;
             File::open(&self.objects_dir)?.sync_all()?;
             self.io.directories_synced.fetch_add(1, Ordering::Relaxed);
             if !state.root_synced {

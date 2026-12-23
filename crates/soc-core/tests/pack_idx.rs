@@ -347,3 +347,56 @@ fn lazy_read_only_open_defers_unneeded_index_validation_without_repairing() {
     );
     assert!(older_index.exists());
 }
+
+/// A pack must become visible only after its index: a reader that lists the
+/// directory between the two would find a pack it cannot open.
+#[test]
+fn a_concurrent_reader_never_lists_a_pack_without_its_index() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = TestDir::new("publish-order");
+    let mut writer = FileNodeStore::new(dir.path()).expect("open writer");
+    let absent = dig(u64::MAX);
+    let done = AtomicBool::new(false);
+    let (opened, failures) = std::thread::scope(|s| {
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                s.spawn(|| {
+                    let (mut opened, mut failures) = (0u32, Vec::new());
+                    while !done.load(Ordering::Acquire) {
+                        // An absent node makes the reader open every pack it listed.
+                        match FileNodeStore::open_read_only_lazy(dir.path())
+                            .map_err(|e| e.to_string())
+                            .and_then(|r| r.get_node(&absent).map_err(|e| format!("{e:?}")))
+                        {
+                            Ok(None) => opened += 1,
+                            Ok(Some(_)) => failures.push("found an absent node".to_string()),
+                            Err(e) => failures.push(e),
+                        }
+                    }
+                    (opened, failures)
+                })
+            })
+            .collect();
+        for i in 0..120u64 {
+            writer.put_node(dig(i), i.to_be_bytes().to_vec());
+            writer.flush().expect("flush");
+        }
+        done.store(true, Ordering::Release);
+        readers.into_iter().map(|r| r.join().expect("reader")).fold(
+            (0, Vec::new()),
+            |(n, mut all), (m, f)| {
+                all.extend(f);
+                (n + m, all)
+            },
+        )
+    });
+    assert!(opened > 0, "no reader ran while packs were published");
+    assert!(
+        failures.is_empty(),
+        "{} of {} concurrent reads failed, first: {}",
+        failures.len(),
+        failures.len() + opened as usize,
+        failures[0]
+    );
+}
