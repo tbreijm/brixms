@@ -39,6 +39,7 @@ pub mod state_cache;
 pub mod state_codec;
 pub mod state_store;
 pub mod transition_contract;
+pub mod transition_policy;
 pub mod transition_preview;
 pub mod types;
 pub mod upgrade;
