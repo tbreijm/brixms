@@ -1461,7 +1461,8 @@ pub enum ReadMode {
 
 pub use super::impact::classify::{DepIdentity, Deps, Locus, ReadRow, ReadSide, ScanRead};
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// An operator binding of one typed null class.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Bind {
     pub null: Null,
@@ -1585,19 +1586,223 @@ pub struct Conflict {
     pub scope: ConflictScope,
 }
 
-/// F3 obligation (minimal real shape): an open obligation carries the identity
-/// of what must still be done, so an interrupted run preserves it. `{}` is
-/// rejected.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(
-    tag = "kind",
-    content = "value",
-    rename_all = "snake_case",
-    deny_unknown_fields
-)]
+/// F3 `Head`: the image a required successor has to have.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Head {
+    pub exists: Map<Sort>,
+    pub rows: Map<Atom>,
+}
+
+/// F4 `Role`: the existing proof-gate role already has the declared wire form.
+pub use super::transition_preview::proof_gate::ProofGateRole as Role;
+
+mod digest_vec {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(v: &[D], s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(v.iter().map(D::to_hex))
+    }
+
+    pub fn deserialize<'de, De: Deserializer<'de>>(de: De) -> Result<Vec<D>, De::Error> {
+        Vec::<String>::deserialize(de)?
+            .iter()
+            .map(|t| parse_digest_hex(t).map_err(serde::de::Error::custom))
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+// Mirrors `Obligation`, so it inherits its variant sizes.
+#[allow(clippy::large_enum_variant)]
+enum ObligationWire {
+    Tgd {
+        value: TriggerId,
+    },
+    Unify {
+        cause: Cause,
+        a: Value,
+        b: Value,
+    },
+    Egd {
+        value: Conflict,
+    },
+    Denial {
+        value: TriggerId,
+    },
+    Frame {
+        value: SourceRow,
+    },
+    Dangling {
+        row: RowKey,
+        field: String,
+        target: RowKey,
+    },
+    Retire {
+        value: Id,
+    },
+    Successor {
+        old: SourceRow,
+        required: Head,
+    },
+    Binding {
+        null: Null,
+        uses: Vec<RowKey>,
+    },
+    ForeignEdit {
+        value: Id,
+    },
+    Gate {
+        name: String,
+        #[serde(deserialize_with = "required_option")]
+        subject: Option<Id>,
+        role: Role,
+    },
+    Premise {
+        name: String,
+        scope: String,
+    },
+    Unit {
+        reason: String,
+        #[serde(with = "wire_set_ord")]
+        rows: Set<Id>,
+    },
+    FutureParent {
+        template: Ref,
+        #[serde(with = "digest_vec")]
+        prerequisite_steps: Vec<D>,
+        slot: String,
+    },
+}
+
+/// F3 obligation: what still has to be done, with the identity needed to
+/// resume or report it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "ObligationWire", into = "ObligationWire")]
+// The contract declares `Egd(Conflict)` by value.
+#[allow(clippy::large_enum_variant)]
 pub enum Obligation {
+    Tgd(TriggerId),
+    Unify {
+        cause: Cause,
+        a: Value,
+        b: Value,
+    },
+    Egd(Conflict),
+    Denial(TriggerId),
+    Frame(SourceRow),
+    Dangling {
+        row: RowKey,
+        field: String,
+        target: RowKey,
+    },
     /// The named row still has to be retired.
     Retire(Id),
+    Successor {
+        old: SourceRow,
+        required: Head,
+    },
+    Binding {
+        null: Null,
+        uses: Vec<RowKey>,
+    },
+    ForeignEdit(Id),
+    Gate {
+        name: String,
+        subject: Option<Id>,
+        role: Role,
+    },
+    Premise {
+        name: String,
+        scope: String,
+    },
+    Unit {
+        reason: String,
+        rows: Set<Id>,
+    },
+    /// The expansion needs an unallocated pin in a `Fresh` key.
+    FutureParent {
+        template: Ref,
+        prerequisite_steps: Vec<D>,
+        slot: String,
+    },
+}
+
+impl From<ObligationWire> for Obligation {
+    fn from(value: ObligationWire) -> Self {
+        match value {
+            ObligationWire::Tgd { value } => Self::Tgd(value),
+            ObligationWire::Unify { cause, a, b } => Self::Unify { cause, a, b },
+            ObligationWire::Egd { value } => Self::Egd(value),
+            ObligationWire::Denial { value } => Self::Denial(value),
+            ObligationWire::Frame { value } => Self::Frame(value),
+            ObligationWire::Dangling { row, field, target } => {
+                Self::Dangling { row, field, target }
+            }
+            ObligationWire::Retire { value } => Self::Retire(value),
+            ObligationWire::Successor { old, required } => Self::Successor { old, required },
+            ObligationWire::Binding { null, uses } => Self::Binding { null, uses },
+            ObligationWire::ForeignEdit { value } => Self::ForeignEdit(value),
+            ObligationWire::Gate {
+                name,
+                subject,
+                role,
+            } => Self::Gate {
+                name,
+                subject,
+                role,
+            },
+            ObligationWire::Premise { name, scope } => Self::Premise { name, scope },
+            ObligationWire::Unit { reason, rows } => Self::Unit { reason, rows },
+            ObligationWire::FutureParent {
+                template,
+                prerequisite_steps,
+                slot,
+            } => Self::FutureParent {
+                template,
+                prerequisite_steps,
+                slot,
+            },
+        }
+    }
+}
+
+impl From<Obligation> for ObligationWire {
+    fn from(value: Obligation) -> Self {
+        match value {
+            Obligation::Tgd(value) => Self::Tgd { value },
+            Obligation::Unify { cause, a, b } => Self::Unify { cause, a, b },
+            Obligation::Egd(value) => Self::Egd { value },
+            Obligation::Denial(value) => Self::Denial { value },
+            Obligation::Frame(value) => Self::Frame { value },
+            Obligation::Dangling { row, field, target } => Self::Dangling { row, field, target },
+            Obligation::Retire(value) => Self::Retire { value },
+            Obligation::Successor { old, required } => Self::Successor { old, required },
+            Obligation::Binding { null, uses } => Self::Binding { null, uses },
+            Obligation::ForeignEdit(value) => Self::ForeignEdit { value },
+            Obligation::Gate {
+                name,
+                subject,
+                role,
+            } => Self::Gate {
+                name,
+                subject,
+                role,
+            },
+            Obligation::Premise { name, scope } => Self::Premise { name, scope },
+            Obligation::Unit { reason, rows } => Self::Unit { reason, rows },
+            Obligation::FutureParent {
+                template,
+                prerequisite_steps,
+                slot,
+            } => Self::FutureParent {
+                template,
+                prerequisite_steps,
+                slot,
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

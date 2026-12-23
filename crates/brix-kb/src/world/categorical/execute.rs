@@ -22,8 +22,8 @@ use super::plot::{
 };
 use super::{scan_at, PinnedStore};
 use crate::world::transition_contract::{
-    doc_digest, doc_ref, encode_doc, Atom, Const, Cursor, InputError, Limit, Meter, Null, Phase,
-    Pin, Ref, Run, Stop, Term, WireDoc, WorkScope, WorldIds, D,
+    doc_digest, doc_ref, encode_doc, Atom, Const, Cursor, InputError, Limit, Meter, Phase, Pin,
+    Ref, Run, Stop, Term, WireDoc, WorkScope, WorldIds, D,
 };
 use crate::world::transition_preview::proof_publication::{
     v2::{self, Purpose, StepDto},
@@ -77,13 +77,7 @@ impl From<PreviewError> for ExecError {
     }
 }
 
-/// An operator binding of one typed null class.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Bind {
-    pub null: Null,
-    pub value: Const,
-}
+pub use crate::world::transition_contract::Bind;
 
 /// What the operator or job expects: one canonical assignment per class.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

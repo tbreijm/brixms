@@ -1106,3 +1106,249 @@ fn set_u64_sorts_by_canonical_json_bytes_not_numerically() {
         set
     );
 }
+
+// ---------------------------------------------------------------------------
+// F3 obligations
+// ---------------------------------------------------------------------------
+
+fn id(relation: &str, key: &str) -> Id {
+    Id {
+        relation: s(relation),
+        key: s(key),
+    }
+}
+
+fn a_null() -> Null {
+    Null {
+        sort: attr_sort(Attr::Str),
+        birth: d(9),
+    }
+}
+
+fn a_trigger(source: Option<Pin>) -> TriggerId {
+    TriggerId {
+        constraint: d(3),
+        binding: BTreeMap::from([(s("x"), Value::Null(a_null()))]),
+        source,
+    }
+}
+
+fn a_source_row() -> SourceRow {
+    SourceRow {
+        pin: pin(2),
+        id: id("R", "k"),
+    }
+}
+
+fn a_ref() -> Ref {
+    Ref {
+        format: s("brix.world.template@1"),
+        digest: d(4),
+    }
+}
+
+fn a_conflict() -> Conflict {
+    Conflict {
+        cause: Cause::Trigger(a_trigger(None)),
+        trigger: Some(a_trigger(Some(pin(3)))),
+        a: Const::str("a"),
+        b: Const::str("b"),
+        origins: vec![Cause::Frame {
+            pin: pin(1),
+            row: id("R", "k"),
+        }],
+        events: BTreeSet::from([2, 10]),
+        support: vec![a_source_row()],
+        scope: ConflictScope::UnderInputs {
+            goal: a_ref(),
+            target: pin(4),
+            bindings: vec![Bind {
+                null: a_null(),
+                value: Const::str("a"),
+            }],
+            adoptions: vec![a_ref()],
+        },
+    }
+}
+
+/// One obligation per contract variant, with a second `Gate` whose subject is
+/// null.
+fn every_obligation() -> Vec<Obligation> {
+    let gate = |subject| Obligation::Gate {
+        name: s("g"),
+        subject,
+        role: Role::Integrity,
+    };
+    vec![
+        Obligation::Tgd(a_trigger(None)),
+        Obligation::Unify {
+            cause: Cause::Prior { event: 1 },
+            a: Value::Null(a_null()),
+            b: Value::Const(Const::str("v")),
+        },
+        Obligation::Egd(a_conflict()),
+        Obligation::Denial(a_trigger(Some(pin(1)))),
+        Obligation::Frame(a_source_row()),
+        Obligation::Dangling {
+            row: row_key("A", "a"),
+            field: s("b"),
+            target: row_key("B", "b"),
+        },
+        Obligation::Retire(id("R", "k")),
+        Obligation::Successor {
+            old: a_source_row(),
+            required: Head {
+                exists: BTreeMap::from([(s("z"), key_sort("Person"))]),
+                rows: BTreeMap::from([(s("a"), atom())]),
+            },
+        },
+        Obligation::Binding {
+            null: a_null(),
+            uses: vec![row_key("B", "b"), row_key("A", "a")],
+        },
+        Obligation::ForeignEdit(id("R", "k")),
+        gate(Some(id("R", "k"))),
+        gate(None),
+        Obligation::Premise {
+            name: s("p"),
+            scope: s("unit"),
+        },
+        Obligation::Unit {
+            reason: s("cycle"),
+            rows: BTreeSet::from([id("B", "a"), id("A", "z")]),
+        },
+        Obligation::FutureParent {
+            template: a_ref(),
+            prerequisite_steps: vec![d(8), d(7)],
+            slot: s("s1"),
+        },
+    ]
+}
+
+fn admits(v: &serde_json::Value) -> bool {
+    decode_admit::<Obligation>(&serde_json::to_vec(v).unwrap(), &limits()).is_ok()
+}
+
+#[test]
+fn every_obligation_round_trips() {
+    for o in every_obligation() {
+        round_trip(&o);
+    }
+    round_trip(&Head {
+        exists: BTreeMap::new(),
+        rows: BTreeMap::new(),
+    });
+    assert_eq!(
+        String::from_utf8(canonical_json(&Obligation::Retire(id("R", "k"))).unwrap()).unwrap(),
+        r#"{"kind":"retire","value":{"key":"k","relation":"R"}}"#
+    );
+}
+
+#[test]
+fn obligation_fields_are_exact() {
+    for o in every_obligation() {
+        let v = serde_json::to_value(&o).unwrap();
+        assert!(admits(&v), "{v}");
+        for (name, bad) in field_mutations(&v, false) {
+            assert!(!admits(&bad), "{name} admitted: {bad}");
+        }
+    }
+    assert!(!admits(&serde_json::json!({})));
+    assert!(!admits(
+        &serde_json::json!({"kind":"later","value":{"relation":"R","key":"k"}})
+    ));
+    let mut gate = serde_json::to_value(Obligation::Gate {
+        name: s("g"),
+        subject: None,
+        role: Role::Authorization,
+    })
+    .unwrap();
+    assert!(gate.as_object().unwrap().contains_key("subject"));
+    assert!(admits(&gate));
+    gate["role"] = serde_json::json!({"authorization":null});
+    assert!(!admits(&gate));
+}
+
+/// Obligations embedded in other documents are also read with plain serde, so
+/// the derives have to be strict without the admission re-encoding check.
+#[test]
+fn obligation_serde_is_strict_on_its_own() {
+    let plain = |text: &str| serde_json::from_str::<Obligation>(text).is_ok();
+    assert!(plain(
+        r#"{"kind":"gate","name":"g","role":"integrity","subject":null}"#
+    ));
+    assert!(!plain(r#"{"kind":"gate","name":"g","role":"integrity"}"#));
+    assert!(!plain(
+        r#"{"kind":"gate","name":"g","role":"integrity","subject":null,"zzz":1}"#
+    ));
+    assert!(!plain(
+        r#"{"kind":"unit","reason":"r","rows":[{"key":"k","relation":"R"},{"key":"k","relation":"R"}]}"#
+    ));
+    assert!(serde_json::from_str::<Head>(r#"{"exists":{},"rows":{},"zzz":1}"#).is_err());
+}
+
+#[test]
+fn unit_rows_are_a_set_in_relation_key_order() {
+    let canonical = r#"{"kind":"unit","reason":"r","rows":[{"key":"z","relation":"A"},{"key":"a","relation":"B"}]}"#;
+    let reversed = r#"{"kind":"unit","reason":"r","rows":[{"key":"a","relation":"B"},{"key":"z","relation":"A"}]}"#;
+    let duplicate = r#"{"kind":"unit","reason":"r","rows":[{"key":"z","relation":"A"},{"key":"z","relation":"A"}]}"#;
+    let admitted: Obligation = decode_admit(reversed.as_bytes(), &limits()).unwrap();
+    assert_eq!(canonical_json(&admitted).unwrap(), canonical.as_bytes());
+    assert!(decode_canonical::<Obligation>(canonical.as_bytes(), &limits()).is_ok());
+    assert!(decode_canonical::<Obligation>(reversed.as_bytes(), &limits()).is_err());
+    assert!(decode_admit::<Obligation>(duplicate.as_bytes(), &limits()).is_err());
+}
+
+#[test]
+fn stop_carries_every_obligation() {
+    let stop = Stop {
+        limit: Limit::Work,
+        checkpoint: None,
+        outstanding: every_obligation(),
+        contradicted: vec![a_conflict()],
+        found: vec![],
+        unsearched: vec![],
+    };
+    round_trip(&stop);
+}
+
+/// Every copy of `v` with one declared field removed or one unknown field
+/// added, at any depth. Objects under `binding`, `exists`, `fields` and a
+/// `rows` object are maps: their keys are data, so only their values mutate.
+fn field_mutations(v: &serde_json::Value, is_map: bool) -> Vec<(String, serde_json::Value)> {
+    use serde_json::Value as J;
+    let mut out = Vec::new();
+    match v {
+        J::Object(o) => {
+            if !is_map {
+                for k in o.keys() {
+                    let mut m = o.clone();
+                    m.remove(k);
+                    out.push((format!("-{k}"), J::Object(m)));
+                }
+                let mut m = o.clone();
+                m.insert("zzz".into(), J::Null);
+                out.push(("+zzz".into(), J::Object(m)));
+            }
+            for (k, child) in o {
+                let map = !is_map && matches!(k.as_str(), "binding" | "exists" | "rows" | "fields");
+                for (name, changed) in field_mutations(child, map) {
+                    let mut m = o.clone();
+                    m.insert(k.clone(), changed);
+                    out.push((format!("{k}.{name}"), J::Object(m)));
+                }
+            }
+        }
+        J::Array(items) => {
+            for (i, child) in items.iter().enumerate() {
+                for (name, changed) in field_mutations(child, false) {
+                    let mut a = items.clone();
+                    a[i] = changed;
+                    out.push((format!("{i}.{name}"), J::Array(a)));
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}

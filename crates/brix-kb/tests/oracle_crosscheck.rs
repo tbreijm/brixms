@@ -1489,3 +1489,496 @@ fn fresh_arrow_slot_round_trips_and_resolves() {
         key: s("anew")
     }));
 }
+
+// ---------------------------------------------------------------------------
+// F3 obligations
+// ---------------------------------------------------------------------------
+
+const BETA: Limits = Limits::BETA1;
+
+fn od(b: u8) -> om::Digest32 {
+    [b; 32]
+}
+
+fn pd(b: u8) -> brix_canon::Digest {
+    brix_canon::Digest::from_bytes([b; 32])
+}
+
+fn opin(seq: u64) -> om::Pin {
+    om::Pin {
+        manifest_digest: od(1),
+        revision_seq: seq,
+        revision_digest: od(2),
+    }
+}
+
+fn ppin(seq: u64) -> tc::Pin {
+    tc::Pin {
+        manifest_digest: pd(1),
+        revision_seq: seq,
+        revision_digest: pd(2),
+    }
+}
+
+fn oid(r: &str, k: &str) -> om::Id {
+    om::Id {
+        relation: s(r),
+        key: s(k),
+    }
+}
+
+fn pid(r: &str, k: &str) -> tc::Id {
+    tc::Id {
+        relation: s(r),
+        key: s(k),
+    }
+}
+
+fn oconst(t: &str) -> om::Const {
+    om::Const {
+        sort: at(om::Attr::Str),
+        text: s(t),
+    }
+}
+
+fn onull() -> om::Null {
+    om::Null {
+        sort: at(om::Attr::Str),
+        birth: od(9),
+    }
+}
+
+fn pnull() -> tc::Null {
+    tc::Null {
+        sort: tc::Sort::Attr { ty: tc::Attr::Str },
+        birth: pd(9),
+    }
+}
+
+fn okey(r: &str, k: &str) -> om::RowKey {
+    om::RowKey {
+        relation: s(r),
+        key: om::Value::Const(om::Const {
+            sort: ks(r),
+            text: s(k),
+        }),
+    }
+}
+
+fn pkey(r: &str, k: &str) -> tc::RowKey {
+    tc::RowKey {
+        relation: s(r),
+        key: tc::Value::Const(tc::Const::key(r, k)),
+    }
+}
+
+fn oref() -> om::Ref {
+    om::Ref {
+        format: s("f"),
+        digest: od(4),
+    }
+}
+
+fn pref() -> tc::Ref {
+    tc::Ref {
+        format: s("f"),
+        digest: pd(4),
+    }
+}
+
+fn otrigger(source: Option<om::Pin>) -> om::TriggerId {
+    om::TriggerId {
+        constraint: od(3),
+        binding: BTreeMap::from([(s("x"), om::Value::Null(onull()))]),
+        source,
+    }
+}
+
+fn ptrigger(source: Option<tc::Pin>) -> tc::TriggerId {
+    tc::TriggerId {
+        constraint: pd(3),
+        binding: BTreeMap::from([(s("x"), tc::Value::Null(pnull()))]),
+        source,
+    }
+}
+
+fn osource(k: &str) -> om::SourceRow {
+    om::SourceRow {
+        pin: opin(2),
+        id: oid("R", k),
+    }
+}
+
+fn psource(k: &str) -> tc::SourceRow {
+    tc::SourceRow {
+        pin: ppin(2),
+        id: pid("R", k),
+    }
+}
+
+fn causes() -> Vec<(om::Cause, tc::Cause)> {
+    vec![
+        (
+            om::Cause::Frame {
+                pin: opin(1),
+                row: oid("R", "k"),
+            },
+            tc::Cause::Frame {
+                pin: ppin(1),
+                row: pid("R", "k"),
+            },
+        ),
+        (
+            om::Cause::Trigger(otrigger(None)),
+            tc::Cause::Trigger(ptrigger(None)),
+        ),
+        (
+            om::Cause::KeyFd {
+                relation: s("R"),
+                field: s("f"),
+            },
+            tc::Cause::KeyFd {
+                relation: s("R"),
+                field: s("f"),
+            },
+        ),
+        (
+            om::Cause::Equation {
+                schema: od(5),
+                equation: od(6),
+            },
+            tc::Cause::Equation {
+                schema: pd(5),
+                equation: pd(6),
+            },
+        ),
+        (om::Cause::Prior { event: 7 }, tc::Cause::Prior { event: 7 }),
+        (
+            om::Cause::SourceObligation { obligation: oref() },
+            tc::Cause::SourceObligation { obligation: pref() },
+        ),
+    ]
+}
+
+fn oconflict(scope: om::ConflictScope) -> om::Conflict {
+    om::Conflict {
+        cause: om::Cause::Prior { event: 7 },
+        trigger: Some(otrigger(Some(opin(3)))),
+        a: oconst("a"),
+        b: oconst("b"),
+        origins: causes().into_iter().map(|(o, _)| o).collect(),
+        // Deliberately not in wire order.
+        events: vec![2, 10],
+        support: vec![osource("z"), osource("a")],
+        scope,
+    }
+}
+
+fn pconflict(scope: tc::ConflictScope) -> tc::Conflict {
+    tc::Conflict {
+        cause: tc::Cause::Prior { event: 7 },
+        trigger: Some(ptrigger(Some(ppin(3)))),
+        a: tc::Const::str("a"),
+        b: tc::Const::str("b"),
+        origins: causes().into_iter().map(|(_, p)| p).collect(),
+        events: [2, 10].into_iter().collect(),
+        support: vec![psource("z"), psource("a")],
+        scope,
+    }
+}
+
+fn under_inputs() -> (om::ConflictScope, tc::ConflictScope) {
+    (
+        om::ConflictScope::UnderInputs {
+            goal: oref(),
+            target: opin(4),
+            bindings: vec![om::Bind {
+                null: onull(),
+                value: oconst("a"),
+            }],
+            adoptions: vec![oref()],
+        },
+        tc::ConflictScope::UnderInputs {
+            goal: pref(),
+            target: ppin(4),
+            bindings: vec![tc::Bind {
+                null: pnull(),
+                value: tc::Const::str("a"),
+            }],
+            adoptions: vec![pref()],
+        },
+    )
+}
+
+fn obligation_pairs() -> Vec<(om::Obligation, tc::Obligation)> {
+    use om::Obligation as O;
+    use tc::Obligation as P;
+    let ogate = |subject| O::Gate {
+        name: s("g"),
+        subject,
+        role: om::Role::Authorization,
+    };
+    let pgate = |subject| P::Gate {
+        name: s("g"),
+        subject,
+        role: tc::Role::Authorization,
+    };
+    let head_atom = om::Atom {
+        relation: s("B"),
+        key: om::Term::Var(s("z")),
+        fields: BTreeMap::from([(s("s"), om::Term::Const(oconst("v")))]),
+    };
+    let phead_atom = tc::Atom {
+        relation: s("B"),
+        key: tc::Term::Var(s("z")),
+        fields: BTreeMap::from([(s("s"), tc::Term::Const(tc::Const::str("v")))]),
+    };
+    let (oscope, pscope) = under_inputs();
+    vec![
+        (O::Tgd(otrigger(None)), P::Tgd(ptrigger(None))),
+        (
+            O::Unify {
+                cause: om::Cause::Prior { event: 1 },
+                a: om::Value::Null(onull()),
+                b: om::Value::Const(oconst("v")),
+            },
+            P::Unify {
+                cause: tc::Cause::Prior { event: 1 },
+                a: tc::Value::Null(pnull()),
+                b: tc::Value::Const(tc::Const::str("v")),
+            },
+        ),
+        (
+            O::Egd(Box::new(oconflict(oscope))),
+            P::Egd(pconflict(pscope)),
+        ),
+        (
+            O::Egd(Box::new(oconflict(om::ConflictScope::OriginalGoal))),
+            P::Egd(pconflict(tc::ConflictScope::OriginalGoal)),
+        ),
+        (
+            O::Denial(otrigger(Some(opin(1)))),
+            P::Denial(ptrigger(Some(ppin(1)))),
+        ),
+        (O::Frame(osource("k")), P::Frame(psource("k"))),
+        (
+            O::Dangling {
+                row: okey("A", "a"),
+                field: s("b"),
+                target: okey("B", "b"),
+            },
+            P::Dangling {
+                row: pkey("A", "a"),
+                field: s("b"),
+                target: pkey("B", "b"),
+            },
+        ),
+        (O::Retire(oid("R", "k")), P::Retire(pid("R", "k"))),
+        (
+            O::Successor {
+                old: osource("k"),
+                required: om::Head {
+                    exists: BTreeMap::from([(s("z"), ks("B"))]),
+                    rows: BTreeMap::from([(s("h"), head_atom)]),
+                },
+            },
+            P::Successor {
+                old: psource("k"),
+                required: tc::Head {
+                    exists: BTreeMap::from([(s("z"), tc::Sort::Key { relation: s("B") })]),
+                    rows: BTreeMap::from([(s("h"), phead_atom)]),
+                },
+            },
+        ),
+        (
+            O::Binding {
+                null: onull(),
+                uses: vec![okey("B", "b"), okey("A", "a")],
+            },
+            P::Binding {
+                null: pnull(),
+                uses: vec![pkey("B", "b"), pkey("A", "a")],
+            },
+        ),
+        (O::ForeignEdit(oid("R", "k")), P::ForeignEdit(pid("R", "k"))),
+        (ogate(Some(oid("R", "k"))), pgate(Some(pid("R", "k")))),
+        (ogate(None), pgate(None)),
+        (
+            O::Premise {
+                name: s("p"),
+                scope: s("unit"),
+            },
+            P::Premise {
+                name: s("p"),
+                scope: s("unit"),
+            },
+        ),
+        (
+            O::Unit {
+                reason: s("cycle"),
+                rows: vec![oid("B", "a"), oid("A", "z")],
+            },
+            P::Unit {
+                reason: s("cycle"),
+                rows: [pid("B", "a"), pid("A", "z")].into_iter().collect(),
+            },
+        ),
+        (
+            O::FutureParent {
+                template: oref(),
+                prerequisite_steps: vec![od(8), od(7)],
+                slot: s("s1"),
+            },
+            P::FutureParent {
+                template: pref(),
+                prerequisite_steps: vec![pd(8), pd(7)],
+                slot: s("s1"),
+            },
+        ),
+    ]
+}
+
+fn oracle_admits(bytes: &[u8]) -> bool {
+    parse(bytes, &BETA).is_ok_and(|j| om::dec_obligation(&j, "$").is_ok())
+}
+
+fn prod_admits(bytes: &[u8]) -> bool {
+    tc::decode_admit::<tc::Obligation>(bytes, &tc::WireLimits::V1).is_ok()
+}
+
+#[test]
+fn obligation_bytes_agree_for_every_variant() {
+    for (oracle, prod) in obligation_pairs() {
+        let bytes = canon(&om::enc_obligation(&oracle));
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        assert_eq!(tc::canonical_json(&prod).unwrap(), bytes, "{text}");
+        let read: tc::Obligation = tc::decode_canonical(&bytes, &tc::WireLimits::V1).expect(&text);
+        // Set members stored in a `Vec` are normalized on admission.
+        assert_eq!(tc::canonical_json(&read).unwrap(), bytes, "{text}");
+        let again = om::dec_obligation(&parse(&bytes, &BETA).unwrap(), "$").expect(&text);
+        assert_eq!(canon(&om::enc_obligation(&again)), bytes, "{text}");
+    }
+}
+
+#[test]
+fn obligation_malformed_inputs_are_rejected_by_both() {
+    let mut bad: Vec<Vec<u8>> = vec![
+        b"{}".to_vec(),
+        br#"{"kind":"later","value":{"key":"k","relation":"R"}}"#.to_vec(),
+        br#"{"kind":"retire","kind":"retire","value":{"key":"k","relation":"R"}}"#.to_vec(),
+        br#"{"kind":"unit","reason":"r","rows":[{"key":"k","relation":"R"},{"key":"k","relation":"R"}]}"#.to_vec(),
+        br#"{"kind":"gate","name":"g","role":"owner","subject":null}"#.to_vec(),
+        br#"{"kind":"gate","name":"g","role":"integrity"}"#.to_vec(),
+    ];
+    for (oracle, _) in obligation_pairs() {
+        let bytes = canon(&om::enc_obligation(&oracle));
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        for (_, changed) in field_mutations(&v, false) {
+            bad.push(serde_json::to_vec(&changed).unwrap());
+        }
+    }
+    // Duplicate members of the two sets inside a conflict.
+    let (oracle, _) = &obligation_pairs()[2];
+    let v: serde_json::Value = serde_json::from_slice(&canon(&om::enc_obligation(oracle))).unwrap();
+    for set in ["events", "support"] {
+        let mut dup = v.clone();
+        let members = dup["value"][set].as_array_mut().unwrap();
+        members.push(members[0].clone());
+        bad.push(serde_json::to_vec(&dup).unwrap());
+    }
+    for bytes in bad {
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(!oracle_admits(&bytes), "oracle admitted {text}");
+        assert!(!prod_admits(&bytes), "production admitted {text}");
+    }
+}
+
+#[test]
+fn obligation_literal_vectors() {
+    let z = |b: &str| b.repeat(32);
+    let cases = [
+        (
+            0,
+            format!(
+                r#"{{"kind":"tgd","value":{{"binding":{{"x":{{"kind":"null","value":{{"birth":"{}","sort":{{"kind":"attr","ty":"str"}}}}}}}},"constraint":"{}","source":null}}}}"#,
+                z("09"),
+                z("03")
+            ),
+        ),
+        (
+            12,
+            s(r#"{"kind":"gate","name":"g","role":"authorization","subject":null}"#),
+        ),
+        (
+            15,
+            format!(
+                r#"{{"kind":"future_parent","prerequisite_steps":["{}","{}"],"slot":"s1","template":{{"digest":"{}","format":"f"}}}}"#,
+                z("08"),
+                z("07"),
+                z("04")
+            ),
+        ),
+    ];
+    let pairs = obligation_pairs();
+    for (i, want) in cases {
+        let (oracle, prod) = &pairs[i];
+        assert_eq!(canon(&om::enc_obligation(oracle)), want.as_bytes());
+        assert_eq!(tc::canonical_json(prod).unwrap(), want.as_bytes());
+    }
+}
+
+#[test]
+fn template_obligation_is_the_contract_obligation() {
+    use brix_kb::world::categorical::template_plot::TemplateObligation;
+    let (oracle, _) = &obligation_pairs()[15];
+    let prod = TemplateObligation::FutureParent {
+        template: pref(),
+        prerequisite_steps: vec![pd(8), pd(7)],
+        slot: s("s1"),
+    };
+    assert_eq!(
+        tc::canonical_json(&prod).unwrap(),
+        canon(&om::enc_obligation(oracle))
+    );
+}
+
+/// Every copy of `v` with one declared field removed or one unknown field
+/// added, at any depth. Objects under `binding`, `exists`, `fields` and a
+/// `rows` object are maps: their keys are data, so only their values mutate.
+fn field_mutations(v: &serde_json::Value, is_map: bool) -> Vec<(String, serde_json::Value)> {
+    use serde_json::Value as J;
+    let mut out = Vec::new();
+    match v {
+        J::Object(o) => {
+            if !is_map {
+                for k in o.keys() {
+                    let mut m = o.clone();
+                    m.remove(k);
+                    out.push((format!("-{k}"), J::Object(m)));
+                }
+                let mut m = o.clone();
+                m.insert("zzz".into(), J::Null);
+                out.push(("+zzz".into(), J::Object(m)));
+            }
+            for (k, child) in o {
+                let map = !is_map && matches!(k.as_str(), "binding" | "exists" | "rows" | "fields");
+                for (name, changed) in field_mutations(child, map) {
+                    let mut m = o.clone();
+                    m.insert(k.clone(), changed);
+                    out.push((format!("{k}.{name}"), J::Object(m)));
+                }
+            }
+        }
+        J::Array(items) => {
+            for (i, child) in items.iter().enumerate() {
+                for (name, changed) in field_mutations(child, false) {
+                    let mut a = items.clone();
+                    a[i] = changed;
+                    out.push((format!("{i}.{name}"), J::Array(a)));
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
