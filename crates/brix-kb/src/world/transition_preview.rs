@@ -448,7 +448,7 @@ fn validate_rule(schema: &Schema, rule: &Rule) -> Result<(), PreviewError> {
     Ok(())
 }
 
-fn result_digest(rows: &Rows, schema: &Schema) -> Digest {
+pub(in crate::world) fn result_digest(rows: &Rows, schema: &Schema) -> Digest {
     let mut writer = CanonWriter::new();
     writer.write_tag("brix.world.transition.logical-result@1");
     writer.write_uint(rows.len() as u64);

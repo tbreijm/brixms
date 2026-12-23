@@ -38,7 +38,8 @@ use brix_kb::world::impact::classify::Extractors;
 use brix_kb::world::impact::delta::{verify_delta, VerifiedEdge};
 use brix_kb::world::impact::transport::{
     impact, impact_edge, recheck_at_with, recheck_proposed_gate_at, recheck_read_finish_at,
-    ClaimRef, ClaimSource, EdgeImpact, Inventory, InventoryScope, Recheck, RecheckTarget,
+    record_deps_at, ClaimRef, ClaimSource, EdgeImpact, Inventory, InventoryScope, Recheck,
+    RecheckTarget,
 };
 use brix_kb::world::projection::{
     resolve_projection_inventory, verify_projection, ProjectionMap, ProjectionReceipt,
@@ -860,6 +861,10 @@ fn cmd_independence(cx: &mut Cx) -> Result<Out, Fail> {
 struct ClaimFile {
     #[serde(default)]
     inventories: Vec<ClaimInventory>,
+    /// Directory of retained dependency records, one `<digest>.json` per
+    /// record; a relative path is taken from the claims file's directory.
+    #[serde(default)]
+    records: Option<PathBuf>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -869,11 +874,15 @@ struct ClaimInventory {
     inventory: Inventory,
 }
 
-struct FileClaims(Vec<ClaimInventory>);
+#[derive(Default)]
+struct FileClaims {
+    inventories: Vec<ClaimInventory>,
+    records: Option<PathBuf>,
+}
 
 impl ClaimSource for FileClaims {
     fn inventory(&self, at: &Point) -> Inventory {
-        self.0
+        self.inventories
             .iter()
             .find(|c| &c.at == at)
             .map(|c| c.inventory.clone())
@@ -887,18 +896,37 @@ impl ClaimSource for FileClaims {
     fn retained_deps(&self, c: &ClaimRef) -> Option<Ref> {
         c.evidence.clone()
     }
-    fn blob(&self, _r: &Ref) -> Option<Vec<u8>> {
-        None
+    /// The bytes filed under the reference's digest. They are only proposed:
+    /// the library re-hashes them and re-derives the record before use.
+    fn blob(&self, r: &Ref) -> Option<Vec<u8>> {
+        let file = self
+            .records
+            .as_ref()?
+            .join(format!("{}.json", r.digest.to_hex()));
+        let limit = WireLimits::V1.max_bytes;
+        let mut bytes = Vec::new();
+        std::fs::File::open(file)
+            .ok()?
+            .take(limit as u64 + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        (bytes.len() <= limit).then_some(bytes)
     }
 }
 
 fn claim_source(path: &Option<PathBuf>) -> Result<FileClaims, Fail> {
     match path {
-        None => Ok(FileClaims(Vec::new())),
+        None => Ok(FileClaims::default()),
         Some(p) => {
             let value = read_value(p)?;
             let file: ClaimFile = decode_strict(value, "$.claims", "claims")?;
-            Ok(FileClaims(file.inventories))
+            let records = file
+                .records
+                .map(|dir| p.parent().unwrap_or(Path::new("")).join(dir));
+            Ok(FileClaims {
+                inventories: file.inventories,
+                records,
+            })
         }
     }
 }
@@ -938,7 +966,14 @@ fn edge_impact_from_maps(
 ) -> Result<Run<EdgeImpact>, DepError> {
     match VerifiedEdge::from_maps(store, parent, child, maps, meter)? {
         Run::Unfinished(stop) => Ok(Run::Unfinished(stop)),
-        Run::Finished(edge) => impact_edge(store, &Extractors::new(), &edge, claims, scope, meter),
+        Run::Finished(edge) => impact_edge(
+            store,
+            &Extractors::for_world(store)?,
+            &edge,
+            claims,
+            scope,
+            meter,
+        ),
     }
 }
 
@@ -974,7 +1009,8 @@ fn published_edge_impact(
         .map_err(|e| format!("{e:?}"))?
     {
         Run::Unfinished(stop) => Ok(Run::Unfinished(stop)),
-        Run::Finished(e) => impact_edge(store, &Extractors::new(), &e, claims, scope, meter)
+        Run::Finished(e) => Extractors::for_world(store)
+            .and_then(|ex| impact_edge(store, &ex, &e, claims, scope, meter))
             .map_err(|e| format!("{e:?}")),
     }
 }
@@ -1862,7 +1898,7 @@ fn cmd_impact(cx: &mut Cx) -> Result<Out, Fail> {
     };
     let report = match impact(
         &store,
-        &Extractors::new(),
+        &Extractors::for_world(&store)?,
         &delta,
         &claims,
         &req.scope,
@@ -1987,6 +2023,7 @@ fn cmd_recheck(cx: &mut Cx) -> Result<Out, Fail> {
         };
     }
     let target: RecheckTarget = decode_strict(req.target, "$.target", "target")?;
+    let mut retain = None;
     let result = match &target {
         RecheckTarget::ReadFinish { .. } => {
             // The exact bound intent travels as --artifact; the target names
@@ -2026,26 +2063,49 @@ fn cmd_recheck(cx: &mut Cx) -> Result<Out, Fail> {
             )?)
         }
         RecheckTarget::Claim { .. } | RecheckTarget::AppliedGate { .. } => {
-            finished!(recheck_at_with(
+            let ex = Extractors::for_world(&store)?;
+            let result = finished!(recheck_at_with(
                 &store,
-                &Extractors::new(),
+                &ex,
                 &target,
                 cx.budget,
                 &mut cx.meter
-            )?)
+            )?);
+            // The dependency record of a judged claim, for the caller to file
+            // and name in a later claim source.
+            if let (
+                RecheckTarget::Claim { at, key },
+                Recheck::Established(_) | Recheck::Violated(_),
+            ) = (&target, &result)
+            {
+                if let Some(r) = finished!(record_deps_at(&store, &ex, key, at, &mut cx.meter)?) {
+                    retain = Some(json!({
+                        "claim": r.claim,
+                        "record": String::from_utf8(r.bytes).map_err(Fail::input)?,
+                    }));
+                }
+            }
+            result
         }
     };
+    // Present only for a judged claim target; other targets keep their wire.
+    let retaining = |mut value: Value| {
+        if let Some(record) = &retain {
+            value["retain"] = record.clone();
+        }
+        value
+    };
     Ok(match result {
-        Recheck::Established(j) => Out::finished(&json!({
+        Recheck::Established(j) => Out::finished(&retaining(json!({
             "kind": "established",
             "grade": j.at_grade(),
-        })),
+        }))),
         Recheck::EstablishedGate(gate) => Out::finished(&json!({
             "kind": "established",
             "grade": gate,
         })),
         Recheck::Violated(v) => Out::raw(
-            json!({"kind": "finished", "value": {
+            json!({"kind": "finished", "value": retaining(json!({
                 "kind": "violated",
                 "grade": null,
                 "binding": v.binding(),
@@ -2053,7 +2113,7 @@ fn cmd_recheck(cx: &mut Cx) -> Result<Out, Fail> {
                 "witness": v.witness(),
                 "polarity": v.polarity(),
                 "gate_judgment": v.gate(),
-            }}),
+            }))}),
             EXIT_REJECTED_OR_UNKNOWN,
         ),
         Recheck::Pending { reason } => Out::raw(
@@ -2107,6 +2167,8 @@ fn cmd_verify_projection(cx: &mut Cx) -> Result<Out, Fail> {
     // journal, with no unexplained field or member. Empty gap sets alone prove
     // nothing about the claim inventory.
     let claims = claim_source(&req.claims)?;
+    // No policy registry applies here: these are the PROGRAM world's claims,
+    // and the managed world's standing gates are about its own rows.
     let (inv_before, inv_after) =
         resolve_projection_inventory(&verified, &Extractors::new(), &claims);
     let unaccounted: Vec<Id> = verified.unaccounted_members().into_iter().collect();

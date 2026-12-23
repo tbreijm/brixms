@@ -162,6 +162,24 @@ fn or(a: Node, b: Node) -> Node {
     }
 }
 
+/// One read an evaluation made: a row looked up (found or not) or an extent
+/// enumerated (empty or not), in evaluation order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GateRead {
+    Lookup {
+        row: RowId,
+        field: String,
+    },
+    All {
+        relation: String,
+    },
+    Incoming {
+        relation: String,
+        arrow: String,
+        key: String,
+    },
+}
+
 enum Fail {
     Unresolved(String),
     Limit(&'static str),
@@ -176,6 +194,7 @@ struct Eval<'a> {
     lookups: u64,
     extents: u64,
     reads: CanonWriter,
+    trace: Vec<GateRead>,
     /// Run-meter allowance for evaluation work.
     allowance: u64,
 }
@@ -212,6 +231,10 @@ impl Eval<'_> {
     fn lookup(&mut self, row: &RowId, field: &str) -> Result<String, Fail> {
         self.lookups += 1;
         self.spend(1)?;
+        self.trace.push(GateRead::Lookup {
+            row: row.clone(),
+            field: field.to_owned(),
+        });
         let value = self
             .input
             .rows
@@ -308,6 +331,16 @@ impl Eval<'_> {
                 target,
             } => (relation, Some((arrow, self.var(target)?.key.clone()))),
         };
+        self.trace.push(match (scope, &incoming) {
+            (Scope::Incoming { arrow, .. }, Some((_, key))) => GateRead::Incoming {
+                relation: relation.clone(),
+                arrow: arrow.clone(),
+                key: key.clone(),
+            },
+            _ => GateRead::All {
+                relation: relation.clone(),
+            },
+        });
         let mut items = Vec::new();
         let lower = RowId {
             relation: relation.clone(),
@@ -624,6 +657,17 @@ pub fn judge_with(
     meter: &mut Budget,
     tweak: &Tweak,
 ) -> Result<Judged, PreviewError> {
+    judge_traced(input, meter, tweak, &mut Vec::new())
+}
+
+/// [`judge_with`] that also appends every read to `trace`, including the reads
+/// made before an evaluation that fails.
+pub fn judge_traced(
+    input: &FormulaInput<'_>,
+    meter: &mut Budget,
+    tweak: &Tweak,
+    trace: &mut Vec<GateRead>,
+) -> Result<Judged, PreviewError> {
     let binding = input.binding;
     if formula_digest(input.formula)? != binding.gate_program {
         return Err(PreviewError::InvalidRecord);
@@ -636,10 +680,13 @@ pub fn judge_with(
         lookups: 0,
         extents: 0,
         reads: CanonWriter::new(),
+        trace: Vec::new(),
         allowance: meter.max_steps as u64,
     };
     eval.reads.write_tag("brix.world.gate-reads@1");
-    let node = match eval.ground(input.formula, 0) {
+    let grounded = eval.ground(input.formula, 0);
+    trace.append(&mut eval.trace);
+    let node = match grounded {
         Ok(n) => n,
         Err(Fail::Unresolved(why)) => return Err(inconclusive(&binding.gate, why)),
         Err(Fail::Limit(which)) => {

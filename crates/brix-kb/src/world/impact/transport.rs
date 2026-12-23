@@ -540,6 +540,24 @@ pub fn record_deps(
     }))
 }
 
+/// [`record_deps`] over the authenticated rows of a published pin.
+pub fn record_deps_at(
+    store: &PinnedStore,
+    ex: &Extractors,
+    key: &ClaimKey,
+    pin: &Pin,
+    m: &mut Meter,
+) -> Result<Run<Option<RetainedDeps>>, DepError> {
+    let (rows, _lease) = match rows_of(store, pin, m)? {
+        Ok(v) => v,
+        Err(l) => return unfinished(l),
+    };
+    if let Err(l) = m.charge(Limit::Work, rows.len() as u64 + 1) {
+        return unfinished(l);
+    }
+    record_deps(ex, key, &rows, &Point::Published(*pin)).map(Run::Finished)
+}
+
 // ---------------------------------------------------------------------------
 // Inventories
 // ---------------------------------------------------------------------------
@@ -594,6 +612,7 @@ pub(crate) fn verify_inventory_rows(
             let mut any = false;
             for e in ex.all() {
                 any = true;
+                missing.extend(e.uncovered());
                 match e.enumerate(rows) {
                     Some(ks) => {
                         enumerable.insert(e.kind());
@@ -831,6 +850,16 @@ pub(crate) fn impact_rows(
                     Err(e) => Destination::Pending {
                         reason: format!("destination_evidence_unverified:{}", short(&e)),
                     },
+                    Ok(v)
+                        if !v.violated()
+                            && ex
+                                .for_kind(key.kind)
+                                .is_some_and(|e| !e.grades_destination()) =>
+                    {
+                        Destination::Pending {
+                            reason: "standing_value_issues_no_grade".into(),
+                        }
+                    }
                     Ok(v) => eligibility::destination(auth, &d.to, &v, r, source_deps.as_ref()),
                 },
             },
@@ -1022,6 +1051,13 @@ pub struct ImpactSummary {
     pub may_change: usize,
     pub changed: usize,
     pub unknown: usize,
+    /// Claims with a source receipt valid at its own earlier pin and no
+    /// verified judgment at the destination.
+    pub source_only_receipts: usize,
+    /// Claims whose destination judgment is pending.
+    pub pending_destinations: usize,
+    /// Claims with evidence newly verified at the destination.
+    pub newly_established: usize,
     pub before_complete: bool,
     pub after_complete: bool,
     #[serde(with = "super::super::transition_contract::wire_set_json")]
@@ -1030,6 +1066,13 @@ pub struct ImpactSummary {
     /// sets and `Stable` for each common key. False for an Explicit scope's
     /// registry-wide reading even if its named keys are all stable.
     pub all_stable: bool,
+}
+
+fn newly_verified(c: &ClaimImpact) -> bool {
+    matches!(
+        c.destination,
+        Destination::Rechecked { .. } | Destination::Established { .. }
+    )
 }
 
 impl ImpactReport {
@@ -1055,6 +1098,12 @@ impl ImpactReport {
             may_change: count(&|c| matches!(c.value_impact, ValueImpact::MayChange { .. })),
             changed: count(&|c| matches!(c.value_impact, ValueImpact::Changed { .. })),
             unknown: count(&|c| matches!(c.value_impact, ValueImpact::Unknown { .. })),
+            source_only_receipts: count(&|c| {
+                matches!(c.receipt_valid_at, EvidenceValidity::ExactPin { .. })
+                    && !newly_verified(c)
+            }),
+            pending_destinations: count(&|c| matches!(c.destination, Destination::Pending { .. })),
+            newly_established: count(&newly_verified),
             before_complete: self.before_inventory.complete,
             after_complete: self.after_inventory.complete,
             missing_scopes: missing,
