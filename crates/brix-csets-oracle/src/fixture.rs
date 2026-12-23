@@ -879,6 +879,12 @@ fn pin_is_rooted(fx: &Fixture, target: &J) -> Result<(), OErr> {
 }
 
 fn expected_migration_spec(goal: &J) -> Result<&J, OErr> {
+    if let Some(J::Arr(pins)) = goal.get("enrolled") {
+        let distinct: std::collections::BTreeSet<Vec<u8>> = pins.iter().map(canon).collect();
+        if distinct.len() != pins.len() {
+            return Err(OErr::new("$.goal.enrolled", "duplicate set member"));
+        }
+    }
     let path = "$.goal.spec_ref";
     let spec = goal
         .get("spec")
@@ -902,12 +908,22 @@ fn expected_migration_spec(goal: &J) -> Result<&J, OErr> {
     Ok(spec)
 }
 
+/// The goal's identity. `enrolled` is a set, so it is hashed in wire-set
+/// order (the canonical bytes of each member) however it was supplied.
 fn goal_ref_j(goal: &J) -> J {
+    let mut goal = goal.clone();
+    if let J::Obj(fields) = &mut goal {
+        for (name, value) in fields.iter_mut() {
+            if let (true, J::Arr(pins)) = (name == "enrolled", value) {
+                pins.sort_by_key(canon);
+            }
+        }
+    }
     J::obj(vec![
         ("format", J::s("brix.world.migration-goal@1")),
         (
             "digest",
-            J::Str(hex(&doc_digest("brix.world.migration-goal@1", goal))),
+            J::Str(hex(&doc_digest("brix.world.migration-goal@1", &goal))),
         ),
     ])
 }
@@ -1003,6 +1019,14 @@ impl PlanRows {
                 u64::try_from(*seq)
                     .map_err(|_| OErr::new(format!("{p}.seq"), "expected a count"))?,
                 rows_of(s.get("rows"), &format!("{p}.rows"))?,
+            ));
+        }
+        // A set of pins: the origin is the earliest revision.
+        sources.sort_by_key(|(seq, _)| *seq);
+        if sources.windows(2).any(|w| w[0].0 == w[1].0) {
+            return Err(OErr::new(
+                "$.plan_inputs.sources",
+                "two source pins name one revision",
             ));
         }
         if sources.is_empty() {

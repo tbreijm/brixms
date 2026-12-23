@@ -1030,11 +1030,13 @@ impl MigrationSpec {
 }
 
 /// The goal: original pins, enrolled later source pins and the spec.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Goal {
     pub origin: Pin,
     pub dest_origin: Pin,
+    /// F3 `Set<Pin>`: the order in memory carries no meaning.
+    #[serde(with = "crate::world::transition_contract::wire_set_members")]
     pub enrolled: Vec<Pin>,
     /// The content address of `spec` as a document
     /// (`brix.world.migration-spec@1`). When present, every record derived
@@ -1046,6 +1048,32 @@ pub struct Goal {
     pub spec: MigrationSpec,
 }
 
+/// Pins in semantic order: (manifest digest, revision, revision digest).
+pub(super) fn semantic_pins(pins: &[Pin]) -> Vec<Pin> {
+    let mut out = pins.to_vec();
+    out.sort_by_key(|p| (p.manifest_digest, p.revision_seq, p.revision_digest));
+    out
+}
+
+impl PartialEq for Goal {
+    fn eq(&self, other: &Self) -> bool {
+        // Exhaustive, so a new field cannot be left out of equality.
+        let Self {
+            origin,
+            dest_origin,
+            enrolled,
+            spec_ref,
+            spec,
+        } = self;
+        *origin == other.origin
+            && *dest_origin == other.dest_origin
+            && semantic_pins(enrolled) == semantic_pins(&other.enrolled)
+            && *spec_ref == other.spec_ref
+            && *spec == other.spec
+    }
+}
+impl Eq for Goal {}
+
 impl WireDoc for Goal {
     const FORMAT: &'static str = "brix.world.migration-goal@1";
 }
@@ -1055,10 +1083,10 @@ impl Goal {
         super::super::transition_contract::doc_ref(self)
     }
 
-    /// Source pins in canonical order: origin first, then enrollments.
+    /// Source pins: origin first, then enrollments in semantic pin order.
     pub fn source_pins(&self) -> Vec<Pin> {
         std::iter::once(self.origin)
-            .chain(self.enrolled.iter().copied())
+            .chain(semantic_pins(&self.enrolled))
             .collect()
     }
 
@@ -1078,12 +1106,21 @@ impl Goal {
                 return bad("spec does not match its content address");
             }
         }
-        let mut last = self.origin.revision_seq;
-        for pin in &self.enrolled {
-            if pin.manifest_digest != self.origin.manifest_digest || pin.revision_seq <= last {
-                return bad("enrolled pins must be strictly later, ascending and unique");
+        let mut last: Option<Pin> = None;
+        for pin in semantic_pins(&self.enrolled) {
+            if pin.manifest_digest != self.origin.manifest_digest {
+                return bad("an enrolled pin belongs to another world");
             }
-            last = pin.revision_seq;
+            if pin.revision_seq <= self.origin.revision_seq {
+                return bad("an enrolled pin is not later than the origin");
+            }
+            if last == Some(pin) {
+                return bad("an enrolled pin is listed twice");
+            }
+            if last.is_some_and(|l| l.revision_seq == pin.revision_seq) {
+                return bad("two enrolled pins name one revision");
+            }
+            last = Some(pin);
         }
         if self.spec.rewires.is_empty() && self.spec.st.is_empty() && self.spec.revise.is_empty() {
             return bad("spec has no rewires, revisions or source-target rules");

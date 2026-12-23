@@ -189,11 +189,13 @@ impl WireDoc for FinishChecks {
     const FORMAT: &'static str = "brix.world.finish-checks@1";
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FinishCheck {
     pub goal: Ref,
     pub origin: Pin,
+    /// F3 `Set<Pin>`: the order in memory carries no meaning.
+    #[serde(with = "crate::world::transition_contract::wire_set_members")]
     pub enrolled: Vec<Pin>,
     #[serde(with = "crate::world::transition_contract::digest_hex")]
     pub target_content: D,
@@ -205,6 +207,30 @@ pub struct FinishCheck {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spec: Option<Ref>,
 }
+
+impl PartialEq for FinishCheck {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            goal,
+            origin,
+            enrolled,
+            target_content,
+            bindings,
+            adoptions,
+            checks,
+            spec,
+        } = self;
+        *goal == other.goal
+            && *origin == other.origin
+            && super::plot::semantic_pins(enrolled) == super::plot::semantic_pins(&other.enrolled)
+            && *target_content == other.target_content
+            && *bindings == other.bindings
+            && *adoptions == other.adoptions
+            && *checks == other.checks
+            && *spec == other.spec
+    }
+}
+impl Eq for FinishCheck {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Finish {
@@ -1875,7 +1901,7 @@ pub fn check_goal_with(
     Ok(Run::Finished(Finish::Satisfied(Box::new(FinishCheck {
         goal: ctx.goal_ref.clone(),
         origin: goal.origin,
-        enrolled: goal.enrolled.clone(),
+        enrolled: super::plot::semantic_pins(&goal.enrolled),
         target_content: rows_digest(&inputs.now),
         bindings: intent.bindings.clone(),
         adoptions: intent.adoptions.clone(),
