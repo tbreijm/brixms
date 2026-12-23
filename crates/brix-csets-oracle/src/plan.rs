@@ -319,8 +319,15 @@ fn obligations_at(
         }
     }
     let victims: BTreeMap<&Id, &Id> = spec.rewires.iter().map(|(v, i)| (v, i)).collect();
+    // The source pins are a set: enumerate them in canonical pin order (one
+    // world, so by revision), whatever order they were supplied in.
+    let mut ordered: Vec<&(u64, GRows)> = sources.iter().collect();
+    ordered.sort_by_key(|(seq, _)| *seq);
+    if ordered.windows(2).any(|w| w[0].0 == w[1].0) {
+        return invalid("two source pins name one revision");
+    }
     let mut out: Vec<(u64, Obligation)> = Vec::new();
-    for (seq, rows) in sources {
+    for (seq, rows) in ordered {
         for (id, fields) in rows {
             charge(work, 1)?;
             let Some(arrows) = schema.arrows(&id.0) else {
