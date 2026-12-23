@@ -5,7 +5,8 @@
 //! independent extractor and requires exact equality before a record can
 //! contribute a `Stable` verdict here.
 use super::super::transition_contract::{
-    digest_hex, pin_strict, Extent, Id, Map, Pin, Point, ReadMode, Ref, WireDoc, D,
+    canonical_json, digest_hex, pin_strict, wire_set_members, Extent, Id, InputError, Map, Pin,
+    Point, ReadMode, Ref, WireDoc, D,
 };
 use super::super::transition_preview::Rows;
 use super::delta::VerifiedDelta;
@@ -87,11 +88,16 @@ pub struct ClaimKey {
 pub struct Deps {
     #[serde(with = "digest_hex")]
     pub subject: D,
+    #[serde(with = "wire_set_members")]
     pub loci: Vec<Locus>,
     pub extractor: Ref,
+    #[serde(with = "wire_set_members")]
     pub rows: Vec<ReadRow>,
+    #[serde(with = "wire_set_members")]
     pub scans: Vec<ScanRead>,
+    #[serde(with = "wire_set_members")]
     pub idents: Vec<DepIdentity>,
+    #[serde(with = "wire_set_members")]
     pub gaps: Vec<String>,
     pub complete: bool,
 }
@@ -104,20 +110,78 @@ fn jkey<T: Serialize>(t: &T) -> String {
     serde_json::to_string(t).unwrap_or_default()
 }
 
-fn norm<T: Serialize>(v: &mut Vec<T>) {
-    v.sort_by_cached_key(jkey);
-    v.dedup_by(|a, b| jkey(a) == jkey(b));
+fn norm<T: Serialize + PartialEq>(v: &mut Vec<T>) {
+    v.sort_by_cached_key(|x| canonical_json(x).expect("dependency members encode as JSON"));
+    v.dedup();
 }
 
 impl Deps {
-    /// Sort and deduplicate every set-valued field.
+    /// Sort and deduplicate repeated reads before they cross the wire.
     pub fn normalize(&mut self) {
         norm(&mut self.loci);
         norm(&mut self.rows);
         norm(&mut self.scans);
         norm(&mut self.idents);
-        self.gaps.sort();
-        self.gaps.dedup();
+        norm(&mut self.gaps);
+    }
+
+    /// Conservative reads for a categorical operation. Bind the subject to
+    /// the semantic request, never the serialized result or the search engine.
+    /// A symbolic instance without a pin cannot attest a published read.
+    pub(crate) fn for_relations(
+        operation: &str,
+        request: &impl Serialize,
+        pin: Option<Pin>,
+        catalogue: D,
+        reads: impl IntoIterator<Item = (String, ReadMode)>,
+        mut gaps: Vec<String>,
+    ) -> Result<Self, InputError> {
+        let mut extractor = CanonWriter::new();
+        extractor.write_tag("brix.world.categorical-extractor@1");
+        extractor.write_str(operation);
+        let mut subject = CanonWriter::new();
+        subject.write_tag("brix.world.dependencies-subject@1");
+        subject.write_bytes(&canonical_json(&(
+            operation,
+            catalogue.to_hex(),
+            pin,
+            request,
+        ))?);
+        let mut loci = Vec::new();
+        let mut scans = Vec::new();
+        if let Some(pin) = pin {
+            let locus = Locus {
+                side: ReadSide::Source,
+                at: Point::Published(pin),
+            };
+            scans.extend(reads.into_iter().map(|(relation, mode)| ScanRead {
+                locus: locus.clone(),
+                extent: Extent::All { relation },
+                mode,
+            }));
+            loci.push(locus);
+        } else {
+            gaps.push("unpinned_instance".into());
+        }
+        let mut result = Self {
+            subject: subject.digest(Domain::Value),
+            loci,
+            extractor: Ref {
+                format: "brix.world.extractor@1".into(),
+                digest: extractor.digest(Domain::Value),
+            },
+            rows: Vec::new(),
+            scans,
+            idents: vec![DepIdentity {
+                dimension: "schema".into(),
+                name: String::new(),
+                value: catalogue,
+            }],
+            complete: gaps.is_empty(),
+            gaps,
+        };
+        result.normalize();
+        Ok(result)
     }
 }
 

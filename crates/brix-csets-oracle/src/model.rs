@@ -1079,19 +1079,9 @@ pub fn dec_ref(j: &J, path: &str) -> Result<Ref, OErr> {
     })
 }
 
-/// How strictly to read `MatchCert.deps`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DepsMode {
-    /// The real F6 `Deps` record; `{}` is rejected.
-    Full,
-    /// Accept any empty object (models a placeholder `Deps`); used only to
-    /// compare against a production build that still has a placeholder.
-    PlaceholderEmptyObject,
-}
-
 /// Validate the F6 `Deps` shape:
 /// `{subject, loci, extractor, rows, scans, idents, gaps, complete}`.
-pub fn validate_deps(j: &J, path: &str) -> Result<(), OErr> {
+fn decode_deps(j: &J, path: &str) -> Result<J, OErr> {
     let v = exact(
         j,
         path,
@@ -1156,10 +1146,29 @@ pub fn validate_deps(j: &J, path: &str) -> Result<(), OErr> {
     for (i, g) in array(v[6], &child(path, "gaps"))?.iter().enumerate() {
         string(g, &format!("{}[{i}]", child(path, "gaps")))?;
     }
-    match v[7] {
-        J::Bool(_) => Ok(()),
-        _ => Err(OErr::new(child(path, "complete"), "expected a boolean")),
+    if !matches!(v[7], J::Bool(_)) {
+        return Err(OErr::new(child(path, "complete"), "expected a boolean"));
     }
+    // Preserve the independently parsed values, normalizing the five F6
+    // sets only after their elements have been checked. Admission may
+    // permute them, but duplicate members are never a valid encoding.
+    let mut normalized = j.clone();
+    if let J::Obj(fields) = &mut normalized {
+        for (name, value) in fields {
+            if let J::Arr(values) = value {
+                let n = values.len();
+                *values = sort_set_by_canon(std::mem::take(values));
+                if values.len() != n {
+                    return Err(OErr::new(child(path, name), "duplicate set member"));
+                }
+            }
+        }
+    }
+    Ok(normalized)
+}
+
+pub fn validate_deps(j: &J, path: &str) -> Result<(), OErr> {
+    decode_deps(j, path).map(|_| ())
 }
 
 fn validate_locus(j: &J, path: &str) -> Result<(), OErr> {
@@ -1191,11 +1200,13 @@ fn validate_locus(j: &J, path: &str) -> Result<(), OErr> {
         "simulated" => {
             let x = variant(v[1], &ap, &["base", "unit", "step", "logical"])?;
             dec_pin(x[0], &child(&ap, "base"))?;
-            u64_of(x[1], &child(&ap, "unit"))?;
+            u32::try_from(u64_of(x[1], &child(&ap, "unit"))?)
+                .map_err(|_| OErr::new(child(&ap, "unit"), "unit exceeds u32"))?;
             match x[2] {
                 J::Null => {}
                 other => {
-                    u64_of(other, &child(&ap, "step"))?;
+                    u32::try_from(u64_of(other, &child(&ap, "step"))?)
+                        .map_err(|_| OErr::new(child(&ap, "step"), "step exceeds u32"))?;
                 }
             }
             digest(x[3], &child(&ap, "logical")).map(|_| ())
@@ -1204,7 +1215,7 @@ fn validate_locus(j: &J, path: &str) -> Result<(), OErr> {
     }
 }
 
-pub fn dec_match_cert(j: &J, path: &str, deps: DepsMode) -> Result<MatchCert, OErr> {
+pub fn dec_match_cert(j: &J, path: &str) -> Result<MatchCert, OErr> {
     let v = exact(
         j,
         path,
@@ -1218,15 +1229,7 @@ pub fn dec_match_cert(j: &J, path: &str, deps: DepsMode) -> Result<MatchCert, OE
             "deps",
         ],
     )?;
-    let dp = child(path, "deps");
-    match deps {
-        DepsMode::Full => validate_deps(v[6], &dp)?,
-        DepsMode::PlaceholderEmptyObject => {
-            if *v[6] != J::Obj(vec![]) {
-                return Err(OErr::new(dp, "placeholder deps must be {}"));
-            }
-        }
-    }
+    let deps = decode_deps(v[6], &child(path, "deps"))?;
     let sp = child(path, "selected");
     let mut selected = Vec::new();
     for (i, m) in array(v[4], &sp)?.iter().enumerate() {
@@ -1239,7 +1242,7 @@ pub fn dec_match_cert(j: &J, path: &str, deps: DepsMode) -> Result<MatchCert, OE
         selection: dec_selection(v[3], &child(path, "selection"))?,
         selected,
         outcome: dec_matches(v[5], &child(path, "outcome"))?,
-        deps: v[6].clone(),
+        deps,
     })
 }
 

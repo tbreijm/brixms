@@ -687,6 +687,14 @@ fn no_match_and_unfinished_match_exit_families() {
     );
     assert_eq!(none.code, 0, "{}", String::from_utf8_lossy(&none.stdout));
     assert_eq!(none.value()["result"]["value"]["kind"], "no_match");
+    let deps = &none.value()["deps"];
+    assert_eq!(deps["complete"], true);
+    assert_eq!(
+        deps["loci"][0]["at"],
+        json!({"kind":"published", "value":pin_json(w.seeded)})
+    );
+    assert_eq!(deps["scans"][0]["locus"], deps["loci"][0]);
+    assert_eq!(deps["scans"][0]["mode"], "negative");
     // An exhausted budget is Unfinished, never no_match, and never success.
     let cut = run(
         &w,

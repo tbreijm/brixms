@@ -433,6 +433,14 @@ fn delta_lineage_complete() {
     // 2 Item rows (from Row) and 1 Own row (from Leaf).
     assert_eq!(view.rows.len(), 3);
     assert_eq!(view.base, pin(1));
+    assert_eq!(
+        view.deps.loci,
+        vec![Locus {
+            side: ReadSide::Source,
+            at: Point::Published(view.base)
+        }]
+    );
+    assert!(view.deps.scans.iter().all(|s| s.locus == view.deps.loci[0]));
     assert_eq!(view.morphism, *k.reference());
     for vr in view.rows.iter().filter(|r| r.row.id.relation == "Item") {
         // Every field of the source relation has an ordered walk.
@@ -1433,6 +1441,14 @@ fn review2_pi_empty_carrier_dependencies() {
     let empty = computed(pi(&k, &inst(&c, Rows::new()), &mut meter()).unwrap());
     let one = computed(pi(&k, &inst(&c, rows(&[("A", "a", &[])])), &mut meter()).unwrap());
     assert_eq!((empty.families.len(), one.families.len()), (0, 1));
+    let locus = Locus {
+        side: ReadSide::Source,
+        at: Point::Published(one.origin),
+    };
+    assert_eq!(one.deps.loci, [locus.clone()]);
+    assert_eq!(one.families[0].reads.loci, [locus]);
+    assert_ne!(one.deps.subject, one.families[0].reads.subject);
+    assert_eq!(empty.deps.scans[0].mode, ReadMode::Negative);
     assert!(
         !empty.deps.complete
             || empty.deps.scans.iter().any(|s| s.extent
@@ -1478,10 +1494,12 @@ fn review2_mapping_zero_byte_budget() {
 }
 
 /// Pinned byte totals (input reservation + encoded output) of the one-row
-/// identity mapping; see `review2_mapping_byte_budget_between_charges`.
-const BYTES_DELTA: u64 = 609;
+/// identity mapping. A complete pinned F6 footprint adds 839 bytes to
+/// the former partial scan record, once for Delta and twice for Pi
+/// (the family reads and the overall view). Sigma carries neither.
+const BYTES_DELTA: u64 = 1448;
 const BYTES_SIGMA: u64 = 1412;
-const BYTES_PI: u64 = 849;
+const BYTES_PI: u64 = 2527;
 
 #[test]
 fn review2_mapping_byte_budget_between_charges() {

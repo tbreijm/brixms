@@ -16,7 +16,9 @@ use brix_csets_oracle::model as om;
 use brix_kb::world::categorical::{apply_rule2, instantiate_detailed, DpoRefusal, DpoStage};
 use brix_kb::world::transition_contract as tc;
 use brix_kb::world::transition_contract::{Catalogue, Engine, Instance, Meter, MeterLimits, Run};
+use brix_kb::world::transition_preview::proof_publication::v2 as proof_v2;
 use brix_kb::world::transition_preview::{RowId, Rows, Schema};
+use brix_kernel::Budget;
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -471,7 +473,7 @@ fn production_find_agrees_with_cartesian_oracle() {
                     selection,
                     selected: ms.iter().map(|m| (*m).clone()).collect(),
                     outcome: om_.clone(),
-                    deps: J::Obj(vec![]),
+                    deps: full_deps(),
                 };
                 same_doc::<tc::MatchCert>(om::F_MATCH_CERT, &om::enc_match_cert(&cert), &mut st);
             }
@@ -1008,37 +1010,56 @@ fn sample_cert(deps: J) -> om::MatchCert {
         },
         query: om::Query {
             mode: om::Mode::Monic,
-            require: om::Require::Unique,
+            require: om::Require::All,
             seed: om::Map::new(),
         },
-        selection: om::Selection::Unique,
-        selected: vec![],
-        outcome: om::Matches::Ambiguous {
-            first: m("aa"),
-            second: m("z"),
-        },
+        selection: om::Selection::Explicit(om::doc_digest(om::F_MATCH, &om::enc_match(&m("aa")))),
+        selected: vec![m("aa")],
+        outcome: om::Matches::Exhaustive(vec![m("aa"), m("z")]),
         deps,
     }
 }
 
 fn full_deps() -> J {
     let d = "11".repeat(32);
+    let locus = format!(
+        r#"{{"side":"source","at":{{"kind":"simulated","base":{{"manifest_digest":"{d}","revision_seq":1,"revision_digest":"{d}"}},"unit":2,"step":null,"logical":"{d}"}}}}"#
+    );
     parse(
-        format!(
-            r#"{{"subject":"{d}","loci":[],"extractor":{{"format":"brix.x@1","digest":"{d}"}},"rows":[],"scans":[],"idents":[],"gaps":[],"complete":true}}"#
-        )
-        .as_bytes(),
+        format!(r#"{{"subject":"{d}","loci":[{locus}],"extractor":{{"format":"brix.x@1","digest":"{d}"}},"rows":[{{"locus":{locus},"row":{{"relation":"R","key":"k"}}}}],"scans":[{{"locus":{locus},"extent":{{"kind":"incoming","relation":"R","arrow":"a","key":"k"}},"mode":"negative"}}],"idents":[{{"dimension":"schema","name":"R","value":"{d}"}}],"gaps":["missing"],"complete":false}}"#).as_bytes(),
         &Limits::BETA1,
-    )
-    .unwrap()
+    ).unwrap()
 }
 
-/// The strongest property that holds today: the oracle (real F6 `Deps`)
-/// rejects `{}`, while production still carries a placeholder `Deps` that
-/// accepts exactly `{}` and rejects a real record. Both directions are
-/// pinned so the day production gets real `Deps` this test must change.
+fn oracle_admit_cert(
+    doc: &serde_json::Value,
+) -> Result<om::MatchCert, brix_csets_oracle::json::OErr> {
+    let body = serde_json::to_vec(&doc["body"]).unwrap();
+    let parsed = parse(&body, &Limits::BETA1).unwrap();
+    om::dec_match_cert(&parsed, "$.body")
+}
+
+fn assert_bad_cert(doc: &serde_json::Value) {
+    assert!(oracle_admit_cert(doc).is_err());
+    assert!(tc::decode_doc_admit::<tc::MatchCert>(
+        &serde_json::to_vec(doc).unwrap(),
+        &tc::WireLimits::V1
+    )
+    .is_err());
+}
+
 #[test]
-fn full_match_cert_vector_cannot_decode_empty_deps() {
+fn production_rejects_empty_deps_in_match_cert() {
+    let empty = om::doc_bytes(
+        om::F_MATCH_CERT,
+        &om::enc_match_cert(&sample_cert(J::Obj(vec![]))),
+    );
+    let value = serde_json::from_slice(&empty).unwrap();
+    assert_bad_cert(&value);
+}
+
+#[test]
+fn full_match_cert_vector_and_strict_deps_admission() {
     let empty = om::doc_bytes(
         om::F_MATCH_CERT,
         &om::enc_match_cert(&sample_cert(J::Obj(vec![]))),
@@ -1047,43 +1068,202 @@ fn full_match_cert_vector_cannot_decode_empty_deps() {
         om::F_MATCH_CERT,
         &om::enc_match_cert(&sample_cert(full_deps())),
     );
-    let odec = |b: &[u8], mode| {
-        om::decode_canonical_doc(
-            b,
-            om::F_MATCH_CERT,
-            |j, p| om::dec_match_cert(j, p, mode),
-            om::enc_match_cert,
-        )
+    let odec = |b: &[u8]| {
+        om::decode_canonical_doc(b, om::F_MATCH_CERT, om::dec_match_cert, om::enc_match_cert)
     };
-    // Oracle: full mode rejects {} and accepts the complete record.
-    assert!(odec(&empty, om::DepsMode::Full).is_err());
-    assert!(odec(&full, om::DepsMode::Full).is_ok());
-    assert!(odec(&empty, om::DepsMode::PlaceholderEmptyObject).is_ok());
-    // Production (placeholder Deps): the same bytes agree with the oracle's
-    // placeholder mode, including the digest.
+    assert!(odec(&empty).is_err());
+    assert!(odec(&full).is_ok());
+    assert!(tc::decode_doc_admit::<tc::MatchCert>(&empty, &tc::WireLimits::V1).is_err());
     let mut st = Stats::default();
     same_doc::<tc::MatchCert>(
         om::F_MATCH_CERT,
-        &om::enc_match_cert(&sample_cert(J::Obj(vec![]))),
+        &om::enc_match_cert(&sample_cert(full_deps())),
         &mut st,
     );
-    assert!(tc::decode_doc_canonical::<tc::MatchCert>(&full, &tc::WireLimits::V1).is_err());
+    let base: serde_json::Value = serde_json::from_slice(&full).unwrap();
+    for field in [
+        "subject",
+        "loci",
+        "extractor",
+        "rows",
+        "scans",
+        "idents",
+        "gaps",
+        "complete",
+    ] {
+        let mut bad = base.clone();
+        bad["body"]["deps"].as_object_mut().unwrap().remove(field);
+        assert_bad_cert(&bad);
+    }
+    let mut bad = base.clone();
+    bad["body"]["deps"]["subject"] = serde_json::json!("bad");
+    assert_bad_cert(&bad);
+    for field in ["loci", "rows", "scans", "idents", "gaps"] {
+        let mut bad = base.clone();
+        let items = bad["body"]["deps"][field].as_array_mut().unwrap();
+        items.push(items[0].clone());
+        assert_bad_cert(&bad);
+    }
+    for field in ["unit", "step"] {
+        let mut bad = base.clone();
+        bad["body"]["deps"]["loci"][0]["at"][field] = serde_json::json!(4294967296u64);
+        assert_bad_cert(&bad);
+    }
+    let mut missing_step = base.clone();
+    missing_step["body"]["deps"]["loci"][0]["at"]
+        .as_object_mut()
+        .unwrap()
+        .remove("step");
+    assert_bad_cert(&missing_step);
+
+    for field in ["loci", "rows", "scans", "idents", "gaps"] {
+        let mut unsorted = base.clone();
+        let items = unsorted["body"]["deps"][field].as_array_mut().unwrap();
+        let mut second = items[0].clone();
+        match field {
+            "loci" => second["side"] = serde_json::json!("world"),
+            "rows" => second["row"]["key"] = serde_json::json!("z"),
+            "scans" => second["mode"] = serde_json::json!("positive"),
+            "idents" => second["name"] = serde_json::json!("z"),
+            "gaps" => second = serde_json::json!("z"),
+            _ => unreachable!(),
+        }
+        items.push(second);
+        items.sort_by_cached_key(|v| serde_json::to_vec(v).unwrap());
+        let expected = items.clone();
+        items.reverse();
+        let input = serde_json::to_vec(&unsorted).unwrap();
+        let oracle = oracle_admit_cert(&unsorted).unwrap();
+        let admitted = tc::decode_doc_admit::<tc::MatchCert>(&input, &tc::WireLimits::V1).unwrap();
+        let encoded = tc::encode_doc(&admitted).unwrap();
+        assert_eq!(
+            encoded,
+            om::doc_bytes(om::F_MATCH_CERT, &om::enc_match_cert(&oracle))
+        );
+        let normalized: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(
+            normalized["body"]["deps"][field],
+            serde_json::json!(expected),
+            "order {field}"
+        );
+        assert!(tc::decode_doc_canonical::<tc::MatchCert>(&input, &tc::WireLimits::V1).is_err());
+        assert!(tc::decode_doc_canonical::<tc::MatchCert>(&encoded, &tc::WireLimits::V1).is_ok());
+    }
 }
 
 #[test]
-#[ignore = "ORACLE-DISAGREEMENT: production Deps is still an empty placeholder struct, so MatchCert with deps `{}` decodes; contract AR-17/Q6 requires it to be rejected (oracle is right: F6 Deps has eight required fields)"]
-fn production_rejects_empty_deps_in_match_cert() {
-    let empty = om::doc_bytes(
-        om::F_MATCH_CERT,
-        &om::enc_match_cert(&sample_cert(J::Obj(vec![]))),
-    );
-    assert!(tc::decode_doc_admit::<tc::MatchCert>(&empty, &tc::WireLimits::V1).is_err());
-}
-
-#[test]
-#[ignore = "BLOCKED: Schema2, Policy, CatalogueDto and the policy/capability types of F2 do not exist in production at this commit, so public_schema_policy_round_trip_issues_no_capability cannot be written"]
 fn public_schema_policy_round_trip_issues_no_capability() {
-    unreachable!("blocked on F2 Policy/Schema2 types");
+    let schema = prod_schema();
+    let schema_bytes = serde_json::to_vec(&schema).unwrap();
+    let schema_round_trip = Schema::from_json(&schema_bytes).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&schema_round_trip).unwrap(),
+        schema_bytes
+    );
+
+    let actions = schema
+        .relations
+        .keys()
+        .map(|relation| {
+            let grant = if relation == "B" {
+                proof_v2::Grant::Deny
+            } else {
+                proof_v2::Grant::Permit
+            };
+            (
+                relation.clone(),
+                proof_v2::RelationActions {
+                    add: grant,
+                    remove: grant,
+                    update: grant,
+                },
+            )
+        })
+        .collect();
+    let policy = proof_v2::ProofPolicyV2::new(schema.clone(), actions, BTreeMap::new(), vec![]);
+    let policy_bytes = serde_json::to_vec(&policy).unwrap();
+    let decoded = proof_v2::ProofPolicyV2::from_json(&policy_bytes).unwrap();
+    assert_eq!(serde_json::to_vec(&decoded).unwrap(), policy_bytes);
+    assert_eq!(decoded.digest().unwrap(), policy.digest().unwrap());
+    let mut forged = serde_json::to_value(&decoded).unwrap();
+    forged["capability"] = serde_json::json!({"checked": true});
+    assert!(proof_v2::ProofPolicyV2::from_json(&serde_json::to_vec(&forged).unwrap()).is_err());
+    let mut forged = serde_json::to_value(&schema_round_trip).unwrap();
+    forged["capability"] = serde_json::json!({"checked": true});
+    assert!(Schema::from_json(&serde_json::to_vec(&forged).unwrap()).is_err());
+
+    // The public admission path creates a managed world from the policy. A
+    // caller can construct a proposed rule, but the denied action never gets
+    // a publication receipt or advances the world head.
+    let root = std::env::temp_dir().join(format!(
+        "brix-oracle-public-policy-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let base = proof_v2::init(&root, "public-policy-round-trip", &decoded).unwrap();
+    let row = RowId {
+        relation: "B".into(),
+        key: "blocked".into(),
+    };
+    let rule = brix_kb::world::transition_preview::Rule {
+        left: Rows::new(),
+        interface: Rows::new(),
+        right: [(
+            row.clone(),
+            BTreeMap::from([("n".into(), "1".into()), ("s".into(), "x".into())]),
+        )]
+        .into(),
+    };
+    let result = proof_v2::preview_unit(
+        &root,
+        base,
+        vec![rule],
+        "denied-add",
+        proof_v2::Purpose::Direct,
+        Budget::new(1_000_000, 32),
+    );
+    assert!(matches!(
+        result,
+        Err(brix_kb::world::transition_preview::PreviewError::PolicyDenied {
+            subject,
+            change: "add"
+        }) if subject == row
+    ));
+    assert_eq!(
+        brix_kb::world::transition_preview::current_base(&root).unwrap(),
+        base
+    );
+
+    let permitted_row = RowId {
+        relation: "R".into(),
+        key: "allowed".into(),
+    };
+    let permitted_rule = brix_kb::world::transition_preview::Rule {
+        left: Rows::new(),
+        interface: Rows::new(),
+        right: [(permitted_row, BTreeMap::from([("n".into(), "2".into())]))].into(),
+    };
+    let request = proof_v2::preview_unit(
+        &root,
+        brix_kb::world::transition_preview::current_base(&root).unwrap(),
+        vec![permitted_rule],
+        "permitted-add",
+        proof_v2::Purpose::Direct,
+        Budget::new(1_000_000, 32),
+    )
+    .unwrap();
+    let receipt = proof_v2::apply_unit(&root, &request, Budget::new(1_000_000, 32)).unwrap();
+    assert_eq!(receipt.child.revision_seq, 1);
+    assert_eq!(
+        brix_kb::world::transition_preview::current_base(&root)
+            .unwrap()
+            .revision_seq,
+        1
+    );
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]

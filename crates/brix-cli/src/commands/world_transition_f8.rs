@@ -206,9 +206,15 @@ impl From<brix_kb::world::transition_contract::DepError> for Fail {
         Fail::refused("dependency", format!("{e:?}"))
     }
 }
-impl From<brix_kb::world::transition_contract::Refusal> for Fail {
-    fn from(_: brix_kb::world::transition_contract::Refusal) -> Fail {
-        Fail::refused("refused", "the production checker refused the request")
+impl From<Box<Refusal>> for Fail {
+    fn from(refusal: Box<Refusal>) -> Fail {
+        Fail {
+            exit: EXIT_REJECTED_OR_UNKNOWN,
+            error: Box::new(ApplyError::Refused { refusal: *refusal }),
+            residual: None,
+            stop: None,
+            committed: Vec::new(),
+        }
     }
 }
 

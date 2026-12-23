@@ -53,12 +53,7 @@ fn deps(gaps: &str, scans: &str, loci: &str) -> J {
 }
 fn canonical_deps(d: J) -> Result<MatchCert, brix_csets_oracle::json::OErr> {
     let bytes = doc_bytes(F_MATCH_CERT, &enc_match_cert(&cert(d)));
-    decode_canonical_doc(
-        &bytes,
-        F_MATCH_CERT,
-        |v, p| dec_match_cert(v, p, DepsMode::Full),
-        enc_match_cert,
-    )
+    decode_canonical_doc(&bytes, F_MATCH_CERT, dec_match_cert, enc_match_cert)
 }
 #[test]
 fn full_deps_validates_nested_field_types() {

@@ -34,8 +34,8 @@ use super::{scan_at, Catalogue, PinnedStore};
 use crate::world::transition_contract::Id;
 use crate::world::transition_contract::{
     decode_doc_canonical, digest_hex, doc_digest, doc_digest_of_bytes, doc_ref, encode_doc,
-    wire_set_json, InputError, Limit, Map, Meter, Pin, Ref, Refusal, Run, Set, WireDoc, WireLimits,
-    WorldIds, D,
+    wire_set_json, FailureKind, InputError, Limit, Map, Meter, Pin, Ref, Refusal, Run, Set,
+    WireDoc, WireLimits, WorldIds, D,
 };
 use crate::world::transition_preview::AttrType;
 
@@ -766,8 +766,13 @@ pub fn verify_mapping(
     expected_source: Pin,
     artifact: &Ref,
     m: &mut Meter,
-) -> Result<Run<MappingArtifact>, Refusal> {
-    let refuse = Refusal::default;
+) -> Result<Run<MappingArtifact>, Box<Refusal>> {
+    let refuse = || {
+        Refusal::before_apply(
+            FailureKind::InvalidRecord,
+            "mapping artifact could not be verified against its pinned inputs",
+        )
+    };
     if artifact.format != expected_kind.format() {
         return Err(refuse());
     }

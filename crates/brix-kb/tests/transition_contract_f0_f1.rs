@@ -19,13 +19,6 @@ fn pin(seq: u64) -> Pin {
     }
 }
 
-fn at() -> At {
-    At {
-        pin: pin(4),
-        logical: d(3),
-    }
-}
-
 fn limits() -> WireLimits {
     WireLimits::V1
 }
@@ -140,21 +133,90 @@ fn rule2() -> Rule2 {
     }
 }
 
+// Build the certificate through admission, a pinned scan, and the matcher.
+// The separate codec-only pattern vector exercises mixed scalar encodings.
 fn cert() -> MatchCert {
+    use brix_kb::world::categorical::compose::rows_digest;
+    use brix_kb::world::transition_preview::{AttrType, Relation, Rows, Schema};
+
+    let cat = Catalogue::new(Schema {
+        relations: BTreeMap::from([(
+            s("Person"),
+            Relation {
+                key_field: s("id"),
+                attributes: BTreeMap::from([
+                    (s("born"), AttrType::Date),
+                    (s("name"), AttrType::Str),
+                ]),
+                arrows: BTreeMap::new(),
+            },
+        )]),
+        equations: Vec::new(),
+        gates: BTreeMap::new(),
+    })
+    .unwrap();
+    let ids = WorldIds {
+        schema: cat.digest(),
+        policy: d(5),
+        program: d(6),
+        profile: doc_digest(&ReplayProfile::BETA1).unwrap(),
+    };
+    let rows = Rows::from([(
+        Id {
+            relation: s("Person"),
+            key: s("p1"),
+        },
+        BTreeMap::from([(s("born"), s("2024-02-29")), (s("name"), s("Ann"))]),
+    )]);
+    let view = At {
+        pin: pin(4),
+        logical: rows_digest(&rows),
+    };
+    let mut meter = Meter::new(MeterLimits {
+        work: 1000,
+        bytes: 65536,
+        rows: 4,
+        matches: 4,
+        attempts: 4,
+        depth: 8,
+        ..MeterLimits::default()
+    });
+    let store = PinnedStore::in_memory(cat, vec![(view.pin, rows)]);
+    let Run::Finished(instance) = scan_at(&store, view.pin, &ids, &mut meter).unwrap() else {
+        panic!()
+    };
+    let p = Pattern {
+        tests: BTreeSet::new(),
+        ..pattern()
+    };
+    let Run::Finished(checked) = check_pattern(store.catalogue(), p, &mut meter).unwrap() else {
+        panic!()
+    };
+    let query = Query {
+        require: Require::All,
+        ..query()
+    };
+    let found = find(
+        instance.instance(),
+        &checked,
+        &query,
+        Engine::Indexed,
+        &mut meter,
+    )
+    .unwrap();
+    let Run::Finished(Matches::Exhaustive(matches)) = found.result else {
+        panic!()
+    };
+    assert_eq!(matches.len(), 1);
+    assert!(found.deps.complete);
     MatchCert {
-        view: at(),
-        pattern: Ref {
-            format: s(FORMAT_PATTERN),
-            digest: d(5),
-        },
-        query: query(),
-        selection: Selection::Explicit(d(6)),
-        selected: vec![a_match()],
-        outcome: Matches::Ambiguous {
-            first: a_match(),
-            second: a_match(),
-        },
-        deps: Deps::default(),
+        view,
+        pattern: doc_ref(checked.pattern()).unwrap(),
+        query,
+        selection: Selection::Explicit(doc_digest(&matches[0]).unwrap()),
+        selected: matches.clone(),
+        outcome: Matches::Exhaustive(matches),
+        deps: found.deps,
     }
 }
 
@@ -266,6 +328,18 @@ fn point_and_scope_round_trip() {
     let text = round_trip(&p);
     assert!(text.contains(r#""step":null"#), "{text}");
     round_trip(&Point::Published(pin(9)));
+    round_trip(&Point::Simulated {
+        base: pin(9),
+        unit: 2,
+        step: None,
+        logical: d(7),
+    });
+    assert!(serde_json::from_str::<Point>(&format!(
+        r#"{{"kind":"simulated","base":{},"unit":2,"logical":"{}"}}"#,
+        json(&pin(9)),
+        d(7).to_hex()
+    ))
+    .is_err());
     let scope = WorkScope::Subtree {
         at: p,
         constraint: d(8),
@@ -288,6 +362,90 @@ fn point_and_scope_round_trip() {
         first: 0,
         end: u64::MAX,
     });
+}
+
+#[test]
+fn conflict_in_stop_is_typed_and_strict() {
+    let source = SourceRow {
+        pin: pin(4),
+        id: Id {
+            relation: s("Person"),
+            key: s("p1"),
+        },
+    };
+    let trigger = TriggerId {
+        constraint: d(8),
+        binding: BTreeMap::new(),
+        source: Some(pin(4)),
+    };
+    let conflict = Conflict {
+        cause: Cause::Trigger(trigger.clone()),
+        trigger: Some(trigger),
+        a: Const::str("a"),
+        b: Const::str("b"),
+        origins: vec![
+            Cause::Frame {
+                pin: source.pin,
+                row: source.id.clone(),
+            },
+            Cause::Prior { event: 10 },
+        ],
+        events: BTreeSet::from([2, 10]),
+        support: vec![source],
+        scope: ConflictScope::UnderInputs {
+            goal: Ref {
+                format: s("brix.goal@1"),
+                digest: d(4),
+            },
+            target: pin(4),
+            bindings: vec![Bind {
+                null: Null {
+                    sort: attr_sort(Attr::Str),
+                    birth: d(9),
+                },
+                value: Const::str("a"),
+            }],
+            adoptions: vec![],
+        },
+    };
+    let stop = Stop {
+        limit: Limit::Work,
+        checkpoint: None,
+        outstanding: vec![],
+        contradicted: vec![conflict],
+        found: vec![],
+        unsearched: vec![],
+    };
+    let encoded = round_trip(&stop);
+    assert!(encoded.contains(r#""events":[10,2]"#));
+    let mut bad: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+    bad["contradicted"][0] = serde_json::json!({});
+    assert!(decode_admit::<Stop>(&serde_json::to_vec(&bad).unwrap(), &limits()).is_err());
+    let mut bad: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+    bad["contradicted"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("trigger");
+    assert!(decode_admit::<Stop>(&serde_json::to_vec(&bad).unwrap(), &limits()).is_err());
+    let mut bad: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+    let members = bad["contradicted"][0]["support"].as_array_mut().unwrap();
+    members.push(members[0].clone());
+    assert!(decode_admit::<Stop>(&serde_json::to_vec(&bad).unwrap(), &limits()).is_err());
+    round_trip(&Cause::KeyFd {
+        relation: s("R"),
+        field: s("k"),
+    });
+    round_trip(&Cause::Equation {
+        schema: d(1),
+        equation: d(2),
+    });
+    round_trip(&Cause::SourceObligation {
+        obligation: Ref {
+            format: s("f"),
+            digest: d(1),
+        },
+    });
+    round_trip(&ConflictScope::OriginalGoal);
 }
 
 #[test]
@@ -367,7 +525,7 @@ fn f1_types_round_trip() {
     round_trip(&Matches::Witness(a_match()));
     round_trip(&MatchResult {
         result: Run::Finished(Matches::NoMatch),
-        deps: Deps::default(),
+        deps: cert().deps,
     });
     for t in [
         Test::Eq {
@@ -412,7 +570,7 @@ fn digest_vectors() {
         (
             "match_cert",
             doc_round_trip(&cert()),
-            "493e9e782130c59e4e42f7af94dc6067845b6110ef5e1fbfde5ff65d926cced4",
+            "acf1eac1034ccece955f1a8b90ba68b562c8b5036dda292a21d7e77e4ff5432a",
         ),
         (
             "rule2",

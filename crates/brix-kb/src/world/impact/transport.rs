@@ -470,6 +470,9 @@ pub(crate) fn verify_deps_rows(
 fn published(p: &Point) -> Result<Pin, DepError> {
     match p {
         Point::Published(pin) => Ok(*pin),
+        Point::Simulated { .. } => Err(DepError::Incompatible {
+            dimension: "simulated_point_has_no_published_pin".into(),
+        }),
         Point::Candidate { .. } => Err(DepError::Incompatible {
             dimension: "candidate_point_needs_a_verified_edge".into(),
         }),

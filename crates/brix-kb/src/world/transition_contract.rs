@@ -321,6 +321,35 @@ pub mod wire_set_json {
     }
 }
 
+// These sets contain structured members (including points) without an Ord
+// implementation. Use the same canonical bytes for storage and comparison.
+pub(crate) mod wire_set_members {
+    use super::*;
+
+    fn ordered<T: Serialize>(values: impl IntoIterator<Item = T>) -> Result<Vec<T>, String> {
+        let mut keyed = BTreeMap::new();
+        for value in values {
+            let bytes = canonical_json(&value).map_err(|e| e.reason)?;
+            if keyed.insert(bytes, value).is_some() {
+                return Err("duplicate set member".into());
+            }
+        }
+        Ok(keyed.into_values().collect())
+    }
+
+    pub fn serialize<S: Serializer, T: Serialize>(values: &[T], s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(ordered(values).map_err(serde::ser::Error::custom)?)
+    }
+
+    pub fn deserialize<'de, De, T>(de: De) -> Result<Vec<T>, De::Error>
+    where
+        De: Deserializer<'de>,
+        T: Deserialize<'de> + Serialize,
+    {
+        ordered(Vec::<T>::deserialize(de)?).map_err(serde::de::Error::custom)
+    }
+}
+
 struct JsonSetRef<'a, T>(&'a BTreeSet<T>);
 
 impl<T: Serialize> Serialize for JsonSetRef<'_, T> {
@@ -1273,12 +1302,14 @@ pub enum Point {
         logical: D,
         step: Option<u32>,
     },
+    Simulated {
+        base: Pin,
+        unit: u32,
+        step: Option<u32>,
+        logical: D,
+    },
 }
 
-// CONTRACT-QUESTION: `Point` is declared in F6 but F0's `WorkScope::Subtree`
-// needs it. F6 is out of scope for this run; the F6 text declaration is
-// implemented verbatim here (only the type, no behaviour) because F0 cannot
-// compile without it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum PointWire {
@@ -1294,11 +1325,31 @@ enum PointWire {
         #[serde(deserialize_with = "required_option")]
         step: Option<u32>,
     },
+    Simulated {
+        #[serde(with = "pin_strict")]
+        base: Pin,
+        unit: u32,
+        #[serde(deserialize_with = "required_option")]
+        step: Option<u32>,
+        #[serde(with = "digest_hex")]
+        logical: D,
+    },
 }
 
 impl From<PointWire> for Point {
     fn from(w: PointWire) -> Point {
         match w {
+            PointWire::Simulated {
+                base,
+                unit,
+                step,
+                logical,
+            } => Point::Simulated {
+                base,
+                unit,
+                step,
+                logical,
+            },
             PointWire::Published { value } => Point::Published(value),
             PointWire::Candidate {
                 parent,
@@ -1316,6 +1367,17 @@ impl From<PointWire> for Point {
 impl From<Point> for PointWire {
     fn from(p: Point) -> PointWire {
         match p {
+            Point::Simulated {
+                base,
+                unit,
+                step,
+                logical,
+            } => PointWire::Simulated {
+                base,
+                unit,
+                step,
+                logical,
+            },
             Point::Published(value) => PointWire::Published { value },
             Point::Candidate {
                 parent,
@@ -1371,29 +1433,7 @@ pub struct Cursor {
     pub scope: WorkScope,
 }
 
-// CONTRACT-QUESTION: `Obligation` and `Conflict` (F3), `ApplyReceipt` (F2),
-// `Deps` (F6) and `Refusal` (F2) are referenced by F0/F1 but defined in
-// frozen interfaces that are out of scope and still under review. They are
-// declared as empty closed structs (`{}` on the wire) so F0/F1 compile; later
-// lanes replace them. No golden vector may depend on their shape.
-macro_rules! placeholder {
-    ($($(#[$m:meta])* $name:ident),* $(,)?) => {$(
-        $(#[$m])*
-        #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-        #[serde(deny_unknown_fields)]
-        pub struct $name {}
-    )*};
-}
-
-/// F2 `ApplyReceipt`: one confirmed publication (edge, request key, replay flag).
-pub use super::transition_preview::proof_publication::v2::ApplyReceipt;
-
-placeholder!(
-    /// F3 placeholder.
-    Conflict,
-    /// F2 placeholder.
-    Refusal,
-);
+pub use super::transition_preview::proof_publication::v2::{ApplyReceipt, FailureKind, Refusal};
 
 /// What a read covered (F6 `Extent`).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -1419,35 +1459,130 @@ pub enum ReadMode {
     Aggregate,
 }
 
-/// One enumerated extent (F6 `ScanRead`, without its locus: the matcher
-/// reads an in-memory instance whose point is bound by the caller).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub use super::impact::classify::{DepIdentity, Deps, Locus, ReadRow, ReadSide, ScanRead};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ScanRead {
-    pub extent: Extent,
-    pub mode: ReadMode,
+pub struct Bind {
+    pub null: Null,
+    pub value: Const,
 }
 
-fn is_false(b: &bool) -> bool {
-    !*b
+fn required_optional_pin<'de, De: Deserializer<'de>>(de: De) -> Result<Option<Pin>, De::Error> {
+    Ok(Option::<PinWire>::deserialize(de)?.map(Pin::from))
 }
 
-/// Partial F6 dependency record: the extents read, named gaps, and whether
-/// the record is a complete account of the read set. The default (nothing
-/// recorded, not complete) is the empty object; a record that claims
-/// completeness never omits an extent an absence claim depends on.
-// CONTRACT-QUESTION: the full F6 `Deps` (subject, loci, extractor, rows,
-// idents) belongs to lane B's wire rework; this carries only what the matcher
-// can honestly populate.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Deps {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub scans: Vec<ScanRead>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub gaps: Vec<String>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub complete: bool,
+pub struct TriggerId {
+    #[serde(with = "digest_hex")]
+    pub constraint: D,
+    pub binding: Map<Value>,
+    #[serde(deserialize_with = "required_optional_pin")]
+    pub source: Option<Pin>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum CauseWire {
+    Frame {
+        #[serde(with = "pin_strict")]
+        pin: Pin,
+        row: Id,
+    },
+    Trigger {
+        value: TriggerId,
+    },
+    KeyFd {
+        relation: String,
+        field: String,
+    },
+    Equation {
+        #[serde(with = "digest_hex")]
+        schema: D,
+        #[serde(with = "digest_hex")]
+        equation: D,
+    },
+    Prior {
+        event: u64,
+    },
+    SourceObligation {
+        obligation: Ref,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "CauseWire", into = "CauseWire")]
+pub enum Cause {
+    Frame { pin: Pin, row: Id },
+    Trigger(TriggerId),
+    KeyFd { relation: String, field: String },
+    Equation { schema: D, equation: D },
+    Prior { event: u64 },
+    SourceObligation { obligation: Ref },
+}
+
+impl From<CauseWire> for Cause {
+    fn from(value: CauseWire) -> Self {
+        match value {
+            CauseWire::Frame { pin, row } => Self::Frame { pin, row },
+            CauseWire::Trigger { value } => Self::Trigger(value),
+            CauseWire::KeyFd { relation, field } => Self::KeyFd { relation, field },
+            CauseWire::Equation { schema, equation } => Self::Equation { schema, equation },
+            CauseWire::Prior { event } => Self::Prior { event },
+            CauseWire::SourceObligation { obligation } => Self::SourceObligation { obligation },
+        }
+    }
+}
+
+impl From<Cause> for CauseWire {
+    fn from(value: Cause) -> Self {
+        match value {
+            Cause::Frame { pin, row } => Self::Frame { pin, row },
+            Cause::Trigger(value) => Self::Trigger { value },
+            Cause::KeyFd { relation, field } => Self::KeyFd { relation, field },
+            Cause::Equation { schema, equation } => Self::Equation { schema, equation },
+            Cause::Prior { event } => Self::Prior { event },
+            Cause::SourceObligation { obligation } => Self::SourceObligation { obligation },
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceRow {
+    #[serde(with = "pin_strict")]
+    pub pin: Pin,
+    pub id: Id,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ConflictScope {
+    OriginalGoal,
+    UnderInputs {
+        goal: Ref,
+        #[serde(with = "pin_strict")]
+        target: Pin,
+        bindings: Vec<Bind>,
+        adoptions: Vec<Ref>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Conflict {
+    pub cause: Cause,
+    #[serde(deserialize_with = "required_option")]
+    pub trigger: Option<TriggerId>,
+    pub a: Const,
+    pub b: Const,
+    pub origins: Vec<Cause>,
+    #[serde(with = "wire_set_json")]
+    pub events: Set<u64>,
+    #[serde(with = "wire_set_members")]
+    pub support: Vec<SourceRow>,
+    pub scope: ConflictScope,
 }
 
 /// F3 obligation (minimal real shape): an open obligation carries the identity

@@ -57,6 +57,9 @@ pub(crate) fn source_receipt(auth: RowAuth, at: &Point) -> EvidenceValidity {
             reason: CALLER_ROWS.into(),
         },
         (_, Point::Published(p)) => EvidenceValidity::ExactPin { value: *p },
+        (_, Point::Simulated { .. }) => EvidenceValidity::Unverified {
+            reason: "simulated_namespace_only".into(),
+        },
         (_, Point::Candidate { .. }) => EvidenceValidity::Unverified {
             reason: "candidate_namespace_only".into(),
         },
@@ -94,6 +97,11 @@ pub(crate) fn destination(
             reason: CALLER_ROWS.into(),
         };
     }
+    if matches!(at, Point::Simulated { .. }) {
+        return Destination::Pending {
+            reason: "simulated_namespace_only".into(),
+        };
+    }
     if v.violated() {
         return Destination::Violated {
             target: super::transport::target_ref(&v.claim().target_id),
@@ -106,7 +114,7 @@ pub(crate) fn destination(
         };
     }
     match at {
-        Point::Candidate { .. } => Destination::Pending {
+        Point::Candidate { .. } | Point::Simulated { .. } => Destination::Pending {
             reason: "candidate_point_issues_no_published_grade".into(),
         },
         Point::Published(q) => {

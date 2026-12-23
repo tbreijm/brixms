@@ -43,8 +43,8 @@ use super::pattern::mapping_stop;
 use super::VerifiedInstance;
 use crate::world::transition_contract::Id;
 use crate::world::transition_contract::{
-    digest_hex, doc_digest, doc_ref, pin_strict, Deps, Extent, InputError, Limit, Meter, Pin,
-    ReadMode, Ref, Row, Run, ScanRead, WireDoc, D,
+    digest_hex, doc_digest, doc_ref, pin_strict, Deps, InputError, Limit, Meter, Pin, ReadMode,
+    Ref, Row, Run, WireDoc, D,
 };
 use crate::world::transition_preview::{RowId, Rows};
 
@@ -493,20 +493,24 @@ pub fn pi_ordered(
             };
             let rel_set: BTreeSet<String> = list.iter().map(|c| c.c.clone()).collect();
             flat.insert(id.clone(), fields.clone());
+            // The family key already binds its ordered components and path
+            // classes. The enclosing Pi binds the full morphism, including
+            // diagnostic equation order, which does not change this row.
+            let row = Row { id, fields };
+            let reads = Deps::for_relations(
+                "pi_family",
+                &row,
+                Some(i.pin()),
+                i.instance().catalogue_id(),
+                rel_set
+                    .into_iter()
+                    .map(|relation| (relation, ReadMode::Positive)),
+                Vec::new(),
+            )?;
             out.push(Family {
-                row: Row { id, fields },
+                row,
                 components: comps,
-                reads: Deps {
-                    scans: rel_set
-                        .into_iter()
-                        .map(|relation| ScanRead {
-                            extent: Extent::All { relation },
-                            mode: ReadMode::Positive,
-                        })
-                        .collect(),
-                    gaps: Vec::new(),
-                    complete: true,
-                },
+                reads,
             });
         }
     }
@@ -520,24 +524,24 @@ pub fn pi_ordered(
         })));
     }
     out.sort_by(|a, b| a.row.id.cmp(&b.row.id));
-    let deps = Deps {
-        scans: read_rels
-            .into_iter()
-            .map(|relation| {
-                let empty = carriers[rel_idx[relation.as_str()]].is_empty();
-                ScanRead {
-                    extent: Extent::All { relation },
-                    mode: if empty {
-                        ReadMode::Negative
-                    } else {
-                        ReadMode::Positive
-                    },
-                }
-            })
-            .collect(),
-        gaps: Vec::new(),
-        complete: true,
-    };
+    let deps = Deps::for_relations(
+        "pi",
+        f.reference(),
+        Some(i.pin()),
+        i.instance().catalogue_id(),
+        read_rels.into_iter().map(|relation| {
+            let empty = carriers[rel_idx[relation.as_str()]].is_empty();
+            (
+                relation,
+                if empty {
+                    ReadMode::Negative
+                } else {
+                    ReadMode::Positive
+                },
+            )
+        }),
+        Vec::new(),
+    )?;
     let morphism = f.reference().clone();
     let _ = doc_ref::<Pi>;
     let result = Pi {

@@ -21,6 +21,7 @@
       "serde_json",
       "soc-core",
       "soc-regimes",
+      "tempfile",
       "unicode-normalization"
     ],
     "brix-csets-oracle": [
@@ -51,6 +52,7 @@
       "serde_json",
       "soc-core",
       "soc-regimes",
+      "tempfile",
       "unicode-normalization"
     ],
     "brix-kernel": [

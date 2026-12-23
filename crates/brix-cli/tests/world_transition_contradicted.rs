@@ -83,7 +83,10 @@ fn dir(k: &str, target: &str, value: &str) -> (RowId, BTreeMap<String, String>) 
 fn run(root: &Path, scratch: &Path, cmd: &str, input: &Value) -> (i32, Value) {
     let file = scratch.join(format!("{cmd}.json"));
     fs::write(&file, input.to_string()).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_brix"))
+    let binary = std::env::var_os("CARGO_BIN_EXE_brix")
+        .or_else(|| std::env::var_os("NEXTEST_BIN_EXE_brix"))
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_brix").into());
+    let out = Command::new(binary)
         .args(["world", "transition", cmd, "--world"])
         .arg(root)
         .arg("--input")

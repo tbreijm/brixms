@@ -15,7 +15,8 @@
 use std::collections::BTreeSet;
 
 use super::super::transition_contract::{
-    AtStep, Id, Indep, InputError, Limit, Meter, OrderMode, Pin, Refusal, Rule2, Run, D,
+    AtStep, FailureKind, Id, Indep, InputError, Limit, Meter, OrderMode, Pin, Refusal, Rule2, Run,
+    D,
 };
 use super::super::transition_preview::{Rows, Schema};
 use super::compose::{
@@ -282,9 +283,9 @@ pub fn independent(
     b: &Rule2,
     mode: OrderMode,
     m: &mut Meter,
-) -> Result<Run<Indep>, Refusal> {
+) -> Result<Run<Indep>, Box<Refusal>> {
     let (rows, _lease) = match p.rows_at(&base, m) {
-        Err(_) => return Err(Refusal::default()),
+        Err(why) => return Err(Refusal::before_apply(FailureKind::StoreError, why)),
         Ok(Err(limit)) => return Ok(Run::Unfinished(stop(limit, Vec::new()))),
         Ok(Ok(r)) => r,
     };
@@ -311,9 +312,9 @@ pub fn independent_checked(
     mode: OrderMode,
     guards: &[Guard],
     m: &mut Meter,
-) -> Result<Run<IndependenceProof>, Refusal> {
+) -> Result<Run<IndependenceProof>, Box<Refusal>> {
     let (rows, _lease) = match p.rows_at(&base, m) {
-        Err(_) => return Err(Refusal::default()),
+        Err(why) => return Err(Refusal::before_apply(FailureKind::StoreError, why)),
         Ok(Err(limit)) => return Ok(Run::Unfinished(stop(limit, Vec::new()))),
         Ok(Ok(r)) => r,
     };
@@ -326,7 +327,10 @@ pub fn independent_checked(
     match prove_independence(p.catalogue().schema(), &rows, a, b, mode, guards, Some(m)) {
         Ok(proof) => Ok(Run::Finished(proof)),
         Err(ProofError::Limit(limit)) => Ok(Run::Unfinished(stop(limit, Vec::new()))),
-        Err(_) => Err(Refusal::default()),
+        Err(why) => Err(Refusal::before_apply(
+            FailureKind::Invalid,
+            format!("{why:?}"),
+        )),
     }
 }
 

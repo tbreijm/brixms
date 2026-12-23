@@ -20,9 +20,9 @@
 use std::collections::BTreeMap;
 
 use super::super::transition_contract::{
-    doc_digest, Const, Cursor, Deps, Engine, Extent, InputError, Lease, Limit, Match, MatchResult,
-    Matches, Meter, Mode, Phase, Pin, Query, ReadMode, Ref, ReplayProfile, Require, RowKey, Run,
-    ScanRead, Sort, SymRow, Term, Test, Value, WorkScope, WorldIds, D, FORMAT_PATTERN,
+    doc_digest, Const, Cursor, Deps, Engine, InputError, Lease, Limit, Match, MatchResult, Matches,
+    Meter, Mode, Phase, Pin, Query, ReadMode, Ref, ReplayProfile, Require, RowKey, Run, Sort,
+    SymRow, Term, Test, Value, WorkScope, WorldIds, D, FORMAT_PATTERN,
 };
 use super::super::transition_preview::{
     pinned_snapshot, pinned_snapshot_with_program, proof_publication, scan, PreviewError, RowId,
@@ -40,6 +40,8 @@ type IndexKey = (String, Option<String>);
 /// Typed symbolic instance with one row per canonical key.
 #[derive(Clone, Debug)]
 pub struct Instance {
+    // Only scan_at can bind a published read to this exact instance.
+    pin: Option<Pin>,
     catalogue: D,
     rows: BTreeMap<RowKey, FieldMap>,
     by_relation: BTreeMap<String, Vec<RowKey>>,
@@ -118,6 +120,7 @@ impl Instance {
             }
         }
         Ok(Instance {
+            pin: None,
             catalogue: cat.digest(),
             rows: map,
             by_relation,
@@ -519,46 +522,24 @@ pub fn find_ordered(
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect();
-    let interrupted = |limit: Limit, found: Vec<Match>| MatchResult {
-        result: Run::Unfinished(stop_with(limit, found, unsearched())),
-        deps: Deps {
-            scans: Vec::new(),
-            gaps: relations
-                .iter()
-                .map(|r| format!("interrupted before the extent of `{r}` was fully read"))
-                .collect(),
-            complete: false,
-        },
-    };
-    let finished = |r: Run<Matches>| {
-        // Every relation the pattern ranges over was enumerated; a claim of
-        // absence depends on exactly those extents being empty of matches.
-        let mode = if matches!(r, Run::Finished(Matches::NoMatch)) {
-            ReadMode::Negative
-        } else {
-            ReadMode::Positive
-        };
-        MatchResult {
-            result: r,
-            deps: Deps {
-                scans: relations
-                    .iter()
-                    .map(|relation| ScanRead {
-                        extent: Extent::All {
-                            relation: relation.clone(),
-                        },
-                        mode,
-                    })
-                    .collect(),
-                gaps: Vec::new(),
-                complete: true,
-            },
+    let request = (p.digest().to_hex(), q);
+    let interrupted = |limit: Limit, found: Vec<Match>| {
+        let mut gaps: Vec<_> = relations
+            .iter()
+            .map(|r| format!("interrupted before the extent of `{r}` was fully read"))
+            .collect();
+        if gaps.is_empty() {
+            gaps.push("interrupted_match".into());
         }
+        Ok(MatchResult {
+            result: Run::Unfinished(stop_with(limit, found, unsearched())),
+            deps: Deps::for_relations("match", &request, i.pin, i.catalogue, [], gaps)?,
+        })
     };
     // Admission: charged first, validated second. Seed errors are input
     // errors raised before any enumeration work.
     if let Err(limit) = m.charge(Limit::Work, 1 + q.seed.len() as u64) {
-        return Ok(interrupted(limit, Vec::new()));
+        return interrupted(limit, Vec::new());
     }
     if i.catalogue != p.catalogue_id() {
         return Err(InputError::new(
@@ -624,7 +605,7 @@ pub fn find_ordered(
         other => other,
     };
     if let Err(limit) = res {
-        return Ok(interrupted(limit, s.out));
+        return interrupted(limit, s.out);
     }
     let undecided = s.undecided;
     let mut found = s.out;
@@ -638,7 +619,7 @@ pub fn find_ordered(
         Require::All => false,
     };
     if undecided && !certified {
-        return Ok(interrupted(Limit::Profile, found));
+        return interrupted(Limit::Profile, found);
     }
     let outcome = match (q.require, found.len()) {
         (_, 0) => Matches::NoMatch,
@@ -650,7 +631,22 @@ pub fn find_ordered(
         },
         (Require::All, _) => Matches::Exhaustive(found),
     };
-    Ok(finished(Run::Finished(outcome)))
+    let mode = if matches!(outcome, Matches::NoMatch) {
+        ReadMode::Negative
+    } else {
+        ReadMode::Positive
+    };
+    Ok(MatchResult {
+        result: Run::Finished(outcome),
+        deps: Deps::for_relations(
+            "match",
+            &request,
+            i.pin,
+            i.catalogue,
+            relations.into_iter().map(|relation| (relation, mode)),
+            Vec::new(),
+        )?,
+    })
 }
 
 /// Check a complete [`Match`] against an instance, pattern and query. Used by
@@ -1032,22 +1028,21 @@ impl VerifiedInstance {
 /// F1 `scan_at`: scan the pinned revision, verify the catalogue against
 /// `expected.schema`, validate every row (shape, types, closed arrows, path
 /// equations) and build the typed instance.
-// CONTRACT-QUESTION: `WorldIds` carries schema, policy, program and profile
-// digests. Only `schema` is verifiable against a `Catalogue` here; the other
-// three are checked by the caller's policy/program/profile layers (lanes P/E).
-// `Refusal` is an empty placeholder (F2), so refusals here are lossy.
 pub fn scan_at(
     store: &PinnedStore,
     pin: Pin,
     expected: &WorldIds,
     m: &mut Meter,
-) -> Result<Run<VerifiedInstance>, super::super::transition_contract::Refusal> {
-    use super::super::transition_contract::Refusal;
+) -> Result<Run<VerifiedInstance>, Box<super::super::transition_contract::Refusal>> {
+    use super::super::transition_contract::{FailureKind, Refusal};
     if !store.verify_ids(expected) {
-        return Err(Refusal::default());
+        return Err(Refusal::before_apply(
+            FailureKind::Invalid,
+            "unexpected world identities",
+        ));
     }
     let (rows, lease) = match store.rows_at(&pin, m) {
-        Err(_) => return Err(Refusal::default()),
+        Err(why) => return Err(Refusal::before_apply(FailureKind::StoreError, why)),
         Ok(Err(limit)) => return Ok(Run::Unfinished(stop_with(limit, Vec::new(), Vec::new()))),
         Ok(Ok(r)) => r,
     };
@@ -1055,8 +1050,10 @@ pub fn scan_at(
         .catalogue
         .schema()
         .validate_rows(&rows)
-        .map_err(|_| Refusal::default())?;
-    let instance = Instance::from_rows(&store.catalogue, &rows).map_err(|_| Refusal::default())?;
+        .map_err(|error| Refusal::before_apply(FailureKind::Structural, format!("{error:?}")))?;
+    let mut instance = Instance::from_rows(&store.catalogue, &rows)
+        .map_err(|error| Refusal::before_apply(FailureKind::Invalid, error.to_string()))?;
+    instance.pin = Some(pin);
     Ok(Run::Finished(VerifiedInstance {
         pin,
         rows,

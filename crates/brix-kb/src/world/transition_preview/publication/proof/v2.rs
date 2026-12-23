@@ -2013,14 +2013,30 @@ pub fn classify(error: &PreviewError) -> FailureKind {
 #[serde(deny_unknown_fields)]
 pub struct Refusal {
     pub kind: FailureKind,
+    #[serde(deserialize_with = "crate::world::transition_contract::required_option")]
     pub site: Option<Site>,
+    #[serde(with = "crate::world::transition_contract::wire_set_ord")]
     pub rows: BTreeSet<RowId>,
+    #[serde(deserialize_with = "crate::world::transition_contract::required_option")]
     pub gate: Option<String>,
     pub detail: String,
+    #[serde(deserialize_with = "crate::world::transition_contract::required_option")]
     pub evidence: Option<Ref>,
 }
 
 impl Refusal {
+    /// A refusal before publication has no gate evidence or publication site.
+    pub(crate) fn before_apply(kind: FailureKind, detail: impl Into<String>) -> Box<Self> {
+        Box::new(Self {
+            kind,
+            site: None,
+            rows: BTreeSet::new(),
+            gate: None,
+            detail: detail.into(),
+            evidence: None,
+        })
+    }
+
     pub fn from_error(
         error: &PreviewError,
         violation: Option<&GateViolation>,

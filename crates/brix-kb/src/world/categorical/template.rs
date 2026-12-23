@@ -571,7 +571,7 @@ fn eval_term(
 
 /// F1 `instantiate` (with the AR-3 `q` argument). The refusal reason is
 /// carried by [`instantiate_detailed`]; this form maps it to the F2
-/// placeholder `Refusal`.
+/// `Refusal` with the implicated rows.
 pub fn instantiate(
     at: &Scoped,
     rows: &Rows,
@@ -580,8 +580,21 @@ pub fn instantiate(
     sel: &Selection,
     found: &MatchResult,
     m: &mut Meter,
-) -> Result<Run<Vec<Rule2>>, Refusal> {
-    instantiate_detailed(at, rows, t, q, sel, found, m).map_err(|_| Refusal::default())
+) -> Result<Run<Vec<Rule2>>, Box<Refusal>> {
+    use super::super::transition_contract::FailureKind;
+    instantiate_detailed(at, rows, t, q, sel, found, m).map_err(|error| {
+        let kind = match error {
+            DpoRefusal::Interrupted => FailureKind::Inconclusive,
+            DpoRefusal::KeyOccupied(_) => FailureKind::KeyConflict,
+            DpoRefusal::Input(_)
+            | DpoRefusal::SelectionMismatch(_)
+            | DpoRefusal::MatchInvalid(_) => FailureKind::Invalid,
+            _ => FailureKind::Structural,
+        };
+        let mut refusal = Refusal::before_apply(kind, format!("{error:?}"));
+        refusal.rows = error.rows();
+        refusal
+    })
 }
 
 /// `instantiate` with a typed refusal. It re-enumerates the match set on

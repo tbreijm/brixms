@@ -1718,6 +1718,86 @@ fn scan_at_verifies_schema_and_rows() {
 }
 
 #[test]
+fn match_dependencies_bind_request_and_revision_and_leave_unpinned_reads_incomplete() {
+    let store = PinnedStore::in_memory(cat(), vec![(pin(3), base_rows()), (pin(4), base_rows())]);
+    let pattern = checked(Pattern {
+        vars: BTreeMap::from([(s("k"), ksort("B"))]),
+        rows: BTreeMap::from([(s("row"), atom("B", var("k"), &[]))]),
+        tests: BTreeSet::new(),
+    });
+    let pinned = |seq| {
+        let Run::Finished(v) = scan_at(&store, pin(seq), &scoped().ids, &mut meter()).unwrap()
+        else {
+            panic!()
+        };
+        v
+    };
+    let v = pinned(3);
+    let mut q = query(Mode::Monic, Require::All);
+    let search = |i: &Instance, q: &Query| {
+        find(i, &pattern, q, Engine::Indexed, &mut meter())
+            .unwrap()
+            .deps
+    };
+    let deps = search(v.instance(), &q);
+    assert!(deps.complete);
+    assert_eq!(
+        deps.loci,
+        vec![Locus {
+            side: ReadSide::Source,
+            at: Point::Published(pin(3))
+        }]
+    );
+    assert_eq!(deps.scans[0].locus, deps.loci[0]);
+    assert_eq!(deps.scans[0].mode, ReadMode::Positive);
+    assert_eq!(
+        deps,
+        find(v.instance(), &pattern, &q, Engine::Scan, &mut meter())
+            .unwrap()
+            .deps
+    );
+    assert_ne!(deps.subject, search(pinned(4).instance(), &q).subject);
+    q.seed.insert(s("k"), vconst(Const::key("B", "missing")));
+    let absent = search(v.instance(), &q);
+    assert_ne!(deps.subject, absent.subject);
+    assert_eq!(absent.scans[0].mode, ReadMode::Negative);
+    let symbolic = search(&ground(), &q);
+    assert!(!symbolic.complete && symbolic.loci.is_empty() && !symbolic.gaps.is_empty());
+    let partial = find(
+        v.instance(),
+        &pattern,
+        &q,
+        Engine::Scan,
+        &mut Meter::new(MeterLimits { work: 0, ..big() }),
+    )
+    .unwrap();
+    assert!(matches!(partial.result, Run::Unfinished(_)));
+    assert!(!partial.deps.complete && !partial.deps.gaps.is_empty());
+}
+
+#[test]
+fn scan_refusal_is_a_closed_record_with_explicit_options() {
+    let store = PinnedStore::in_memory(cat(), vec![(pin(3), base_rows())]);
+    let mut ids = scoped().ids;
+    ids.schema = dg(0);
+    let refusal = scan_at(&store, pin(3), &ids, &mut meter()).unwrap_err();
+    assert_eq!(refusal.kind, FailureKind::Invalid);
+    assert!(!refusal.detail.is_empty());
+    let bytes = canonical_json(&refusal).unwrap();
+    assert_eq!(
+        decode_canonical::<Refusal>(&bytes, &WireLimits::V1).unwrap(),
+        *refusal
+    );
+    assert!(decode_admit::<Refusal>(b"{}", &WireLimits::V1).is_err());
+    let wire = serde_json::to_value(&refusal).unwrap();
+    for field in ["site", "gate", "evidence"] {
+        let mut bad = wire.clone();
+        bad.as_object_mut().unwrap().remove(field);
+        assert!(decode_admit::<Refusal>(&canonical_json(&bad).unwrap(), &WireLimits::V1).is_err());
+    }
+}
+
+#[test]
 fn review2_match_seed_sort_and_empty_frontier() {
     let p = checked(Pattern {
         vars: BTreeMap::from([(s("k"), ksort("B"))]),

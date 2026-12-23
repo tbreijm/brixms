@@ -361,15 +361,8 @@ fn full_match_cert_vector_cannot_decode_empty_deps() {
     // any serialized path; a complete record does and round trips byte-exactly.
     let good = full_cert(the_deps());
     let bytes = doc_bytes(F_MATCH_CERT, &enc_match_cert(&good));
-    let dec = |b: &[u8], mode| {
-        decode_canonical_doc(
-            b,
-            F_MATCH_CERT,
-            |j, path| dec_match_cert(j, path, mode),
-            enc_match_cert,
-        )
-    };
-    let back = dec(&bytes, DepsMode::Full).unwrap();
+    let dec = |b: &[u8]| decode_canonical_doc(b, F_MATCH_CERT, dec_match_cert, enc_match_cert);
+    let back = dec(&bytes).unwrap();
     assert_eq!(canon(&enc_match_cert(&back)), canon(&enc_match_cert(&good)));
     // Two distinct matches for the ambiguity, in F1 order.
     let Matches::Ambiguous { first, second } = &back.outcome else {
@@ -377,10 +370,10 @@ fn full_match_cert_vector_cannot_decode_empty_deps() {
     };
     assert_ne!(first, second);
     assert_eq!(cmp_match(first, second), std::cmp::Ordering::Less);
-    // Empty deps: rejected in full mode, with a rooted path.
+    // Empty deps: rejected, with a rooted path.
     let empty = full_cert(J::Obj(vec![]));
     let bytes = doc_bytes(F_MATCH_CERT, &enc_match_cert(&empty));
-    let e = dec(&bytes, DepsMode::Full).unwrap_err();
+    let e = dec(&bytes).unwrap_err();
     assert_eq!(e.path, "$.body.deps.subject");
     // Each required Deps field is individually required.
     for field in [
@@ -396,6 +389,6 @@ fn full_match_cert_vector_cannot_decode_empty_deps() {
         let J::Obj(m) = the_deps() else { panic!() };
         let cut = J::Obj(m.into_iter().filter(|(k, _)| k != field).collect());
         let bytes = doc_bytes(F_MATCH_CERT, &enc_match_cert(&full_cert(cut)));
-        assert!(dec(&bytes, DepsMode::Full).is_err(), "deps without {field}");
+        assert!(dec(&bytes).is_err(), "deps without {field}");
     }
 }

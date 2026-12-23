@@ -27,8 +27,8 @@ use super::pattern::mapping_stop;
 use super::VerifiedInstance;
 use crate::world::transition_contract::Id;
 use crate::world::transition_contract::{
-    pin_strict, required_option, wire_set_json, Deps, Extent, InputError, Limit, Map, Meter, Pin,
-    ReadMode, Ref, Row, Run, ScanRead, Set, WireDoc,
+    pin_strict, required_option, wire_set_json, Deps, InputError, Limit, Map, Meter, Pin, ReadMode,
+    Ref, Row, Run, Set, WireDoc,
 };
 use crate::world::transition_preview::{RowId, Rows};
 
@@ -243,23 +243,19 @@ pub fn delta_view(
         .filter(|r| !image.contains(r.as_str()))
         .cloned()
         .collect();
-    let scans: Vec<ScanRead> = read
-        .into_iter()
-        .map(|(relation, mode)| ScanRead {
-            extent: Extent::All { relation },
-            mode,
-        })
-        .collect();
     let gaps: Vec<String> = uncovered.iter().map(|r| format!("uncovered:{r}")).collect();
     let view = View {
         base: j.pin(),
         morphism: f.reference().clone(),
         rows: out_rows,
-        deps: Deps {
-            scans,
-            complete: gaps.is_empty(),
+        deps: Deps::for_relations(
+            "delta",
+            f.reference(),
+            Some(j.pin()),
+            j.instance().catalogue_id(),
+            read,
             gaps,
-        },
+        )?,
         uncovered,
     };
     // The encoded result is charged before it is returned.
