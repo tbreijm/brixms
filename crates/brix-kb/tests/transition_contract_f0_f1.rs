@@ -1352,3 +1352,28 @@ fn field_mutations(v: &serde_json::Value, is_map: bool) -> Vec<(String, serde_js
     }
     out
 }
+
+/// A refusal's optional members are written as `null`, never left out.
+#[test]
+fn refusal_optional_members_must_be_present() {
+    use brix_kb::world::transition_preview::proof_publication::v2::Refusal;
+    let full = serde_json::json!({
+        "detail": "d", "evidence": null, "gate": null, "kind": "invalid",
+        "rows": [], "site": null
+    });
+    let bytes = |v: &serde_json::Value| serde_json::to_vec(v).unwrap();
+    assert!(serde_json::from_slice::<Refusal>(&bytes(&full)).is_ok());
+    assert!(decode_admit::<Refusal>(&bytes(&full), &limits()).is_ok());
+    for member in ["site", "gate", "evidence"] {
+        let mut without = full.clone();
+        without.as_object_mut().unwrap().remove(member).unwrap();
+        assert!(
+            serde_json::from_slice::<Refusal>(&bytes(&without)).is_err(),
+            "plain serde admits a refusal without {member}"
+        );
+        assert!(
+            decode_admit::<Refusal>(&bytes(&without), &limits()).is_err(),
+            "admission accepts a refusal without {member}"
+        );
+    }
+}

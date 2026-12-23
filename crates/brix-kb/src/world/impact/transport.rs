@@ -1412,3 +1412,98 @@ pub fn recheck_proposed_gate_at(
         Err(e) => gate_error(e),
     }
 }
+
+#[cfg(test)]
+mod simulated_point_tests {
+    //! A simulated point names no published revision, so nothing verified at
+    //! one may be read as evidence about its base pin.
+    use super::*;
+    use brix_canon::Digest;
+
+    fn simulated() -> Point {
+        let d = Digest::from_bytes([1; 32]);
+        Point::Simulated {
+            base: Pin {
+                manifest_digest: d,
+                revision_seq: 1,
+                revision_digest: d,
+            },
+            unit: 0,
+            step: None,
+            logical: d,
+        }
+    }
+
+    fn verified(violated: bool) -> VerifiedDeps {
+        let d = Digest::from_bytes([2; 32]);
+        let reference = Ref {
+            format: FORMAT_DEPENDENCIES.into(),
+            digest: d,
+        };
+        VerifiedDeps {
+            claim: ClaimRef {
+                key: ClaimKey {
+                    kind: ClaimKind::Decision,
+                    name: "claim".into(),
+                    entity: "e".into(),
+                    params: d,
+                },
+                origin: simulated(),
+                target_id: d,
+                evidence: Some(reference.clone()),
+            },
+            deps: Deps {
+                subject: d,
+                loci: vec![],
+                extractor: reference.clone(),
+                rows: vec![],
+                scans: vec![],
+                idents: vec![],
+                gaps: vec![],
+                complete: true,
+            },
+            violated,
+            reference,
+        }
+    }
+
+    #[test]
+    fn a_simulated_point_has_no_published_pin() {
+        assert!(matches!(
+            published(&simulated()),
+            Err(DepError::Incompatible { dimension })
+                if dimension == "simulated_point_has_no_published_pin"
+        ));
+    }
+
+    #[test]
+    fn a_source_record_at_a_simulated_point_is_not_an_exact_pin_receipt() {
+        assert_eq!(
+            eligibility::source_receipt(RowAuth::Authenticated, &simulated()),
+            EvidenceValidity::Unverified {
+                reason: "simulated_namespace_only".into()
+            }
+        );
+    }
+
+    #[test]
+    fn no_verdict_is_issued_at_a_simulated_destination() {
+        // A violation must not be reported as established about the base.
+        for violated in [false, true] {
+            let v = verified(violated);
+            assert_eq!(
+                eligibility::destination(
+                    RowAuth::Authenticated,
+                    &simulated(),
+                    &v,
+                    v.reference(),
+                    Some(&v),
+                ),
+                Destination::Pending {
+                    reason: "simulated_namespace_only".into()
+                },
+                "violated: {violated}"
+            );
+        }
+    }
+}

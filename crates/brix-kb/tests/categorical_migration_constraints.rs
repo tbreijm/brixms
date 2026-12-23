@@ -4999,3 +4999,117 @@ fn typed_target_birth_profile_refuses_inconsistent_frontier_sorts_before_firing(
     assert_eq!(answer["status"], "invalid", "{answer}");
     assert_eq!(current_base(&w.fx.root()).unwrap(), w.p);
 }
+
+// ---------------------------------------------------------------------------
+// A stopped run reports what it already knows.
+// ---------------------------------------------------------------------------
+
+/// Run once with room to spare, then under smaller and smaller budgets in each
+/// dimension. Every finishing run gives the same answer; every stop is returned
+/// after checking that it names unexamined work and survives the codec.
+fn sweep<T: std::fmt::Debug>(
+    run: impl Fn(&mut Meter) -> Run<T>,
+) -> (T, Vec<brix_kb::world::transition_contract::Stop>) {
+    let mut full = big();
+    let done = fin(run(&mut full));
+    let used = *full.used();
+    let want = format!("{done:?}");
+    let mut stops = Vec::new();
+    for dim in 0..4 {
+        let need = [used.work, used.bytes, used.matches, used.attempts][dim];
+        let step = (need / 120).max(1);
+        let samples = (0..=need)
+            .step_by(step as usize)
+            .chain(need.saturating_sub(24)..=need);
+        for n in samples {
+            let mut caps = *big().limits();
+            *[
+                &mut caps.work,
+                &mut caps.bytes,
+                &mut caps.matches,
+                &mut caps.attempts,
+            ][dim] = n;
+            match run(&mut Meter::new(caps)) {
+                Run::Finished(value) => assert_eq!(format!("{value:?}"), want),
+                Run::Unfinished(stop) => {
+                    assert!(!stop.unsearched.is_empty(), "{stop:?}");
+                    let bytes = brix_kb::world::transition_contract::canonical_json(&stop).unwrap();
+                    let read: brix_kb::world::transition_contract::Stop =
+                        brix_kb::world::transition_contract::decode_canonical(
+                            &bytes,
+                            &brix_kb::world::transition_contract::WireLimits::V1,
+                        )
+                        .unwrap();
+                    assert_eq!(read, stop);
+                    stops.push(stop);
+                }
+            }
+        }
+    }
+    (done, stops)
+}
+
+#[test]
+fn unfinished_work_with_no_narrower_obligation_is_a_named_finish_premise() {
+    use brix_kb::world::transition_contract::Obligation;
+    let w = world(vec![
+        dir_simple("d1", "s1", "ok"),
+        dir_simple("d2", "s2", "ok"),
+    ]);
+    let goal = goal_of(&w, vec![studio()], vec![], vec![], vec![]);
+    let root = w.fx.root();
+    let (_, stops) = sweep(|m| check_goal(&root, &goal, w.p, &[], m).unwrap());
+    let owed = |source: &str| Obligation::Premise {
+        name: format!("st:studio/dir/{source}"),
+        scope: "finish".into(),
+    };
+    for stop in &stops {
+        for o in &stop.outstanding {
+            assert!([owed("d1"), owed("d2")].contains(o), "unexpected {o:?}");
+        }
+    }
+    assert!(stops.iter().any(|s| s.outstanding == [owed("d1")]));
+    assert!(stops
+        .iter()
+        .any(|s| s.outstanding == [owed("d1"), owed("d2")]));
+}
+
+/// A supplied plan may carry a chase log that replays to a contradiction. The
+/// replay has then established it, whatever it runs out of afterwards.
+#[test]
+fn a_contradiction_replayed_from_a_supplied_plan_survives_a_later_stop() {
+    use brix_kb::world::categorical::execute::verify_plan;
+    use brix_kb::world::transition_contract::{Cause, Const};
+    let fine = world(vec![dir_simple("d1", "s", "A")]);
+    let goal = goal_of(&fine, vec![studio()], vec![], vec![], vec![]);
+    let Plot::Ready(mut plan) = plot_at(&fine, &goal) else {
+        panic!("one directive plots")
+    };
+    let w = world(vec![dir_simple("d1", "s", "A"), dir_simple("d2", "s", "B")]);
+    let goal = goal_of(&w, vec![studio()], vec![], vec![], vec![]);
+    let Plot::Contradicted { log, .. } = plot_at(&w, &goal) else {
+        panic!("two directives clash")
+    };
+    plan.goal = doc_ref(&goal).unwrap();
+    plan.current = w.p;
+    plan.migration.as_mut().unwrap().log = log;
+    let root = w.fx.root();
+    let run = |m: &mut Meter| verify_plan(&root, &goal, &intent(&goal), w.p, &plan, m, budget());
+    // With budget to finish, the foreign plan is refused.
+    let mut full = big();
+    assert!(run(&mut full).is_err());
+    let mut reported = false;
+    for bytes in 0..full.used().bytes {
+        let mut caps = *big().limits();
+        caps.bytes = bytes;
+        let Ok(Run::Unfinished(stop)) = run(&mut Meter::new(caps)) else {
+            continue;
+        };
+        for found in &stop.contradicted {
+            assert_eq!((&found.a, &found.b), (&Const::str("A"), &Const::str("B")));
+            assert!(matches!(found.cause, Cause::KeyFd { .. }));
+            reported = true;
+        }
+    }
+    assert!(reported);
+}

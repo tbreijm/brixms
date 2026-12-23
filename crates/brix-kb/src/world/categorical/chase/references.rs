@@ -149,10 +149,11 @@ fn first_violated(
 pub(super) fn missing_targets(
     catalogue: &Catalogue,
     rows: &[SymRow],
+    issues: &mut Vec<ReadOnlyIssue>,
     meter: &mut Meter,
-) -> Run<Vec<ReadOnlyIssue>> {
-    match find_missing(catalogue.schema(), rows, meter) {
-        Ok(issues) => Run::Finished(issues),
+) -> Run<()> {
+    match find_missing(catalogue.schema(), rows, issues, meter) {
+        Ok(()) => Run::Finished(()),
         Err(limit) => Run::Unfinished(stop(limit, vec![])),
     }
 }
@@ -160,11 +161,11 @@ pub(super) fn missing_targets(
 fn find_missing(
     schema: &Schema,
     rows: &[SymRow],
+    issues: &mut Vec<ReadOnlyIssue>,
     meter: &mut Meter,
-) -> Result<Vec<ReadOnlyIssue>, Limit> {
-    let mut issues = Vec::new();
+) -> Result<(), Limit> {
     if schema.relations.values().all(|rel| rel.arrows.is_empty()) {
-        return Ok(issues);
+        return Ok(());
     }
     for row in rows {
         meter.charge(Limit::Work, 1)?;
@@ -181,5 +182,5 @@ fn find_missing(
             }
         }
     }
-    Ok(issues)
+    Ok(())
 }

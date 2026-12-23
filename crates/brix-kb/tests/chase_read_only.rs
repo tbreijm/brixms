@@ -538,3 +538,533 @@ fn replay_work_budget_counts_rows_skipped_by_finish_patterns() {
         "no row had the required relation"
     );
 }
+
+// ---------------------------------------------------------------------------
+// A stopped run reports what it already knows.
+// ---------------------------------------------------------------------------
+
+fn fact_world() -> (PinnedStore, Pin, WorldIds) {
+    let schema = serde_json::from_value(json!({
+        "relations": {
+            "s": {"key_field":"id","attributes":{"v":"str"},"arrows":{"f":"r"}},
+            "r": {"key_field":"id","attributes":{"v":"str"},"arrows":{}}
+        },
+        "equations": []
+    }))
+    .unwrap();
+    let cat = Catalogue::new(schema).unwrap();
+    let d = Digest::from_bytes([1; 32]);
+    let pin = Pin {
+        manifest_digest: d,
+        revision_seq: 0,
+        revision_digest: d,
+    };
+    let ids = WorldIds {
+        schema: cat.digest(),
+        program: d,
+        policy: d,
+        profile: d,
+    };
+    let row = |relation: &str, key: &str, fields: &[(&str, &str)]| {
+        (
+            Id {
+                relation: relation.into(),
+                key: key.into(),
+            },
+            fields
+                .iter()
+                .map(|(f, v)| (f.to_string(), v.to_string()))
+                .collect::<BTreeMap<_, _>>(),
+        )
+    };
+    let rows = [
+        row("r", "a", &[("v", "1")]),
+        row("r", "b", &[("v", "2")]),
+        row("s", "s1", &[("v", "x"), ("f", "a")]),
+    ]
+    .into_iter()
+    .collect();
+    (
+        PinnedStore::trusted_memory(cat, vec![(pin, rows)], ids).unwrap(),
+        pin,
+        ids,
+    )
+}
+
+fn roomy() -> MeterLimits {
+    MeterLimits {
+        unions: 1_000,
+        ..limits()
+    }
+}
+
+fn text() -> Sort {
+    Sort::Attr { ty: Attr::Str }
+}
+
+fn var(name: &str) -> Term {
+    Term::Var(name.into())
+}
+
+fn text_const(value: &str) -> Term {
+    Term::Const(Const::str(value))
+}
+
+/// `(label, relation, key, fields)`.
+type AtomSpec<'a> = (&'a str, &'a str, Term, &'a [(&'a str, Term)]);
+
+fn rows_pattern(vars: &[(&str, Sort)], atoms: &[AtomSpec]) -> Pattern {
+    Pattern {
+        vars: vars
+            .iter()
+            .map(|(n, s)| (n.to_string(), s.clone()))
+            .collect(),
+        rows: atoms
+            .iter()
+            .map(|(label, relation, key, fields)| {
+                (
+                    label.to_string(),
+                    Atom {
+                        relation: relation.to_string(),
+                        key: key.clone(),
+                        fields: fields
+                            .iter()
+                            .map(|(f, t)| (f.to_string(), t.clone()))
+                            .collect(),
+                    },
+                )
+            })
+            .collect(),
+        tests: BTreeSet::new(),
+    }
+}
+
+fn r_values(left: &str, right: &str) -> ReadOnlyEgd {
+    ReadOnlyEgd {
+        body: rows_pattern(
+            &[("p", text()), ("q", text())],
+            &[
+                ("x", "r", key("r", left), &[("v", var("p"))]),
+                ("y", "r", key("r", right), &[("v", var("q"))]),
+            ],
+        ),
+        a: var("p"),
+        b: var("q"),
+    }
+}
+
+const SWEPT: [Limit; 8] = [
+    Limit::Work,
+    Limit::Bytes,
+    Limit::Firings,
+    Limit::Unions,
+    Limit::Rows,
+    Limit::Nulls,
+    Limit::Matches,
+    Limit::Attempts,
+];
+
+fn slot(l: &mut MeterLimits, dim: Limit) -> &mut u64 {
+    match dim {
+        Limit::Work => &mut l.work,
+        Limit::Bytes => &mut l.bytes,
+        Limit::Firings => &mut l.firings,
+        Limit::Unions => &mut l.unions,
+        Limit::Rows => &mut l.rows,
+        Limit::Nulls => &mut l.nulls,
+        Limit::Matches => &mut l.matches,
+        Limit::Attempts => &mut l.attempts,
+        other => panic!("not swept: {other:?}"),
+    }
+}
+
+/// Every stop of `run` under each budget below what it needs, and a check that
+/// a sufficient budget still finishes with `want`.
+fn sweep<T: PartialEq + std::fmt::Debug>(
+    run: impl Fn(&mut Meter) -> Run<T>,
+    want: &T,
+) -> Vec<Stop> {
+    assert_eq!(&finished(run(&mut Meter::new(roomy()))), want);
+    let mut stops = Vec::new();
+    for dim in SWEPT {
+        for n in 0.. {
+            let mut caps = roomy();
+            *slot(&mut caps, dim) = n;
+            match run(&mut Meter::new(caps)) {
+                Run::Finished(value) => {
+                    assert_eq!(&value, want);
+                    break;
+                }
+                Run::Unfinished(stop) => {
+                    assert!(!stop.unsearched.is_empty(), "{stop:?}");
+                    let bytes = canonical_json(&stop).unwrap();
+                    let read: Stop = decode_canonical(&bytes, &WireLimits::V1).unwrap();
+                    assert_eq!(read, stop);
+                    stops.push(stop);
+                }
+            }
+        }
+    }
+    stops
+}
+
+#[test]
+fn a_clash_stays_reported_when_a_later_charge_stops() {
+    let (store, pin, ids) = fact_world();
+    let spec = admit_spec(
+        &store,
+        ReadOnlySpec {
+            target: vec![],
+            denials: vec![],
+            equalities: vec![r_values("a", "b")],
+        },
+    );
+    let goal = make_goal(pin, ids, &spec);
+    let done = finished(read_only_chase(&store, &goal, &spec, &mut Meter::new(roomy())).unwrap());
+    let Some(ReadOnlyEvent::Conflict {
+        scope,
+        cause:
+            ReadOnlyEqualityCause::Egd {
+                constraint,
+                witness,
+                support,
+            },
+        a,
+        b,
+    }) = done.log.events.last()
+    else {
+        panic!("{:?}", done.log.events)
+    };
+    let id = TriggerId {
+        constraint: *constraint,
+        binding: witness.bindings.clone(),
+        source: Some(pin),
+    };
+    let rows: Vec<Id> = support
+        .iter()
+        .map(|o| match &done.log.events[o.event as usize] {
+            ReadOnlyEvent::Keep { row, .. } => row.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    let mut events: BTreeSet<u64> = support.iter().map(|o| o.event).collect();
+    events.insert(done.log.events.len() as u64 - 1);
+    let want = Conflict {
+        cause: Cause::Trigger(id.clone()),
+        trigger: Some(id),
+        a: a.clone(),
+        b: b.clone(),
+        origins: rows
+            .iter()
+            .map(|row| Cause::Frame {
+                pin,
+                row: row.clone(),
+            })
+            .collect(),
+        events,
+        support: rows
+            .iter()
+            .map(|id| SourceRow {
+                pin,
+                id: id.clone(),
+            })
+            .collect(),
+        scope: ConflictScope::UnderInputs {
+            goal: scope.goal.clone(),
+            target: pin,
+            bindings: vec![],
+            adoptions: vec![],
+        },
+    };
+    let produce = sweep(|m| read_only_chase(&store, &goal, &spec, m).unwrap(), &done);
+    let replay = sweep(
+        |m| verify_read_only_log(&store, &goal, &spec, &done.log, m).unwrap(),
+        &done,
+    );
+    for stops in [produce, replay] {
+        // Every byte charge after admission follows the clash: encoding the log.
+        let late: Vec<_> = stops.iter().filter(|s| s.limit == Limit::Bytes).collect();
+        assert!(!late.is_empty());
+        assert!(late
+            .iter()
+            .any(|s| s.contradicted == vec![want.clone()] && s.outstanding.is_empty()));
+        for stop in &stops {
+            for found in &stop.contradicted {
+                assert_eq!((&found.a, &found.b), (&want.a, &want.b));
+                assert_eq!(found.scope, want.scope);
+            }
+        }
+    }
+}
+
+#[test]
+fn pending_firings_and_merges_are_reported_as_obligations() {
+    let (store, pin, ids) = fact_world();
+    let spec = admit_spec(
+        &store,
+        ReadOnlySpec {
+            target: vec![ReadOnlyTgd {
+                body: rows_pattern(&[], &[("b", "r", key("r", "a"), &[])]),
+                head: rows_pattern(
+                    &[("n", text())],
+                    &[(
+                        "h",
+                        "s",
+                        key("s", "made"),
+                        &[("v", var("n")), ("f", key("r", "gone"))],
+                    )],
+                ),
+                exists: BTreeMap::from([("n".into(), text())]),
+            }],
+            denials: vec![],
+            equalities: vec![ReadOnlyEgd {
+                body: rows_pattern(
+                    &[("p", text()), ("q", text())],
+                    &[
+                        ("x", "s", key("s", "made"), &[("v", var("p"))]),
+                        ("y", "r", key("r", "a"), &[("v", var("q"))]),
+                    ],
+                ),
+                a: var("p"),
+                b: var("q"),
+            }],
+        },
+    );
+    let goal = make_goal(pin, ids, &spec);
+    let done = finished(read_only_chase(&store, &goal, &spec, &mut Meter::new(roomy())).unwrap());
+    let fire = done.log.events.iter().find_map(|e| match e {
+        ReadOnlyEvent::Fire { rule, witness, .. } => Some(Obligation::Tgd(TriggerId {
+            constraint: *rule,
+            binding: witness.bindings.clone(),
+            source: Some(pin),
+        })),
+        _ => None,
+    });
+    let merge = done.log.events.iter().find_map(|e| match e {
+        ReadOnlyEvent::Merge {
+            cause:
+                ReadOnlyEqualityCause::Egd {
+                    constraint,
+                    witness,
+                    ..
+                },
+            a,
+            b,
+            ..
+        } => Some(Obligation::Unify {
+            cause: Cause::Trigger(TriggerId {
+                constraint: *constraint,
+                binding: witness.bindings.clone(),
+                source: Some(pin),
+            }),
+            a: a.clone(),
+            b: b.clone(),
+        }),
+        _ => None,
+    });
+    let (fire, merge) = (fire.unwrap(), merge.unwrap());
+    let dangling = Obligation::Dangling {
+        row: row_key("s", "made"),
+        field: "f".into(),
+        target: row_key("r", "gone"),
+    };
+    let expected = [fire.clone(), merge.clone(), dangling];
+    for replay in [false, true] {
+        let stops = sweep(
+            |m| {
+                if replay {
+                    verify_read_only_log(&store, &goal, &spec, &done.log, m).unwrap()
+                } else {
+                    read_only_chase(&store, &goal, &spec, m).unwrap()
+                }
+            },
+            &done,
+        );
+        for stop in &stops {
+            for o in &stop.outstanding {
+                assert!(expected.contains(o), "unexpected {o:?}");
+            }
+        }
+        for (dim, want) in [(Limit::Nulls, &fire), (Limit::Unions, &merge)] {
+            assert!(
+                stops
+                    .iter()
+                    .any(|s| s.limit == dim && s.outstanding == vec![want.clone()]),
+                "{dim:?} {replay}"
+            );
+        }
+        // Once the merge is applied it is no longer owed.
+        let dangling = &expected[2];
+        assert!(stops
+            .iter()
+            .any(|s| s.outstanding == std::slice::from_ref(dangling)));
+    }
+}
+
+fn row_key(relation: &str, key: &str) -> RowKey {
+    RowKey {
+        relation: relation.into(),
+        key: Value::Const(Const::key(relation, key)),
+    }
+}
+
+#[test]
+fn finish_issues_stay_reported_when_the_finish_is_interrupted() {
+    let (store, pin, ids) = fact_world();
+    let spec = admit_spec(
+        &store,
+        ReadOnlySpec {
+            target: vec![ReadOnlyTgd {
+                body: rows_pattern(&[], &[("b", "r", key("r", "a"), &[])]),
+                head: rows_pattern(
+                    &[],
+                    &[(
+                        "h",
+                        "s",
+                        key("s", "made"),
+                        &[("v", text_const("y")), ("f", key("r", "gone"))],
+                    )],
+                ),
+                exists: BTreeMap::new(),
+            }],
+            denials: vec![
+                rows_pattern(&[], &[("d", "r", key("r", "a"), &[])]),
+                rows_pattern(&[], &[("d", "r", key("r", "b"), &[])]),
+            ],
+            equalities: vec![],
+        },
+    );
+    let goal = make_goal(pin, ids, &spec);
+    let done = finished(read_only_chase(&store, &goal, &spec, &mut Meter::new(roomy())).unwrap());
+    let ReadOnlyFinish::Remaining(issues) = &done.finish else {
+        panic!("{:?}", done.finish)
+    };
+    assert_eq!(issues.len(), 3);
+    let firing = done
+        .log
+        .events
+        .iter()
+        .find_map(|e| match e {
+            ReadOnlyEvent::Fire { rule, witness, .. } => Some(Obligation::Tgd(TriggerId {
+                constraint: *rule,
+                binding: witness.bindings.clone(),
+                source: Some(pin),
+            })),
+            _ => None,
+        })
+        .unwrap();
+    let denial = |index: usize| {
+        let witness = issues
+            .iter()
+            .find_map(|i| match i {
+                ReadOnlyIssue::Denial { index: i, witness } if *i == index => Some(witness),
+                _ => None,
+            })
+            .unwrap();
+        // The admitted order is that of the specification's canonical bytes.
+        let relation_key = &witness.rows["d"].key;
+        let name = match relation_key {
+            Value::Const(c) => c.text.clone(),
+            other => panic!("{other:?}"),
+        };
+        let body = rows_pattern(&[], &[("d", "r", key("r", &name), &[])]);
+        let doc = json!({
+            "format": "brix.world.constraint@1",
+            "body": {"kind": "denial", "body": body},
+        });
+        Obligation::Denial(TriggerId {
+            constraint: doc_digest_of_bytes(
+                "brix.world.constraint@1",
+                &canonical_json(&doc).unwrap(),
+            ),
+            binding: witness.bindings.clone(),
+            source: Some(pin),
+        })
+    };
+    let dangling = Obligation::Dangling {
+        row: row_key("s", "made"),
+        field: "f".into(),
+        target: row_key("r", "gone"),
+    };
+    let expected = [dangling.clone(), denial(0), denial(1)];
+    for replay in [false, true] {
+        let stops = sweep(
+            |m| {
+                if replay {
+                    verify_read_only_log(&store, &goal, &spec, &done.log, m).unwrap()
+                } else {
+                    read_only_chase(&store, &goal, &spec, m).unwrap()
+                }
+            },
+            &done,
+        );
+        for stop in &stops {
+            for o in &stop.outstanding {
+                assert!(expected.contains(o) || *o == firing, "unexpected {o:?}");
+            }
+        }
+        assert!(stops
+            .iter()
+            .any(|s| expected.iter().all(|o| s.outstanding.contains(o))));
+        // Missing targets are known before the denials are evaluated, and the
+        // first denial before the second.
+        // The firing is owed until it is applied, and only until then.
+        assert!(stops.iter().any(|s| s.outstanding == [firing.clone()]));
+        for partial in [&expected[..1], &expected[..2]] {
+            assert!(
+                stops.iter().any(|s| s.outstanding == partial),
+                "{partial:?} {replay}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_interrupted_pinned_check_reports_violations_found_so_far() {
+    let (store, pin, ids) = fact_world();
+    let spec = admit_spec(
+        &store,
+        ReadOnlySpec {
+            target: vec![ReadOnlyTgd {
+                body: rows_pattern(&[], &[("b", "r", key("r", "a"), &[])]),
+                head: rows_pattern(
+                    &[],
+                    &[(
+                        "h",
+                        "s",
+                        key("s", "made"),
+                        &[("v", text_const("y")), ("f", key("r", "a"))],
+                    )],
+                ),
+                exists: BTreeMap::new(),
+            }],
+            denials: vec![rows_pattern(&[], &[("d", "r", key("r", "b"), &[])])],
+            equalities: vec![r_values("a", "b")],
+        },
+    );
+    let goal = make_goal(pin, ids, &spec);
+    let done =
+        finished(check_read_only_goal(&store, &goal, &spec, &mut Meter::new(roomy())).unwrap());
+    let ReadOnlyFinish::Remaining(issues) = &done else {
+        panic!("{done:?}")
+    };
+    assert_eq!(issues.len(), 3);
+    let stops = sweep(
+        |m| check_read_only_goal(&store, &goal, &spec, m).unwrap(),
+        &done,
+    );
+    let last = stops
+        .iter()
+        .max_by_key(|s| s.outstanding.len())
+        .unwrap()
+        .outstanding
+        .clone();
+    assert!(
+        matches!(&last[..], [Obligation::Tgd(_), Obligation::Denial(_), ..]),
+        "{last:?}"
+    );
+    for stop in &stops {
+        assert!(stop.outstanding.iter().all(|o| last.contains(o)));
+    }
+    assert!(stops.iter().any(|s| s.outstanding.len() == 1));
+}
