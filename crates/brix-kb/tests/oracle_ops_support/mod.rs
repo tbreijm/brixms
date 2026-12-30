@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 //! Shared fixture plumbing for running the oracle executable entry point.
+pub mod record;
+
 use brix_csets_oracle::json::{canon, parse, Limits, J};
 use brix_csets_oracle::model::{doc_bytes, doc_digest, hex};
 use brix_kb::world::transition_preview::Rows;
@@ -45,6 +47,15 @@ pub fn oracle(op: &str, inputs: &[(&str, &str, Value)]) -> (Value, i32) {
 }
 
 pub fn oracle_with_limits(op: &str, inputs: &[(&str, &str, Value)], limits: Value) -> (Value, i32) {
+    oracle_with_roots(op, inputs, limits, &[])
+}
+
+pub fn oracle_with_roots(
+    op: &str,
+    inputs: &[(&str, &str, Value)],
+    limits: Value,
+    roots: &[Value],
+) -> (Value, i32) {
     let mut refs = serde_json::Map::new();
     let mut objects = Vec::new();
     for (name, format, body) in inputs {
@@ -63,7 +74,7 @@ pub fn oracle_with_limits(op: &str, inputs: &[(&str, &str, Value)], limits: Valu
         objects.push(o);
     }
     let fixture = json!({"format": "brix.oracle.fixture@1", "body": {
-        "operation": op, "inputs": refs, "roots": [], "objects": objects,
+        "operation": op, "inputs": refs, "roots": roots, "objects": objects,
         "limits": limits}});
     let (bytes, code) = brix_csets_oracle::fixture::answer_bytes(fixture.to_string().as_bytes());
     let answer: Value = serde_json::from_slice(&bytes).unwrap();

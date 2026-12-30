@@ -469,6 +469,17 @@ fn review3_oracle_requires_nested_goal_object() {
 }
 
 #[test]
+fn proof_transition_record_without_policy_is_not_certified_by_hashing() {
+    let (reference, object) = object("brix.world.proof-transition-record@2", &j("{}"));
+    let (answer, _, _) = run(&fixture(
+        "record",
+        vec![("record", reference)],
+        vec![object],
+    ));
+    assert_eq!(body(&answer).get("status"), Some(&J::s("refused")));
+}
+
+#[test]
 fn review3_oracle_dpo_result_obeys_live_rows() {
     let (sr, so) = object(
         "brix.oracle.schema@1",

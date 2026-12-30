@@ -19,11 +19,12 @@
 //!   cannot justify stability: only the private [`VerifiedProjection`]
 //!   capability reaches the classifier ([`projected_impact`]).
 use super::categorical::PinnedStore;
-use super::impact::classify::{extract, ClaimKey, Extractors, ValueImpact};
+use super::impact::classify::{extract, extract_metered, ClaimKey, Extractors, ValueImpact};
 use super::impact::delta::{diff_edits, unfinished, Edge, Edit, VerifiedDelta};
 use super::impact::eligibility::RowAuth;
 use super::impact::transport::{
-    impact_rows, verify_inventory_rows, ClaimSource, ImpactReport, Inventory, InventoryScope,
+    impact_rows, verify_inventory_rows_metered, ClaimSource, ImpactReport, Inventory,
+    InventoryScope,
 };
 use super::transition_contract::{
     digest_hex, doc_ref, pin_strict, DepError, Extent, Id, Limit, Meter, Pin, Point, Ref, Run,
@@ -1130,8 +1131,10 @@ pub fn projected_impact(
         if c.value_impact != ValueImpact::Stable {
             continue;
         }
-        let Some((_, deps)) = extract(ex, &c.key, &vp.dest_before, &from) else {
-            continue;
+        let deps = match extract_metered(ex, &c.key, &vp.dest_before, &from, m) {
+            Ok(Some((_, deps))) => deps,
+            Ok(None) => continue,
+            Err(limit) => return unfinished(limit),
         };
         if let FootprintImpact::Unknown { reasons } = classify_deps(vp, &deps) {
             c.value_impact = ValueImpact::Unknown { reasons };
@@ -1158,21 +1161,28 @@ pub fn resolve_projection_inventory(
     vp: &VerifiedProjection,
     ex: &Extractors,
     claims: &dyn ClaimSource,
-) -> (Inventory, Inventory) {
-    let scope = &vp.target.required_scope;
-    let before = verify_inventory_rows(
-        ex,
-        &Point::Published(vp.target.program_before),
-        &vp.dest_before,
-        scope,
-        claims,
-    );
-    let after = verify_inventory_rows(
-        ex,
-        &Point::Published(vp.target.program_after),
-        &vp.dest_after,
-        scope,
-        claims,
-    );
-    (before.inventory().clone(), after.inventory().clone())
+    meter: &mut Meter,
+) -> Result<Run<(Inventory, Inventory)>, DepError> {
+    let mut resolve = |pin, rows: &Rows| {
+        verify_inventory_rows_metered(
+            ex,
+            &Point::Published(pin),
+            rows,
+            &vp.target.required_scope,
+            claims,
+            meter,
+        )
+    };
+    let before = match resolve(vp.target.program_before, &vp.dest_before) {
+        Ok(v) => v,
+        Err(limit) => return unfinished(limit),
+    };
+    let after = match resolve(vp.target.program_after, &vp.dest_after) {
+        Ok(v) => v,
+        Err(limit) => return unfinished(limit),
+    };
+    Ok(Run::Finished((
+        before.inventory().clone(),
+        after.inventory().clone(),
+    )))
 }

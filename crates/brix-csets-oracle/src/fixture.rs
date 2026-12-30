@@ -18,17 +18,20 @@
 //! * `brix.oracle.schema@1`: the production-shaped schema JSON (dpo);
 //!   `brix.oracle.rows@1`: `{"rows":[{"id":{"relation","key"},"fields":{f:text}}]}`;
 //! * `brix.oracle.rules@1`: `{"rules":[{"body":Pattern,"head":Pattern,"exists":{name:Sort}}]}`;
+//! * proof records: `brix.oracle.base@1` (the expected pin),
+//!   `brix.oracle.world@1` (`world_id` and retained `program_hex`) and,
+//!   after genesis, `brix.oracle.revision@1` (the retained base revision);
 //! * mapping operations: `brix.oracle.map-schema@1`, `brix.oracle.map-morphism@1`,
 //!   `brix.oracle.map-instance@1` (see MAPPING-FORMAT.md).
 //!
 //! Operations: `match`, `dpo`, `chase`, `morphism`, `delta`, `sigma`, `pi`,
 //! `swap` (a rule pair applied in both orders), `verify_log` (an oracle chase
-//! log re-derived event by event), `record` (canonical bytes and digest of
-//! a named document), `gate` (an independent GatePropV1 ground evaluator,
+//! log re-derived event by event), `record` (canonical bytes and digest, plus
+//! semantic verification for a proof transition record), `gate` (an independent GatePropV1 ground evaluator,
 //! `brix.oracle.gate@1` plus `rows`) and `goal` (item-level constraint check
 //! of a ground target, `brix.oracle.goal@1` plus `rows`, see [`crate::goal`]).
 //! `plot` and `verify_plan` (see [`crate::plan`]: the canonical diff, step
-//! identities, edges and fewest-units schedule under formula gates) and
+//! identities, edges and fewest-units schedule under formula and finite decision gates) and
 //! `impact` (see [`crate::impact`]: the F6 footprint classification) are
 //! implemented from the contract's rules.
 //!
@@ -39,6 +42,8 @@
 //!
 //! Exit codes: 0 answered (completed, refused, contradicted, unfinished),
 //! 2 malformed fixture.
+
+mod parent;
 
 use std::collections::BTreeMap;
 
@@ -223,8 +228,24 @@ fn close_over(
         return Ok(());
     }
     let mut refs = Vec::new();
-    collect_refs(body, "", &mut refs);
+    // Site evidence contains commitments to reconstructed binary contexts
+    // and audit blobs. Only the request can supply document dependencies.
+    if at.0 == "brix.world.proof-transition-record@2" {
+        if let Some(request) = body.get("request") {
+            collect_refs(request, ".request", &mut refs);
+        }
+    } else {
+        collect_refs(body, "", &mut refs);
+    }
     for (rel, key) in refs {
+        if matches!(
+            at.0.as_str(),
+            "brix.oracle.plan@1" | crate::policy::SCHEMA_FORMAT
+        ) && rel.ends_with(".profile")
+            && crate::policy::decision_profile(&key.0, &key.1)
+        {
+            continue;
+        }
         let p = format!("{path}{rel}");
         // A document may carry a dependency inline (a goal's `spec`, a plan's
         // chase and migration logs): it is resolved when some embedded value
@@ -344,6 +365,15 @@ fn decode_fixture(bytes: &[u8]) -> Result<Fixture, OErr> {
 }
 
 impl Fixture {
+    fn admitted_policy(&self) -> Result<Option<crate::policy::Admitted>, OErr> {
+        use crate::policy::{dec_schema, Admitted, SCHEMA_FORMAT};
+        if !self.inputs.iter().any(|(name, _)| name == "policy") {
+            return Ok(None);
+        }
+        let schema = dec_schema(self.input("policy", SCHEMA_FORMAT)?, "$.policy")?;
+        Admitted::new(schema, |r| self.objects.get(&(r.format.clone(), r.digest))).map(Some)
+    }
+
     /// The body of the named input whatever its format.
     fn any_input(&self, name: &str) -> Result<&J, OErr> {
         let (_, r) = self
@@ -870,12 +900,12 @@ fn decode_intent(intent: &J) -> Result<Intent, OErr> {
 
 /// The expected target must be one of the provided digest-bound roots when
 /// any are provided.
-fn pin_is_rooted(fx: &Fixture, target: &J) -> Result<(), OErr> {
+fn pin_is_rooted(fx: &Fixture, target: &J) -> Result<crate::model::Pin, OErr> {
     let pin = crate::model::dec_pin(target, "$.intent.target")?;
     if !fx.roots.is_empty() && !fx.roots.contains(&pin) {
         return Err(OErr::new("$.intent.target", "pin is not a provided root"));
     }
-    Ok(())
+    Ok(pin)
 }
 
 fn expected_migration_spec(goal: &J) -> Result<&J, OErr> {
@@ -1046,7 +1076,7 @@ impl PlanRows {
 /// `sources` `[{seq, rows}]`, `frame`, `now`, `gates`, optional `final_check`);
 /// `verify_plan` adds the supplied `plan` (`brix.world.migration-plan@1`).
 fn plan_op(fx: &Fixture, verify: bool) -> Result<Answer, OErr> {
-    use crate::plan::{decode_gates, diagnose, plot, MigOut, PlanIn, PlotOut};
+    use crate::plan::{decode_gates, diagnose_at, plot_at, MigOut, PlanIn, PlotOut};
     let goal = fx.input("goal", "brix.world.migration-goal@1")?;
     let spec = expected_migration_spec(goal)?;
     let it = decode_intent(fx.input("intent", "brix.oracle.intent@1")?)?;
@@ -1062,13 +1092,60 @@ fn plan_op(fx: &Fixture, verify: bool) -> Result<Answer, OErr> {
         frame,
         now,
     } = PlanRows::decode(pi)?;
-    let gates = decode_gates(pi.get("gates").unwrap_or(&J::Arr(vec![])))?;
+    let admitted = fx.admitted_policy()?;
+    let gates = if let Some(policy) = &admitted {
+        use crate::plan::{Change, Gate, On};
+        use crate::policy::{Change as PC, On as PO, Requirement, Role};
+        let encoded = crate::policy::enc_schema(&policy.schema);
+        let catalogue = encoded.get("catalogue").expect("encoded catalogue");
+        let given = fx.input("schema", "brix.oracle.schema@1")?;
+        let empty = J::Arr(vec![]);
+        if catalogue.get("relations").map(canon) != given.get("relations").map(canon)
+            || canon(catalogue.get("equations").unwrap_or(&empty))
+                != canon(given.get("equations").unwrap_or(&empty))
+        {
+            return Err(OErr::new(
+                "$.inputs.schema",
+                "schema differs from admitted catalogue",
+            ));
+        }
+        let mut gates = Vec::new();
+        for (name, gate) in &policy.schema.policy.gates {
+            let formula = match &gate.requirement {
+                Requirement::KernelHolds { prop, .. } => crate::policy::enc_formula(prop),
+                Requirement::DecisionAllows { .. } => {
+                    crate::policy::enc_requirement(&gate.requirement)
+                }
+            };
+            let on = match &gate.on {
+                PO::Row { relation, change } => On::Row(
+                    relation.clone(),
+                    match change {
+                        PC::Add => Change::Add,
+                        PC::Remove => Change::Remove,
+                        PC::Update => Change::Update,
+                    },
+                ),
+                PO::EveryUnit => On::EveryUnit,
+                PO::FinishIntegrity => On::Finish,
+            };
+            gates.push(Gate {
+                name: name.clone(),
+                authorization: gate.role == Role::Authorization,
+                on,
+                formula,
+            });
+        }
+        gates
+    } else {
+        decode_gates(pi.get("gates").unwrap_or(&J::Arr(vec![])))?
+    };
     let final_check = match pi.get("final_check") {
         None | Some(J::Null) => None,
         Some(c) => Some(c),
     };
     let st_empty = !matches!(spec.get("st"), Some(J::Arr(a)) if !a.is_empty());
-    pin_is_rooted(fx, &it.target)?;
+    let base = pin_is_rooted(fx, &it.target)?;
     let mut work = Work::new(fx.lim.work);
     let mut firings = Work::new(fx.lim.firings);
     let mut unions = Work::new(fx.lim.unions);
@@ -1198,10 +1275,11 @@ fn plan_op(fx: &Fixture, verify: bool) -> Result<Answer, OErr> {
         frame,
         now,
         gates,
+        policy: admitted.as_ref(),
         final_check,
         mig,
     };
-    let out = match plot(&inp, &mut work) {
+    let out = match plot_at(&inp, Some(&base), &mut work) {
         Ok(o) => o,
         Err(crate::plan::Stop::Limit(l)) => return Ok(Answer::Unfinished(l.into())),
         Err(crate::plan::Stop::Invalid(why)) => return Ok(Answer::Invalid(OErr::new("$", why))),
@@ -1230,31 +1308,33 @@ fn plan_op(fx: &Fixture, verify: bool) -> Result<Answer, OErr> {
         (PlotOut::NeedsBindings(n), None) => {
             Answer::Done(outcome("needs_bindings", vec![("open", J::Int(n as i128))]))
         }
-        (PlotOut::Ready(p), Some(plan)) => match diagnose(&p, plan, &inp, &mut work) {
-            Err(crate::plan::Stop::Limit(l)) => return Ok(Answer::Unfinished(l.into())),
-            Err(crate::plan::Stop::Invalid(why)) => {
-                return Ok(Answer::Invalid(OErr::new("$", why)))
-            }
-            Ok(Some((why, detail))) => return refuse(why, detail),
-            Ok(None) => match crate::plan::identity_refusal(
-                plan,
-                &inp,
-                pi.get("ids"),
-                !it.refs_is_empty(),
-                &mut work,
-            ) {
+        (PlotOut::Ready(p), Some(plan)) => {
+            match diagnose_at(&p, plan, &inp, Some(&base), &mut work) {
                 Err(crate::plan::Stop::Limit(l)) => return Ok(Answer::Unfinished(l.into())),
                 Err(crate::plan::Stop::Invalid(why)) => {
                     return Ok(Answer::Invalid(OErr::new("$", why)))
                 }
                 Ok(Some((why, detail))) => return refuse(why, detail),
-                Ok(None) => Answer::Done(J::obj(vec![
-                    ("verified", J::Bool(true)),
-                    ("steps", J::Int(p.step_ids().len() as i128)),
-                    ("units", J::Int(p.units.len() as i128)),
-                ])),
-            },
-        },
+                Ok(None) => match crate::plan::identity_refusal(
+                    plan,
+                    &inp,
+                    pi.get("ids"),
+                    !it.refs_is_empty(),
+                    &mut work,
+                ) {
+                    Err(crate::plan::Stop::Limit(l)) => return Ok(Answer::Unfinished(l.into())),
+                    Err(crate::plan::Stop::Invalid(why)) => {
+                        return Ok(Answer::Invalid(OErr::new("$", why)))
+                    }
+                    Ok(Some((why, detail))) => return refuse(why, detail),
+                    Ok(None) => Answer::Done(J::obj(vec![
+                        ("verified", J::Bool(true)),
+                        ("steps", J::Int(p.step_ids().len() as i128)),
+                        ("units", J::Int(p.units.len() as i128)),
+                    ])),
+                },
+            }
+        }
         (_, Some(_)) => return refuse("no_plan_is_derivable_at_the_expected_target", J::Null),
     })
 }
@@ -1274,7 +1354,68 @@ fn impact_op(fx: &Fixture) -> Result<Answer, OErr> {
     )
 }
 
-/// `record`: the canonical bytes and digest of the named document.
+/// Bind the supplied Schema2 to the retained program bytes and the expected
+/// base manifest. This authenticates neither the base itself nor the parent rows.
+fn authenticated_program(
+    world: &J,
+    base: &J,
+    admitted: &crate::policy::Admitted,
+) -> Result<Option<Digest32>, OErr> {
+    use brix_canon::{CanonWriter, Domain};
+    use std::collections::BTreeSet;
+    const PROGRAM: &str = "brix.world.proof-world-policy@2";
+    let parts = keys_exact(world, "$.world", &["world_id", "program_hex"])?;
+    let name = text(parts[0], "$.world.world_id")?;
+    let raw = unhex(
+        text(parts[1], "$.world.program_hex")?,
+        "$.world.program_hex",
+    )?;
+    let envelope = parse(&raw, &Limits::BETA1)?;
+    if name.is_empty()
+        || name.len() > 256
+        || envelope.get("format") != Some(&J::s(PROGRAM))
+        || envelope.get("admitted_schema2").map(canon)
+            != Some(canon(&crate::policy::enc_schema(&admitted.schema)))
+    {
+        return Ok(None);
+    }
+    let mut program = CanonWriter::new();
+    program.write_tag(PROGRAM);
+    program.write_bytes(&raw);
+    let mut manifest = CanonWriter::new();
+    manifest.write_tag("brix.world@1");
+    manifest.write_ident("brix.world.transition@1");
+    manifest.write_ident("brix.world.transition@1");
+    manifest.write_str(name);
+    manifest.write_str("genesis");
+    let digest = *program.digest(Domain::Value).as_bytes();
+    manifest.write_bytes(&digest);
+    let relations = &admitted.schema.catalogue.relations;
+    manifest.write_uint(relations.len() as u64);
+    for (name, relation) in relations {
+        // Map entry and declaration each carry the relation name.
+        manifest.write_ident(name);
+        manifest.write_ident(name);
+        manifest.write_uint(1);
+        manifest.write_ident(&relation.key_field);
+        let fields: BTreeSet<_> = relation
+            .attributes
+            .keys()
+            .chain(relation.arrows.keys())
+            .collect();
+        manifest.write_uint(fields.len() as u64);
+        for field in fields {
+            manifest.write_ident(field);
+        }
+        manifest.write_uint(0); // No secondary indexes in transition worlds.
+    }
+    let expected = J::s(&hex(manifest.digest(Domain::Value).as_bytes()));
+    Ok((base.get("manifest_digest") == Some(&expected)).then_some(digest))
+}
+
+/// Proof records require a separately supplied base, schema, policy and
+/// parent, plus brix.oracle.world@1 for the managed program. Non-genesis
+/// bases require the parent revision. Other formats receive a canonical digest.
 fn record(fx: &Fixture) -> Result<Answer, OErr> {
     let (_, r) = fx
         .inputs
@@ -1282,6 +1423,116 @@ fn record(fx: &Fixture) -> Result<Answer, OErr> {
         .find(|(k, _)| k == "record")
         .ok_or_else(|| OErr::new("$.body.inputs.record", "missing input"))?;
     let body = fx.any_input("record")?;
+    const PROOF: &str = "brix.world.proof-transition-record@2";
+    if r.format != PROOF && body.get("format") == Some(&J::s(PROOF)) {
+        return Ok(Answer::Refused(J::obj(vec![(
+            "refusal",
+            J::s("record_format_mismatch"),
+        )])));
+    }
+    if r.format == PROOF {
+        if !fx.inputs.iter().any(|(k, _)| k == "policy") {
+            return Ok(Answer::Refused(J::obj(vec![(
+                "refusal",
+                J::s("record_semantic_verification_requires_policy"),
+            )])));
+        }
+        // Semantic verification: the record is re-derived, not just hashed.
+        let policy = fx.admitted_policy()?.expect("policy input checked above");
+        let policy = &policy;
+        let policy_schema = &policy.schema;
+        let schema_body = fx.input("schema", "brix.oracle.schema@1")?;
+        if crate::policy::enc_schema(policy_schema)
+            .get("catalogue")
+            .map(canon)
+            != Some(canon(schema_body))
+        {
+            return Ok(Answer::Refused(J::obj(vec![(
+                "refusal",
+                J::s("schema_catalogue_mismatch"),
+            )])));
+        }
+        let base = fx.input("base", "brix.oracle.base@1")?;
+        if body.get("request").and_then(|r| r.get("base")).map(canon) != Some(canon(base)) {
+            return Ok(Answer::Refused(J::obj(vec![(
+                "refusal",
+                J::s("request_base_mismatch"),
+            )])));
+        }
+        let program = if fx.inputs.iter().any(|(name, _)| name == "world") {
+            authenticated_program(fx.input("world", "brix.oracle.world@1")?, base, policy)?
+        } else {
+            None
+        };
+        let Some(program) = program else {
+            return Ok(Answer::Refused(J::obj(vec![(
+                "refusal",
+                J::s("policy_manifest_mismatch"),
+            )])));
+        };
+        let parent = ground(fx.input("parent", "brix.oracle.rows@1")?)?;
+        let mut work = Work::new(fx.lim.work);
+        if parent.len() as u64 > fx.lim.rows {
+            return Ok(Answer::Unfinished("rows".into()));
+        }
+        let revision = if fx.inputs.iter().any(|(k, _)| k == "revision") {
+            Some(fx.input("revision", "brix.oracle.revision@1")?)
+        } else {
+            None
+        };
+        let pin = dec_pin(base, "$.base")?;
+        if !fx.roots.is_empty() && !fx.roots.contains(&pin) {
+            return Ok(Answer::Refused(J::obj(vec![(
+                "refusal",
+                J::s("base_outside_supplied_roots"),
+            )])));
+        }
+        if pin.revision_seq != 0 && revision.is_none() {
+            return Ok(Answer::Refused(J::obj(vec![(
+                "refusal",
+                J::s("missing_parent_revision"),
+            )])));
+        }
+        match parent::check(&pin, revision, &parent, policy_schema, &mut work) {
+            Err(e) if e.reason == "work" => return Ok(Answer::Unfinished("work".into())),
+            Err(e) => return Err(e),
+            Ok(false) => {
+                return Ok(Answer::Refused(J::obj(vec![(
+                    "refusal",
+                    J::s("parent_revision_mismatch"),
+                )])))
+            }
+            Ok(true) => {}
+        }
+        return Ok(
+            match crate::record::verify(body, policy, &parent, &mut work, fx.lim.rows, program) {
+                Err(e) if e.reason == "work" => Answer::Unfinished("work".into()),
+                Err(e) if e.reason == "rows" => Answer::Unfinished("rows".into()),
+                Err(e) => Answer::Invalid(e),
+                Ok(Ok(summary)) => Answer::Done(J::obj(vec![
+                    ("format", J::s(&r.format)),
+                    ("digest", J::s(&hex(&r.digest))),
+                    (
+                        "canonical_bytes",
+                        J::Int(doc_bytes(&r.format, body).len() as i128),
+                    ),
+                    (
+                        "bytes_hex",
+                        J::Str(
+                            doc_bytes(&r.format, body)
+                                .iter()
+                                .map(|b| format!("{b:02x}"))
+                                .collect(),
+                        ),
+                    ),
+                    ("manifest_checked", J::Bool(true)),
+                    ("parent_checked", J::Bool(true)),
+                    ("verification", summary),
+                ])),
+                Ok(Err(why)) => Answer::Refused(J::obj(vec![("refusal", J::s(&why))])),
+            },
+        );
+    }
     let bytes = doc_bytes(&r.format, body);
     Ok(Answer::Done(J::obj(vec![
         ("format", J::s(&r.format)),

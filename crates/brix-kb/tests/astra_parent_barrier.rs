@@ -1,8 +1,13 @@
-use brix_kb::world::transition_preview::{
-    apply, current_base, init, preview, verify, Base, Preview, PreviewError, RowId, Rows, Rule,
-    Schema,
+use brix_kb::world::transition_preview::proof_gate::decision::{
+    profile_ref, DecisionInput, DecisionRequirement,
 };
-use serde_json::{json, Value};
+use brix_kb::world::transition_preview::proof_gate::ProofGateRole;
+use brix_kb::world::transition_preview::proof_publication::{self, v2 as proof};
+use brix_kb::world::transition_preview::{
+    current_base, init, AttrType, Base, GateSource, PreviewError, RowId, Rows, Rule, Schema,
+};
+use brix_kernel::Budget;
+use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -14,14 +19,31 @@ impl Drop for Scratch {
     }
 }
 
-fn gate(remove: &str, required: &str) -> Value {
-    json!({
-        "on": {"remove": remove},
-        "source": "input ok: Bool\npropose yes() priority 1 when ok = true\npropose no() priority 2 when true = false\ncommit c from (yes, no)\n",
-        "inputs": {"ok": {"snapshot": "parent", "ty": "bool", "source": {
-            "kind": "fixed", "row": {"relation": required, "key": "k"}, "field": "ok"
-        }}}
-    })
+fn gate(remove: &str, required: &str) -> proof::GateV2 {
+    proof::GateV2::decision(
+        proof::GateOn::Row {
+            relation: remove.into(),
+            change: proof::Change::Remove,
+        },
+        ProofGateRole::Authorization,
+        DecisionRequirement {
+            source: "input ok: Bool\npropose yes() priority 1 when ok = true\npropose no() priority 2 when true = false\ncommit c from (yes, no)\n".into(),
+            inputs: BTreeMap::from([(
+                "ok".into(),
+                DecisionInput {
+                    read: GateSource::Fixed {
+                        row: RowId {
+                            relation: required.into(),
+                            key: "k".into(),
+                        },
+                        field: "ok".into(),
+                    },
+                    ty: AttrType::Bool,
+                },
+            )]),
+            profile: profile_ref(),
+        },
+    )
 }
 
 fn rows(relations: &[&str]) -> Rows {
@@ -47,80 +69,120 @@ fn change(left: Rows, right: Rows) -> Rule {
     }
 }
 
-fn commit(
-    root: &Path,
-    schema: &Schema,
-    base: Base,
-    rule: Rule,
-    key: &str,
-    checked_gates: usize,
-) -> Base {
-    let Preview::Ready {
-        result_digest,
-        gate_reports,
-        ..
-    } = preview(root, base, schema, &rule).unwrap()
-    else {
-        panic!("blocked {key}");
-    };
-    assert_eq!(
-        gate_reports.iter().filter(|r| r.audited.is_some()).count(),
-        checked_gates
-    );
-    let receipt = apply(root, base, schema, &rule, key, result_digest).unwrap();
-    verify(root, schema, receipt.revision_seq, receipt.revision_digest).unwrap();
+fn commit(root: &Path, base: Base, steps: Vec<Rule>, key: &str) -> Base {
+    let req = proof::preview_unit(
+        root,
+        base,
+        steps,
+        key,
+        proof::Purpose::Direct,
+        Budget::new(5_000_000, 64),
+    )
+    .unwrap();
+    let receipt = proof::apply_unit(root, &req, Budget::new(5_000_000, 64)).unwrap();
+    proof_publication::verify(root, &receipt, Budget::new(5_000_000, 64)).unwrap();
     let child = current_base(root).unwrap();
-    assert_eq!(child.revision_digest, receipt.revision_digest);
+    assert_eq!(child.revision_digest, receipt.child.revision_digest);
     child
 }
 
-// KNOWN GAP V-17: documents current behaviour (joint removal only).
+// V-17 on managed ProofPolicyV2 (legacy gated init is refused): multi-step
+// unit joint removal succeeds because authorization binds to the unit parent,
+// while splitting across revisions fails after the first removal.
 #[test]
 fn mutually_guarded_removals_replay_together_and_fail_after_either_split() {
     let rel = json!({"key_field": "id", "attributes": {"ok": "bool"}, "arrows": {}});
-    let schema: Schema = serde_json::from_value(json!({
+    let legacy_gated: Schema = serde_json::from_value(json!({
         "relations": {"a": rel, "b": rel}, "equations": [],
-        "gates": {"remove_a": gate("a","b"), "remove_b": gate("b","a")}
+        "gates": {"remove_a": {
+            "on": {"remove": "a"},
+            "source": "input ok: Bool\npropose yes() priority 1 when ok = true\npropose no() priority 2 when true = false\ncommit c from (yes, no)\n",
+            "inputs": {"ok": {"snapshot": "parent", "ty": "bool", "source": {
+                "kind": "fixed", "row": {"relation": "b", "key": "k"}, "field": "ok"
+            }}}
+        }}
     }))
     .unwrap();
     let dir =
         Scratch(std::env::temp_dir().join(format!("astra-parent-barrier-{}", std::process::id())));
     std::fs::create_dir(&dir.0).unwrap();
+    assert!(matches!(
+        init(&dir.0.join("legacy"), "legacy", &legacy_gated),
+        Err(PreviewError::PolicyDenied {
+            change: "managed_policy_required",
+            ..
+        })
+    ));
+
+    let mut schema = legacy_gated;
+    schema.gates.clear();
+    let actions = BTreeMap::from([
+        (
+            "a".into(),
+            proof::RelationActions {
+                add: proof::Grant::Permit,
+                remove: proof::Grant::RequireProof,
+                update: proof::Grant::Deny,
+            },
+        ),
+        (
+            "b".into(),
+            proof::RelationActions {
+                add: proof::Grant::Permit,
+                remove: proof::Grant::RequireProof,
+                update: proof::Grant::Deny,
+            },
+        ),
+    ]);
+    let policy = proof::ProofPolicyV2::new(
+        schema,
+        actions,
+        BTreeMap::from([
+            ("remove_a".into(), gate("a", "b")),
+            ("remove_b".into(), gate("b", "a")),
+        ]),
+        Vec::new(),
+    )
+    .with_preconditions(vec!["a".into(), "b".into()]);
     for (world, first, second) in [
         ("joint", "a", "b"),
         ("a-first", "a", "b"),
         ("b-first", "b", "a"),
     ] {
         let root = dir.0.join(world);
-        let base = init(&root, world, &schema).unwrap();
+        let base = proof::init(&root, world, &policy).unwrap();
         let parent = commit(
             &root,
-            &schema,
             base,
-            change(Rows::new(), rows(&["a", "b"])),
+            vec![change(Rows::new(), rows(&["a", "b"]))],
             "seed",
-            0,
         );
         if world == "joint" {
             commit(
                 &root,
-                &schema,
                 parent,
-                change(rows(&["a", "b"]), Rows::new()),
+                vec![
+                    change(rows(&["a"]), Rows::new()),
+                    change(rows(&["b"]), Rows::new()),
+                ],
                 "remove-both",
-                2,
             );
             continue;
         }
         let child = commit(
             &root,
-            &schema,
             parent,
-            change(rows(&[first]), Rows::new()),
+            vec![change(rows(&[first]), Rows::new())],
             "first",
-            1,
         );
-        let blocked = preview(&root, child, &schema, &change(rows(&[second]), Rows::new()));
+        let blocked = proof::preview_unit(
+            &root,
+            child,
+            vec![change(rows(&[second]), Rows::new())],
+            "second",
+            proof::Purpose::Direct,
+            Budget::new(5_000_000, 64),
+        );
         assert!(
             matches!(blocked, Err(PreviewError::GateInconclusive { gate, .. }) if gate == format!("remove_{second}"))
         );

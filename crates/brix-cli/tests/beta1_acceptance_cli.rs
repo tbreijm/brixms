@@ -789,6 +789,22 @@ fn gates_without_a_standing_value_leave_the_inventory_incomplete_and_named() {
     authorization
         .gates
         .insert("uses-canonical".into(), standing_gate());
+    authorization.gates.insert(
+        "finish-integrity".into(),
+        GateV2::kernel(
+            GateOn::FinishIntegrity,
+            ProofGateRole::Integrity,
+            Formula::True,
+            limits64(),
+        ),
+    );
+    let w = world(authorization, &[], &[]);
+    let r = impact(&w, w.seeded, w.seeded, None);
+    let summary = &r.value()["summary"];
+    assert_eq!(summary["before_complete"], true, "{}", r.text);
+    assert_eq!(summary["after_complete"], true, "{}", r.text);
+    assert_eq!(summary["before_claims"], 3, "{}", r.text);
+    assert_eq!(summary["missing_scopes"], json!([]), "{}", r.text);
     let mut guarded = permissive().with_guards(vec![retire_bad_guard()]);
     guarded
         .gates
@@ -796,7 +812,6 @@ fn gates_without_a_standing_value_leave_the_inventory_incomplete_and_named() {
     for (policy, missing, claims) in [
         (row, "uncovered_gate:needs-grant", 1),
         (guarded, "uncovered_guard:motif/Remove", 1),
-        (authorization, "uncovered_gate:every-unit-auth", 1),
         (permissive(), "empty_claim_registry", 0),
     ] {
         let w = world(policy, &[], &[]);

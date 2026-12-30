@@ -48,7 +48,7 @@ pub enum GoalOutcome {
     Stopped(&'static str),
 }
 
-fn typed_instance(schema: &GSchema, rows: &GRows) -> Inst {
+pub(crate) fn typed_instance(schema: &GSchema, rows: &GRows) -> Inst {
     let value = |sort, text: &str| {
         Value::Const(Const {
             sort,

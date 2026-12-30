@@ -9,33 +9,24 @@ changing information. A Brix model declares facts, the views derived from
 them, and the rules that choose among candidates. The runtime keeps the
 evidence behind those choices so they can be explained, revised, and replayed.
 
-**Alpha.12 adds multi-view reads, in-place upgrades for compatible relational
-programs, and resumable chunked batches.** Compiler inspection exposes the
-linked program, its pruned inputs, and declared checks so tools can validate
-model edits before loading data.
+**Beta 1 is an unreleased candidate.** It adds managed, policy-checked
+transitions, migration plans, and impact analysis. See the [candidate
+notes](./docs/planning/beta1-release-notes.md) for compatibility and
+qualification limits.
 
-## Install alpha.12
+## Build the Beta 1 candidate
 
-The [v0.1.0-alpha.12 prerelease](https://github.com/tbreijm/brixms/releases/tag/v0.1.0-alpha.12)
-provides CLI archives and SHA-256 checksums for macOS Apple Silicon and Linux
-x86_64.
+Install the pinned toolchain with [rustup](https://rustup.rs/). From this
+checkout, run
 
 ```sh
-VERSION=v0.1.0-alpha.12
-TARGET=aarch64-apple-darwin # use x86_64-unknown-linux-gnu on Linux x86_64
-ARCHIVE="brix-${VERSION}-${TARGET}.tar.gz"
-curl -fLO "https://github.com/tbreijm/brixms/releases/download/${VERSION}/${ARCHIVE}"
-curl -fLO "https://github.com/tbreijm/brixms/releases/download/${VERSION}/${ARCHIVE}.sha256"
-shasum -a 256 -c "${ARCHIVE}.sha256" # on Linux, use sha256sum -c
-tar -xzf "${ARCHIVE}"
-cd "brix-${VERSION}-${TARGET}"
-./brix --version
+cargo build --locked --release -p brix-cli
+./target/release/brix --version
 ```
 
-The archive includes the examples used below. To build from a source
-checkout, install the pinned toolchain with [rustup](https://rustup.rs/), run
-`cargo build --locked -p brix-cli`, and use `./target/debug/brix` in place of
-`./brix`.
+Use `./target/release/brix` in place of `./brix` in the examples below.
+The [alpha.12 archives](https://github.com/tbreijm/brixms/releases/tag/v0.1.0-alpha.12)
+remain available for users of the previous prerelease.
 
 ## Make the model required context for coding agents
 

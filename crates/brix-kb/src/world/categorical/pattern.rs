@@ -47,6 +47,13 @@ impl Catalogue {
         })
     }
 
+    /// A managed F2 catalogue is scoped to the complete admitted schema
+    /// document, including its policy and replay profile.
+    pub(in crate::world) fn with_schema_identity(mut self, identity: D) -> Self {
+        self.digest = identity;
+        self
+    }
+
     pub fn schema(&self) -> &Schema {
         &self.schema
     }

@@ -433,11 +433,11 @@ fn check_inputs(goal: &ReadOnlyGoal, spec: &CheckedReadOnlySpec) -> Result<Ref, 
     })
 }
 #[derive(Serialize, Deserialize)]
-pub(super) struct NullDoc {
-    pub(super) frontier: BTreeMap<String, Value>,
+pub(in crate::world) struct NullDoc {
+    pub(in crate::world) frontier: BTreeMap<String, Value>,
     #[serde(with = "tc::digest_hex")]
-    pub(super) rule: D,
-    pub(super) slot: String,
+    pub(in crate::world) rule: D,
+    pub(in crate::world) slot: String,
 }
 impl WireDoc for NullDoc {
     const FORMAT: &'static str = "brix.world.chase-null@1";

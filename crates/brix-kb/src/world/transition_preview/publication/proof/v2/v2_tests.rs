@@ -2922,6 +2922,22 @@ fn r3_pub_subject_scoped_gates_are_credentials_in_every_shape() {
             "wrongly a credential: {body:?}"
         );
     }
+    // A nested quantifier may reuse an outer variable name. Its body then
+    // refers to the inner relation, and must not make the outer relation look
+    // credential-bearing.
+    let shadowed = exists_over(
+        "grant",
+        Formula::Exists {
+            var: "g".into(),
+            scope: Scope::All {
+                relation: "motif".into(),
+            },
+            body: Box::new(subject_cmp(PropOp::Eq, "id")),
+        },
+    );
+    let shadowed_credentials = shadowed.credential_relations();
+    assert!(shadowed_credentials.contains("motif"));
+    assert!(!shadowed_credentials.contains("grant"));
     // Reached only through an arrow: structural, as in Studio.
     let through = Formula::Cmp {
         op: PropOp::Eq,

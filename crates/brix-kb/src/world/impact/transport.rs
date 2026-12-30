@@ -20,8 +20,8 @@ use super::super::transition_preview::proof_publication::v2::{self, Site};
 use super::super::transition_preview::PreviewError;
 use super::super::transition_preview::{Rows, Rule};
 use super::classify::{
-    classify, extract, jkey_public, ClaimKey, ClaimKind, Deps, Evaluated, Extractors, Locus,
-    ValueImpact, FORMAT_DEPENDENCIES,
+    classify, extract, extract_metered, jkey_public, ClaimKey, ClaimKind, Deps, Evaluated,
+    Extractors, Locus, ValueImpact, FORMAT_DEPENDENCIES,
 };
 use super::delta::{
     identity_changes, rows_of, unfinished, Delta, Edge, EdgeProvenance, VerifiedDelta, VerifiedEdge,
@@ -407,13 +407,14 @@ fn short(e: &DepError) -> String {
     }
 }
 
-pub(crate) fn verify_deps_rows(
+pub(crate) fn verify_deps_rows_metered(
     ex: &Extractors,
     claims: &dyn ClaimSource,
     claim: &ClaimRef,
     retained: &Ref,
     rows: &Rows,
-) -> Result<VerifiedDeps, DepError> {
+    meter: &mut Meter,
+) -> Result<Result<VerifiedDeps, Limit>, DepError> {
     if retained.format != FORMAT_DEPENDENCIES {
         return Err(DepError::Invalid {
             reason: "evidence is not a dependency record".into(),
@@ -422,6 +423,9 @@ pub(crate) fn verify_deps_rows(
     let bytes = claims.blob(retained).ok_or_else(|| DepError::Missing {
         artifact: retained.clone(),
     })?;
+    if let Err(l) = meter.charge(Limit::Bytes, bytes.len() as u64) {
+        return Ok(Err(l));
+    }
     if doc_digest_of_bytes(FORMAT_DEPENDENCIES, &bytes) != retained.digest {
         return Err(DepError::Invalid {
             reason: "retained bytes do not match their reference".into(),
@@ -431,10 +435,13 @@ pub(crate) fn verify_deps_rows(
         decode_doc_canonical(&bytes, &WireLimits::V1).map_err(|e| DepError::Invalid {
             reason: format!("record does not decode: {e:?}"),
         })?;
-    let (out, derived) =
-        extract(ex, &claim.key, rows, &claim.origin).ok_or_else(|| DepError::Incompatible {
-            dimension: "no_evaluator_for_claim_kind".into(),
-        })?;
+    let extracted = match extract_metered(ex, &claim.key, rows, &claim.origin, meter) {
+        Ok(v) => v,
+        Err(l) => return Ok(Err(l)),
+    };
+    let (out, derived) = extracted.ok_or_else(|| DepError::Incompatible {
+        dimension: "no_evaluator_for_claim_kind".into(),
+    })?;
     let (target, violated) = match out {
         Evaluated::Value(d) => (d, false),
         Evaluated::Violated(d) => (d, true),
@@ -459,12 +466,12 @@ pub(crate) fn verify_deps_rows(
             reason: "record diverges from independent extraction".into(),
         });
     }
-    Ok(VerifiedDeps {
+    Ok(Ok(VerifiedDeps {
         claim: claim.clone(),
         deps: derived,
         violated,
         reference: retained.clone(),
-    })
+    }))
 }
 
 fn published(p: &Point) -> Result<Pin, DepError> {
@@ -493,7 +500,10 @@ pub fn verify_deps(
         Ok(v) => v,
         Err(l) => return unfinished(l),
     };
-    verify_deps_rows(ex, claims, claim, retained, &rows).map(Run::Finished)
+    match verify_deps_rows_metered(ex, claims, claim, retained, &rows, m)? {
+        Ok(v) => Ok(Run::Finished(v)),
+        Err(l) => unfinished(l),
+    }
 }
 
 /// A freshly derived dependency record with its bytes, for a provider to
@@ -540,6 +550,48 @@ pub fn record_deps(
     }))
 }
 
+pub fn record_deps_metered(
+    ex: &Extractors,
+    key: &ClaimKey,
+    rows: &Rows,
+    at: &Point,
+    meter: &mut Meter,
+) -> Result<Result<Option<RetainedDeps>, Limit>, DepError> {
+    let extracted = match extract_metered(ex, key, rows, at, meter) {
+        Ok(v) => v,
+        Err(l) => return Ok(Err(l)),
+    };
+    let Some((out, deps)) = extracted else {
+        return Err(DepError::Incompatible {
+            dimension: "no_evaluator_for_claim_kind".into(),
+        });
+    };
+    let target = match out {
+        Evaluated::Value(d) | Evaluated::Violated(d) => d,
+        Evaluated::Absent => return Ok(Ok(None)),
+        Evaluated::Failed(why) => return Err(DepError::Invalid { reason: why }),
+    };
+    let bytes = encode_doc(&deps).map_err(|e| DepError::Invalid {
+        reason: e.to_string(),
+    })?;
+    if let Err(l) = meter.charge(Limit::Bytes, bytes.len() as u64) {
+        return Ok(Err(l));
+    }
+    let reference = doc_ref(&deps).map_err(|e| DepError::Invalid {
+        reason: e.to_string(),
+    })?;
+    Ok(Ok(Some(RetainedDeps {
+        claim: ClaimRef {
+            key: key.clone(),
+            origin: at.clone(),
+            target_id: target,
+            evidence: Some(reference.clone()),
+        },
+        bytes,
+        reference,
+    })))
+}
+
 /// [`record_deps`] over the authenticated rows of a published pin.
 pub fn record_deps_at(
     store: &PinnedStore,
@@ -555,47 +607,52 @@ pub fn record_deps_at(
     if let Err(l) = m.charge(Limit::Work, rows.len() as u64 + 1) {
         return unfinished(l);
     }
-    record_deps(ex, key, &rows, &Point::Published(*pin)).map(Run::Finished)
+    match record_deps_metered(ex, key, &rows, &Point::Published(*pin), m)? {
+        Ok(v) => Ok(Run::Finished(v)),
+        Err(l) => unfinished(l),
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Inventories
 // ---------------------------------------------------------------------------
 
-fn member(
+fn member_metered(
     ex: &Extractors,
     key: &ClaimKey,
     rows: &Rows,
     at: &Point,
     hinted: &BTreeMap<ClaimKey, Ref>,
     missing: &mut BTreeSet<String>,
-) -> Option<ClaimRef> {
-    match extract(ex, key, rows, at) {
+    meter: &mut Meter,
+) -> Result<Option<ClaimRef>, Limit> {
+    match extract_metered(ex, key, rows, at, meter)? {
         None => {
             missing.insert(format!("kind_unregistered:{:?}", key.kind).to_lowercase());
-            None
+            Ok(None)
         }
-        Some((Evaluated::Value(d) | Evaluated::Violated(d), _)) => Some(ClaimRef {
+        Some((Evaluated::Value(d) | Evaluated::Violated(d), _)) => Ok(Some(ClaimRef {
             key: key.clone(),
             origin: at.clone(),
             target_id: d,
             evidence: hinted.get(key).cloned(),
-        }),
-        Some((Evaluated::Absent, _)) => None,
+        })),
+        Some((Evaluated::Absent, _)) => Ok(None),
         Some((Evaluated::Failed(why), _)) => {
             missing.insert(format!("evaluation_failed:{}:{why}", key.name));
-            None
+            Ok(None)
         }
     }
 }
 
-pub(crate) fn verify_inventory_rows(
+pub(crate) fn verify_inventory_rows_metered(
     ex: &Extractors,
     at: &Point,
     rows: &Rows,
     scope: &InventoryScope,
     hints: &dyn ClaimSource,
-) -> VerifiedInventory {
+    meter: &mut Meter,
+) -> Result<VerifiedInventory, Limit> {
     let hint_inv = hints.inventory(at);
     let mut hinted: BTreeMap<ClaimKey, Ref> = BTreeMap::new();
     for c in hint_inv.claims.iter().filter(|c| c.origin == *at) {
@@ -636,21 +693,21 @@ pub(crate) fn verify_inventory_rows(
                 }
             }
             for k in &keys {
-                if let Some(c) = member(ex, k, rows, at, &hinted, &mut missing) {
+                if let Some(c) = member_metered(ex, k, rows, at, &hinted, &mut missing, meter)? {
                     claims.push(c);
                 }
             }
         }
         InventoryScope::Explicit { keys } => {
             for k in keys {
-                if let Some(c) = member(ex, k, rows, at, &hinted, &mut missing) {
+                if let Some(c) = member_metered(ex, k, rows, at, &hinted, &mut missing, meter)? {
                     claims.push(c);
                 }
             }
         }
     }
     claims.sort_by(|a, b| a.key.cmp(&b.key));
-    VerifiedInventory {
+    Ok(VerifiedInventory {
         at: at.clone(),
         inventory: Inventory {
             scope: scope.clone(),
@@ -658,7 +715,7 @@ pub(crate) fn verify_inventory_rows(
             complete: missing.is_empty(),
             missing_scopes: missing,
         },
-    }
+    })
 }
 
 /// Verify the claim inventory of one published point for `scope`.
@@ -678,9 +735,10 @@ pub fn verify_inventory(
     if let Err(l) = m.charge(Limit::Work, rows.len() as u64 + 1) {
         return unfinished(l);
     }
-    Ok(Run::Finished(verify_inventory_rows(
-        ex, at, &rows, scope, hints,
-    )))
+    match verify_inventory_rows_metered(ex, at, &rows, scope, hints, m) {
+        Ok(inv) => Ok(Run::Finished(inv)),
+        Err(l) => unfinished(l),
+    }
 }
 
 /// What a CLI should use when the user named no scope.
@@ -740,8 +798,14 @@ pub(crate) fn impact_rows(
     if let Err(l) = m.charge(Limit::Work, (from_rows.len() + to_rows.len()) as u64 + 1) {
         return unfinished(l);
     }
-    let bi = verify_inventory_rows(ex, &d.from, from_rows, scope, claims);
-    let ai = verify_inventory_rows(ex, &d.to, to_rows, scope, claims);
+    let bi = match verify_inventory_rows_metered(ex, &d.from, from_rows, scope, claims, m) {
+        Ok(inv) => inv,
+        Err(l) => return unfinished(l),
+    };
+    let ai = match verify_inventory_rows_metered(ex, &d.to, to_rows, scope, claims, m) {
+        Ok(inv) => inv,
+        Err(l) => return unfinished(l),
+    };
     let b_map: BTreeMap<&ClaimKey, &ClaimRef> =
         bi.inventory.claims.iter().map(|c| (&c.key, c)).collect();
     let a_map: BTreeMap<&ClaimKey, &ClaimRef> =
@@ -774,13 +838,14 @@ pub(crate) fn impact_rows(
                     Option::None,
                     EvidenceValidity::None,
                 ),
-                Some(r) => match verify_deps_rows(ex, claims, b, r, from_rows) {
+                Some(r) => match verify_deps_rows_metered(ex, claims, b, r, from_rows, m) {
                     Err(e) => (
                         ValueImpact::unknown(short(&e)),
                         Option::None,
                         EvidenceValidity::Unverified { reason: short(&e) },
                     ),
-                    Ok(v) => {
+                    Ok(Err(l)) => return unfinished(l),
+                    Ok(Ok(v)) => {
                         if auth.is_authenticated() {
                             verified += 1;
                         }
@@ -803,9 +868,11 @@ pub(crate) fn impact_rows(
         if let (ValueImpact::MayChange { .. }, Some(b), Point::Published(q)) =
             (&value_impact, &before, &d.to)
         {
-            if let Some((Evaluated::Value(v) | Evaluated::Violated(v), _)) =
-                extract(ex, key, to_rows, &d.to)
-            {
+            let extracted = match extract_metered(ex, key, to_rows, &d.to, m) {
+                Ok(v) => v,
+                Err(l) => return unfinished(l),
+            };
+            if let Some((Evaluated::Value(v) | Evaluated::Violated(v), _)) = extracted {
                 if v != b.target_id {
                     let mut w = CanonWriter::new();
                     w.write_tag("brix.world.impact-comparison@1");
@@ -846,11 +913,12 @@ pub(crate) fn impact_rows(
                 Option::None => Destination::Pending {
                     reason: "destination_check_required".into(),
                 },
-                Some(r) => match verify_deps_rows(ex, claims, a, r, to_rows) {
+                Some(r) => match verify_deps_rows_metered(ex, claims, a, r, to_rows, m) {
                     Err(e) => Destination::Pending {
                         reason: format!("destination_evidence_unverified:{}", short(&e)),
                     },
-                    Ok(v)
+                    Ok(Err(l)) => return unfinished(l),
+                    Ok(Ok(v))
                         if !v.violated()
                             && ex
                                 .for_kind(key.kind)
@@ -860,7 +928,7 @@ pub(crate) fn impact_rows(
                             reason: "standing_value_issues_no_grade".into(),
                         }
                     }
-                    Ok(v) => eligibility::destination(auth, &d.to, &v, r, source_deps.as_ref()),
+                    Ok(Ok(v)) => eligibility::destination(auth, &d.to, &v, r, source_deps.as_ref()),
                 },
             },
         };
@@ -1194,7 +1262,11 @@ pub fn recheck_at_with(
         return unfinished(l);
     }
     let point = Point::Published(*at);
-    let Some((out, deps)) = extract(ex, key, &rows, &point) else {
+    let extracted = match extract_metered(ex, key, &rows, &point, m) {
+        Ok(v) => v,
+        Err(l) => return unfinished(l),
+    };
+    let Some((out, deps)) = extracted else {
         return Ok(Run::Finished(Recheck::Pending {
             reason: "no_evaluator_for_claim_kind".into(),
         }));

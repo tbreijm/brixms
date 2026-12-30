@@ -321,13 +321,22 @@ fn known_gap_a1_sequential_key_reuse_swap() {
     assert_eq!(j.revision_seq, g.revision_seq + 2);
 }
 
-/// KNOWN GAP V-17: two removals whose gates each read the other row at the
-/// parent snapshot only publish jointly. Either single-step split is blocked
-/// as `GateInconclusive`, so the parent-read barrier makes a feasible
-/// sequential plan impossible.
+/// V-17 (migrated to managed ProofPolicyV2; legacy gated schemas are refused):
+/// two removals whose authorization gates each read the other row at the unit
+/// parent snapshot publish together as one managed unit (single rule or two-step
+/// unit), whereas splitting across two published revisions blocks the second unit
+/// as `GateInconclusive`.
 #[test]
 fn known_gap_v17_mutually_guarded_removals_only_publish_jointly() {
-    let gate = |remove: &str, required: &str| {
+    use brix_kb::world::transition_preview::proof_gate::decision::{
+        profile_ref, DecisionInput, DecisionRequirement,
+    };
+    use brix_kb::world::transition_preview::proof_gate::ProofGateRole;
+    use brix_kb::world::transition_preview::proof_publication::{self, v2 as proof};
+    use brix_kb::world::transition_preview::{AttrType, GateSource};
+    use brix_kernel::Budget;
+
+    let legacy_gate = |remove: &str, required: &str| {
         json!({
             "on": {"remove": remove},
             "source": "input ok: Bool\npropose yes() priority 1 when ok = true\npropose no() priority 2 when true = false\ncommit c from (yes, no)\n",
@@ -337,52 +346,130 @@ fn known_gap_v17_mutually_guarded_removals_only_publish_jointly() {
         })
     };
     let rel = json!({"key_field": "id", "attributes": {"ok": "bool"}, "arrows": {}});
-    let schema: Schema = serde_json::from_value(json!({
+    let legacy_schema: Schema = serde_json::from_value(json!({
         "relations": {"a": rel, "b": rel}, "equations": [],
-        "gates": {"remove_a": gate("a", "b"), "remove_b": gate("b", "a")}
+        "gates": {"remove_a": legacy_gate("a", "b"), "remove_b": legacy_gate("b", "a")}
     }))
     .unwrap();
+    let dir = Scratch::new("v17");
+    assert!(matches!(
+        init(&dir.0.join("legacy"), "legacy", &legacy_schema),
+        Err(PreviewError::PolicyDenied {
+            change: "managed_policy_required",
+            ..
+        })
+    ));
+
+    let mut plain = legacy_schema;
+    plain.gates.clear();
+    let make_gate = |remove: &str, required: &str| {
+        proof::GateV2::decision(
+            proof::GateOn::Row {
+                relation: remove.into(),
+                change: proof::Change::Remove,
+            },
+            ProofGateRole::Authorization,
+            DecisionRequirement {
+                source: "input ok: Bool\npropose yes() priority 1 when ok = true\npropose no() priority 2 when true = false\ncommit c from (yes, no)\n".into(),
+                inputs: BTreeMap::from([(
+                    "ok".into(),
+                    DecisionInput {
+                        read: GateSource::Fixed {
+                            row: id(required, "k"),
+                            field: "ok".into(),
+                        },
+                        ty: AttrType::Bool,
+                    },
+                )]),
+                profile: profile_ref(),
+            },
+        )
+    };
+    let actions = BTreeMap::from([
+        (
+            "a".into(),
+            proof::RelationActions {
+                add: proof::Grant::Permit,
+                remove: proof::Grant::RequireProof,
+                update: proof::Grant::Deny,
+            },
+        ),
+        (
+            "b".into(),
+            proof::RelationActions {
+                add: proof::Grant::Permit,
+                remove: proof::Grant::RequireProof,
+                update: proof::Grant::Deny,
+            },
+        ),
+    ]);
+    let policy = proof::ProofPolicyV2::new(
+        plain,
+        actions,
+        BTreeMap::from([
+            ("remove_a".into(), make_gate("a", "b")),
+            ("remove_b".into(), make_gate("b", "a")),
+        ]),
+        Vec::new(),
+    )
+    .with_preconditions(vec!["a".into(), "b".into()]);
     let rows = |names: &[&str]| -> Rows {
         names
             .iter()
             .map(|n| (id(n, "k"), BTreeMap::from([("ok".into(), "true".into())])))
             .collect()
     };
-    let dir = Scratch::new("v17");
+    let publish = |root: &Path, base: Base, steps: Vec<Rule>, key: &str| -> Base {
+        let req = proof::preview_unit(
+            root,
+            base,
+            steps,
+            key,
+            proof::Purpose::Direct,
+            Budget::new(5_000_000, 64),
+        )
+        .unwrap();
+        let receipt = proof::apply_unit(root, &req, Budget::new(5_000_000, 64)).unwrap();
+        proof_publication::verify(root, &receipt, Budget::new(5_000_000, 64)).unwrap();
+        receipt.child
+    };
     for (world, first) in [("joint", ""), ("a-first", "a"), ("b-first", "b")] {
         let root = dir.0.join(world);
-        let base = init(&root, world, &schema).unwrap();
-        let parent = commit(
+        let base = proof::init(&root, world, &policy).unwrap();
+        let parent = publish(
             &root,
             base,
-            &schema,
-            &change(Rows::new(), rows(&["a", "b"])),
+            vec![change(Rows::new(), rows(&["a", "b"]))],
             "seed",
         );
         if world == "joint" {
-            let rule = change(rows(&["a", "b"]), Rows::new());
-            let Preview::Ready { gate_reports, .. } =
-                preview(&root, parent, &schema, &rule).unwrap()
-            else {
-                panic!("joint removal blocked")
-            };
-            assert_eq!(
-                gate_reports.iter().filter(|r| r.audited.is_some()).count(),
-                2
+            let child = publish(
+                &root,
+                parent,
+                vec![
+                    change(rows(&["a"]), Rows::new()),
+                    change(rows(&["b"]), Rows::new()),
+                ],
+                "remove-both",
             );
-            let child = commit(&root, parent, &schema, &rule, "remove-both");
             assert_eq!(child.revision_seq, 2);
             continue;
         }
         let second = if first == "a" { "b" } else { "a" };
-        let child = commit(
+        let child = publish(
             &root,
             parent,
-            &schema,
-            &change(rows(&[first]), Rows::new()),
+            vec![change(rows(&[first]), Rows::new())],
             "first",
         );
-        let blocked = preview(&root, child, &schema, &change(rows(&[second]), Rows::new()));
+        let blocked = proof::preview_unit(
+            &root,
+            child,
+            vec![change(rows(&[second]), Rows::new())],
+            "second",
+            proof::Purpose::Direct,
+            Budget::new(5_000_000, 64),
+        );
         assert!(matches!(
             blocked,
             Err(PreviewError::GateInconclusive { gate, .. }) if gate == format!("remove_{second}")

@@ -178,6 +178,12 @@ fn shard_bytes(values: &BTreeMap<String, String>) -> Vec<u8> {
     serde_json::to_vec(values).unwrap_or_default()
 }
 
+pub(in crate::world) fn judgment_cost(requirement: &DecisionRequirement, rows: &Rows) -> usize {
+    rows.len()
+        .saturating_add(requirement.inputs.len())
+        .saturating_add(64)
+}
+
 /// Run the finite decision on inputs read from the judged rows, produce its
 /// audit bundle, and have the independent checker accept it.
 pub fn judge(i: &DecisionInputs<'_>, meter: &mut Budget) -> Result<DecisionJudged, PreviewError> {
@@ -188,17 +194,13 @@ pub fn judge(i: &DecisionInputs<'_>, meter: &mut Budget) -> Result<DecisionJudge
         .or_else(|| i.schema.relations.keys().next().map(String::as_str))
         .ok_or(PreviewError::InvalidSchema)?;
     let gate = as_gate(i.requirement, relation);
-    let (module, plan) = compile(name, &gate)?;
-    let cost = i
-        .rows
-        .len()
-        .saturating_add(i.requirement.inputs.len())
-        .saturating_add(64);
+    let cost = judgment_cost(i.requirement, i.rows);
     meter.max_steps = meter
         .max_steps
         .checked_sub(cost)
         .ok_or(PreviewError::BudgetExceeded)?;
 
+    let (module, plan) = compile(name, &gate)?;
     let mut values = BTreeMap::new();
     let mut shard = BTreeMap::new();
     let mut footprint = CanonWriter::new();

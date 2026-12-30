@@ -104,6 +104,53 @@ pub struct Unit {
     pub steps: Vec<D2>,
     pub before: D2,
     pub after: D2,
+    /// F3 `Unit.gates`: the policy gate obligations this unit owes (row gates
+    /// per changed subject, every-unit gates, and finish gates on the last
+    /// unit), in canonical order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gates: Vec<crate::world::transition_contract::Obligation>,
+}
+
+/// Include every actual step and the net change. In particular a Rule2
+/// update is one step, even though its logical simulation removes and inserts.
+fn unit_gates(
+    policy: Option<&v2::ProofPolicyV2>,
+    changes: &BTreeSet<(RowId, v2::Change)>,
+    last: bool,
+) -> Vec<crate::world::transition_contract::Obligation> {
+    use crate::world::transition_contract::Obligation;
+    let Some(policy) = policy else {
+        return Vec::new();
+    };
+    let mut out: Vec<Obligation> = Vec::new();
+    for (name, gate) in &policy.gates {
+        match &gate.on {
+            v2::GateOn::Row { relation, change } => {
+                for (id, c) in changes {
+                    if id.relation == *relation && c == change {
+                        out.push(Obligation::Gate {
+                            name: name.clone(),
+                            subject: Some(id.clone()),
+                            role: gate.role,
+                        });
+                    }
+                }
+            }
+            v2::GateOn::EveryUnit => out.push(Obligation::Gate {
+                name: name.clone(),
+                subject: None,
+                role: gate.role,
+            }),
+            v2::GateOn::FinishIntegrity if last => out.push(Obligation::Gate {
+                name: name.clone(),
+                subject: None,
+                role: gate.role,
+            }),
+            v2::GateOn::FinishIntegrity => {}
+        }
+    }
+    out.sort_by_key(|o| crate::world::transition_contract::canonical_json(o).unwrap_or_default());
+    out
 }
 
 /// A digest that serializes as lowercase hex.
@@ -121,6 +168,13 @@ impl<'de> Deserialize<'de> for D2 {
             .map(D2)
             .map_err(serde::de::Error::custom)
     }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnrolledChase {
+    pub pin: Pin,
+    pub chase: ChaseRecord,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -144,6 +198,10 @@ pub struct Plan {
     pub units: Vec<Unit>,
     /// Saturated origin chase (F3 `Plan.chase`).
     pub chase: ChaseRecord,
+    /// One saturated chase per further enrolled pin that carries source
+    /// obligations, in canonical pin order (F3 source-obligation log events).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enrolled_chases: Vec<EnrolledChase>,
     /// Content addresses the plan depends on: spec and chase log.
     pub deps: Vec<Ref>,
     /// F3 migration chase log with its retained adoption documents; absent
@@ -282,9 +340,22 @@ fn origin_chase(
     supplied: Option<&ReadOnlyLog>,
     meter: &mut Meter,
 ) -> Result<Run<ChaseRecord>, ExecError> {
+    pin_chase(ctx, inputs, goal.origin, supplied, meter)
+}
+
+/// The same chase for any enrolled pin: that pin's source obligations only,
+/// read from that pin's rows, so every enrolled source observation has its
+/// own canonical, replayable log (F3 source-obligation events).
+fn pin_chase(
+    ctx: &Ctx,
+    inputs: &Inputs,
+    chase_pin: Pin,
+    supplied: Option<&ReadOnlyLog>,
+    meter: &mut Meter,
+) -> Result<Run<ChaseRecord>, ExecError> {
     let cat = ctx.store.catalogue();
     let mut target = Vec::new();
-    for ob in inputs.obligations.iter().filter(|o| o.pin == goal.origin) {
+    for ob in inputs.obligations.iter().filter(|o| o.pin == chase_pin) {
         target.push(ReadOnlyTgd {
             body: one_row("source", const_atom(cat, &ob.source, &ob.source_fields)?),
             head: one_row(
@@ -310,7 +381,7 @@ fn origin_chase(
         }
     };
     let rgoal = ReadOnlyGoal {
-        pin: goal.origin,
+        pin: chase_pin,
         ids: ctx.ids,
         spec: Ref {
             format: ReadOnlySpec::FORMAT.into(),
@@ -1641,6 +1712,22 @@ fn plot_known(
             },
         ));
     }
+    use crate::world::transition_preview::proof_publication::{load_any, AnyPolicy};
+    let world = ctx.store.proof_world().ok_or(PreviewError::InvalidSchema)?;
+    let policy = match load_any(world)? {
+        AnyPolicy::V2(p) => Some(p),
+        AnyPolicy::V1(_) => None,
+    };
+    // Every concrete step of the diff is required in any winning order.
+    // Preserve known gate obligations even if scheduling or log replay stops.
+    let required = graph
+        .steps
+        .iter()
+        .flat_map(|step| v2::diff(&step.body.rule.left, &step.body.rule.right))
+        .collect();
+    for gate in unit_gates(policy.as_deref(), &required, true) {
+        known.obligation(gate);
+    }
     let scratch_root = std::env::temp_dir().join(format!(
         "brix-plot-sim-{}-{}-{}",
         std::process::id(),
@@ -1706,21 +1793,40 @@ fn plot_known(
         }
     };
     let chase = finished!(origin_chase(&ctx, goal, &inputs, None, meter)?);
+    let mut enrolled_pins: Vec<Pin> = inputs
+        .obligations
+        .iter()
+        .map(|o| o.pin)
+        .filter(|p| *p != goal.origin)
+        .collect();
+    enrolled_pins.sort_by_key(|p| (p.revision_seq, p.revision_digest));
+    enrolled_pins.dedup();
+    let mut enrolled_chases = Vec::new();
+    for pin in enrolled_pins {
+        let record = finished!(pin_chase(&ctx, &inputs, pin, None, meter)?);
+        enrolled_chases.push(EnrolledChase { pin, chase: record });
+    }
     let mut rows = inputs.now.clone();
     let mut units = Vec::new();
-    for unit in &order {
+    for (n, unit) in order.iter().enumerate() {
         let before = rows_digest(&rows);
+        let rows_before = rows.clone();
+        let mut changes = BTreeSet::new();
         let mut ids = Vec::new();
         for i in unit {
             ids.push(D2(graph.steps[*i].id));
-            for rule in lower(&graph.steps[*i]) {
+            let step = &graph.steps[*i];
+            changes.extend(v2::diff(&step.body.rule.left, &step.body.rule.right));
+            for rule in lower(step) {
                 apply_logic(&mut rows, &rule);
             }
         }
+        changes.extend(v2::diff(&rows_before, &rows));
         units.push(Unit {
             steps: ids,
             before: D2(before),
             after: D2(rows_digest(&rows)),
+            gates: unit_gates(policy.as_deref(), &changes, n + 1 == order.len()),
         });
     }
     if rows != target.rows {
@@ -1737,6 +1843,7 @@ fn plot_known(
         edges: graph.edges,
         units,
         chase: chase.clone(),
+        enrolled_chases: enrolled_chases.clone(),
         deps: {
             let mut deps = vec![
                 Ref {
@@ -1747,6 +1854,9 @@ fn plot_known(
             ];
             if let Some(m) = &inputs.migration {
                 deps.push(doc_ref(&m.log)?);
+            }
+            for e in &enrolled_chases {
+                deps.push(doc_ref(&e.chase.log)?);
             }
             deps
         },
@@ -2343,6 +2453,17 @@ fn verify_plan_known(
             Ok(Run::Unfinished(stop)) => return Ok(Run::Unfinished(stop)),
             _ => return Err(ExecError::Refused("chase log rejected by replay".into())),
         }
+        for e in &plan.enrolled_chases {
+            match pin_chase(&ctx, &inputs, e.pin, Some(&e.chase.log), meter) {
+                Ok(Run::Finished(rec)) if rec.log == e.chase.log => {}
+                Ok(Run::Unfinished(stop)) => return Ok(Run::Unfinished(stop)),
+                _ => {
+                    return Err(ExecError::Refused(
+                        "enrolled chase log rejected by replay".into(),
+                    ))
+                }
+            }
+        }
     }
     let derived = match finished!(plot_with(
         root,
@@ -2552,6 +2673,9 @@ fn execute_next_known(
             "zero-unit plan: use check_goal at the published pin".into(),
         ));
     };
+    for gate in &first.gates {
+        known.obligation(gate.clone());
+    }
     let by_id = |id: &D2| plan.steps.iter().find(|s| s.id == id.0);
     let mut rules = Vec::new();
     for id in &first.steps {
@@ -2599,7 +2723,7 @@ fn execute_next_known(
             adoptions: expected.adoptions.clone(),
         }
     };
-    let request = v2::preview_steps_with_intent(
+    let request = match v2::preview_steps_with_intent(
         root,
         plan.current,
         rules,
@@ -2607,11 +2731,17 @@ fn execute_next_known(
         purpose,
         Some(retained),
         budget,
-    )
-    .map_err(|e| match e {
-        PreviewError::BudgetExceeded => ExecError::Preview(PreviewError::BudgetExceeded),
-        other => ExecError::Preview(other),
-    })?;
+    ) {
+        Ok(request) => request,
+        Err(PreviewError::BudgetExceeded) => {
+            return Ok(Run::Unfinished(stop_at(
+                Limit::Work,
+                Phase::Gate,
+                &expected.goal,
+            )))
+        }
+        Err(error) => return Err(error.into()),
+    };
     if current_base(root)? != plan.current {
         // Stale parent: only an exact retained retry may answer.
         return match v2::apply_unit(root, &request, budget) {

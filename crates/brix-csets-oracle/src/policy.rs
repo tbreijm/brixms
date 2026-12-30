@@ -14,6 +14,13 @@ pub const SCHEMA_FORMAT: &str = "brix.world.transition-schema@2";
 pub const POLICY_FORMAT: &str = "brix.world.transition-policy@1";
 pub const PERMITS_FORMAT: &str = "brix.world.permits@1";
 
+/// The finite profile commits to a built-in identifier, not a JSON Doc.
+pub(crate) fn decision_profile(format: &str, digest: &Digest32) -> bool {
+    use brix_canon::{Digest, Domain};
+    format == "brix.world.finite-decision-profile@1"
+        && digest == Digest::of(Domain::Value, b"brix.l3.finite-decision@1").as_bytes()
+}
+
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
@@ -401,7 +408,7 @@ fn enc_scope(s: &Scope) -> J {
     }
 }
 
-fn enc_formula(f: &Formula) -> J {
+pub fn enc_formula(f: &Formula) -> J {
     let pair = |k: &str, a: &Formula, b: &Formula| {
         J::kind(k, vec![("a", enc_formula(a)), ("b", enc_formula(b))])
     };
@@ -444,7 +451,7 @@ fn enc_limits(l: &ProofLimits) -> J {
     ])
 }
 
-fn enc_requirement(r: &Requirement) -> J {
+pub(crate) fn enc_requirement(r: &Requirement) -> J {
     match r {
         Requirement::DecisionAllows {
             source,
@@ -896,7 +903,7 @@ fn dec_limits(j: &J, path: &str) -> Result<ProofLimits, OErr> {
     })
 }
 
-fn dec_requirement(j: &J, path: &str) -> Result<Requirement, OErr> {
+pub(crate) fn dec_requirement(j: &J, path: &str) -> Result<Requirement, OErr> {
     match kind(j, path)? {
         "decision_allows" => {
             let v = payload(j, path, &["source", "inputs", "profile"])?;
@@ -1097,3 +1104,7 @@ pub fn read_policy(bytes: &[u8]) -> Result<Policy, OErr> {
 pub fn read_permits(bytes: &[u8]) -> Result<Vec<Permit>, OErr> {
     decode_canonical_doc(bytes, PERMITS_FORMAT, dec_permits, |p| enc_permits(p))
 }
+
+mod admission;
+pub use admission::Admitted;
+pub(crate) use admission::{term_sort, validate_gate, validate_pattern};

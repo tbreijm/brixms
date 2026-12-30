@@ -17,9 +17,8 @@
 //!   Integrity gate at the result of the last unit only;
 //! * the last unit must reach the ground target exactly.
 //!
-//! Not modelled (stated, not guessed): grants, per-subject successors,
-//! EveryUnit, step denials, net checks and the replay-profile fit of the
-//! production policy kernel. Only formula gates are simulated.
+//! Gate simulation evaluates formulas and a bounded subset of finite decision
+//! programs. It does not certify publication receipts or audit bundles.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -29,7 +28,7 @@ use crate::dpo::GRows;
 use crate::gate::{evaluate, GSchema, GateOutcome};
 use crate::json::{canon, sort_set_by_canon, OErr, J};
 use crate::matcher::Work;
-use crate::model::{dec_pin, doc_digest, hex, Digest32};
+use crate::model::{dec_pin, doc_digest, hex, Digest32, Pin, Row, Rule2};
 
 pub type Id = (String, String);
 type Fields = BTreeMap<String, String>;
@@ -150,6 +149,7 @@ pub enum Change {
 #[derive(Clone, Debug)]
 pub enum On {
     Row(String, Change),
+    EveryUnit,
     Finish,
 }
 
@@ -158,11 +158,12 @@ pub struct Gate {
     pub name: String,
     pub authorization: bool,
     pub on: On,
+    /// A GatePropV1 formula or a tagged DecisionAllows requirement.
     pub formula: J,
 }
 
 /// `[{name, role: authorization|integrity, on: {relation, change}|"finish",
-/// formula}]`.
+/// formula}]`. Use `decision` instead of `formula` for DecisionAllows.
 pub fn decode_gates(j: &J) -> Result<Vec<Gate>, OErr> {
     let J::Arr(items) = j else {
         return Err(OErr::new("$.gates", "expected an array"));
@@ -170,6 +171,12 @@ pub fn decode_gates(j: &J) -> Result<Vec<Gate>, OErr> {
     let mut out = Vec::new();
     for (i, g) in items.iter().enumerate() {
         let p = format!("$.gates[{i}]");
+        let field = if g.get("decision").is_some() {
+            "decision"
+        } else {
+            "formula"
+        };
+        crate::model::exact(g, &p, &["name", "role", "on", field])?;
         let text = |k: &str| match g.get(k) {
             Some(J::Str(s)) => Ok(s.clone()),
             _ => Err(OErr::new(format!("{p}.{k}"), "expected a string")),
@@ -181,6 +188,7 @@ pub fn decode_gates(j: &J) -> Result<Vec<Gate>, OErr> {
         };
         let on = match g.get("on") {
             Some(J::Str(s)) if s == "finish" => On::Finish,
+            Some(J::Str(s)) if s == "every_unit" => On::EveryUnit,
             Some(o) => {
                 let relation = match o.get("relation") {
                     Some(J::Str(s)) => s.clone(),
@@ -200,10 +208,11 @@ pub fn decode_gates(j: &J) -> Result<Vec<Gate>, OErr> {
             name: text("name")?,
             authorization,
             on,
-            formula: g
-                .get("formula")
-                .cloned()
-                .ok_or_else(|| OErr::new(format!("{p}.formula"), "missing field"))?,
+            formula: match (g.get("formula"), g.get("decision")) {
+                (Some(f), None) if f.get("kind") != Some(&J::s("decision_allows")) => f.clone(),
+                (None, Some(d)) if d.get("kind") == Some(&J::s("decision_allows")) => d.clone(),
+                _ => return Err(OErr::new(&p, "expected exactly one formula or decision")),
+            },
         });
     }
     Ok(out)
@@ -648,6 +657,44 @@ pub struct Step {
     reads_new: bool,
 }
 
+/// The diff stores only the closure in an update's interface. Publication
+/// also preserves the updated row with exactly its unchanged fields.
+fn publication_rule(step: &Step, work: &mut Work) -> Result<Rule2, Stop> {
+    let rule = &step.rule;
+    let side = |rows: &GRows| {
+        rows.iter()
+            .map(|((relation, key), fields)| Row {
+                relation: relation.clone(),
+                key: key.clone(),
+                fields: fields.clone(),
+            })
+            .collect()
+    };
+    for rows in [&rule.left, &rule.interface, &rule.right] {
+        charge(work, rows.len() as u64)?;
+        for fields in rows.values() {
+            charge(work, fields.len() as u64)?;
+        }
+    }
+    let interface = if step.kind == Kind::Update {
+        let mut kept = rule.left.clone();
+        for (id, fields) in &mut kept {
+            let Some(new) = rule.right.get(id) else {
+                return invalid("update missing its result row");
+            };
+            fields.retain(|field, v| new.get(field) == Some(v));
+        }
+        side(&kept)
+    } else {
+        side(&rule.interface)
+    };
+    Ok(Rule2 {
+        left: side(&rule.left),
+        interface,
+        right: side(&rule.right),
+    })
+}
+
 fn owner_j(o: &Owner) -> J {
     match o {
         Owner::Event(e) => J::obj(vec![("kind", J::s("event")), ("value", J::Int(*e as i128))]),
@@ -1044,7 +1091,7 @@ fn apply_checked(rows: &mut GRows, schema: &GSchema, rule: &Rule) -> Result<(), 
 }
 
 /// The row-level changes a step makes: `(id, change)`.
-fn changes(rule: &Rule) -> Vec<(Id, Change)> {
+fn changes_for_step(rule: &Rule) -> Vec<(Id, Change)> {
     let mut out = Vec::new();
     let gone: BTreeSet<&Id> = rule
         .left
@@ -1067,14 +1114,32 @@ fn changes(rule: &Rule) -> Vec<(Id, Change)> {
     out
 }
 
+fn row_changes(before: &GRows, after: &GRows) -> Vec<(Id, Change)> {
+    let mut out = Vec::new();
+    for (id, fields) in before {
+        match after.get(id) {
+            None => out.push((id.clone(), Change::Remove)),
+            Some(next) if next != fields => out.push((id.clone(), Change::Update)),
+            Some(_) => {}
+        }
+    }
+    for id in after.keys().filter(|id| !before.contains_key(*id)) {
+        out.push((id.clone(), Change::Add));
+    }
+    out
+}
+
 enum Trial {
     Accept(GRows),
     Reject(String),
 }
 
 struct Sim<'a> {
+    base: Option<&'a Pin>,
     schema: &'a GSchema,
     gates: &'a [Gate],
+    decisions: BTreeMap<String, crate::gate::decision::Decision>,
+    policy: Option<&'a crate::policy::Admitted>,
     target: &'a GRows,
     work: &'a mut Work,
 }
@@ -1086,16 +1151,21 @@ impl Sim<'_> {
         rows: &GRows,
         subject: Option<&Id>,
     ) -> Result<Option<String>, Stop> {
-        let subject = subject.filter(|s| rows.contains_key(*s)).cloned();
-        match evaluate(
-            self.schema,
-            rows,
-            subject,
-            &g.formula,
-            self.work,
-            u64::MAX,
-            64,
-        ) {
+        let verdict = if let Some(program) = self.decisions.get(&g.name) {
+            program.evaluate(self.schema, rows, subject.cloned(), self.work)
+        } else {
+            let present = subject.filter(|s| rows.contains_key(*s)).cloned();
+            evaluate(
+                self.schema,
+                rows,
+                present,
+                &g.formula,
+                self.work,
+                u64::MAX,
+                64,
+            )
+        };
+        match verdict {
             GateOutcome::Judged { holds: true, .. } => Ok(None),
             GateOutcome::Judged { holds: false, .. } => {
                 Ok(Some(format!("gate `{}` is violated", g.name)))
@@ -1108,25 +1178,70 @@ impl Sim<'_> {
     }
 
     /// Simulate one unit (an ordered list of steps) at `parent`.
-    fn trial(&mut self, parent: &GRows, steps: &[&Step], last: bool) -> Result<Trial, Stop> {
+    fn trial(
+        &mut self,
+        parent: &GRows,
+        steps: &[&Step],
+        first: bool,
+        last: bool,
+    ) -> Result<Trial, Stop> {
         let mut rows = parent.clone();
+        let gates = self.gates;
+        let mut results = Vec::new();
         for s in steps {
+            let before = rows.clone();
             if let Err(why) = apply_checked(&mut rows, self.schema, &s.rule) {
                 return Ok(Trial::Reject(why));
             }
-        }
-        let gates = self.gates;
-        for s in steps {
-            for (id, change) in changes(&s.rule) {
+            results.push(rows.clone());
+            for (id, change) in row_changes(&before, &rows) {
                 for g in gates {
-                    let On::Row(rel, on) = &g.on else { continue };
-                    if *rel != id.0 || *on != change {
-                        continue;
+                    if matches!(&g.on, On::Row(rel, on) if *rel == id.0 && *on == change) {
+                        let at = if g.authorization { parent } else { &rows };
+                        if let Some(why) = self.gate(g, at, Some(&id))? {
+                            return Ok(Trial::Reject(why));
+                        }
                     }
+                }
+            }
+        }
+        if let Some(policy) = self.policy {
+            let checked = if policy.has_guards() {
+                let rules = steps
+                    .iter()
+                    .map(|s| publication_rule(s, self.work))
+                    .collect::<Result<Vec<_>, _>>()?;
+                policy.check_ordered_unit(
+                    (parent, &results, &rules),
+                    if first { self.base } else { None },
+                    false,
+                    self.work,
+                )
+            } else {
+                policy.check_unit(parent, &results, false, self.work)
+            };
+            match checked {
+                Ok(true) => {}
+                Ok(false) => return Ok(Trial::Reject("policy denies the unit".into())),
+                Err(e) if e.reason == "work" => return Err(Stop::Limit("work")),
+                Err(e) => return Err(Stop::Invalid(e.reason)),
+            }
+        }
+        for (id, change) in row_changes(parent, &rows) {
+            for g in gates {
+                if matches!(&g.on, On::Row(rel, on) if *rel == id.0 && *on == change) {
                     let at = if g.authorization { parent } else { &rows };
                     if let Some(why) = self.gate(g, at, Some(&id))? {
                         return Ok(Trial::Reject(why));
                     }
+                }
+            }
+        }
+        for g in gates {
+            if matches!(g.on, On::EveryUnit) {
+                let at = if g.authorization { parent } else { &rows };
+                if let Some(why) = self.gate(g, at, None)? {
+                    return Ok(Trial::Reject(why));
                 }
             }
         }
@@ -1226,7 +1341,7 @@ impl Search<'_, '_> {
         charge(self.sim.work, 1 + chosen.len() as u64)?;
         let steps: Vec<&Step> = chosen.iter().map(|i| &self.graph.steps[*i]).collect();
         let last = units_left == 1;
-        match self.sim.trial(rows, &steps, last)? {
+        match self.sim.trial(rows, &steps, acc.is_empty(), last)? {
             Trial::Reject(why) => {
                 if self.witnesses.len() < 16 && !self.witnesses.contains(&why) {
                     self.witnesses.push(why);
@@ -1245,14 +1360,7 @@ impl Search<'_, '_> {
     }
 }
 
-fn schedule(
-    graph: &Graph,
-    now: &GRows,
-    schema: &GSchema,
-    gates: &[Gate],
-    target: &GRows,
-    work: &mut Work,
-) -> Result<Found, Stop> {
+fn schedule(graph: &Graph, now: &GRows, sim: Sim<'_>) -> Result<Found, Stop> {
     let n = graph.steps.len();
     if n > MAX_STEPS {
         return Ok(Found::Unsupported(format!(
@@ -1283,12 +1391,7 @@ fn schedule(
         ));
     }
     let mut search = Search {
-        sim: Sim {
-            schema,
-            gates,
-            target,
-            work,
-        },
+        sim,
         graph,
         prereq,
         full,
@@ -1316,6 +1419,7 @@ pub struct PlanIn<'a> {
     pub frame: GRows,
     pub now: GRows,
     pub gates: Vec<Gate>,
+    pub policy: Option<&'a crate::policy::Admitted>,
     /// A `brix.oracle.goal@1` document judged at the ground target.
     pub final_check: Option<&'a J>,
     pub mig: Option<MigOut>,
@@ -1325,6 +1429,66 @@ pub struct Unit {
     pub steps: Vec<usize>,
     pub before: Digest32,
     pub after: Digest32,
+    /// F3 `Unit.gates`: gate obligations (canonical-byte order).
+    pub gates: Vec<J>,
+}
+
+/// The gate obligations a unit owes, derived independently from the declared
+/// gates and the unit's net row change.
+fn unit_gates(
+    gates: &[Gate],
+    before: &GRows,
+    after: &GRows,
+    steps: &[&Step],
+    last: bool,
+) -> Vec<J> {
+    let mut changes: Vec<(Id, Change)> = Vec::new();
+    for (id, f) in before {
+        match after.get(id) {
+            None => changes.push((id.clone(), Change::Remove)),
+            Some(o) if o != f => changes.push((id.clone(), Change::Update)),
+            Some(_) => {}
+        }
+    }
+    for id in after.keys().filter(|id| !before.contains_key(*id)) {
+        changes.push((id.clone(), Change::Add));
+    }
+    for step in steps {
+        changes.extend(changes_for_step(&step.rule));
+    }
+    let obligation = |g: &Gate, subject: Option<&Id>| {
+        J::obj(vec![
+            ("kind", J::s("gate")),
+            ("name", J::s(&g.name)),
+            ("subject", subject.map_or(J::Null, id_j)),
+            (
+                "role",
+                J::s(if g.authorization {
+                    "authorization"
+                } else {
+                    "integrity"
+                }),
+            ),
+        ])
+    };
+    let mut out = Vec::new();
+    for g in gates {
+        match &g.on {
+            On::Row(rel, change) => {
+                for (id, c) in &changes {
+                    if id.0 == *rel && c == change {
+                        out.push(obligation(g, Some(id)));
+                    }
+                }
+            }
+            On::EveryUnit => out.push(obligation(g, None)),
+            On::Finish if last => out.push(obligation(g, None)),
+            On::Finish => {}
+        }
+    }
+    out.sort_by_key(canon);
+    out.dedup_by(|a, b| canon(a) == canon(b));
+    out
 }
 
 pub struct Plan {
@@ -1363,7 +1527,7 @@ impl Plan {
             self.units
                 .iter()
                 .map(|u| {
-                    J::obj(vec![
+                    let mut fields = vec![
                         (
                             "steps",
                             J::Arr(
@@ -1375,7 +1539,11 @@ impl Plan {
                         ),
                         ("before", J::Str(hex(&u.before))),
                         ("after", J::Str(hex(&u.after))),
-                    ])
+                    ];
+                    if !u.gates.is_empty() {
+                        fields.push(("gates", J::Arr(u.gates.clone())));
+                    }
+                    J::obj(fields)
                 })
                 .collect(),
         )
@@ -1415,6 +1583,11 @@ fn violated(check: &J, rows: &GRows, work: &mut Work) -> Result<Vec<String>, Sto
 }
 
 pub fn plot(inp: &PlanIn, work: &mut Work) -> Result<PlotOut, Stop> {
+    plot_at(inp, None, work)
+}
+
+pub(crate) fn plot_at(inp: &PlanIn, base: Option<&Pin>, work: &mut Work) -> Result<PlotOut, Stop> {
+    let decisions = crate::gate::decision::programs(inp.schema, &inp.gates, work)?;
     let spec = decode_spec(inp.goal)?;
     if let Some(m) = &inp.mig {
         if let Some(c) = &m.clash {
@@ -1492,7 +1665,19 @@ pub fn plot(inp: &PlanIn, work: &mut Work) -> Result<PlotOut, Stop> {
             }
         });
     }
-    match schedule(&graph, &inp.now, inp.schema, &inp.gates, &target.rows, work)? {
+    match schedule(
+        &graph,
+        &inp.now,
+        Sim {
+            base,
+            schema: inp.schema,
+            gates: &inp.gates,
+            decisions,
+            policy: inp.policy,
+            target: &target.rows,
+            work,
+        },
+    )? {
         Found::Exhausted(w) => Ok(PlotOut::Blocked(
             w.into_iter()
                 .map(|r| blocker("unit", vec![("reason", J::Str(r))]))
@@ -1505,8 +1690,10 @@ pub fn plot(inp: &PlanIn, work: &mut Work) -> Result<PlotOut, Stop> {
         Found::Units(order) => {
             let mut rows = inp.now.clone();
             let mut units = Vec::new();
-            for unit in order {
+            let unit_count = order.len();
+            for (n, unit) in order.into_iter().enumerate() {
                 let before = rows_digest(&rows);
+                let rows_before = rows.clone();
                 for i in &unit {
                     let r = &graph.steps[*i].rule;
                     for id in r.left.keys().filter(|k| !r.interface.contains_key(*k)) {
@@ -1521,9 +1708,16 @@ pub fn plot(inp: &PlanIn, work: &mut Work) -> Result<PlotOut, Stop> {
                     }
                 }
                 units.push(Unit {
-                    steps: unit,
+                    steps: unit.clone(),
                     before,
                     after: rows_digest(&rows),
+                    gates: unit_gates(
+                        &inp.gates,
+                        &rows_before,
+                        &rows,
+                        &unit.iter().map(|i| &graph.steps[*i]).collect::<Vec<_>>(),
+                        n + 1 == unit_count,
+                    ),
                 });
             }
             Ok(PlotOut::Ready(Box::new(Plan {
@@ -1545,6 +1739,16 @@ pub fn diagnose(
     derived: &Plan,
     supplied: &J,
     inp: &PlanIn,
+    work: &mut Work,
+) -> Result<Option<(&'static str, J)>, Stop> {
+    diagnose_at(derived, supplied, inp, None, work)
+}
+
+pub(crate) fn diagnose_at(
+    derived: &Plan,
+    supplied: &J,
+    inp: &PlanIn,
+    base: Option<&Pin>,
     work: &mut Work,
 ) -> Result<Option<(&'static str, J)>, Stop> {
     let refuse = |why, detail| Ok(Some((why, detail)));
@@ -1607,8 +1811,11 @@ pub fn diagnose(
     let mut done = 0u32;
     let mut rows = inp.now.clone();
     let mut sim = Sim {
+        base,
         schema: inp.schema,
         gates: &inp.gates,
+        decisions: crate::gate::decision::programs(inp.schema, &inp.gates, work)?,
+        policy: inp.policy,
         target: &derived.target,
         work,
     };
@@ -1639,7 +1846,7 @@ pub fn diagnose(
         if u.get("before").map(canon) != Some(canon(&J::Str(hex(&before)))) {
             return refuse("unit_digest_mismatch", J::Int(n as i128));
         }
-        match sim.trial(&rows, &steps, last)? {
+        match sim.trial(&rows, &steps, n == 0, last)? {
             Trial::Reject(why) => {
                 return refuse(
                     "unit_gate_or_application_fails",
@@ -1759,14 +1966,28 @@ pub fn origin_chase(
     ids: &J,
     work: &mut Work,
 ) -> Result<Result<(J, J), String>, Stop> {
+    let origin = goal
+        .get("origin")
+        .ok_or_else(|| Stop::Invalid("goal.origin: missing".into()))?;
+    pin_chase(goal, schema, sources, ids, origin, work)
+}
+
+/// The same chase for any enrolled pin `chase_pin`: only that pin's source
+/// obligations, over that pin's rows (F3 source-obligation log events).
+pub fn pin_chase(
+    goal: &J,
+    schema: &GSchema,
+    sources: &[(u64, GRows)],
+    ids: &J,
+    chase_pin: &J,
+    work: &mut Work,
+) -> Result<Result<(J, J), String>, Stop> {
     use crate::chase::{chase_metered, Halt, Rule, Run};
     use crate::matcher::Inst;
     use crate::model::{enc_match, enc_pattern, enc_symrow, RowKey, SymRow, Value};
     let spec = decode_spec(goal)?;
-    let origin_pin = goal
-        .get("origin")
-        .ok_or_else(|| Stop::Invalid("goal.origin: missing".into()))?;
-    let origin_seq = dec_pin(origin_pin, "$.goal.origin")
+    let origin_pin = chase_pin;
+    let origin_seq = dec_pin(origin_pin, "$.chase.pin")
         .map_err(|e| Stop::Invalid(e.reason))?
         .revision_seq;
     let Some((_, origin_rows)) = sources.iter().find(|(seq, _)| *seq == origin_seq) else {
@@ -1874,7 +2095,7 @@ pub fn identity_refusal(
     have_adoptions: bool,
     work: &mut Work,
 ) -> Result<Option<(&'static str, J)>, Stop> {
-    const FIELDS: [&str; 11] = [
+    const FIELDS: [&str; 12] = [
         "goal",
         "current",
         "bindings",
@@ -1883,6 +2104,7 @@ pub fn identity_refusal(
         "edges",
         "units",
         "chase",
+        "enrolled_chases",
         "deps",
         "migration",
         "spec",
@@ -1941,8 +2163,328 @@ pub fn identity_refusal(
         }
         deps.push(digest_ref("brix.world.chase-log@1", log));
     }
+    // Every further enrolled pin with source obligations carries its own
+    // chase; the supplied set must be exactly the derived one.
+    let spec_g = decode_spec(inp.goal)?;
+    let origin_seq = dec_pin(
+        inp.goal
+            .get("origin")
+            .ok_or_else(|| Stop::Invalid("goal.origin: missing".into()))?,
+        "$.goal.origin",
+    )
+    .map_err(|e| Stop::Invalid(e.reason))?
+    .revision_seq;
+    let mut want_seqs: Vec<u64> = obligations_at(&spec_g, inp.schema, &inp.sources, work)?
+        .into_iter()
+        .map(|(s, _)| s)
+        .filter(|s| *s != origin_seq)
+        .collect();
+    want_seqs.sort_unstable();
+    want_seqs.dedup();
+    let supplied_enrolled: &[J] = match supplied.get("enrolled_chases") {
+        Some(J::Arr(a)) => a,
+        None => &[],
+        Some(_) => return Ok(Some(("enrolled_chases_malformed", J::Null))),
+    };
+    let mut got_seqs = Vec::new();
+    for e in supplied_enrolled {
+        let Some(pin) = e.get("pin") else {
+            return Ok(Some(("enrolled_chases_malformed", J::Null)));
+        };
+        let seq = dec_pin(pin, "$.enrolled_chases.pin")
+            .map_err(|er| Stop::Invalid(er.reason))?
+            .revision_seq;
+        if !arr(inp.goal, "enrolled")
+            .iter()
+            .any(|p| canon(p) == canon(pin))
+        {
+            return Ok(Some((
+                "enrolled_chase_pin_differs",
+                J::Int(i128::from(seq)),
+            )));
+        }
+        got_seqs.push(seq);
+        let (s_j, l_j) = match pin_chase(inp.goal, inp.schema, &inp.sources, ids, pin, work)? {
+            Ok(x) => x,
+            Err(why) => return Ok(Some(("enrolled_chase_is_not_saturated", J::s(&why)))),
+        };
+        let want = J::obj(vec![("spec", s_j.clone()), ("log", l_j.clone())]);
+        if e.get("chase").map(canon) != Some(canon(&want)) {
+            return Ok(Some(("enrolled_chase_differs", J::Int(i128::from(seq)))));
+        }
+        deps.push(digest_ref(RO_LOG, &l_j));
+    }
+    if got_seqs != want_seqs {
+        return Ok(Some(("enrolled_chases_differ", J::Null)));
+    }
     if supplied.get("deps").map(canon) != Some(canon(&J::Arr(deps))) {
         return Ok(Some(("dependencies_differ", J::Null)));
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod policy_site_tests {
+    use super::*;
+
+    fn step(id: Id, add: bool) -> Step {
+        let row = BTreeMap::from([(id.clone(), BTreeMap::new())]);
+        Step {
+            id: [0; 32],
+            kind: if add { Kind::Add } else { Kind::Delete },
+            origins: BTreeSet::new(),
+            owner: Owner::Row(id),
+            rule: Rule {
+                left: if add { GRows::new() } else { row.clone() },
+                interface: GRows::new(),
+                right: if add { row } else { GRows::new() },
+            },
+            members: Vec::new(),
+            context: BTreeSet::new(),
+            reads_new: false,
+        }
+    }
+
+    #[test]
+    fn guarded_update_preserves_unchanged_fields_and_reference_context() {
+        let item = ("item".into(), "one".into());
+        let owner = ("group".into(), "g".into());
+        let mut update = step(item.clone(), true);
+        update.kind = Kind::Update;
+        let shared = Fields::from([("owner".into(), "g".into()), ("flag".into(), "true".into())]);
+        let context = GRows::from([(owner, Fields::from([("name".into(), "Group".into())]))]);
+        let with_value = |v: &str| {
+            let mut fields = shared.clone();
+            fields.insert("value".into(), v.into());
+            let mut rows = context.clone();
+            rows.insert(item.clone(), fields);
+            rows
+        };
+        update.rule = Rule {
+            left: with_value("1"),
+            right: with_value("2"),
+            interface: context.clone(),
+        };
+        let rule = publication_rule(&update, &mut Work::unbounded()).unwrap();
+        assert_eq!(rule.interface.len(), 2);
+        assert_eq!(rule.interface[0], rule.left[0]);
+        assert_eq!(rule.interface[1].fields, shared);
+        assert_eq!(rule.left[1].fields["value"], "1");
+        assert_eq!(rule.right[1].fields["value"], "2");
+        assert!(matches!(
+            publication_rule(&update, &mut Work::new(1)),
+            Err(Stop::Limit("work"))
+        ));
+    }
+
+    #[test]
+    fn intermediate_gate_obligation_survives_empty_net() {
+        let id = ("item".to_owned(), "one".to_owned());
+        let add = step(id.clone(), true);
+        let remove = step(id, false);
+        let gates = vec![Gate {
+            name: "review".into(),
+            authorization: false,
+            on: On::Row("item".into(), Change::Add),
+            formula: J::kind("false", vec![]),
+        }];
+        let empty = GRows::new();
+        let obligations = unit_gates(&gates, &empty, &empty, &[&add, &remove], false);
+        assert_eq!(obligations.len(), 1);
+        assert_eq!(obligations[0].get("name"), Some(&J::s("review")));
+    }
+    #[test]
+    fn every_unit_gate_is_checked() {
+        let schema = GSchema::decode(&J::obj(vec![("relations", J::Obj(vec![]))])).unwrap();
+        let gate = Gate {
+            name: "invariant".into(),
+            authorization: false,
+            on: On::EveryUnit,
+            formula: J::kind("false", vec![]),
+        };
+        let empty = GRows::new();
+        let mut work = Work::new(100);
+        let mut sim = Sim {
+            base: None,
+            decisions: BTreeMap::new(),
+            schema: &schema,
+            gates: &[gate],
+            policy: None,
+            target: &empty,
+            work: &mut work,
+        };
+        assert!(matches!(
+            sim.trial(&empty, &[], true, false).unwrap(),
+            Trial::Reject(_)
+        ));
+    }
+    #[test]
+    fn intermediate_row_gate_is_checked_even_if_net_is_empty() {
+        let schema = GSchema::decode(&J::obj(vec![("relations", J::Obj(vec![]))])).unwrap();
+        let id = ("item".to_owned(), "one".to_owned());
+        let add = step(id.clone(), true);
+        let remove = step(id, false);
+        let gate = Gate {
+            name: "review".into(),
+            authorization: false,
+            on: On::Row("item".into(), Change::Add),
+            formula: J::kind("false", vec![]),
+        };
+        let empty = GRows::new();
+        let mut work = Work::new(100);
+        let mut sim = Sim {
+            base: None,
+            decisions: BTreeMap::new(),
+            schema: &schema,
+            gates: &[gate],
+            policy: None,
+            target: &empty,
+            work: &mut work,
+        };
+        assert!(matches!(
+            sim.trial(&empty, &[&add, &remove], true, false).unwrap(),
+            Trial::Reject(_)
+        ));
+    }
+    #[test]
+    fn altered_unit_gate_obligations_are_refused() {
+        let schema = GSchema::decode(&J::obj(vec![("relations", J::Obj(vec![]))])).unwrap();
+        let mut add = step(("item".into(), "one".into()), true);
+        add.id = doc_digest(STEP_FORMAT, &body_j(&add));
+        let before = GRows::new();
+        let after = add.rule.right.clone();
+        let gate = Gate {
+            name: "review".into(),
+            authorization: false,
+            on: On::Row("item".into(), Change::Add),
+            formula: J::kind("true", vec![]),
+        };
+        let obligations = unit_gates(std::slice::from_ref(&gate), &before, &after, &[&add], true);
+        let plan = Plan {
+            graph: Graph {
+                steps: vec![add],
+                edges: vec![],
+            },
+            units: vec![Unit {
+                steps: vec![0],
+                before: rows_digest(&before),
+                after: rows_digest(&after),
+                gates: obligations,
+            }],
+            target: after,
+        };
+        let mut units = plan.units_j();
+        if let J::Arr(ref mut list) = units {
+            if let J::Obj(ref mut fields) = list[0] {
+                fields.iter_mut().find(|(k, _)| k == "gates").unwrap().1 = J::Arr(vec![]);
+            }
+        }
+        let supplied = J::obj(vec![
+            ("steps", plan.steps_j()),
+            ("edges", plan.edges_j()),
+            ("units", units),
+        ]);
+        let goal = J::Null;
+        let inp = PlanIn {
+            schema: &schema,
+            goal: &goal,
+            sources: vec![],
+            frame: before.clone(),
+            now: before,
+            gates: vec![gate],
+            policy: None,
+            final_check: None,
+            mig: None,
+        };
+        let mut work = Work::new(1000);
+        assert!(matches!(
+            diagnose(&plan, &supplied, &inp, &mut work).unwrap(),
+            Some(("not_the_canonical_schedule", _))
+        ));
+    }
+    #[test]
+    fn admitted_denied_action_blocks_scheduling() {
+        use crate::policy::{
+            ActionPolicy, Admitted, Catalogue, Change as PC, Grant, Policy, Relation, Schema2,
+            Trigger,
+        };
+        let format = "brix.world.replay-profile@1";
+        let body = J::obj(vec![
+            ("relations", J::Int(64)),
+            ("fields", J::Int(32)),
+            ("path", J::Int(16)),
+            ("rows", J::Int(10_000)),
+            ("scan_bytes", J::Int(8_388_608)),
+            ("record_bytes", J::Int(1_048_576)),
+            ("document_bytes", J::Int(8_388_608)),
+            ("json_depth", J::Int(64)),
+            ("json_nodes", J::Int(262_144)),
+            ("json_fan_out", J::Int(65_536)),
+            ("pattern_rows", J::Int(32)),
+            ("pattern_vars", J::Int(128)),
+            ("tests", J::Int(64)),
+            ("path_classes", J::Int(4096)),
+        ]);
+        let actions = [PC::Add, PC::Remove, PC::Update]
+            .into_iter()
+            .map(|change| ActionPolicy {
+                on: Trigger {
+                    relation: "item".into(),
+                    change,
+                },
+                grant: Grant::Deny,
+                authorization: vec![],
+                integrity: vec![],
+                successors: vec![],
+                selection_guard: None,
+            })
+            .collect();
+        let schema2 = Schema2 {
+            catalogue: Catalogue {
+                relations: BTreeMap::from([(
+                    "item".into(),
+                    Relation {
+                        key_field: "id".into(),
+                        attributes: BTreeMap::new(),
+                        arrows: BTreeMap::new(),
+                    },
+                )]),
+                equations: vec![],
+            },
+            policy: Policy {
+                actions,
+                immutable_fields: vec![],
+                gates: BTreeMap::new(),
+                denials: vec![],
+            },
+            profile: crate::model::Ref {
+                format: format.into(),
+                digest: doc_digest(format, &body),
+            },
+        };
+        let schema = GSchema::decode(
+            crate::policy::enc_schema(&schema2)
+                .get("catalogue")
+                .unwrap(),
+        )
+        .unwrap();
+        let admitted = Admitted::new(schema2, |_| None).unwrap();
+        let add = step(("item".into(), "one".into()), true);
+        let parent = GRows::new();
+        let target = add.rule.right.clone();
+        let mut work = Work::new(100);
+        let mut sim = Sim {
+            base: None,
+            decisions: BTreeMap::new(),
+            schema: &schema,
+            gates: &[],
+            policy: Some(&admitted),
+            target: &target,
+            work: &mut work,
+        };
+        assert!(matches!(
+            sim.trial(&parent, &[&add], true, true).unwrap(),
+            Trial::Reject(_)
+        ));
+    }
 }

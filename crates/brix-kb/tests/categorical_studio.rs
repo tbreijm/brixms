@@ -3814,40 +3814,28 @@ fn oracle_goal_agrees_with_check_goal_on_the_studio_migration() {
 // Oracle plot / verify_plan (B30)
 // ---------------------------------------------------------------------------
 
-/// The Studio policy's formula gates in the oracle's wire shape. The decision
-/// gate is the kernel check `retire_motif_empty_incoming` (equal by
-/// construction, see `studio_policy`), so it is not listed twice.
+/// Supply the same finite program and input bindings used by the writer.
 fn oracle_gates() -> serde_json::Value {
+    use brix_kb::world::transition_preview::proof_publication::v2::{Change, Requirement};
     use serde_json::json;
-    let empty_incoming = forall(
-        "u",
-        "use",
-        cmp(PropOp::Ne, bound("u", &["motif"], "id"), subject(&[], "id")),
-    );
-    let directive_guard = forall(
-        "u",
-        "use",
-        cmp(
-            PropOp::Ne,
-            bound("u", &["motif"], "id"),
-            subject(&["from"], "id"),
-        ),
-    );
-    let successor_guard = forall(
-        "u",
-        "use",
-        cmp(PropOp::Ne, bound("u", &["motif"], "id"), lit(OLD)),
-    );
-    json!([
-        {"name": "retire_motif_empty_incoming", "role": "authorization",
-         "on": {"relation": "motif", "change": "remove"},
-         "formula": serde_json::to_value(&empty_incoming).unwrap()},
-        {"name": "directive_removal_guard", "role": "authorization",
-         "on": {"relation": "cons", "change": "remove"},
-         "formula": serde_json::to_value(&directive_guard).unwrap()},
-        {"name": "successor_guard", "role": "integrity", "on": "finish",
-         "formula": serde_json::to_value(&successor_guard).unwrap()},
-    ])
+    let mut gates = Vec::new();
+    for (name, gate) in studio_policy().gates {
+        let on = match gate.on {
+            GateOn::Row {
+                relation,
+                change: Change::Remove,
+            } => json!({"relation":relation,"change":"remove"}),
+            GateOn::FinishIntegrity => json!("finish"),
+            _ => panic!("unexpected Studio trigger"),
+        };
+        let mut item = json!({"name":name, "role":gate.role, "on":on});
+        match &gate.requirement {
+            Requirement::DecisionAllows(_) => item["decision"] = json!(gate.requirement),
+            Requirement::KernelHolds { prop, .. } => item["formula"] = json!(prop),
+        }
+        gates.push(item);
+    }
+    serde_json::Value::Array(gates)
 }
 
 fn oracle_plan_call(
@@ -3862,6 +3850,16 @@ fn oracle_plan_call(
     use oracle_ops_support::{oracle, rows_json};
     use serde_json::json;
     let arr = |r: &Rows| rows_json(r)["rows"].clone();
+    let policy = studio_policy();
+    let ids = WorldIds {
+        schema: policy.schema_identity().unwrap(),
+        policy: policy.policy_identity().unwrap(),
+        program: policy.digest().unwrap(),
+        profile: brix_kb::world::transition_contract::doc_digest(
+            &brix_kb::world::transition_contract::ReplayProfile::BETA1,
+        )
+        .unwrap(),
+    };
     let mut inputs: Vec<(&str, &str, serde_json::Value)> = vec![
         (
             "goal",
@@ -3883,7 +3881,7 @@ fn oracle_plan_call(
             "plan_inputs",
             "brix.oracle.plan@1",
             json!({"sources": [{"seq": goal.origin.revision_seq, "rows": arr(frame)}],
-                   "frame": arr(frame), "now": arr(now), "gates": gates}),
+                   "frame": arr(frame), "now": arr(now), "gates": gates, "ids": ids}),
         ),
     ];
     if let Some(p) = plan {
@@ -3914,6 +3912,54 @@ fn oracle_plot_and_verify_plan_agree_with_production_on_the_studio_plan() {
     assert_eq!(r["steps"], serde_json::to_value(&prod.steps).unwrap());
     assert_eq!(r["edges"], serde_json::to_value(&prod.edges).unwrap());
     assert_eq!(r["units"], serde_json::to_value(&prod.units).unwrap());
+    // Change only the finite source. An unchanged formula cannot stand in for
+    // either the status check or the priority order of the proposals.
+    let with_decision = |source: String| {
+        let mut gates = oracle_gates();
+        let decision = gates
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|g| g["name"] == GATE)
+            .unwrap();
+        decision["decision"]["source"] = serde_json::json!(source);
+        gates
+    };
+    for changed in [
+        RETIRE_POLICY.replace("draft", "retired"),
+        RETIRE_POLICY.replace("priority 2", "priority 0"),
+        RETIRE_POLICY.replace("uses == 0", "uses == 7"),
+    ] {
+        let (a, code) = oracle_plan_call(
+            "plot",
+            goal,
+            now,
+            &rows,
+            &rows,
+            with_decision(changed.clone()),
+            None,
+        );
+        assert_eq!(code, 0, "{a}");
+        assert_eq!(result_of(&a)["outcome"], "blocked", "{a}");
+        let (a, _) = oracle_plan_call(
+            "verify_plan",
+            goal,
+            now,
+            &rows,
+            &rows,
+            with_decision(changed),
+            Some(serde_json::to_value(&prod).unwrap()),
+        );
+        assert_eq!(a["status"], "refused", "{a}");
+    }
+    for bad in [
+        RETIRE_POLICY.replace("uses: Int", "uses: Bool"),
+        RETIRE_POLICY.replace("&&", "||"),
+        format!("{RETIRE_POLICY}commit second from (allow)"),
+    ] {
+        let (a, _) = oracle_plan_call("plot", goal, now, &rows, &rows, with_decision(bad), None);
+        assert_eq!(a["status"], "invalid", "{a}");
+    }
     // An Integrity gate at the finish that the final rows cannot satisfy leaves
     // no feasible schedule; so does an Authorization gate on a row action that
     // no parent permits.
@@ -4146,4 +4192,80 @@ fn review3_caller_attested_projection_issues_grades() {
         c.source_grade.is_none() && matches!(c.destination, Destination::Pending { .. }),
         "unverified program snapshots must not issue grades"
     );
+}
+
+#[test]
+fn oracle_managed_plan_uses_the_admitted_decision_without_substitute_gates() {
+    use brix_kb::world::transition_contract as tc;
+    use brix_kb::world::transition_policy as tp;
+    use oracle_ops_support::{oracle_with_limits, result_of, rows_json};
+    use serde_json::json;
+
+    let mut actions = Vec::new();
+    for relation in schema().relations.keys() {
+        for change in ["add", "remove", "update"] {
+            let guarded = relation == "motif" && change == "remove";
+            actions.push(json!({
+                "on":{"relation":relation,"change":change},
+                "grant":{"kind":"schema_permit","name":"studio"},
+                "authorization": if guarded {vec![GATE]} else {vec![]},
+                "integrity":[], "successors":[], "selection_guard":null
+            }));
+        }
+    }
+    let profile = tc::ReplayProfile::BETA1;
+    let document = json!({"format":"brix.world.transition-schema@2","body":{
+        "catalogue":{"relations":schema().relations,"equations":[]},
+        "policy":{"actions":actions,"immutable_fields":[],"gates":{(GATE):studio_policy().gates[GATE]},"denials":[]},
+        "profile":tc::doc_ref(&profile).unwrap()
+    }});
+    let schema2: tp::Schema2 =
+        tc::decode_doc_admit(&serde_json::to_vec(&document).unwrap(), &tc::WireLimits::V1).unwrap();
+    let admitted = fin(tp::admit_schema2(&schema2, |_| None, &mut big()).unwrap());
+    let fx = Fx::new();
+    let root = fx.root();
+    let genesis = v2::init(&root, "studio-managed", admitted.policy()).unwrap();
+    let seed = add_rule(&seed_rows(&[("u", "song-a")]));
+    let rows = rows_json(&seed.right)["rows"].clone();
+    let base = publish(&root, genesis, vec![seed], "seed");
+    let goal = goal_at(base);
+    let prod = ready(&root, &goal, base);
+    assert_eq!(prod.units.len(), 2, "the decision requires a cut");
+    let policy: Value = serde_json::from_slice(&tc::encode_doc(&schema2).unwrap()).unwrap();
+    let check = |policy: Value, work: u64| {
+        let inputs = [
+            (
+                "schema",
+                "brix.oracle.schema@1",
+                policy["catalogue"].clone(),
+            ),
+            ("policy", "brix.world.transition-schema@2", policy),
+            ("profile", "brix.world.replay-profile@1", json!(profile)),
+            ("goal", "brix.world.migration-goal@1", json!(goal)),
+            (
+                "intent",
+                "brix.oracle.intent@1",
+                json!({"bindings":[],"adoptions":[],"adoption_refs":[],"target":base}),
+            ),
+            (
+                "plan_inputs",
+                "brix.oracle.plan@1",
+                json!({
+                    "sources":[{"seq":base.revision_seq,"rows":rows}],"frame":rows,"now":rows,"gates":[]
+                }),
+            ),
+        ];
+        oracle_with_limits("plot", &inputs, json!({"work":work})).0
+    };
+    let original = policy["body"].clone();
+    let answer = check(original.clone(), u64::MAX);
+    assert_eq!(result_of(&answer)["units"], json!(prod.units));
+    assert_eq!(check(original.clone(), 1)["status"], "unfinished");
+    let mut deny = original.clone();
+    deny["policy"]["gates"][GATE]["requirement"]["source"] =
+        json!(RETIRE_POLICY.replace("draft", "not-draft"));
+    assert_eq!(result_of(&check(deny, u64::MAX))["outcome"], "blocked");
+    let mut forged = original;
+    forged["policy"]["gates"][GATE]["requirement"]["profile"]["digest"] = json!("00".repeat(32));
+    assert_eq!(check(forged, u64::MAX)["status"], "invalid");
 }

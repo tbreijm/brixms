@@ -13,12 +13,12 @@ use std::fmt;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::categorical::match_search::validate_seed;
-use super::categorical::pattern::stop;
+use super::categorical::pattern::{stop, RESERVED_PREFIX};
 use super::categorical::{check_pattern, check_template, Catalogue};
 use super::transition_contract::{
-    canonical_json, doc_digest, doc_ref, encode_doc, required_option, wire_set_json, Attr, Id,
-    InputError, Limit, Map, Meter, Pattern, Query, Ref, ReplayProfile, Require, Run, Selection,
-    Set, Template, Term, WireDoc, D,
+    canonical_json, decode_doc_canonical, doc_digest, doc_ref, encode_doc, required_option,
+    wire_set_json, Attr, Const, Id, InputError, Limit, Map, Meter, Pattern, Query, Ref,
+    ReplayProfile, Require, Run, Selection, Set, Sort, Template, Term, WireDoc, WireLimits, D,
 };
 use super::transition_preview::proof_gate::prop::AdmitCtx;
 use super::transition_preview::proof_publication::v2 as proof;
@@ -158,6 +158,11 @@ pub struct Replacement {
     pub into: String,
     pub key: SuccessorKey,
     pub fields: Map<Term>,
+}
+// Derived successor keys bind the canonical replacement document, including
+// the pattern and output terms, independently of JSON field order.
+impl WireDoc for Replacement {
+    const FORMAT: &'static str = "brix.world.policy-replacement@1";
 }
 
 // ---------------------------------------------------------------------------
@@ -496,12 +501,131 @@ fn lower_catalogue(dto: &CatalogueDto) -> Result<Catalogue, AdmitError> {
     Catalogue::new(schema).map_err(|e| invalid(root, e.reason))
 }
 
+pub(in crate::world) fn validate_replacement(
+    catalogue: &Catalogue,
+    trigger_relation: &str,
+    rep: &Replacement,
+    base_path: &str,
+    m: &mut Meter,
+) -> Result<Option<super::transition_contract::Stop>, AdmitError> {
+    let fixed = match check_pattern(catalogue, rep.source.fixed.clone(), m)
+        .map_err(|e| rooted(&format!("{base_path}.source.fixed"), e))?
+    {
+        Run::Finished(c) => c,
+        Run::Unfinished(stopped) => return Ok(Some(stopped)),
+    };
+    let observed = match check_pattern(catalogue, rep.source.observed.clone(), m)
+        .map_err(|e| rooted(&format!("{base_path}.source.observed"), e))?
+    {
+        Run::Finished(c) => c,
+        Run::Unfinished(stopped) => return Ok(Some(stopped)),
+    };
+    let mut vars: BTreeMap<String, Sort> = fixed.pattern().vars.clone();
+    for (v, sort) in &observed.pattern().vars {
+        if let Some(prev) = vars.get(v) {
+            if prev != sort {
+                return Err(invalid(
+                    format!("{base_path}.source.observed.vars.{v}"),
+                    "variable sort disagrees with fixed pattern",
+                ));
+            }
+        } else {
+            vars.insert(v.clone(), sort.clone());
+        }
+    }
+    let fixed_victim = fixed.pattern().rows.get(&rep.victim);
+    let obs_victim = observed.pattern().rows.get(&rep.victim);
+    if fixed_victim.is_none() && obs_victim.is_none() {
+        return Err(invalid(
+            format!("{base_path}.victim"),
+            "victim must name a row label in source.fixed or source.observed",
+        ));
+    }
+    if fixed_victim.is_some_and(|a| a.relation != trigger_relation)
+        || obs_victim.is_some_and(|a| a.relation != trigger_relation)
+    {
+        return Err(invalid(
+            format!("{base_path}.victim"),
+            "victim atom must belong to the action's relation",
+        ));
+    }
+    let Some(into_fields) = catalogue.value_fields(&rep.into) else {
+        return Err(invalid(
+            format!("{base_path}.into"),
+            "unknown target relation",
+        ));
+    };
+    let term_sort = |t: &Term, at: String| -> Result<Sort, AdmitError> {
+        match t {
+            Term::Var(v) => vars
+                .get(v)
+                .cloned()
+                .ok_or_else(|| invalid(at, format!("unbound variable `{v}`"))),
+            Term::Const(c) => {
+                if !catalogue.sort_exists(&c.sort) {
+                    return Err(invalid(at, "constant sort names an unknown relation"));
+                }
+                Const::new(c.sort.clone(), c.text.clone())
+                    .map_err(|e| invalid(at, format!("invalid constant: {e}")))?;
+                Ok(c.sort.clone())
+            }
+        }
+    };
+    match &rep.key {
+        SuccessorKey::Same => {}
+        SuccessorKey::Derived { slot, .. } => {
+            if slot.is_empty() || slot.starts_with(RESERVED_PREFIX) {
+                return Err(invalid(
+                    format!("{base_path}.key.slot"),
+                    "slot must be non-empty and not reserved",
+                ));
+            }
+        }
+        SuccessorKey::Source(t) => {
+            let s = term_sort(t, format!("{base_path}.key.value"))?;
+            if !matches!(s, Sort::Key { .. } | Sort::Attr { ty: Attr::Str }) {
+                return Err(invalid(
+                    format!("{base_path}.key.value"),
+                    "source key term must be a key or string sort",
+                ));
+            }
+        }
+    }
+    if rep.fields.keys().ne(into_fields.keys()) {
+        return Err(invalid(
+            format!("{base_path}.fields"),
+            "fields must cover every value field of the target relation",
+        ));
+    }
+    for (f, want) in &into_fields {
+        let have = term_sort(&rep.fields[f], format!("{base_path}.fields.{f}"))?;
+        if &have != want {
+            return Err(invalid(
+                format!("{base_path}.fields.{f}"),
+                "field term sort disagrees with target relation field",
+            ));
+        }
+    }
+    Ok(None)
+}
+
 /// Check `schema` and lower it onto the managed proof policy. `templates`
 /// resolves a guard's template `Ref`; the returned document is verified
 /// against that digest.
 pub fn admit_schema2(
     schema: &Schema2,
     templates: impl Fn(&Ref) -> Option<Template>,
+    m: &mut Meter,
+) -> Result<Run<AdmittedSchema>, AdmitError> {
+    admit_schema2_with_permits(schema, templates, |_| None, m)
+}
+
+/// Check `schema` and lower it onto the managed proof policy, resolving both
+/// selection-guard templates and protected-grant `Permits` documents by `Ref`.
+pub fn admit_schema2_with_permits(
+    schema: &Schema2,
+    templates: impl Fn(&Ref) -> Option<Template>,
+    permits: impl Fn(&Ref) -> Option<Permits>,
     m: &mut Meter,
 ) -> Result<Run<AdmittedSchema>, AdmitError> {
     const POLICY: &str = "$.body.policy";
@@ -544,11 +668,12 @@ pub fn admit_schema2(
     // Everything below may rely on a document that round-trips.
     let bytes = encode_doc(schema)?;
     metered!(m, Limit::Bytes, bytes.len());
+    let normalized_schema: Schema2 = decode_doc_canonical(&bytes, &WireLimits::V1)?;
 
     if schema.profile != doc_ref(&ReplayProfile::BETA1)? {
         return Err(invalid("$.body.profile", "not the Beta 1 replay profile"));
     }
-    let catalogue = lower_catalogue(&schema.catalogue)?;
+    let catalogue = lower_catalogue(&schema.catalogue)?.with_schema_identity(doc_digest(schema)?);
 
     for (i, id) in policy.immutable_fields.iter().enumerate() {
         let known = schema
@@ -696,14 +821,6 @@ pub fn admit_schema2(
         });
     }
 
-    // The document is well formed. Now refuse whatever cannot be enforced.
-    let unsupported = |feature, path: String| Err(AdmitError::Unsupported { feature, path });
-    if !policy.immutable_fields.is_empty() {
-        return unsupported(
-            Unsupported::ImmutableFields,
-            format!("{POLICY}.immutable_fields"),
-        );
-    }
     let mut lowered: BTreeMap<String, proof::RelationActions> = schema
         .catalogue
         .relations
@@ -717,25 +834,90 @@ pub fn admit_schema2(
             (name.clone(), deny)
         })
         .collect();
+    let mut protected_grants = Vec::new();
+    let mut action_successors = Vec::new();
     for (i, action) in actions.iter().enumerate() {
         let at = format!("{POLICY}.actions[{i}]");
         if !action.successors.is_empty() {
-            return unsupported(Unsupported::Successors, format!("{at}.successors"));
-        }
-        let gated = !action.authorization.is_empty() || !action.integrity.is_empty();
-        let grant = match &action.grant {
-            Grant::Protected { .. } => {
-                return unsupported(Unsupported::ProtectedGrant, format!("{at}.grant"))
+            let mut reps = Vec::with_capacity(action.successors.len());
+            for (j, rep) in action.successors.iter().enumerate() {
+                let rep_at = format!("{at}.successors[{j}]");
+                if let Some(stopped) =
+                    validate_replacement(&catalogue, &action.on.relation, rep, &rep_at, m)?
+                {
+                    return Ok(Run::Unfinished(stopped));
+                }
+                reps.push(rep.clone());
             }
-            Grant::Deny if gated => {
-                return unsupported(Unsupported::GatesOnDeniedAction, format!("{at}.grant"))
+            action_successors.push(proof::ActionSuccessors {
+                relation: action.on.relation.clone(),
+                change: action.on.change,
+                replacements: reps,
+            });
+        }
+        let grant = match &action.grant {
+            Grant::Protected { permits: pref } => {
+                if pref.format != FORMAT_PERMITS {
+                    return Err(invalid(
+                        format!("{at}.grant.permits.format"),
+                        "not a permits reference",
+                    ));
+                }
+                let doc = permits(pref).ok_or_else(|| {
+                    invalid(
+                        format!("{at}.grant.permits"),
+                        "permits document is not available",
+                    )
+                })?;
+                let p_bytes =
+                    encode_doc(&doc).map_err(|e| rooted(&format!("{at}.grant.permits"), e))?;
+                metered!(m, Limit::Bytes, p_bytes.len());
+                let digest =
+                    doc_digest(&doc).map_err(|e| rooted(&format!("{at}.grant.permits"), e))?;
+                if digest != pref.digest {
+                    return Err(invalid(
+                        format!("{at}.grant.permits.digest"),
+                        "resolved permits document has a different digest",
+                    ));
+                }
+                for (k, permit) in doc.0.iter().enumerate() {
+                    if !schema
+                        .catalogue
+                        .relations
+                        .contains_key(&permit.action.relation)
+                    {
+                        return Err(invalid(
+                            format!("{at}.grant.permits[{k}].action.relation"),
+                            "unknown relation",
+                        ));
+                    }
+                    if let Some(subj) = &permit.subject {
+                        if subj.relation != permit.action.relation {
+                            return Err(invalid(
+                                format!("{at}.grant.permits[{k}].subject.relation"),
+                                "subject relation differs from permit action relation",
+                            ));
+                        }
+                    }
+                }
+                let normalized_permits: Permits =
+                    decode_doc_canonical(&p_bytes, &WireLimits::V1)
+                        .map_err(|e| rooted(&format!("{at}.grant.permits"), e))?;
+                protected_grants.push(proof::ProtectedGrant {
+                    relation: action.on.relation.clone(),
+                    change: action.on.change,
+                    permits_ref: pref.clone(),
+                    permits: normalized_permits,
+                });
+                if !action.authorization.is_empty() {
+                    proof::Grant::RequireProof
+                } else {
+                    proof::Grant::Permit
+                }
             }
             Grant::Deny => proof::Grant::Deny,
             Grant::SchemaPermit { .. } if !action.authorization.is_empty() => {
                 proof::Grant::RequireProof
-            }
-            Grant::SchemaPermit { .. } if gated => {
-                return unsupported(Unsupported::IntegrityOnlyPermit, format!("{at}.integrity"))
             }
             Grant::SchemaPermit { .. } => proof::Grant::Permit,
         };
@@ -755,9 +937,13 @@ pub fn admit_schema2(
         policy.gates.clone(),
         denials,
     )
-    .with_guards(guards);
+    .with_guards(guards)
+    .with_immutable_fields(policy.immutable_fields.iter().cloned().collect())
+    .with_protected_grants(protected_grants)
+    .with_successors(action_successors)
+    .with_admitted_schema2(normalized_schema);
     lowered
-        .validate()
+        .validate_core()
         .map_err(|e| invalid("$.body", e.to_string()))?;
     Ok(Run::Finished(AdmittedSchema {
         catalogue,

@@ -808,14 +808,18 @@ impl PinnedStore {
     pub fn open_proof_world(root: &Path) -> Result<(Self, WorldIds), PreviewError> {
         let world = WorldSession::open_transition_for_views(root)?;
         let policy = proof_publication::load_any(&world)?;
-        let catalogue = Catalogue::new(policy.schema().clone())
-            .map_err(|error| PreviewError::Document(error.to_string()))?;
+        let policy_id = policy.policy_identity()?;
+        let catalogue = match &policy {
+            proof_publication::AnyPolicy::V2(p) => p.catalogue()?,
+            proof_publication::AnyPolicy::V1(_) => Catalogue::new(policy.schema().clone())
+                .map_err(|error| PreviewError::Document(error.to_string()))?,
+        };
         let program = world.manifest().program_digest;
         let profile = doc_digest(&ReplayProfile::BETA1)
             .map_err(|error| PreviewError::Document(error.to_string()))?;
         let ids = WorldIds {
             schema: catalogue.digest(),
-            policy: program,
+            policy: policy_id,
             program,
             profile,
         };
@@ -823,7 +827,7 @@ impl PinnedStore {
             Self {
                 catalogue,
                 source: Source::ProofWorld(Box::new(world)),
-                policy: None,
+                policy: Some(policy_id),
                 trusted_memory_ids: None,
                 root: Some(root.to_path_buf()),
             },
@@ -889,7 +893,10 @@ impl PinnedStore {
 
     /// Bind the policy identity this store attests for world-backed scans.
     pub fn with_policy(mut self, policy: D) -> PinnedStore {
-        self.policy = Some(policy);
+        // An external hint must never replace a proof world's retained identity.
+        if !self.is_proof_world() {
+            self.policy = Some(policy);
+        }
         self
     }
 
@@ -908,7 +915,7 @@ impl PinnedStore {
             }
             Source::ProofWorld(world) => {
                 expected.program == world.manifest().program_digest
-                    && expected.policy == expected.program
+                    && self.policy == Some(expected.policy)
                     && doc_digest(&ReplayProfile::BETA1).is_ok_and(|d| d == expected.profile)
             }
         }
@@ -929,7 +936,7 @@ impl PinnedStore {
                 let program = world.manifest().program_digest;
                 Some(WorldIds {
                     schema: self.catalogue.digest(),
-                    policy: program,
+                    policy: self.policy?,
                     program,
                     profile: doc_digest(&ReplayProfile::BETA1).ok()?,
                 })

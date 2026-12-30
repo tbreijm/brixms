@@ -626,11 +626,69 @@ fn invalid_at(schema: &tp::Schema2, path: &str) {
     }
 }
 
+fn oracle_admit(doc: &J) -> Result<op::Admitted, brix_csets_oracle::json::OErr> {
+    let source = op::admit_schema(&bytes(doc))?;
+    let template = brix_csets_oracle::model::open_doc(
+        &tc::encode_doc(&template()).unwrap(),
+        "brix.world.template@1",
+    )?;
+    op::Admitted::new(source, |_| Some(&template))
+}
+
+#[test]
+fn unused_selection_guard_with_a_dangling_keep_label_is_invalid_at_admission() {
+    // Bind the malformed template by its actual digest. Both checkers must
+    // reject the template itself even before a unit triggers the guard.
+    let mut malformed = template();
+    malformed.keep.insert("no-such-label".into());
+    let mut doc = admissible();
+    doc["body"]["policy"]["actions"][10]["selection_guard"]["template"] =
+        json!(tc::doc_ref(&malformed).unwrap());
+    let schema = prod(&doc).unwrap();
+    assert!(
+        tp::admit_schema2(&schema, |_| Some(malformed.clone()), &mut Meter::new(big())).is_err()
+    );
+    let source = op::admit_schema(&bytes(&doc)).unwrap();
+    let body = brix_csets_oracle::model::open_doc(
+        &tc::encode_doc(&malformed).unwrap(),
+        "brix.world.template@1",
+    )
+    .unwrap();
+    let result = op::Admitted::new(source, |_| Some(&body));
+    assert_eq!(result.err().unwrap().reason, "invalid selection template");
+}
+
+fn oracle_rows(key: &str, n: &str) -> brix_csets_oracle::dpo::GRows {
+    BTreeMap::from([(
+        ("R".into(), key.into()),
+        BTreeMap::from([("n".into(), n.into())]),
+    )])
+}
+
+fn oracle_allows(
+    admitted: &op::Admitted,
+    before: &brix_csets_oracle::dpo::GRows,
+    results: &[brix_csets_oracle::dpo::GRows],
+) -> bool {
+    admitted
+        .check_unit(
+            before,
+            results,
+            false,
+            &mut brix_csets_oracle::matcher::Work::unbounded(),
+        )
+        .unwrap()
+}
+
 /// Decode the admissible document after `edit` and expect a refusal at `path`.
 fn refused(edit: impl FnOnce(&mut J), path: &str) {
     let mut doc = admissible();
     edit(&mut doc["body"]);
     invalid_at(&prod(&doc).unwrap(), path);
+    assert!(
+        oracle_admit(&doc).is_err(),
+        "oracle accepted invalid {path}"
+    );
 }
 
 #[test]
@@ -642,6 +700,16 @@ fn the_admissible_policy_is_admitted_with_both_identities() {
         admitted.policy_digest(),
         tc::doc_digest(&schema.policy).unwrap()
     );
+    let independent = oracle_admit(&admissible()).unwrap();
+    assert_eq!(
+        op::schema_digest(independent.schema()),
+        *admitted.schema_digest().as_bytes()
+    );
+    assert!(!oracle_allows(
+        &independent,
+        &Default::default(),
+        &[oracle_rows("r1", "13"), oracle_rows("r1", "2")]
+    ));
     let lowered = admitted.policy();
     assert_eq!(lowered.gates, schema.policy.gates);
     assert_eq!(lowered.denials.len(), 1);
@@ -670,7 +738,7 @@ fn admission_requires_one_rule_per_relation_and_change() {
         |b| b["policy"]["actions"][11]["on"]["relation"] = json!("Z"),
         "$.body.policy.actions[11].on.relation",
     );
-    // A malformed document is reported as such before any unsupported feature.
+    // The trigger remains invalid when the policy also declares immutable fields.
     refused(
         |b| {
             b["policy"]["actions"][11]["on"]["relation"] = json!("Z");
@@ -902,76 +970,315 @@ fn admission_charges_the_borrowed_meter() {
     }
 }
 
-fn unsupported(edit: impl FnOnce(&mut J), feature: tp::Unsupported, path: &str) {
+#[test]
+fn immutable_fields_survive_updates_and_recreation() {
+    use brix_kb::world::transition_preview::proof_publication;
+
     let mut doc = admissible();
-    edit(&mut doc["body"]);
-    let err = admit(&prod(&doc).unwrap()).unwrap_err();
-    assert_eq!(
-        err,
-        tp::AdmitError::Unsupported {
-            feature,
-            path: path.into()
+    // Make R.n immutable and remove R's selection guard on remove so we can test both Rule2 update and delete+re-add.
+    doc["body"]["policy"]["immutable_fields"] = json!([{"relation": "R", "field": "n"}]);
+    doc["body"]["policy"]["actions"][10]["selection_guard"] = J::Null;
+    let admitted = admit(&prod(&doc).unwrap()).unwrap();
+    let independent = oracle_admit(&doc).unwrap();
+    let original = oracle_rows("r1", "5");
+    assert!(!oracle_allows(
+        &independent,
+        &original,
+        &[oracle_rows("r1", "6")]
+    ));
+    assert!(!oracle_allows(
+        &independent,
+        &original,
+        &[Default::default(), oracle_rows("r1", "6")]
+    ));
+    assert!(oracle_allows(
+        &independent,
+        &original,
+        &[Default::default(), oracle_rows("r1", "5")]
+    ));
+    let root = fresh_root("immutable");
+    let base0 = proof::init(&root, "immutable-world", admitted.policy()).unwrap();
+    let seed_req = preview(&root, "seed", add("R", "r1", &[("n", "5")])).unwrap();
+    let seeded = proof::apply_unit(&root, &seed_req, Budget::new(5_000_000, 64)).unwrap();
+    proof_publication::verify(&root, &seeded, Budget::new(5_000_000, 64)).unwrap();
+
+    // In-place Rule2 update mutating immutable R.n is refused.
+    let update_step = proof::StepDto::Rule2(tc::Rule2 {
+        left: vec![tc::Row {
+            id: RowId {
+                relation: "R".into(),
+                key: "r1".into(),
+            },
+            fields: BTreeMap::from([("n".into(), "5".into())]),
+        }],
+        interface: vec![tc::Row {
+            id: RowId {
+                relation: "R".into(),
+                key: "r1".into(),
+            },
+            fields: BTreeMap::new(),
+        }],
+        right: vec![tc::Row {
+            id: RowId {
+                relation: "R".into(),
+                key: "r1".into(),
+            },
+            fields: BTreeMap::from([("n".into(), "9".into())]),
+        }],
+    });
+    let refused_update = proof::preview_steps(
+        &root,
+        seeded.child,
+        vec![update_step],
+        "mutate-immutable",
+        proof::Purpose::Direct,
+        Budget::new(5_000_000, 64),
+    );
+    assert!(
+        matches!(
+            refused_update,
+            Err(PreviewError::PolicyDenied {
+                change: "immutable_field",
+                ..
+            })
+        ),
+        "{refused_update:?}"
+    );
+
+    // Two-step delete + re-add of the same key with a different immutable field value is also refused.
+    let del_r1 = Rule {
+        left: [(
+            RowId {
+                relation: "R".into(),
+                key: "r1".into(),
+            },
+            BTreeMap::from([("n".into(), "5".into())]),
+        )]
+        .into(),
+        interface: Rows::new(),
+        right: Rows::new(),
+    };
+    let refused_readd = proof::preview_unit(
+        &root,
+        seeded.child,
+        vec![del_r1, add("R", "r1", &[("n", "9")])],
+        "delete-readd-mutate",
+        proof::Purpose::Direct,
+        Budget::new(5_000_000, 64),
+    );
+    assert!(
+        matches!(
+            refused_readd,
+            Err(PreviewError::PolicyDenied {
+                change: "immutable_field",
+                ..
+            })
+        ),
+        "{refused_readd:?}"
+    );
+    assert_eq!(current_base(&root).unwrap(), seeded.child);
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = base0;
+}
+
+#[test]
+fn removals_require_matching_successors() {
+    use brix_kb::world::transition_preview::proof_publication;
+
+    let mut doc = admissible();
+    // Removing R/r1 requires a successor at the fixed source key r1_succ with the same n.
+    doc["body"]["policy"]["actions"][10]["selection_guard"] = J::Null;
+    doc["body"]["policy"]["actions"][10]["successors"] = json!([{
+        "source": {
+            "fixed": r_pattern(json!([])),
+            "observed": pat(json!({}), json!({}), json!([]))
+        },
+        "victim": "r",
+        "into": "R",
+        "key": {"kind": "source", "value": {"kind": "const", "value": {"sort": {"kind": "attr", "ty": "str"}, "text": "r1_succ"}}},
+        "fields": {"n": var("n")}
+    }]);
+    let admitted = admit(&prod(&doc).unwrap()).unwrap();
+    let independent = oracle_admit(&doc).unwrap();
+    let original = oracle_rows("r1", "7");
+    assert!(!oracle_allows(
+        &independent,
+        &original,
+        &[Default::default()]
+    ));
+    assert!(!oracle_allows(
+        &independent,
+        &original,
+        &[oracle_rows("r1_succ", "8")]
+    ));
+    assert!(oracle_allows(
+        &independent,
+        &original,
+        &[oracle_rows("r1_succ", "7")]
+    ));
+    let root = fresh_root("successors");
+    let _ = proof::init(&root, "successors-world", admitted.policy()).unwrap();
+    let seed_req = preview(&root, "seed", add("R", "r1", &[("n", "7")])).unwrap();
+    let seeded = proof::apply_unit(&root, &seed_req, Budget::new(5_000_000, 64)).unwrap();
+
+    let remove_only = Rule {
+        left: [(
+            RowId {
+                relation: "R".into(),
+                key: "r1".into(),
+            },
+            BTreeMap::from([("n".into(), "7".into())]),
+        )]
+        .into(),
+        interface: Rows::new(),
+        right: Rows::new(),
+    };
+    // Removing r1 without supplying the required successor is refused.
+    let refused = preview(&root, "retire-without-succ", remove_only.clone());
+    assert!(
+        matches!(
+            refused,
+            Err(PreviewError::PolicyDenied {
+                change: "successor",
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(current_base(&root).unwrap(), seeded.child);
+
+    // Removing r1 while creating r1_succ with matching field n=7 succeeds and verifies.
+    let mut with_succ = remove_only;
+    with_succ.right.insert(
+        RowId {
+            relation: "R".into(),
+            key: "r1_succ".into(),
+        },
+        BTreeMap::from([("n".into(), "7".into())]),
+    );
+    let ok_req = preview(&root, "retire-with-succ", with_succ).unwrap();
+    let committed = proof::apply_unit(&root, &ok_req, Budget::new(5_000_000, 64)).unwrap();
+    proof_publication::verify(&root, &committed, Budget::new(5_000_000, 64)).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn protected_grants_require_the_named_subject() {
+    use brix_kb::world::transition_preview::proof_publication;
+
+    let permits_json = json!({"format": "brix.world.permits@1", "body": [
+        {"action": {"relation": "R", "change": "add"}, "subject": {"relation": "R", "key": "allowed"}}
+    ]});
+    let permits_doc: tp::Permits =
+        tc::decode_doc_admit(&bytes(&permits_json), &tc::WireLimits::V1).unwrap();
+    let permits_ref = tc::doc_ref(&permits_doc).unwrap();
+
+    let mut doc = admissible();
+    doc["body"]["policy"]["actions"][9]["grant"] = json!({
+        "kind": "protected",
+        "permits": serde_json::to_value(&permits_ref).unwrap()
+    });
+    let schema = prod(&doc).unwrap();
+
+    // Without the permits document available, admission refuses at the permits path.
+    let missing_err = tp::admit_schema2(&schema, lookup, &mut Meter::new(big())).unwrap_err();
+    assert_eq!(missing_err.path(), "$.body.policy.actions[9].grant.permits");
+
+    // With the verified permits document resolved, admission succeeds and enforces subject scope.
+    let Run::Finished(admitted) = tp::admit_schema2_with_permits(
+        &schema,
+        lookup,
+        |r| (*r == permits_ref).then(|| permits_doc.clone()),
+        &mut Meter::new(big()),
+    )
+    .unwrap() else {
+        panic!("expected finished admission")
+    };
+    let template = brix_csets_oracle::model::open_doc(
+        &tc::encode_doc(&template()).unwrap(),
+        "brix.world.template@1",
+    )
+    .unwrap();
+    let permits =
+        brix_csets_oracle::model::open_doc(&bytes(&permits_json), op::PERMITS_FORMAT).unwrap();
+    let independent = op::Admitted::new(op::admit_schema(&bytes(&doc)).unwrap(), |r| {
+        if r.format == op::PERMITS_FORMAT {
+            Some(&permits)
+        } else {
+            Some(&template)
         }
-    );
+    })
+    .unwrap();
+    assert!(!oracle_allows(
+        &independent,
+        &Default::default(),
+        &[oracle_rows("other", "2")]
+    ));
+    assert!(oracle_allows(
+        &independent,
+        &Default::default(),
+        &[oracle_rows("allowed", "2")]
+    ));
+    let root = fresh_root("protected");
+    let base = proof::init(&root, "protected-world", admitted.policy()).unwrap();
+
+    // Subject outside the permit list is denied.
+    let denied = preview(&root, "unlisted", add("R", "other", &[("n", "2")]));
+    assert!(matches!(
+        denied,
+        Err(PreviewError::PolicyDenied { change: "add", .. })
+    ));
+    assert_eq!(current_base(&root).unwrap(), base);
+
+    // Listed subject ("allowed") passes grant + gates and verifies on replay.
+    let allowed_req = preview(&root, "listed", add("R", "allowed", &[("n", "2")])).unwrap();
+    let committed = proof::apply_unit(&root, &allowed_req, Budget::new(5_000_000, 64)).unwrap();
+    proof_publication::verify(&root, &committed, Budget::new(5_000_000, 64)).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
-fn immutable_fields_are_refused_not_dropped() {
-    unsupported(
-        |b| b["policy"]["immutable_fields"] = json!([{"relation": "A", "field": "n"}]),
-        tp::Unsupported::ImmutableFields,
-        "$.body.policy.immutable_fields",
-    );
+fn integrity_only_grants_enforce_the_result_gate() {
+    use brix_kb::world::transition_preview::proof_publication;
+
+    let mut doc = admissible();
+    doc["body"]["policy"]["actions"][9]["authorization"] = json!([]);
+    doc["body"]["policy"]["gates"]
+        .as_object_mut()
+        .unwrap()
+        .remove("r_auth");
+    let admitted = admit(&prod(&doc).unwrap()).unwrap();
+    let root = fresh_root("integrity-only");
+    let base = proof::init(&root, "integrity-only-world", admitted.policy()).unwrap();
+
+    // Violating `r_int` (n >= 0) is still refused with ProofViolated.
+    assert!(matches!(
+        preview(&root, "neg", add("R", "r1", &[("n", "-3")])),
+        Err(PreviewError::ProofViolated { gate, .. }) if gate == "r_int"
+    ));
+    assert_eq!(current_base(&root).unwrap(), base);
+
+    // Satisfying `r_int` commits and verifies.
+    let req = preview(&root, "pos", add("R", "r1", &[("n", "4")])).unwrap();
+    let receipt = proof::apply_unit(&root, &req, Budget::new(5_000_000, 64)).unwrap();
+    proof_publication::verify(&root, &receipt, Budget::new(5_000_000, 64)).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
-fn successors_are_refused_not_dropped() {
-    unsupported(
-        |b| {
-            b["policy"]["actions"][1]["successors"] = json!([{
-                "source": {"fixed": r_pattern(json!([])), "observed": r_pattern(json!([]))},
-                "victim": "r", "into": "R", "key": {"kind": "same"}, "fields": {}
-            }])
-        },
-        tp::Unsupported::Successors,
-        "$.body.policy.actions[1].successors",
-    );
-}
-
-#[test]
-fn protected_grants_are_refused_not_dropped() {
-    unsupported(
-        |b| {
-            b["policy"]["actions"][2]["grant"] = json!({"kind": "protected",
-                "permits": {"format": "brix.world.permits@1", "digest": d("33")}})
-        },
-        tp::Unsupported::ProtectedGrant,
-        "$.body.policy.actions[2].grant",
-    );
-}
-
-#[test]
-fn a_permit_with_only_integrity_gates_is_refused() {
-    unsupported(
-        |b| {
-            b["policy"]["actions"][9]["authorization"] = json!([]);
-            b["policy"]["gates"]
-                .as_object_mut()
-                .unwrap()
-                .remove("r_auth");
-        },
-        tp::Unsupported::IntegrityOnlyPermit,
-        "$.body.policy.actions[9].integrity",
-    );
-}
-
-#[test]
-fn row_gates_on_a_denied_action_are_refused() {
-    unsupported(
-        |b| b["policy"]["actions"][9]["grant"] = json!({"kind": "deny"}),
-        tp::Unsupported::GatesOnDeniedAction,
-        "$.body.policy.actions[9].grant",
-    );
+fn row_gates_cannot_override_a_denied_action() {
+    let mut doc = admissible();
+    doc["body"]["policy"]["actions"][9]["grant"] = json!({"kind": "deny"});
+    let admitted = admit(&prod(&doc).unwrap()).unwrap();
+    let root = fresh_root("gates-on-deny");
+    let base = proof::init(&root, "gates-on-deny-world", admitted.policy()).unwrap();
+    let denied = preview(&root, "still-denied", add("R", "r1", &[("n", "2")]));
+    assert!(matches!(
+        denied,
+        Err(PreviewError::PolicyDenied { change: "add", .. })
+    ));
+    assert_eq!(current_base(&root).unwrap(), base);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 // ---------------------------------------------------------------------------
@@ -1094,4 +1401,263 @@ fn inferred_credentials_stay_unwritable_after_lowering() {
     );
     assert_eq!(current_base(&root).unwrap(), base);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn review_grant_name_changes_publication_identity() {
+    let a = admissible();
+    let mut b = a.clone();
+    b["body"]["policy"]["actions"][9]["grant"]["name"] = json!("other_authority");
+    let left = admit(&prod(&a).unwrap()).unwrap();
+    let right = admit(&prod(&b).unwrap()).unwrap();
+    assert_ne!(left.schema_digest(), right.schema_digest());
+    assert_ne!(left.policy_digest(), right.policy_digest());
+    let x = fresh_root("left");
+    let y = fresh_root("right");
+    let p = proof::init(&x, "same", left.policy()).unwrap();
+    let q = proof::init(&y, "same", right.policy()).unwrap();
+    let (store, ids) = brix_kb::world::categorical::PinnedStore::open_proof_world(&x).unwrap();
+    assert_eq!(ids.schema, left.schema_digest());
+    assert_eq!(ids.schema, store.catalogue().digest());
+    assert_eq!(ids.policy, left.policy_digest());
+    assert_eq!(ids.program, left.policy().digest().unwrap());
+    let req = preview(&x, "permit", add("R", "r1", &[("n", "2")])).unwrap();
+    proof::apply_unit(&x, &req, Budget::new(5_000_000, 64)).unwrap();
+    let result = proof::apply_unit(&y, &req, Budget::new(5_000_000, 64));
+    let head = current_base(&y).unwrap();
+    println!("equal lowered digests = {}, equal genesis = {}, cross-apply succeeded = {}, right HEAD = {}", left.policy().digest().unwrap() == right.policy().digest().unwrap(), p == q, result.is_ok(), head.revision_seq);
+    let _ = std::fs::remove_dir_all(&x);
+    let _ = std::fs::remove_dir_all(&y);
+    assert!(
+        result.is_err(),
+        "request from another admitted policy was committed"
+    );
+    assert_eq!(head, q);
+    assert_ne!(p, q, "world should distinguish the two policies");
+}
+
+#[test]
+fn review_inventory_meter() {
+    use brix_kb::world::categorical::PinnedStore;
+    use brix_kb::world::impact::{classify::Extractors, transport::*};
+    use tc::Point;
+    struct Empty;
+    impl ClaimSource for Empty {
+        fn inventory(&self, _: &Point) -> Inventory {
+            Inventory {
+                scope: InventoryScope::RegisteredWorld,
+                claims: vec![],
+                complete: false,
+                missing_scopes: Default::default(),
+            }
+        }
+        fn retained_deps(&self, _: &ClaimRef) -> Option<tc::Ref> {
+            None
+        }
+        fn blob(&self, _: &tc::Ref) -> Option<Vec<u8>> {
+            None
+        }
+    }
+    for n in [1, 32] {
+        let mut doc = admissible();
+        let p = &mut doc["body"]["policy"];
+        let g = p["gates"]["always"].clone();
+        p["gates"] = json!({});
+        p["denials"] = json!([]);
+        p["actions"][9]["authorization"] = json!([]);
+        p["actions"][9]["integrity"] = json!([]);
+        p["actions"][10]["selection_guard"] = J::Null;
+        for i in 0..n {
+            p["gates"][format!("always{i}")] = g.clone();
+        }
+        let a = admit(&prod(&doc).unwrap()).unwrap();
+        let x = fresh_root("review-meter");
+        let base = proof::init(&x, "meter-world", a.policy()).unwrap();
+        let (st, _) = PinnedStore::open_proof_world(&x).unwrap();
+        let ex = Extractors::for_world(&st).unwrap();
+        let mut control = Meter::new(big());
+        let Run::Finished(verified) = verify_inventory(
+            &st,
+            &ex,
+            &Point::Published(base),
+            &InventoryScope::RegisteredWorld,
+            &Empty,
+            &mut control,
+        )
+        .unwrap() else {
+            panic!("sufficient allowance")
+        };
+        assert_eq!(verified.inventory().claims.len(), n);
+        assert!(verified.inventory().complete);
+        let mut l = big();
+        l.work = 5;
+        let mut m = Meter::new(l);
+        let v = verify_inventory(
+            &st,
+            &ex,
+            &Point::Published(base),
+            &InventoryScope::RegisteredWorld,
+            &Empty,
+            &mut m,
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&x);
+        assert!(m.used().work <= 5);
+        match (n, v) {
+            (1, Run::Finished(inv)) => {
+                assert!(inv.inventory().complete);
+                assert_eq!(inv.inventory().claims.len(), 1);
+            }
+            (32, Run::Unfinished(_)) => {}
+            _ => panic!("unexpected inventory outcome for {n} gates with five work units"),
+        }
+    }
+}
+
+#[test]
+fn add_then_remove_in_one_unit_does_not_skip_the_add_successor() {
+    use brix_kb::world::transition_preview::proof_publication;
+
+    let mut doc = admissible();
+    doc["body"]["policy"]["actions"][10]["selection_guard"] = J::Null;
+    doc["body"]["policy"]["actions"][9]["successors"] = json!([{
+        "source": {
+            "fixed": pat(json!({}), json!({}), json!([])),
+            "observed": r_pattern(json!([]))
+        },
+        "victim": "r",
+        "into": "B",
+        "key": {"kind": "source", "value": {"kind": "const", "value": {
+            "sort": {"kind": "attr", "ty": "str"}, "text": "successor"
+        }}},
+        "fields": {"n": var("n")}
+    }]);
+    for action_index in 3..6 {
+        doc["body"]["policy"]["actions"][action_index]["grant"] = permit_grant();
+    }
+    let admitted = admit(&prod(&doc).unwrap()).unwrap();
+    let independent = oracle_admit(&doc).unwrap();
+    let first = oracle_rows("r1", "7");
+    assert!(!oracle_allows(
+        &independent,
+        &Default::default(),
+        &[first.clone(), Default::default()]
+    ));
+    let successor = BTreeMap::from([(
+        ("B".into(), "successor".into()),
+        BTreeMap::from([("n".into(), "7".into())]),
+    )]);
+    assert!(oracle_allows(
+        &independent,
+        &Default::default(),
+        &[first, successor]
+    ));
+    let root = fresh_root("add-remove-successor");
+    proof::init(&root, "add-remove-successor", admitted.policy()).unwrap();
+
+    let added = add("R", "r1", &[("n", "7")]);
+    let remove = Rule {
+        left: added.right.clone(),
+        interface: Rows::new(),
+        right: Rows::new(),
+    };
+    let refused = proof::preview_unit(
+        &root,
+        current_base(&root).unwrap(),
+        vec![added.clone(), remove.clone()],
+        "add-remove-without-successor",
+        proof::Purpose::Direct,
+        Budget::new(5_000_000, 64),
+    );
+    assert!(
+        matches!(
+            refused,
+            Err(PreviewError::PolicyDenied {
+                change: "successor",
+                ..
+            })
+        ),
+        "add then remove erased the intermediate add successor obligation: {refused:?}"
+    );
+
+    let with_successor = Rule {
+        left: remove.left,
+        interface: Rows::new(),
+        right: add("B", "successor", &[("n", "7")]).right,
+    };
+    let request = proof::preview_unit(
+        &root,
+        current_base(&root).unwrap(),
+        vec![added, with_successor],
+        "add-remove-with-successor",
+        proof::Purpose::Direct,
+        Budget::new(5_000_000, 64),
+    )
+    .unwrap();
+    let receipt = proof::apply_unit(&root, &request, Budget::new(5_000_000, 64)).unwrap();
+    proof_publication::verify(&root, &receipt, Budget::new(5_000_000, 64)).unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn derived_successor_key_agrees_with_oracle_and_replay() {
+    use brix_kb::world::transition_preview::proof_publication;
+    let mut doc = admissible();
+    let action = &mut doc["body"]["policy"]["actions"][10];
+    action["selection_guard"] = J::Null;
+    let replacement = json!({
+        "source": {"fixed": r_pattern(json!([])), "observed": pat(json!({}), json!({}), json!([]))},
+        "victim":"r", "into":"R", "key":{"kind":"derived","prefix":"next-","slot":"s"},
+        "fields":{"n":var("n")}
+    });
+    action["successors"] = json!([replacement]);
+    // Derive the expected address independently from the wire documents.
+    let digest = |format: &str, body: &J| {
+        let wire = tc::canonical_json(&json!({"format":format,"body":body})).unwrap();
+        tc::doc_digest_of_bytes(format, &wire).to_hex()
+    };
+    let rule = digest("brix.world.policy-replacement@1", &replacement);
+    let birth = digest(
+        "brix.world.chase-null@1",
+        &json!({
+            "frontier":{
+                "k":{"kind":"const","value":{"sort":{"kind":"key","relation":"R"},"text":"r1"}},
+                "n":int(7)
+            }, "rule":rule, "slot":"s"
+        }),
+    );
+    let key = format!("next-{birth}");
+    let independent = oracle_admit(&doc).unwrap();
+    let original = oracle_rows("r1", "7");
+    assert!(oracle_allows(
+        &independent,
+        &original,
+        &[oracle_rows(&key, "7")]
+    ));
+    assert!(!oracle_allows(
+        &independent,
+        &original,
+        &[oracle_rows("next-forged", "7")]
+    ));
+    let root = fresh_root("derived-successor");
+    let admitted = admit(&prod(&doc).unwrap()).unwrap();
+    proof::init(&root, "derived-successor", admitted.policy()).unwrap();
+    let seed = preview(&root, "seed", add("R", "r1", &[("n", "7")])).unwrap();
+    proof::apply_unit(&root, &seed, Budget::new(5_000_000, 64)).unwrap();
+    let replace = |to: &str| Rule {
+        left: add("R", "r1", &[("n", "7")]).right,
+        interface: Rows::new(),
+        right: add("R", to, &[("n", "7")]).right,
+    };
+    assert!(matches!(
+        preview(&root, "forged", replace("next-forged")),
+        Err(PreviewError::PolicyDenied {
+            change: "successor",
+            ..
+        })
+    ));
+    let request = preview(&root, "replace", replace(&key)).unwrap();
+    let receipt = proof::apply_unit(&root, &request, Budget::new(5_000_000, 64)).unwrap();
+    proof_publication::verify(&root, &receipt, Budget::new(5_000_000, 64)).unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
 }

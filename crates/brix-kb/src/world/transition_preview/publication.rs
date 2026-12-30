@@ -1,8 +1,9 @@
 pub mod proof;
 
 use super::{
-    gate, pinned_snapshot, plan, record, result_digest, scan, validate_rule, Base, GateReport,
-    Preview, PreviewError, Rule, Schema,
+    gate, pinned_snapshot, plan, record, require_ungated_legacy_schema,
+    require_unmanaged_legacy_world, result_digest, scan, validate_rule, Base, GateReport, Preview,
+    PreviewError, Rule, Schema,
 };
 use crate::strict_json::{parse_document, MAX_KB_JSON_BYTES};
 use crate::world::session::transition_record_digest;
@@ -132,6 +133,11 @@ impl CheckedTransition {
 /// a checked transition with an empty left fragment and interface.
 pub fn init(root: &Path, world_id: &str, schema: &Schema) -> Result<Base, PreviewError> {
     schema.validate()?;
+    require_ungated_legacy_schema(schema)?;
+    init_validated(root, world_id, schema)
+}
+
+fn init_validated(root: &Path, world_id: &str, schema: &Schema) -> Result<Base, PreviewError> {
     if world_id.is_empty() || world_id.len() > MAX_REQUEST_KEY {
         return Err(PreviewError::InvalidSchema);
     }
@@ -174,9 +180,30 @@ pub fn apply(
     request_key: &str,
     expected_result_digest: Digest,
 ) -> Result<RevisionReceipt, PreviewError> {
+    schema.validate()?;
+    require_ungated_legacy_schema(schema)?;
+    apply_validated(
+        root,
+        base,
+        schema,
+        rule,
+        request_key,
+        expected_result_digest,
+    )
+}
+
+fn apply_validated(
+    root: &Path,
+    base: Base,
+    schema: &Schema,
+    rule: &Rule,
+    request_key: &str,
+    expected_result_digest: Digest,
+) -> Result<RevisionReceipt, PreviewError> {
     let request = TransitionRequest::new(base, rule.clone(), request_key, expected_result_digest)?;
 
     WorldSession::with_transition_writer(root, |world| {
+        require_unmanaged_legacy_world(world)?;
         if schema.digest()? != world.manifest().program_digest {
             return Err(PreviewError::IncompleteCatalogue);
         }
@@ -244,6 +271,17 @@ pub fn verify(
     revision_seq: u64,
     expected_revision_digest: Digest,
 ) -> Result<Digest, PreviewError> {
+    schema.validate()?;
+    require_ungated_legacy_schema(schema)?;
+    verify_validated(root, schema, revision_seq, expected_revision_digest)
+}
+
+fn verify_validated(
+    root: &Path,
+    schema: &Schema,
+    revision_seq: u64,
+    expected_revision_digest: Digest,
+) -> Result<Digest, PreviewError> {
     let world = WorldSession::open_transition_for_views(root)?;
     verify_committed(&world, schema, revision_seq, expected_revision_digest)
 }
@@ -254,6 +292,8 @@ fn verify_committed(
     revision_seq: u64,
     expected_revision_digest: Digest,
 ) -> Result<Digest, PreviewError> {
+    schema.validate()?;
+    require_unmanaged_legacy_world(world)?;
     let successor = Base {
         manifest_digest: world.manifest().digest(),
         revision_seq,
@@ -441,3 +481,9 @@ pub(super) mod digest_json {
         Ok(Digest::from_bytes(digest))
     }
 }
+
+// The historical decision-gate fixtures exercise the pre-Beta record codec,
+// gate evaluation, and tamper detection. Only tests can construct a gated
+// fixture. Public admission rejects these documents before opening a writer.
+#[cfg(test)]
+mod historical;

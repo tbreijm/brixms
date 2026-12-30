@@ -375,3 +375,124 @@ fn standing_claim_reads_equal_the_gate_footprint() {
         }
     }
 }
+
+#[test]
+fn standing_decision_allows_every_unit_integrity_gate_is_covered_and_metered() {
+    use brix_kb::world::impact::transport::{
+        verify_inventory, ClaimRef, ClaimSource, Inventory, InventoryScope,
+    };
+    use brix_kb::world::transition_contract::{Limit, Meter, MeterLimits, Ref, Run};
+    use brix_kb::world::transition_preview::proof_gate::decision::{
+        profile_ref, DecisionInput, DecisionRequirement,
+    };
+    use brix_kb::world::transition_preview::GateSource;
+
+    struct Empty;
+    impl ClaimSource for Empty {
+        fn inventory(&self, _: &Point) -> Inventory {
+            Inventory {
+                scope: InventoryScope::RegisteredWorld,
+                claims: vec![],
+                complete: false,
+                missing_scopes: Default::default(),
+            }
+        }
+        fn retained_deps(&self, _: &ClaimRef) -> Option<Ref> {
+            None
+        }
+        fn blob(&self, _: &Ref) -> Option<Vec<u8>> {
+            None
+        }
+    }
+
+    let permit = || RelationActions {
+        add: Grant::Permit,
+        remove: Grant::Permit,
+        update: Grant::Permit,
+    };
+    let decision_gate = GateV2::decision(
+        GateOn::EveryUnit,
+        ProofGateRole::Integrity,
+        DecisionRequirement {
+            source: "input label: Str\npropose ok() priority 1 when label == \"a\" = true\npropose no() priority 2 when true = false\ncommit c from (ok, no)\n".into(),
+            inputs: BTreeMap::from([(
+                "label".into(),
+                DecisionInput {
+                    read: GateSource::Fixed {
+                        row: row("motif", "m1"),
+                        field: "label".into(),
+                    },
+                    ty: AttrType::Str,
+                },
+            )]),
+            profile: profile_ref(),
+        },
+    );
+    let policy = ProofPolicyV2::new(
+        schema(),
+        ["motif", "use", "grant"]
+            .into_iter()
+            .map(|r| (r.to_owned(), permit()))
+            .collect(),
+        BTreeMap::from([("motif_m1_is_a".into(), decision_gate)]),
+        vec![],
+    );
+    let dir = std::env::temp_dir().join(format!("brix-standing-dec-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let base = v2::init(&dir, "w", &policy).unwrap();
+    let seed = brix_kb::world::transition_preview::Rule {
+        left: Rows::new(),
+        interface: Rows::new(),
+        right: Rows::from([(
+            row("motif", "m1"),
+            BTreeMap::from([("label".into(), "a".into())]),
+        )]),
+    };
+    let req = v2::preview_unit(
+        &dir,
+        base,
+        vec![seed],
+        "seed",
+        v2::Purpose::Direct,
+        Budget::new(5_000_000, 64),
+    )
+    .unwrap();
+    let seeded = v2::apply_unit(&dir, &req, Budget::new(5_000_000, 64)).unwrap();
+
+    let (store, _) = PinnedStore::open_proof_world(&dir).unwrap();
+    let mut exhausted = Meter::new(MeterLimits {
+        work: 0,
+        ..MeterLimits::default()
+    });
+    assert!(matches!(
+        Extractors::for_world_metered(&store, &mut exhausted).unwrap(),
+        Run::Unfinished(stop) if stop.limit == Limit::Work
+    ));
+
+    let mut generous = Meter::new(MeterLimits {
+        work: 100_000,
+        bytes: 1 << 20,
+        rows: 1024,
+        depth: 64,
+        ..MeterLimits::default()
+    });
+    let Run::Finished(ex) = Extractors::for_world_metered(&store, &mut generous).unwrap() else {
+        panic!("expected finished registry");
+    };
+    assert!(generous.used().work > 0);
+    assert!(ex.all().flat_map(|e| e.uncovered()).next().is_none());
+    let Run::Finished(verified) = verify_inventory(
+        &store,
+        &ex,
+        &Point::Published(seeded.child),
+        &InventoryScope::RegisteredWorld,
+        &Empty,
+        &mut generous,
+    )
+    .unwrap() else {
+        panic!("expected finished inventory");
+    };
+    assert!(verified.inventory().complete);
+    assert_eq!(verified.inventory().claims.len(), 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -254,6 +254,7 @@ pub fn preview(
     schema: &Schema,
     rule: &Rule,
 ) -> Result<Preview, PreviewError> {
+    require_ungated_legacy_schema(schema)?;
     let world = WorldSession::open_transition_for_views(root)?;
     plan(&world, base, schema, rule)
 }
@@ -408,12 +409,42 @@ pub(crate) fn stage_rows(
     })
 }
 
+pub(in crate::world) fn require_ungated_legacy_schema(schema: &Schema) -> Result<(), PreviewError> {
+    if !schema.gates.is_empty() {
+        return Err(PreviewError::PolicyDenied {
+            subject: RowId {
+                relation: "<policy>".into(),
+                key: String::new(),
+            },
+            change: "managed_policy_required",
+        });
+    }
+    Ok(())
+}
+
+pub(in crate::world) fn require_unmanaged_legacy_world(
+    world: &WorldSession,
+) -> Result<(), PreviewError> {
+    if world.paths.transition_proof_policy_file().exists() {
+        return Err(PreviewError::PolicyDenied {
+            subject: RowId {
+                relation: "<policy>".into(),
+                key: String::new(),
+            },
+            change: "managed_policy_required",
+        });
+    }
+    Ok(())
+}
+
 fn plan(
     world: &WorldSession,
     base: Base,
     schema: &Schema,
     rule: &Rule,
 ) -> Result<Preview, PreviewError> {
+    schema.validate()?;
+    require_unmanaged_legacy_world(world)?;
     let snapshot = pinned_snapshot(world, base, schema)?;
     let staged = match stage_snapshot(&snapshot, schema, rule) {
         Ok(staged) => staged,

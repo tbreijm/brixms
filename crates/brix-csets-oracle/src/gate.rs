@@ -13,6 +13,8 @@
 //! `{"kind":"cmp","op":"lt|le|gt|ge|eq|ne","lhs":T,"rhs":T}`, terms
 //! `lit | field | fixed`, scopes `all | incoming`.
 
+pub(crate) mod decision;
+
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
@@ -21,24 +23,12 @@ use crate::json::{OErr, J};
 use crate::matcher::Work;
 use crate::model::{canonical_i64, valid_date};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Ty {
-    Str,
-    Int,
-    Bool,
-    Date,
-}
+use crate::policy::{AttrTy as Ty, Relation as GRel};
 
 /// The schema part a gate reads: key field, attribute types, arrows.
 pub struct GSchema {
     relations: BTreeMap<String, GRel>,
     pub(crate) equations: Vec<CatalogueEquation>,
-}
-
-struct GRel {
-    key_field: String,
-    attributes: BTreeMap<String, Ty>,
-    arrows: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

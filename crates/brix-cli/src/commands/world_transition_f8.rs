@@ -966,14 +966,10 @@ fn edge_impact_from_maps(
 ) -> Result<Run<EdgeImpact>, DepError> {
     match VerifiedEdge::from_maps(store, parent, child, maps, meter)? {
         Run::Unfinished(stop) => Ok(Run::Unfinished(stop)),
-        Run::Finished(edge) => impact_edge(
-            store,
-            &Extractors::for_world(store)?,
-            &edge,
-            claims,
-            scope,
-            meter,
-        ),
+        Run::Finished(edge) => match Extractors::for_world_metered(store, meter)? {
+            Run::Unfinished(stop) => Ok(Run::Unfinished(stop)),
+            Run::Finished(ex) => impact_edge(store, &ex, &edge, claims, scope, meter),
+        },
     }
 }
 
@@ -1009,9 +1005,13 @@ fn published_edge_impact(
         .map_err(|e| format!("{e:?}"))?
     {
         Run::Unfinished(stop) => Ok(Run::Unfinished(stop)),
-        Run::Finished(e) => Extractors::for_world(store)
-            .and_then(|ex| impact_edge(store, &ex, &e, claims, scope, meter))
-            .map_err(|e| format!("{e:?}")),
+        Run::Finished(e) => {
+            match Extractors::for_world_metered(store, meter).map_err(|err| format!("{err:?}"))? {
+                Run::Unfinished(stop) => Ok(Run::Unfinished(stop)),
+                Run::Finished(ex) => impact_edge(store, &ex, &e, claims, scope, meter)
+                    .map_err(|err| format!("{err:?}")),
+            }
+        }
     }
 }
 
@@ -1896,14 +1896,11 @@ fn cmd_impact(cx: &mut Cx) -> Result<Out, Fail> {
         Run::Finished(v) => v,
         Run::Unfinished(stop) => return Ok(named(stop)),
     };
-    let report = match impact(
-        &store,
-        &Extractors::for_world(&store)?,
-        &delta,
-        &claims,
-        &req.scope,
-        &mut cx.meter,
-    )? {
+    let ex = match Extractors::for_world_metered(&store, &mut cx.meter)? {
+        Run::Finished(ex) => ex,
+        Run::Unfinished(stop) => return Ok(named(stop)),
+    };
+    let report = match impact(&store, &ex, &delta, &claims, &req.scope, &mut cx.meter)? {
         Run::Finished(v) => v,
         Run::Unfinished(stop) => return Ok(named(stop)),
     };
@@ -2063,7 +2060,7 @@ fn cmd_recheck(cx: &mut Cx) -> Result<Out, Fail> {
             )?)
         }
         RecheckTarget::Claim { .. } | RecheckTarget::AppliedGate { .. } => {
-            let ex = Extractors::for_world(&store)?;
+            let ex = finished!(Extractors::for_world_metered(&store, &mut cx.meter)?);
             let result = finished!(recheck_at_with(
                 &store,
                 &ex,
@@ -2169,8 +2166,12 @@ fn cmd_verify_projection(cx: &mut Cx) -> Result<Out, Fail> {
     let claims = claim_source(&req.claims)?;
     // No policy registry applies here: these are the PROGRAM world's claims,
     // and the managed world's standing gates are about its own rows.
-    let (inv_before, inv_after) =
-        resolve_projection_inventory(&verified, &Extractors::new(), &claims);
+    let (inv_before, inv_after) = finished!(resolve_projection_inventory(
+        &verified,
+        &Extractors::new(),
+        &claims,
+        &mut cx.meter
+    )?);
     let unaccounted: Vec<Id> = verified.unaccounted_members().into_iter().collect();
     let partial = !verified.source_gaps().is_empty()
         || !verified.destination_gaps().is_empty()

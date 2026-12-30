@@ -3838,6 +3838,7 @@ fn oracle_plot_agrees_with_diff_steps_on_heights_owners_and_because_edges() {
     );
     let schema = GSchema::decode(&oj(&serde_json::to_value(&s).unwrap())).unwrap();
     let inp = PlanIn {
+        policy: None,
         schema: &schema,
         goal: &goal,
         sources: vec![(1, ground(&Rows::new()))],

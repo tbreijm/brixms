@@ -53,7 +53,10 @@ impl OSchema {
     /// `{"relations":{R:{"key_field":..,"attributes":{a:"int"},"arrows":{x:"T"}}},
     ///   "equations":[{"source":..,"left":[..],"right":[..]}],...}`.
     pub fn from_json(bytes: &[u8]) -> Result<OSchema, OErr> {
-        let j = parse(bytes, &Limits::BETA1)?;
+        Self::decode(&parse(bytes, &Limits::BETA1)?)
+    }
+
+    pub(crate) fn decode(j: &J) -> Result<Self, OErr> {
         let mut out = OSchema::default();
         let Some(J::Obj(rels)) = j.get("relations") else {
             return Err(OErr::new("$.relations", "expected an object"));
@@ -86,7 +89,7 @@ impl OSchema {
             }
             out.rels.insert(name.clone(), (attrs, arrows));
         }
-        out.eqs = decode_equations(&j)?;
+        out.eqs = decode_equations(j)?;
         Ok(out)
     }
 }

@@ -163,6 +163,39 @@ pub struct ProofPolicyV2 {
     /// This overrides credential inference from subject-scoped gate formulas.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub preconditions: Vec<String>,
+    /// Declared immutable `(relation, field)` pairs enforced on every step and net diff.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub immutable_fields: Vec<crate::world::transition_policy::FieldId>,
+    /// Subject-scoped protected grants bound to admitted `Permits` documents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protected_grants: Vec<ProtectedGrant>,
+    /// Action-triggered successor obligations enforced on the unit result.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub successors: Vec<ActionSuccessors>,
+    /// Canonical F2 `Schema2` source document when lowered via `admit_schema2`.
+    /// Retains exact F2 `Schema2` and `Policy` distinctions (including schema
+    /// permit names) across persistence, genesis pinning, preview and replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admitted_schema2: Option<crate::world::transition_policy::Schema2>,
+}
+
+/// A protected action bound to a verified `brix.world.permits@1` document.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProtectedGrant {
+    pub relation: String,
+    pub change: Change,
+    pub permits_ref: Ref,
+    pub permits: crate::world::transition_policy::Permits,
+}
+
+/// Per-action successor replacements enforced when `(relation, change)` fires.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActionSuccessors {
+    pub relation: String,
+    pub change: Change,
+    pub replacements: Vec<crate::world::transition_policy::Replacement>,
 }
 
 /// `selection_guard`: the unit's whole step list must equal the expansion of
@@ -194,7 +227,33 @@ impl ProofPolicyV2 {
             guards: Vec::new(),
             credentials: Vec::new(),
             preconditions: Vec::new(),
+            immutable_fields: Vec::new(),
+            protected_grants: Vec::new(),
+            successors: Vec::new(),
+            admitted_schema2: None,
         }
+    }
+    pub fn with_immutable_fields(
+        mut self,
+        immutable_fields: Vec<crate::world::transition_policy::FieldId>,
+    ) -> Self {
+        self.immutable_fields = immutable_fields;
+        self
+    }
+    pub fn with_protected_grants(mut self, protected_grants: Vec<ProtectedGrant>) -> Self {
+        self.protected_grants = protected_grants;
+        self
+    }
+    pub fn with_successors(mut self, successors: Vec<ActionSuccessors>) -> Self {
+        self.successors = successors;
+        self
+    }
+    pub fn with_admitted_schema2(
+        mut self,
+        schema2: crate::world::transition_policy::Schema2,
+    ) -> Self {
+        self.admitted_schema2 = Some(schema2);
+        self
     }
     pub fn with_preconditions(mut self, preconditions: Vec<String>) -> Self {
         self.preconditions = preconditions;
@@ -213,6 +272,37 @@ impl ProofPolicyV2 {
     }
     pub fn digest(&self) -> Result<Digest, PreviewError> {
         document_digest(POLICY_TAG, self)
+    }
+    /// Exact F2 `Doc<Policy>` digest when admitted from `Schema2`; otherwise
+    /// the standalone `ProofPolicyV2` envelope digest.
+    pub fn policy_identity(&self) -> Result<Digest, PreviewError> {
+        match &self.admitted_schema2 {
+            Some(s2) => doc_digest(&s2.policy).map_err(|e| PreviewError::Document(e.to_string())),
+            None => self.digest(),
+        }
+    }
+    /// Exact F2 `Doc<Schema2>` digest when admitted from `Schema2`; otherwise
+    /// the catalogue `Schema` digest.
+    pub fn schema_identity(&self) -> Result<Digest, PreviewError> {
+        match &self.admitted_schema2 {
+            Some(s2) => doc_digest(s2).map_err(|e| PreviewError::Document(e.to_string())),
+            None => self.schema.digest(),
+        }
+    }
+    pub(in crate::world) fn catalogue(&self) -> Result<Catalogue, PreviewError> {
+        Ok(Catalogue::new(self.schema.clone())
+            .map_err(|_| PreviewError::InvalidSchema)?
+            .with_schema_identity(self.schema_identity()?))
+    }
+
+    pub(in crate::world) fn world_ids(&self) -> Result<WorldIds, PreviewError> {
+        Ok(WorldIds {
+            schema: self.schema_identity()?,
+            policy: self.policy_identity()?,
+            program: self.digest()?,
+            profile: doc_digest(&ReplayProfile::BETA1)
+                .map_err(|e| PreviewError::Document(e.to_string()))?,
+        })
     }
 
     /// C-1 requires policies to “scope approval evidence to the exact action
@@ -240,7 +330,12 @@ impl ProofPolicyV2 {
                     (direct(lhs, var) && subject(rhs)) || (direct(rhs, var) && subject(lhs))
                 }
                 Formula::And { a, b } | Formula::Or { a, b } => scoped(a, var) || scoped(b, var),
-                Formula::ForAll { body, .. } | Formula::Exists { body, .. } => scoped(body, var),
+                Formula::ForAll {
+                    var: inner, body, ..
+                }
+                | Formula::Exists {
+                    var: inner, body, ..
+                } => inner != var && scoped(body, var),
             }
         }
         fn walk(f: &Formula, out: &mut BTreeSet<String>) {
@@ -276,6 +371,46 @@ impl ProofPolicyV2 {
     }
 
     pub(in crate::world) fn validate(&self) -> Result<(), PreviewError> {
+        self.validate_core()?;
+        if let Some(s2) = &self.admitted_schema2 {
+            if !self.credentials.is_empty() || !self.preconditions.is_empty() {
+                return Err(PreviewError::InvalidSchema);
+            }
+            let lookup_template = |r: &Ref| {
+                self.guards
+                    .iter()
+                    .find(|g| {
+                        crate::world::transition_contract::doc_ref(&g.template)
+                            .ok()
+                            .as_ref()
+                            == Some(r)
+                    })
+                    .map(|g| g.template.clone())
+            };
+            let lookup_permits = |r: &Ref| {
+                self.protected_grants
+                    .iter()
+                    .find(|p| &p.permits_ref == r)
+                    .map(|p| p.permits.clone())
+            };
+            let mut meter = meter_for(5_000_000);
+            let rederived = match crate::world::transition_policy::admit_schema2_with_permits(
+                s2,
+                lookup_template,
+                lookup_permits,
+                &mut meter,
+            ) {
+                Ok(Run::Finished(admitted)) => admitted,
+                _ => return Err(PreviewError::InvalidSchema),
+            };
+            if encode_document(rederived.policy())? != encode_document(self)? {
+                return Err(PreviewError::InvalidSchema);
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::world) fn validate_core(&self) -> Result<(), PreviewError> {
         if self.format != POLICY_TAG {
             return Err(PreviewError::InvalidSchema);
         }
@@ -294,11 +429,16 @@ impl ProofPolicyV2 {
                         .actions
                         .get(relation)
                         .ok_or(PreviewError::InvalidSchema)?;
-                    if actions.grant(*change) != Grant::RequireProof {
-                        return Err(PreviewError::InvalidSchema);
-                    }
-                    if gate.role == ProofGateRole::Authorization {
-                        authorized.push((relation.clone(), *change));
+                    match (actions.grant(*change), gate.role) {
+                        (Grant::RequireProof, ProofGateRole::Authorization) => {
+                            authorized.push((relation.clone(), *change));
+                        }
+                        (Grant::RequireProof, ProofGateRole::Integrity)
+                        | (Grant::Permit, ProofGateRole::Integrity)
+                        | (Grant::Deny, _) => {}
+                        (Grant::Permit, ProofGateRole::Authorization) => {
+                            return Err(PreviewError::InvalidSchema);
+                        }
                     }
                     (Some(relation.as_str()), *change == Change::Add)
                 }
@@ -377,6 +517,73 @@ impl ProofPolicyV2 {
                 _ => return Err(PreviewError::InvalidSchema),
             }
         }
+        for field_id in &self.immutable_fields {
+            let known = self
+                .schema
+                .relations
+                .get(&field_id.relation)
+                .is_some_and(|r| {
+                    r.key_field == field_id.field
+                        || r.attributes.contains_key(&field_id.field)
+                        || r.arrows.contains_key(&field_id.field)
+                });
+            if !known {
+                return Err(PreviewError::InvalidSchema);
+            }
+        }
+        let mut seen_protected = BTreeSet::new();
+        for pg in &self.protected_grants {
+            let Some(actions) = self
+                .schema
+                .relations
+                .get(&pg.relation)
+                .and_then(|_| self.actions.get(&pg.relation))
+            else {
+                return Err(PreviewError::InvalidSchema);
+            };
+            if actions.grant(pg.change) == Grant::Deny
+                || !seen_protected.insert((pg.relation.clone(), pg.change))
+                || pg.permits_ref.format != crate::world::transition_policy::FORMAT_PERMITS
+                || doc_digest(&pg.permits).map_err(|_| PreviewError::InvalidSchema)?
+                    != pg.permits_ref.digest
+            {
+                return Err(PreviewError::InvalidSchema);
+            }
+            for permit in pg.permits.0.iter() {
+                if !self.schema.relations.contains_key(&permit.action.relation)
+                    || permit
+                        .subject
+                        .as_ref()
+                        .is_some_and(|s| s.relation != permit.action.relation)
+                {
+                    return Err(PreviewError::InvalidSchema);
+                }
+            }
+        }
+        let mut seen_successors = BTreeSet::new();
+        for succ in &self.successors {
+            if !self.actions.contains_key(&succ.relation)
+                || succ.replacements.is_empty()
+                || !seen_successors.insert((succ.relation.clone(), succ.change))
+            {
+                return Err(PreviewError::InvalidSchema);
+            }
+            let cat =
+                Catalogue::new(self.schema.clone()).map_err(|_| PreviewError::InvalidSchema)?;
+            let mut meter = meter_for(100_000);
+            for rep in &succ.replacements {
+                match crate::world::transition_policy::validate_replacement(
+                    &cat,
+                    &succ.relation,
+                    rep,
+                    "$.successors",
+                    &mut meter,
+                ) {
+                    Ok(None) => {}
+                    _ => return Err(PreviewError::InvalidSchema),
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -384,13 +591,19 @@ impl ProofPolicyV2 {
 /// The policy generation a managed proof world was created under.
 pub(in crate::world) enum AnyPolicy {
     V1(super::ProofWorldPolicy),
-    V2(ProofPolicyV2),
+    V2(Box<ProofPolicyV2>),
 }
 impl AnyPolicy {
     pub(in crate::world) fn schema(&self) -> &Schema {
         match self {
             Self::V1(p) => &p.schema,
             Self::V2(p) => &p.schema,
+        }
+    }
+    pub(in crate::world) fn policy_identity(&self) -> Result<Digest, PreviewError> {
+        match self {
+            Self::V1(p) => p.digest(),
+            Self::V2(p) => p.policy_identity(),
         }
     }
 }
@@ -401,7 +614,7 @@ pub(in crate::world) fn load_any(world: &WorldSession) -> Result<AnyPolicy, Prev
     match super::load_policy(world) {
         Ok(policy) => Ok(AnyPolicy::V1(policy)),
         Err(first) => match load_v2(world) {
-            Ok(policy) => Ok(AnyPolicy::V2(policy)),
+            Ok(policy) => Ok(AnyPolicy::V2(Box::new(policy))),
             Err(_) => Err(first),
         },
     }
@@ -751,7 +964,7 @@ fn meter_for(work: u64) -> Meter {
     })
 }
 
-fn diff(before: &Rows, after: &Rows) -> Vec<(RowId, Change)> {
+pub(in crate::world) fn diff(before: &Rows, after: &Rows) -> Vec<(RowId, Change)> {
     let mut out = Vec::new();
     for (id, fields) in before {
         match after.get(id) {
@@ -778,6 +991,22 @@ struct Derived {
     results: Vec<Rows>,
     sites: Vec<SiteRecord>,
     finish: Option<FinishCheck>,
+}
+
+struct StepSnapshots<'a> {
+    parent: &'a Rows,
+    rows: &'a [Rows],
+    changes: &'a [Vec<(RowId, Change)>],
+}
+
+impl StepSnapshots<'_> {
+    fn before(&self, index: usize) -> &Rows {
+        if index == 0 {
+            self.parent
+        } else {
+            &self.rows[index - 1]
+        }
+    }
 }
 
 fn is_issuance(request: &UnitRequest) -> bool {
@@ -839,6 +1068,231 @@ fn check_grants(
                 change: change.label(),
             });
         }
+        if let Some(pg) = policy
+            .protected_grants
+            .iter()
+            .find(|p| p.relation == id.relation && p.change == *change)
+        {
+            let allowed = pg.permits.0.iter().any(|permit| {
+                permit.action.relation == id.relation
+                    && permit.action.change == *change
+                    && (permit.subject.is_none() || permit.subject.as_ref() == Some(id))
+            });
+            if !allowed {
+                return Err(PreviewError::PolicyDenied {
+                    subject: id.clone(),
+                    change: change.label(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_immutable_fields(
+    policy: &ProofPolicyV2,
+    parent: &Rows,
+    results: &[Rows],
+    budget: &mut Budget,
+) -> Result<(), PreviewError> {
+    if policy.immutable_fields.is_empty() {
+        return Ok(());
+    }
+    let mut seen: BTreeMap<(RowId, &str), String> = BTreeMap::new();
+    for rows in std::iter::once(parent).chain(results.iter()) {
+        for imm in &policy.immutable_fields {
+            let Some(rel) = policy.schema.relations.get(&imm.relation) else {
+                continue;
+            };
+            if imm.field == rel.key_field {
+                continue;
+            }
+            for (id, fields) in rows {
+                if id.relation != imm.relation {
+                    continue;
+                }
+                spend(budget, 1)?;
+                let Some(val) = fields.get(&imm.field) else {
+                    continue;
+                };
+                match seen.get(&(id.clone(), imm.field.as_str())) {
+                    Some(prev) if prev != val => {
+                        return Err(PreviewError::PolicyDenied {
+                            subject: id.clone(),
+                            change: "immutable_field",
+                        });
+                    }
+                    Some(_) => {}
+                    None => {
+                        seen.insert((id.clone(), imm.field.as_str()), val.clone());
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn eval_replacement_term(
+    t: &crate::world::transition_contract::Term,
+    bind: &BTreeMap<String, crate::world::transition_contract::Value>,
+) -> Option<String> {
+    use crate::world::transition_contract::{Term, Value};
+    match t {
+        Term::Const(c) => Some(c.text.clone()),
+        Term::Var(v) => match bind.get(v)? {
+            Value::Const(c) => Some(c.text.clone()),
+            Value::Null(_) => None,
+        },
+    }
+}
+
+fn all_matches(
+    cat: &Catalogue,
+    rows: &Rows,
+    pattern: &Pattern,
+    seed: BTreeMap<String, crate::world::transition_contract::Value>,
+    budget: &mut Budget,
+) -> Result<Vec<crate::world::transition_contract::Match>, PreviewError> {
+    let mut meter = meter_for(budget.max_steps as u64);
+    let checked = match check_pattern(cat, pattern.clone(), &mut meter) {
+        Ok(Run::Finished(c)) => c,
+        Ok(Run::Unfinished(_)) => return Err(PreviewError::BudgetExceeded),
+        Err(_) => return Err(PreviewError::InvalidSchema),
+    };
+    let instance = Instance::from_rows(cat, rows).map_err(|_| PreviewError::InvalidRecord)?;
+    let query = Query {
+        mode: Mode::Arbitrary,
+        require: Require::All,
+        seed,
+    };
+    let found = find(&instance, &checked, &query, Engine::Scan, &mut meter)
+        .map_err(|_| PreviewError::InvalidRecord)?;
+    spend(budget, (meter.used().work as usize).max(1))?;
+    match found.result {
+        Run::Finished(Matches::Exhaustive(ms)) => Ok(ms),
+        Run::Finished(Matches::NoMatch) => Ok(Vec::new()),
+        Run::Finished(Matches::Witness(m)) => Ok(vec![m]),
+        Run::Finished(Matches::Ambiguous { first, second }) => Ok(vec![first, second]),
+        Run::Unfinished(_) => Err(PreviewError::BudgetExceeded),
+    }
+}
+
+fn check_successors(
+    policy: &ProofPolicyV2,
+    cat: &Catalogue,
+    steps: &StepSnapshots<'_>,
+    final_rows: &Rows,
+    net_changes: &[(RowId, Change)],
+    budget: &mut Budget,
+) -> Result<(), PreviewError> {
+    use crate::world::categorical::chase::NullDoc;
+    use crate::world::transition_contract::{Const, RowKey, Value};
+    use crate::world::transition_policy::SuccessorKey;
+
+    if policy.successors.is_empty() {
+        return Ok(());
+    }
+    let check_event = |subject_id: &RowId,
+                       change: Change,
+                       source_before: &Rows,
+                       source_after: &Rows,
+                       budget: &mut Budget|
+     -> Result<(), PreviewError> {
+        let Some(entry) = policy
+            .successors
+            .iter()
+            .find(|s| s.relation == subject_id.relation && s.change == change)
+        else {
+            return Ok(());
+        };
+        let subject_rk = RowKey {
+            relation: subject_id.relation.clone(),
+            key: Value::Const(Const::key(&subject_id.relation, &subject_id.key)),
+        };
+        for rep in &entry.replacements {
+            let rep_digest = doc_digest(rep).map_err(|e| PreviewError::Document(e.to_string()))?;
+            let fixed_has_victim = rep.source.fixed.rows.contains_key(&rep.victim);
+            let obs_has_victim = rep.source.observed.rows.contains_key(&rep.victim);
+            let fixed_rows = if change == Change::Add && fixed_has_victim {
+                source_after
+            } else {
+                source_before
+            };
+            let obs_rows = if change == Change::Add && obs_has_victim {
+                source_after
+            } else {
+                source_before
+            };
+            let fixed_matches =
+                all_matches(cat, fixed_rows, &rep.source.fixed, BTreeMap::new(), budget)?;
+            for fm in fixed_matches {
+                if fixed_has_victim && fm.rows.get(&rep.victim) != Some(&subject_rk) {
+                    continue;
+                }
+                let mut seed = BTreeMap::new();
+                for var in rep.source.observed.vars.keys() {
+                    if let Some(val) = fm.bindings.get(var) {
+                        seed.insert(var.clone(), val.clone());
+                    }
+                }
+                let obs_matches = all_matches(cat, obs_rows, &rep.source.observed, seed, budget)?;
+                for om in obs_matches {
+                    if obs_has_victim && om.rows.get(&rep.victim) != Some(&subject_rk) {
+                        continue;
+                    }
+                    let mut bind = fm.bindings.clone();
+                    bind.extend(om.bindings.clone());
+                    let succ_key = match &rep.key {
+                        SuccessorKey::Same => subject_id.key.clone(),
+                        SuccessorKey::Derived { prefix, slot } => {
+                            let birth = doc_digest(&NullDoc {
+                                frontier: bind.clone(),
+                                rule: rep_digest,
+                                slot: slot.clone(),
+                            })
+                            .map_err(|e| PreviewError::Document(e.to_string()))?;
+                            format!("{prefix}{}", birth.to_hex())
+                        }
+                        SuccessorKey::Source(term) => {
+                            eval_replacement_term(term, &bind).ok_or(PreviewError::InvalidRecord)?
+                        }
+                    };
+                    let mut succ_fields = BTreeMap::new();
+                    for (f, term) in &rep.fields {
+                        let v = eval_replacement_term(term, &bind)
+                            .ok_or(PreviewError::InvalidRecord)?;
+                        succ_fields.insert(f.clone(), v);
+                    }
+                    let succ_id = RowId {
+                        relation: rep.into.clone(),
+                        key: succ_key,
+                    };
+                    if final_rows.get(&succ_id) != Some(&succ_fields) {
+                        return Err(PreviewError::PolicyDenied {
+                            subject: subject_id.clone(),
+                            change: "successor",
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+    // Keep each transition event separate. An Add followed by a Remove must
+    // still match its victim in the Add's after-state, even when it is absent
+    // from the unit result.
+    for (index, changes) in steps.changes.iter().enumerate() {
+        let before = steps.before(index);
+        let after = &steps.rows[index];
+        for (subject, change) in changes {
+            check_event(subject, *change, before, after, budget)?;
+        }
+    }
+    // The net delta is an additional action surface. It uses the parent and
+    // unit result snapshots, independently of the intermediate steps.
+    for (subject, change) in net_changes {
+        check_event(subject, *change, steps.parent, final_rows, budget)?;
     }
     Ok(())
 }
@@ -946,7 +1400,7 @@ fn guard_expansion(
         subject: unit_site(),
         change: why,
     };
-    let cat = Catalogue::new(policy.schema.clone()).map_err(|_| PreviewError::InvalidSchema)?;
+    let cat = policy.catalogue()?;
     let mut meter = meter_for(budget.max_steps as u64);
     let checked = match check_template(&cat, guard.template.clone(), &mut meter) {
         Ok(Run::Finished(c)) => c,
@@ -962,19 +1416,12 @@ fn guard_expansion(
         &mut meter,
     )
     .map_err(|_| denied("guard"))?;
-    let program = policy.digest()?;
     let at = Scoped {
         at: At {
             pin: request.base,
             logical: parent_digest,
         },
-        ids: WorldIds {
-            schema: cat.digest(),
-            policy: program,
-            program,
-            profile: doc_digest(&ReplayProfile::BETA1)
-                .map_err(|e| PreviewError::Document(e.to_string()))?,
-        },
+        ids: policy.world_ids()?,
     };
     let rules = match instantiate_detailed(
         &at,
@@ -1161,17 +1608,10 @@ fn derive_with(
 ) -> Result<Derived, PreviewError> {
     let issuing = issuing(mode, request)?;
     let schema = &policy.schema;
-    let cat = Catalogue::new(schema.clone()).map_err(|_| PreviewError::InvalidSchema)?;
-    let policy_digest = policy.digest()?;
+    let cat = policy.catalogue()?;
     let ctx = Ctx {
         policy,
-        ids: WorldIds {
-            schema: schema.digest()?,
-            policy: policy_digest,
-            program: policy_digest,
-            profile: doc_digest(&ReplayProfile::BETA1)
-                .map_err(|e| PreviewError::Document(e.to_string()))?,
-        },
+        ids: policy.world_ids()?,
         request,
         request_digest: request.digest()?,
         parent_digest: result_digest(&parent, schema),
@@ -1265,6 +1705,19 @@ fn derive_with(
     for rows in &results {
         check_denials(policy, &cat, rows, budget)?;
     }
+    check_immutable_fields(policy, &ctx.parent, &results, budget)?;
+    check_successors(
+        policy,
+        &cat,
+        &StepSnapshots {
+            parent: &ctx.parent,
+            rows: &results,
+            changes: &step_changes,
+        },
+        &final_rows,
+        &net_changes,
+        budget,
+    )?;
 
     let mut sites = Vec::new();
     let mut before_rows = &ctx.parent;
@@ -1538,7 +1991,7 @@ fn check_finish(
     rows: &Rows,
     rows_digest: Digest,
 ) -> Result<FinishCheck, PreviewError> {
-    let cat = Catalogue::new(policy.schema.clone()).map_err(|_| PreviewError::InvalidSchema)?;
+    let cat = policy.catalogue()?;
     let mut meter = meter_for(5_000_000);
     let checked = match admit_read_only_spec(&cat, spec.clone(), &mut meter) {
         Ok(Run::Finished(c)) => c,
@@ -1547,14 +2000,8 @@ fn check_finish(
     goal_constraints
         .check_typed(&cat)
         .map_err(|_| PreviewError::InvalidRecord)?;
-    let program = policy.digest()?;
-    let ids = WorldIds {
-        schema: cat.digest(),
-        policy: program,
-        program,
-        profile: doc_digest(&ReplayProfile::BETA1)
-            .map_err(|e| PreviewError::Document(e.to_string()))?,
-    };
+    let mut ids = policy.world_ids()?;
+    ids.schema = cat.digest();
     let pin = Pin {
         manifest_digest: request.base.manifest_digest,
         revision_seq: request.base.revision_seq + 1,
@@ -2584,13 +3031,7 @@ fn finish_run(
     let slot = ViolationSlot::default();
     let ctx = Ctx {
         policy: &policy,
-        ids: WorldIds {
-            schema: policy.schema.digest()?,
-            policy: program,
-            program,
-            profile: doc_digest(&ReplayProfile::BETA1)
-                .map_err(|e| PreviewError::Document(e.to_string()))?,
-        },
+        ids: policy.world_ids()?,
         request: &request,
         // The binding's request is the finish intent, never a synthetic
         // empty request shared by every goal.

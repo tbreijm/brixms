@@ -259,6 +259,12 @@ fn gated(ty: AttrType, scalar: GateScalar) -> Schema {
 
 #[test]
 fn gate_binding_must_match_declared_attribute_type_at_init() {
+    use brix_kb::world::transition_preview::proof_gate::decision::{
+        profile_ref, DecisionInput, DecisionRequirement,
+    };
+    use brix_kb::world::transition_preview::proof_gate::ProofGateRole;
+    use brix_kb::world::transition_preview::proof_publication::v2 as proof;
+
     for (ty, scalar) in [
         (AttrType::Str, GateScalar::Int),
         (AttrType::Int, GateScalar::Str),
@@ -276,21 +282,119 @@ fn gate_binding_must_match_declared_attribute_type_at_init() {
         );
     }
     let dir = TestDir::new();
-    init(
-        &dir.world(),
-        "typed",
-        &gated(AttrType::Int, GateScalar::Int),
-    )
-    .unwrap();
+    assert!(matches!(
+        init(
+            &dir.world(),
+            "typed",
+            &gated(AttrType::Int, GateScalar::Int)
+        ),
+        Err(PreviewError::PolicyDenied {
+            change: "managed_policy_required",
+            ..
+        })
+    ));
+
+    let policy = proof::ProofPolicyV2::new(
+        schema_with(AttrType::Int),
+        BTreeMap::from([(
+            "items".into(),
+            proof::RelationActions {
+                add: proof::Grant::Permit,
+                remove: proof::Grant::RequireProof,
+                update: proof::Grant::Deny,
+            },
+        )]),
+        BTreeMap::from([(
+            "stock_gate".into(),
+            proof::GateV2::decision(
+                proof::GateOn::Row {
+                    relation: "items".into(),
+                    change: proof::Change::Remove,
+                },
+                ProofGateRole::Authorization,
+                DecisionRequirement {
+                    source: POLICY.into(),
+                    inputs: BTreeMap::from([(
+                        "stock".into(),
+                        DecisionInput {
+                            read: GateSource::Fixed {
+                                row: id("a"),
+                                field: "v".into(),
+                            },
+                            ty: AttrType::Int,
+                        },
+                    )]),
+                    profile: profile_ref(),
+                },
+            ),
+        )]),
+        Vec::new(),
+    );
+    let managed = TestDir::new();
+    proof::init(&managed.world(), "typed", &policy).unwrap();
 }
 
 #[test]
-fn date_attribute_binds_to_a_str_gate_scalar() {
+fn date_attribute_binds_to_a_date_decision_input_and_refuses_legacy_gated_init() {
+    use brix_kb::world::transition_preview::proof_gate::decision::{
+        profile_ref, DecisionInput, DecisionRequirement,
+    };
+    use brix_kb::world::transition_preview::proof_gate::ProofGateRole;
+    use brix_kb::world::transition_preview::proof_publication::v2 as proof;
+
     let mut schema = gated(AttrType::Date, GateScalar::Str);
     schema.gates.get_mut("stock_gate").unwrap().source = "input stock: Str\n\
          propose allow() priority 10 when true = true\n\
          commit gate from (allow)\n"
         .into();
     let dir = TestDir::new();
-    init(&dir.world(), "typed", &schema).unwrap();
+    assert!(matches!(
+        init(&dir.world(), "typed", &schema),
+        Err(PreviewError::PolicyDenied {
+            change: "managed_policy_required",
+            ..
+        })
+    ));
+
+    let policy = proof::ProofPolicyV2::new(
+        schema_with(AttrType::Date),
+        BTreeMap::from([(
+            "items".into(),
+            proof::RelationActions {
+                add: proof::Grant::Permit,
+                remove: proof::Grant::RequireProof,
+                update: proof::Grant::Deny,
+            },
+        )]),
+        BTreeMap::from([(
+            "stock_gate".into(),
+            proof::GateV2::decision(
+                proof::GateOn::Row {
+                    relation: "items".into(),
+                    change: proof::Change::Remove,
+                },
+                ProofGateRole::Authorization,
+                DecisionRequirement {
+                    source: "input stock: Date\n\
+                             propose allow() priority 10 when true = true\n\
+                             commit gate from (allow)\n"
+                        .into(),
+                    inputs: BTreeMap::from([(
+                        "stock".into(),
+                        DecisionInput {
+                            read: GateSource::Fixed {
+                                row: id("a"),
+                                field: "v".into(),
+                            },
+                            ty: AttrType::Date,
+                        },
+                    )]),
+                    profile: profile_ref(),
+                },
+            ),
+        )]),
+        Vec::new(),
+    );
+    let managed = TestDir::new();
+    proof::init(&managed.world(), "typed", &policy).unwrap();
 }

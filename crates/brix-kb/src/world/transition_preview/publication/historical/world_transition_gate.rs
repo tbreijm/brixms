@@ -1,10 +1,10 @@
 //! Decision gates on checked world transitions: allow, deny, inconclusive,
 //! trigger scope, snapshot choice, policy pinning, and policy validation.
 
-use brix_kb::world::transition_preview::{
-    apply, current_base, init, preview, verify, AttrType, Base, DecisionGate, GateInput,
-    GateReport, GateScalar, GateSnapshot, GateSource, GateTrigger, Preview, PreviewError, Relation,
-    RowId, Rows, Rule, Schema, Violation,
+use super::{apply, init, preview, verify};
+use crate::world::transition_preview::{
+    current_base, AttrType, Base, DecisionGate, GateInput, GateReport, GateScalar, GateSnapshot,
+    GateSource, GateTrigger, Preview, PreviewError, Relation, RowId, Rows, Rule, Schema, Violation,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;

@@ -11,13 +11,14 @@
 //!   result           H = D u (R \ K), re-checked for totality and equations
 //! and the delta (removed = L \ K, added = R \ K).
 
-use brix_canon::Digest;
-use brix_kb::world::transition_preview::{
-    apply, current_base, init, preview, verify, AttrType, Base, DecisionGate, GateInput,
-    GateScalar, GateSnapshot, GateSource, GateTrigger, PathEquation, Preview, PreviewError,
-    Relation, RowId, Rows, Rule, Schema, Violation,
+use super::{apply, init, preview, verify};
+use crate::world::transition_preview::{
+    current_base, AttrType, Base, DecisionGate, GateInput, GateScalar, GateSnapshot, GateSource,
+    GateTrigger, PathEquation, Preview, PreviewError, Relation, RowId, Rows, Rule, Schema,
+    Violation,
 };
-use brix_kb::world::{TupleRecord, WorldBatchOp, WorldKey};
+use crate::world::{TupleRecord, WorldBatchOp, WorldKey};
+use brix_canon::Digest;
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestCaseError, TestRunner};
 use std::collections::{BTreeMap, BTreeSet};

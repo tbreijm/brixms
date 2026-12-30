@@ -1,48 +1,51 @@
-//! Standing policy claims of a managed proof world: the propositions its
-//! pinned policy requires of EVERY published result, so each has a truth value
-//! at any published pin.
-//!
-//! Covered: `EveryUnit` Integrity gates with a `KernelHolds` requirement, and
-//! the policy denials. Every other gate and every guard judges a change or a
-//! finish; each is named as an uncovered scope. A value from this evaluator is
-//! never a destination grade.
+//! Evaluate state-only proof gates and denials against one authenticated pin.
+//! Authorization asks whether this pin can serve as a parent. Finish gates
+//! ask whether the pin meets the final integrity requirement. Neither claim
+//! proves an edge. Row triggers and template guards require an actual change.
 use super::super::categorical::{
     check_pattern, find, Catalogue, CheckedPattern, Instance, PinnedStore,
 };
 use super::super::transition_contract::{
-    DepError, Engine, Matches, Meter, MeterLimits, Mode, Query, ReadMode, Require, Run, WorldIds, D,
+    DepError, Engine, Limit, Matches, Meter, MeterLimits, Mode, Query, ReadMode, Require, Run,
+    WorldIds, D,
+};
+use super::super::transition_preview::proof_gate::decision::{
+    self, DecisionInputs, DecisionRequirement,
 };
 use super::super::transition_preview::proof_gate::instantiate::{
-    formula_digest, judge_traced, FormulaInput, GateRead, Tweak,
+    formula_digest, judge_traced_capped, FormulaInput, GateRead, Tweak,
 };
 use super::super::transition_preview::proof_gate::prop::{Formula, ProofLimits};
 use super::super::transition_preview::proof_gate::wire::{GateBinding, Site};
 use super::super::transition_preview::proof_gate::ProofGateRole;
 use super::super::transition_preview::proof_publication::v2::{GateOn, ProofPolicyV2, Requirement};
 use super::super::transition_preview::proof_publication::{load_any, AnyPolicy};
-use super::super::transition_preview::{result_digest, Base, PreviewError, Rows, Schema};
+use super::super::transition_preview::{
+    result_digest, Base, GateSource, PreviewError, Rows, Schema,
+};
 use super::classify::{
     ClaimEvaluator, ClaimKey, ClaimKind, DepIdentity, Evaluated, Extractors, ReadView,
 };
-use brix_canon::{CanonWriter, Domain};
-use brix_kernel::Budget;
+use brix_canon::{CanonWriter, Digest, Domain};
 use std::collections::{BTreeMap, BTreeSet};
 
 const EVALUATOR_TAG: &str = "brix.world.standing-claim-evaluator@1";
 const VALUE_TAG: &str = "brix.world.standing-claim-value@1";
-const STEPS: usize = 5_000_000;
-const DEPTH: usize = 64;
+const DECISION_GATE_TAG: &str = "brix.world.gate-decision@1";
 
-struct Gate {
-    formula: Formula,
-    limits: ProofLimits,
+enum StandingGate {
+    Kernel {
+        formula: Formula,
+        limits: ProofLimits,
+    },
+    Decision(DecisionRequirement),
 }
 
 struct Standing {
-    policy: D,
+    ids: WorldIds,
     schema: Schema,
     catalogue: Catalogue,
-    gates: BTreeMap<ClaimKey, (String, Gate)>,
+    gates: BTreeMap<ClaimKey, (String, ProofGateRole, Site, StandingGate)>,
     denials: BTreeMap<ClaimKey, CheckedPattern>,
     uncovered: BTreeSet<String>,
 }
@@ -62,30 +65,46 @@ fn invalid(e: impl std::fmt::Display) -> DepError {
     }
 }
 
-fn meter() -> Meter {
-    let work = STEPS as u64;
+fn decision_digest(req: &DecisionRequirement) -> Result<Digest, DepError> {
+    let bytes = serde_json::to_vec(req).map_err(invalid)?;
+    let mut writer = CanonWriter::new();
+    writer.write_tag(DECISION_GATE_TAG);
+    writer.write_bytes(&bytes);
+    Ok(writer.digest(Domain::Value))
+}
+
+fn generous_meter() -> Meter {
     Meter::new(MeterLimits {
-        work,
+        work: 50_000_000,
         bytes: 1 << 26,
-        firings: work,
-        unions: work,
+        firings: 5_000_000,
+        unions: 5_000_000,
         rows: 1 << 20,
         nulls: 1 << 16,
         depth: 256,
-        matches: work,
-        attempts: work,
+        matches: 5_000_000,
+        attempts: 5_000_000,
     })
 }
 
 impl Standing {
-    fn new(
-        policy: D,
+    fn new_metered(
+        ids: WorldIds,
         catalogue: &Catalogue,
         schema: &Schema,
         v2: Option<&ProofPolicyV2>,
-    ) -> Result<Self, DepError> {
+        meter: &mut Meter,
+    ) -> Result<Run<Self>, DepError> {
+        // Account for registry entries before copying or hashing them. Denial
+        // pattern checking and later claim evaluation spend additional work.
+        if let Some(policy) = v2 {
+            let entries = policy.gates.len() + policy.guards.len() + policy.denials.len();
+            if let Err(limit) = meter.charge(Limit::Work, entries as u64) {
+                return super::delta::unfinished(limit);
+            }
+        }
         let mut out = Standing {
-            policy,
+            ids,
             schema: schema.clone(),
             catalogue: catalogue.clone(),
             gates: BTreeMap::new(),
@@ -94,13 +113,17 @@ impl Standing {
         };
         let Some(v2) = v2 else {
             out.uncovered.insert("uncovered_policy_v1_gates".into());
-            return Ok(out);
+            return Ok(Run::Finished(out));
         };
         for (name, gate) in &v2.gates {
-            match (&gate.on, gate.role, &gate.requirement) {
+            let site = if matches!(gate.on, GateOn::FinishIntegrity) {
+                Site::Finish
+            } else {
+                Site::Net
+            };
+            match (&gate.on, &gate.requirement) {
                 (
-                    GateOn::EveryUnit,
-                    ProofGateRole::Integrity,
+                    GateOn::EveryUnit | GateOn::FinishIntegrity,
                     Requirement::KernelHolds { prop, limits },
                 ) => {
                     let params = formula_digest(prop).map_err(invalid)?;
@@ -108,10 +131,24 @@ impl Standing {
                         key(format!("gate/{name}"), params),
                         (
                             name.clone(),
-                            Gate {
+                            gate.role,
+                            site,
+                            StandingGate::Kernel {
                                 formula: prop.clone(),
                                 limits: *limits,
                             },
+                        ),
+                    );
+                }
+                (GateOn::EveryUnit | GateOn::FinishIntegrity, Requirement::DecisionAllows(req)) => {
+                    let params = decision_digest(req)?;
+                    out.gates.insert(
+                        key(format!("gate/{name}"), params),
+                        (
+                            name.clone(),
+                            gate.role,
+                            site,
+                            StandingGate::Decision(req.clone()),
                         ),
                     );
                 }
@@ -121,11 +158,9 @@ impl Standing {
             }
         }
         for pattern in &v2.denials {
-            let checked = match check_pattern(catalogue, pattern.clone(), &mut meter()) {
+            let checked = match check_pattern(catalogue, pattern.clone(), meter) {
                 Ok(Run::Finished(c)) => c,
-                Ok(Run::Unfinished(_)) => {
-                    return Err(invalid("denial exceeds the check allowance"))
-                }
+                Ok(Run::Unfinished(stop)) => return Ok(Run::Unfinished(stop)),
                 Err(e) => return Err(invalid(format!("{e:?}"))),
             };
             let digest = checked.digest();
@@ -141,7 +176,7 @@ impl Standing {
         if v2.gates.is_empty() && v2.denials.is_empty() {
             out.uncovered.insert("empty_claim_registry".into());
         }
-        Ok(out)
+        Ok(Run::Finished(out))
     }
 
     fn value(&self, key: &ClaimKey, holds: bool) -> Evaluated {
@@ -158,79 +193,137 @@ impl Standing {
         }
     }
 
-    fn gate(&self, key: &ClaimKey, name: &str, gate: &Gate, view: &mut ReadView<'_>) -> Evaluated {
-        let rows = view.rows();
-        // The judgment is used for its polarity only, so the binding names no
-        // unit: a standing claim has none.
+    fn standing_binding(
+        &self,
+        key: &ClaimKey,
+        name: &str,
+        role: ProofGateRole,
+        site: Site,
+        rows: &Rows,
+    ) -> GateBinding {
         let none = D::from_bytes([0; 32]);
         let judged_rows = result_digest(rows, &self.schema);
-        let binding = GateBinding {
-            ids: WorldIds {
-                schema: self.catalogue.digest(),
-                policy: self.policy,
-                program: self.policy,
-                profile: none,
-            },
+        GateBinding {
+            ids: self.ids,
             parent: Base {
                 manifest_digest: none,
                 revision_seq: 0,
                 revision_digest: none,
             },
             request: none,
-            site: Site::Net,
+            site,
             site_before: judged_rows,
             site_after: judged_rows,
             unit_result: judged_rows,
             action: None,
             subject: None,
             gate: name.to_owned(),
-            role: ProofGateRole::Integrity,
+            role,
             gate_program: key.params,
-        };
-        let input = FormulaInput {
-            schema: &self.schema,
-            binding: &binding,
-            formula: &gate.formula,
-            limits: gate.limits,
-            rows,
-        };
-        let mut trace = Vec::new();
-        let judged = judge_traced(
-            &input,
-            &mut Budget::new(STEPS, DEPTH),
-            &Tweak::default(),
-            &mut trace,
-        );
-        for read in trace {
-            match read {
-                GateRead::Lookup { row, .. } => {
-                    view.get(&row.relation, &row.key);
-                }
-                GateRead::All { relation } => {
-                    view.scan(&relation, ReadMode::Aggregate);
-                }
-                GateRead::Incoming {
-                    relation,
-                    arrow,
-                    key,
-                } => {
-                    view.incoming(&relation, &arrow, &key, ReadMode::Aggregate);
-                }
-            }
-        }
-        match judged {
-            Ok(j) => self.value(key, j.holds()),
-            Err(PreviewError::GateInconclusive { reason, .. }) => Evaluated::Failed(reason),
-            Err(e) => Evaluated::Failed(e.to_string()),
         }
     }
 
-    fn denial(
+    fn gate_metered(
+        &self,
+        key: &ClaimKey,
+        entry: &(String, ProofGateRole, Site, StandingGate),
+        view: &mut ReadView<'_>,
+        meter: &mut Meter,
+    ) -> Result<Evaluated, Limit> {
+        meter.charge(Limit::Work, 1)?;
+        let rows = view.rows();
+        let (name, role, site, gate) = entry;
+        let binding = self.standing_binding(key, name, *role, site.clone(), rows);
+        match gate {
+            StandingGate::Kernel { formula, limits } => {
+                let remaining_work = meter.limits().work.saturating_sub(meter.used().work);
+                let mut kb = meter.kernel_budget();
+                let input = FormulaInput {
+                    schema: &self.schema,
+                    binding: &binding,
+                    formula,
+                    limits: *limits,
+                    rows,
+                };
+                let mut trace = Vec::new();
+                let judged = judge_traced_capped(
+                    &input,
+                    &mut kb,
+                    remaining_work,
+                    &Tweak::default(),
+                    &mut trace,
+                );
+                meter.restore_kernel_budget(kb);
+                for read in trace {
+                    match read {
+                        GateRead::Lookup { row, .. } => {
+                            view.get(&row.relation, &row.key);
+                        }
+                        GateRead::All { relation } => {
+                            view.scan(&relation, ReadMode::Aggregate);
+                        }
+                        GateRead::Incoming {
+                            relation,
+                            arrow,
+                            key,
+                        } => {
+                            view.incoming(&relation, &arrow, &key, ReadMode::Aggregate);
+                        }
+                    }
+                }
+                match judged {
+                    Ok((j, used_work)) => {
+                        meter.charge(Limit::Work, used_work)?;
+                        Ok(self.value(key, j.holds()))
+                    }
+                    Err(PreviewError::BudgetExceeded) => Err(Limit::Work),
+                    Err(PreviewError::GateInconclusive { reason, .. }) => {
+                        Ok(Evaluated::Failed(reason))
+                    }
+                    Err(e) => Ok(Evaluated::Failed(e.to_string())),
+                }
+            }
+            StandingGate::Decision(req) => {
+                for input in req.inputs.values() {
+                    meter.charge(Limit::Work, 1)?;
+                    if let GateSource::Fixed { row, .. } = &input.read {
+                        if view.get(&row.relation, &row.key).is_none() {
+                            break;
+                        }
+                    }
+                }
+                meter.charge(Limit::Work, decision::judgment_cost(req, rows) as u64)?;
+                let mut kb = meter.kernel_budget();
+                let judged = decision::judge(
+                    &DecisionInputs {
+                        schema: &self.schema,
+                        binding: &binding,
+                        requirement: req,
+                        rows,
+                    },
+                    &mut kb,
+                );
+                meter.restore_kernel_budget(kb);
+                match judged {
+                    Ok(j) => Ok(self.value(key, j.proof.allowed)),
+                    Err(PreviewError::BudgetExceeded) => Err(Limit::Work),
+                    Err(PreviewError::GateInconclusive { reason, .. }) => {
+                        Ok(Evaluated::Failed(reason))
+                    }
+                    Err(e) => Ok(Evaluated::Failed(e.to_string())),
+                }
+            }
+        }
+    }
+
+    fn denial_metered(
         &self,
         key: &ClaimKey,
         pattern: &CheckedPattern,
         view: &mut ReadView<'_>,
-    ) -> Evaluated {
+        meter: &mut Meter,
+    ) -> Result<Evaluated, Limit> {
+        meter.charge(Limit::Work, 1)?;
         // Every relation the pattern ranges over: an insert in any of them
         // could create a match.
         let relations: BTreeSet<&str> = pattern
@@ -243,20 +336,20 @@ impl Standing {
             view.scan(relation, ReadMode::Negative);
         }
         let Ok(instance) = Instance::from_rows(&self.catalogue, view.rows()) else {
-            return Evaluated::Failed("rows do not form an instance".into());
+            return Ok(Evaluated::Failed("rows do not form an instance".into()));
         };
         let query = Query {
             mode: Mode::Arbitrary,
             require: Require::Absent,
             seed: BTreeMap::new(),
         };
-        match find(&instance, pattern, &query, Engine::Scan, &mut meter()) {
+        match find(&instance, pattern, &query, Engine::Scan, meter) {
             Ok(found) => match found.result {
-                Run::Finished(Matches::NoMatch) => self.value(key, true),
-                Run::Finished(_) => self.value(key, false),
-                Run::Unfinished(_) => Evaluated::Failed("denial search limit".into()),
+                Run::Finished(Matches::NoMatch) => Ok(self.value(key, true)),
+                Run::Finished(_) => Ok(self.value(key, false)),
+                Run::Unfinished(stop) => Err(stop.limit),
             },
-            Err(e) => Evaluated::Failed(format!("denial search: {e:?}")),
+            Err(e) => Ok(Evaluated::Failed(format!("denial search: {e:?}"))),
         }
     }
 }
@@ -268,7 +361,7 @@ impl ClaimEvaluator for Standing {
     fn identity(&self) -> D {
         let mut w = CanonWriter::new();
         w.write_tag(EVALUATOR_TAG);
-        w.write_str(&self.policy.to_hex());
+        w.write_str(&self.ids.policy.to_hex());
         w.digest(Domain::Value)
     }
     fn enumerate(&self, _rows: &Rows) -> Option<Vec<ClaimKey>> {
@@ -287,12 +380,24 @@ impl ClaimEvaluator for Standing {
         false
     }
     fn evaluate(&self, key: &ClaimKey, view: &mut ReadView<'_>) -> Evaluated {
-        if let Some((name, gate)) = self.gates.get(key) {
-            self.gate(key, name, gate, view)
+        let mut meter = generous_meter();
+        match self.evaluate_metered(key, view, &mut meter) {
+            Ok(v) => v,
+            Err(limit) => Evaluated::Failed(format!("standing claim limit: {limit:?}")),
+        }
+    }
+    fn evaluate_metered(
+        &self,
+        key: &ClaimKey,
+        view: &mut ReadView<'_>,
+        meter: &mut Meter,
+    ) -> Result<Evaluated, Limit> {
+        if let Some(entry) = self.gates.get(key) {
+            self.gate_metered(key, entry, view, meter)
         } else if let Some(pattern) = self.denials.get(key) {
-            self.denial(key, pattern, view)
+            self.denial_metered(key, pattern, view, meter)
         } else {
-            Evaluated::Failed("unknown standing claim".into())
+            Ok(Evaluated::Failed("unknown standing claim".into()))
         }
     }
     fn idents(&self) -> Vec<DepIdentity> {
@@ -300,7 +405,7 @@ impl ClaimEvaluator for Standing {
             DepIdentity {
                 dimension: "policy".into(),
                 name: "policy".into(),
-                value: self.policy,
+                value: self.ids.policy,
             },
             DepIdentity {
                 dimension: "evaluator".into(),
@@ -312,25 +417,40 @@ impl ClaimEvaluator for Standing {
 }
 
 impl Extractors {
+    /// Metered registry construction from the authenticated policy of `store`.
+    pub fn for_world_metered(
+        store: &PinnedStore,
+        meter: &mut Meter,
+    ) -> Result<Run<Self>, DepError> {
+        let mut out = Extractors::new();
+        let Some(world) = store.proof_world() else {
+            return Ok(Run::Finished(out));
+        };
+        let loaded = load_any(world).map_err(invalid)?;
+        let ids = store
+            .attested_ids()
+            .ok_or_else(|| invalid("missing world identities"))?;
+        let v2 = match &loaded {
+            AnyPolicy::V2(p) => Some(p.as_ref()),
+            AnyPolicy::V1(_) => None,
+        };
+        match Standing::new_metered(ids, store.catalogue(), loaded.schema(), v2, meter)? {
+            Run::Finished(s) => {
+                out.register(Box::new(s));
+                Ok(Run::Finished(out))
+            }
+            Run::Unfinished(stop) => Ok(Run::Unfinished(stop)),
+        }
+    }
+
     /// The trusted evaluators of the world behind `store`, built only from its
     /// authenticated policy. A store that is not a managed proof world has
     /// none.
     pub fn for_world(store: &PinnedStore) -> Result<Self, DepError> {
-        let mut out = Extractors::new();
-        let Some(world) = store.proof_world() else {
-            return Ok(out);
-        };
-        let loaded = load_any(world).map_err(invalid)?;
-        let v2 = match &loaded {
-            AnyPolicy::V2(p) => Some(p),
-            AnyPolicy::V1(_) => None,
-        };
-        out.register(Box::new(Standing::new(
-            world.manifest().program_digest,
-            store.catalogue(),
-            loaded.schema(),
-            v2,
-        )?));
-        Ok(out)
+        let mut meter = generous_meter();
+        match Self::for_world_metered(store, &mut meter)? {
+            Run::Finished(out) => Ok(out),
+            Run::Unfinished(_) => Err(invalid("policy exceeds the check allowance")),
+        }
     }
 }

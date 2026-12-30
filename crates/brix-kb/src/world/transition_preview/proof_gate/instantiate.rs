@@ -668,10 +668,24 @@ pub fn judge_traced(
     tweak: &Tweak,
     trace: &mut Vec<GateRead>,
 ) -> Result<Judged, PreviewError> {
+    judge_traced_capped(input, meter, u64::MAX, tweak, trace).map(|(j, _)| j)
+}
+
+/// [`judge_traced`] with an explicit F0 grounding-work cap (`max_ground_work`).
+/// Returns `(judged, ground_work_used)` so standing-claim evaluation can bound
+/// and charge per-node / per-row formula evaluation against the shared `Meter`.
+pub fn judge_traced_capped(
+    input: &FormulaInput<'_>,
+    meter: &mut Budget,
+    max_ground_work: u64,
+    tweak: &Tweak,
+    trace: &mut Vec<GateRead>,
+) -> Result<(Judged, u64), PreviewError> {
     let binding = input.binding;
     if formula_digest(input.formula)? != binding.gate_program {
         return Err(PreviewError::InvalidRecord);
     }
+    let initial_allowance = (meter.max_steps as u64).min(max_ground_work);
     let mut eval = Eval {
         input,
         env: Vec::new(),
@@ -681,7 +695,7 @@ pub fn judge_traced(
         extents: 0,
         reads: CanonWriter::new(),
         trace: Vec::new(),
-        allowance: meter.max_steps as u64,
+        allowance: initial_allowance,
     };
     eval.reads.write_tag("brix.world.gate-reads@1");
     let grounded = eval.ground(input.formula, 0);
@@ -697,7 +711,7 @@ pub fn judge_traced(
         }
         Err(Fail::Interrupted) => return Err(PreviewError::BudgetExceeded),
     };
-    let used = meter.max_steps as u64 - eval.allowance;
+    let used = initial_allowance - eval.allowance;
     let footprint = eval.reads.digest(Domain::Value);
     let prop = if node.holds { &node.pos } else { &node.dual };
     let steps = (term_nodes(&node.term) * 4).saturating_add(used);
@@ -762,37 +776,40 @@ pub fn judge_traced(
     };
     let holds = node.holds;
     let context_id = model.id().digest();
-    Ok(Judged {
-        proof: KernelProof {
-            binding: binding_digest(context_binding),
-            context: Ref {
-                format: CONTEXT_FORMAT.into(),
-                digest: context_id,
+    Ok((
+        Judged {
+            proof: KernelProof {
+                binding: binding_digest(context_binding),
+                context: Ref {
+                    format: CONTEXT_FORMAT.into(),
+                    digest: context_id,
+                },
+                context_id,
+                proposition_id: prop.proposition_id().digest(),
+                polarity: if holds {
+                    Polarity::Holds
+                } else {
+                    Polarity::DualHolds
+                },
+                grade: holds.then(|| GRADE.to_owned()),
+                trusted_components: TRUSTED.iter().map(|s| (*s).to_owned()).collect(),
+                term_hex: WorldKey::new(term.canon_bytes()).to_hex(),
+                verifier: certificate.verifier.digest(),
+                certificate: certificate.certificate_id.digest(),
             },
-            context_id,
-            proposition_id: prop.proposition_id().digest(),
-            polarity: if holds {
-                Polarity::Holds
-            } else {
-                Polarity::DualHolds
+            locus: Locus {
+                side: side_of(binding.role),
+                parent: binding.parent,
+                rows: result_digest(input.rows, input.schema),
             },
-            grade: holds.then(|| GRADE.to_owned()),
-            trusted_components: TRUSTED.iter().map(|s| (*s).to_owned()).collect(),
-            term_hex: WorldKey::new(term.canon_bytes()).to_hex(),
-            verifier: certificate.verifier.digest(),
-            certificate: certificate.certificate_id.digest(),
+            reads: Reads {
+                footprint,
+                extents: eval.extents,
+                lookups: eval.lookups,
+            },
         },
-        locus: Locus {
-            side: side_of(binding.role),
-            parent: binding.parent,
-            rows: result_digest(input.rows, input.schema),
-        },
-        reads: Reads {
-            footprint,
-            extents: eval.extents,
-            lookups: eval.lookups,
-        },
-    })
+        used,
+    ))
 }
 
 /// Re-derive the judgment and require the retained evidence to equal it.

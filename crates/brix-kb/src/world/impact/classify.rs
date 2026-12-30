@@ -5,8 +5,8 @@
 //! independent extractor and requires exact equality before a record can
 //! contribute a `Stable` verdict here.
 use super::super::transition_contract::{
-    canonical_json, digest_hex, pin_strict, wire_set_members, Extent, Id, InputError, Map, Pin,
-    Point, ReadMode, Ref, WireDoc, D,
+    canonical_json, digest_hex, pin_strict, wire_set_members, Extent, Id, InputError, Limit, Map,
+    Meter, MeterLimits, Pin, Point, ReadMode, Ref, WireDoc, D,
 };
 use super::super::transition_preview::Rows;
 use super::delta::VerifiedDelta;
@@ -307,6 +307,16 @@ pub trait ClaimEvaluator {
         true
     }
     fn evaluate(&self, key: &ClaimKey, view: &mut ReadView<'_>) -> Evaluated;
+    /// Metered evaluation charging the shared F0 `Meter` before/during work.
+    fn evaluate_metered(
+        &self,
+        key: &ClaimKey,
+        view: &mut ReadView<'_>,
+        meter: &mut Meter,
+    ) -> Result<Evaluated, Limit> {
+        meter.charge(Limit::Work, 1)?;
+        Ok(self.evaluate(key, view))
+    }
     /// Identity coordinates the evaluation depends on (program, policy...).
     fn idents(&self) -> Vec<DepIdentity> {
         Vec::new()
@@ -355,17 +365,19 @@ pub fn subject_of(key: &ClaimKey, at: &Point, target: &D) -> D {
     w.digest(Domain::Value)
 }
 
-/// Run the evaluator for `key` at `rows` and build its footprint. `None` when
-/// no evaluator is registered for the kind.
-pub fn extract(
+/// Run the evaluator for `key` at `rows` and build its footprint, charging `meter`.
+pub fn extract_metered(
     ex: &Extractors,
     key: &ClaimKey,
     rows: &Rows,
     at: &Point,
-) -> Option<(Evaluated, Deps)> {
-    let e = ex.for_kind(key.kind)?;
+    meter: &mut Meter,
+) -> Result<Option<(Evaluated, Deps)>, Limit> {
+    let Some(e) = ex.for_kind(key.kind) else {
+        return Ok(None);
+    };
     let mut view = ReadView::new(rows, at.clone());
-    let out = e.evaluate(key, &mut view);
+    let out = e.evaluate_metered(key, &mut view, meter)?;
     let mut gaps = view.gaps;
     if !e.exhaustive() {
         gaps.push("extractor_not_exhaustive".into());
@@ -388,7 +400,31 @@ pub fn extract(
         gaps,
     };
     deps.normalize();
-    Some((out, deps))
+    Ok(Some((out, deps)))
+}
+
+/// Run the evaluator for `key` at `rows` and build its footprint. `None` when
+/// no evaluator is registered for the kind.
+pub fn extract(
+    ex: &Extractors,
+    key: &ClaimKey,
+    rows: &Rows,
+    at: &Point,
+) -> Option<(Evaluated, Deps)> {
+    let mut meter = Meter::new(MeterLimits {
+        work: u64::MAX / 2,
+        bytes: u64::MAX / 2,
+        firings: u64::MAX / 2,
+        unions: u64::MAX / 2,
+        rows: u64::MAX / 2,
+        nulls: u64::MAX / 2,
+        depth: u32::MAX / 2,
+        matches: u64::MAX / 2,
+        attempts: u64::MAX / 2,
+    });
+    extract_metered(ex, key, rows, at, &mut meter)
+        .ok()
+        .flatten()
 }
 
 // ---------------------------------------------------------------------------

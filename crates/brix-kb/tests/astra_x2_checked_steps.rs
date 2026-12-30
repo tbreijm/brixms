@@ -4,6 +4,12 @@ use brix_kb::world::categorical::{apply_rule2, independent, scan_at, Catalogue, 
 use brix_kb::world::transition_contract as tc;
 use brix_kb::world::transition_preview as p;
 use brix_kb::world::{RelationDecl, WorldManifest, WorldSession};
+use brix_kernel::Budget;
+use p::proof_gate::{
+    decision::{profile_ref, DecisionInput, DecisionRequirement},
+    ProofGateRole,
+};
+use p::proof_publication::{self, v2 as proof};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -60,13 +66,23 @@ fn rule2(rule: &p::Rule) -> tc::Rule2 {
     }
 }
 
-fn commit(root: &Path, pin: p::Base, schema: &p::Schema, rule: &p::Rule, key: &str) -> p::Base {
-    let p::Preview::Ready { result_digest, .. } = p::preview(root, pin, schema, rule).unwrap()
-    else {
-        panic!("expected checked preview for {key}")
-    };
-    p::apply(root, pin, schema, rule, key, result_digest).unwrap();
-    p::current_base(root).unwrap()
+fn budget() -> Budget {
+    Budget::new(5_000_000, 64)
+}
+
+fn commit(root: &Path, pin: p::Base, rule: &p::Rule, key: &str) -> p::Base {
+    let request = proof::preview_unit(
+        root,
+        pin,
+        vec![rule.clone()],
+        key,
+        proof::Purpose::Direct,
+        budget(),
+    )
+    .unwrap();
+    let receipt = proof::apply_unit(root, &request, budget()).unwrap();
+    proof_publication::verify(root, &receipt, budget()).unwrap();
+    receipt.child
 }
 
 #[test]
@@ -111,17 +127,60 @@ fn independent_requires_both_orders_to_pass_the_parent_gate() {
     };
 
     let forward = dir.0.join("forward");
-    let pin = p::init(&forward, "forward", &schema).unwrap();
-    let parent = commit(&forward, pin, &schema, &seed, "seed");
-    let child = commit(&forward, parent, &schema, &remove, "remove");
-    commit(&forward, child, &schema, &disable, "disable");
+    assert!(matches!(
+        p::init(&forward, "forward", &schema),
+        Err(p::PreviewError::PolicyDenied {
+            change: "managed_policy_required",
+            ..
+        })
+    ));
+    let mut managed = schema.clone();
+    let legacy = managed.gates.remove("remove_item").unwrap();
+    let gate = proof::GateV2::decision(
+        proof::GateOn::Row {
+            relation: "item".into(),
+            change: proof::Change::Remove,
+        },
+        ProofGateRole::Authorization,
+        DecisionRequirement {
+            source: legacy.source,
+            inputs: BTreeMap::from([(
+                "enabled".into(),
+                DecisionInput {
+                    read: legacy.inputs["enabled"].source.clone(),
+                    ty: p::AttrType::Bool,
+                },
+            )]),
+            profile: profile_ref(),
+        },
+    );
+    let actions = |remove| proof::RelationActions {
+        add: proof::Grant::Permit,
+        remove,
+        update: proof::Grant::Deny,
+    };
+    let policy = proof::ProofPolicyV2::new(
+        managed,
+        BTreeMap::from([
+            ("flag".into(), actions(proof::Grant::Permit)),
+            ("item".into(), actions(proof::Grant::RequireProof)),
+        ]),
+        BTreeMap::from([("remove_item".into(), gate)]),
+        Vec::new(),
+    );
+    let pin = proof::init(&forward, "forward", &policy).unwrap();
+    let parent = commit(&forward, pin, &seed, "seed");
+    let child = commit(&forward, parent, &remove, "remove");
+    commit(&forward, child, &disable, "disable");
 
     let reverse = dir.0.join("reverse");
-    let pin = p::init(&reverse, "reverse", &schema).unwrap();
-    let base = commit(&reverse, pin, &schema, &seed, "seed");
-    let disabled = commit(&reverse, base, &schema, &disable, "disable");
-    assert!(matches!(p::preview(&reverse, disabled, &schema, &remove),
-        Err(p::PreviewError::GateInconclusive { gate, .. }) if gate == "remove_item"));
+    let pin = proof::init(&reverse, "reverse", &policy).unwrap();
+    let base = commit(&reverse, pin, &seed, "seed");
+    let disabled = commit(&reverse, base, &disable, "disable");
+    assert!(
+        matches!(proof::preview_unit(&reverse, disabled, vec![remove.clone()], "remove", proof::Purpose::Direct,budget()),
+        Err(p::PreviewError::GateInconclusive { gate, .. }) if gate == "remove_item")
+    );
     assert_eq!(p::current_base(&reverse).unwrap(), disabled);
 
     let store =
