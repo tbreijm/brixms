@@ -21,6 +21,7 @@ This candidate has passed qualification. It is not released until the owner appr
 - A world no longer slows down with its number of commits. Each commit still writes one pack, and the writer now merges 32 packs of similar size into one when that many have collected. Every node is kept, so history and old revisions read as before. `brix world gc` is still the way to remove what no revision needs. An existing world catches up by one merge for each commit. The pack format is unchanged.
 - `brix world gc` compares every pack index with its pack and looks up the root of every kept revision before it removes anything. It used to take a node that a damaged index or a missing pack hid for garbage, and could remove history that was still intact. It now stops and names the damaged index, which is made again from the pack once it is deleted. The fault is older than Beta 1.
 - `brix world gc` works again on a world whose older history was dropped with `--keep-revisions`. It used to report a missing node there.
+- Checkpoint pins, which are set from Rust, now protect a revision in every case. Two open sessions no longer overwrite each other's pins. `gc` and `compact_history` read the list from disk and stop if it cannot be read, or if the record of a pinned revision is missing. A revision whose history was already dropped can no longer be pinned. These faults are older than Beta 1 too.
 - The Rust functions that count nodes and list packs take into account that another process may have merged the packs. `FileNodeStore::node_count` now returns a `Result`, because a pack that cannot be read used to be left out of the count without a word.
 - Looking up a node in a world with many packs uses one table in memory instead of asking each pack.
 - Stop older programs before Beta 1 commits to a world they have open. An alpha.12 process does not notice that packs were merged and reports a missing file until it opens the world again. The same already applied to `brix world gc`. After that it can read and write the world as before.
@@ -78,9 +79,9 @@ On hold. The go given on 2026-12-31 for commit `d1e1234` was withdrawn when the 
 - Three tests of the independent verifier failed because they looked for the program where it was built. They now look it up when they run.
 - One test with two competing writers accepted only one of the two valid refusals. A commit that waits too long for the lock is refused and publishes nothing.
 
-An independent review of commit `ae85e27` then found three faults: the skipped finish gates, the undecided finish gate reported as blocked, and the loss of history in `brix world gc`. All three are fixed, and each has a test that fails without its fix. The review did not finish. It has yet to cover the planner's shortcuts, tampered records, the lowering change, the latest fixes and the branch as a whole.
+An independent review of commit `ae85e27` then found three faults: the skipped finish gates, the undecided finish gate reported as blocked, and the loss of history in `brix world gc`. All three are fixed, and each has a test that fails without its fix. The review stopped before its end, twice, because a content filter of the service it runs on flagged it. The second part left tests that showed further faults in checkpoint pins, which are fixed too. It gave no verdict on the fixed code, and it did not reach altered records, the lowering change, the latest fixes or the branch as a whole.
 
-A new go needs the rest of that review, all required checks to pass on Linux and the full gate to pass on the final commit.
+A new go needs an answer to that, all required checks to pass on Linux and the full gate to pass on the final commit.
 
 These checks ran on commit `c7af67c` and were not repeated. Later commits change the node store only in how nodes are counted and packs are listed.
 

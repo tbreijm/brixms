@@ -1023,6 +1023,18 @@ impl PinRegistry {
     }
 }
 
+/// The checkpoint pins on disk. Whoever is about to remove history has to know them all, so a
+/// file that cannot be read is an error and not an empty list.
+pub(crate) fn read_pins(paths: &WorldPaths) -> Result<std::collections::BTreeSet<u64>, WorldError> {
+    let file = paths.pins_file();
+    match fs::read(&file) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|e| WorldError::Json(format!("{}: {e}", file.display()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Outcome of a history compaction run.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CompactionReport {
@@ -1853,17 +1865,12 @@ impl WorldSession {
             )
         };
 
-        // Restore persisted checkpoint pins
-        let mut pins = PinRegistry::default();
-        if paths.pins_file().exists() {
-            if let Ok(bytes) = fs::read(paths.pins_file()) {
-                if let Ok(list) = serde_json::from_slice::<Vec<u64>>(&bytes) {
-                    for seq in list {
-                        pins.pin_checkpoint(seq);
-                    }
-                }
-            }
-        }
+        // Restore persisted checkpoint pins. A world whose list is damaged can still be read;
+        // whatever changes pins or removes history reads the list again and stops.
+        let pins = PinRegistry {
+            checkpoint_pins: read_pins(&paths).unwrap_or_default(),
+            ..Default::default()
+        };
 
         let mut session = Self {
             root,
@@ -3333,10 +3340,7 @@ impl WorldSession {
             return Err(WorldError::RevisionNotFound(seq));
         }
         // History a `--keep-revisions` GC dropped is not damage: say so.
-        if seq != 0
-            && seq < super::gc::read_gc_floor(&self.paths)
-            && !self.pins.checkpoint_pins().contains(&seq)
-        {
+        if self.is_compacted(seq) {
             return Err(WorldError::RevisionCompacted(seq));
         }
         let rev = read_revision_file(&self.paths, seq, &self.manifest)?;
@@ -3385,6 +3389,15 @@ impl WorldSession {
         })
     }
 
+    /// Whether a `--keep-revisions` GC dropped what revision `seq` held. Another handle may have
+    /// pinned it since this one was opened.
+    fn is_compacted(&self, seq: u64) -> bool {
+        seq != 0
+            && seq < super::gc::read_gc_floor(&self.paths)
+            && !self.pins.checkpoint_pins().contains(&seq)
+            && !read_pins(&self.paths).is_ok_and(|pins| pins.contains(&seq))
+    }
+
     /// Pin a revision for an active reader, returning an opaque pin handle ID.
     pub fn pin_reader(&mut self, seq: u64) -> Result<u64, WorldError> {
         if seq > self.current_revision || !self.paths.revision_file(seq).exists() {
@@ -3416,24 +3429,45 @@ impl WorldSession {
             return Err(WorldError::ReadOnlySession);
         }
         require_legacy_manifest(&self.paths.world_json())?;
+        // Other handles pin too, and a GC may be running.
+        let _lock = WorldLockGuard::acquire_wait(&self.root, COMMIT_LOCK_WAIT)?;
+        self.pins.checkpoint_pins = read_pins(&self.paths)?;
         if seq > self.current_revision || !self.paths.revision_file(seq).exists() {
             return Err(WorldError::RevisionNotFound(seq));
         }
-        self.pins.pin_checkpoint(seq);
-        self.persist_pins()?;
-        Ok(())
+        if self.is_compacted(seq) {
+            return Err(WorldError::RevisionCompacted(seq));
+        }
+        if !self.pins.checkpoint_pins.insert(seq) {
+            return Ok(());
+        }
+        let saved = self.persist_pins();
+        if saved.is_err() {
+            self.pins.checkpoint_pins.remove(&seq);
+        }
+        saved
     }
 
-    /// Release a checkpoint pin.
+    /// Release a checkpoint pin. False if there was none or it could not be released.
     pub fn unpin_checkpoint(&mut self, seq: u64) -> bool {
         if self.read_only || require_legacy_manifest(&self.paths.world_json()).is_err() {
             return false;
         }
-        let removed = self.pins.unpin_checkpoint(seq);
-        if removed {
-            let _ = self.persist_pins();
+        let Ok(_lock) = WorldLockGuard::acquire_wait(&self.root, COMMIT_LOCK_WAIT) else {
+            return false;
+        };
+        let Ok(pins) = read_pins(&self.paths) else {
+            return false;
+        };
+        self.pins.checkpoint_pins = pins;
+        if !self.pins.unpin_checkpoint(seq) {
+            return false;
         }
-        removed
+        let saved = self.persist_pins().is_ok();
+        if !saved {
+            self.pins.pin_checkpoint(seq);
+        }
+        saved
     }
 
     /// Check whether a revision is currently protected from compaction.
@@ -3463,6 +3497,7 @@ impl WorldSession {
         }
         require_legacy_manifest(&self.paths.world_json())?;
         let _lock = WorldLockGuard::acquire(&self.root)?;
+        self.pins.checkpoint_pins = read_pins(&self.paths)?;
         let mut report = CompactionReport::default();
         let limit = up_to_seq.min(self.current_revision);
 

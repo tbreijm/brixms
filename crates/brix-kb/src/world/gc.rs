@@ -257,11 +257,7 @@ fn collect_roots(root: &Path, paths: &WorldPaths, keep: Option<u64>) -> Result<R
         .next()
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| WorldError::CorruptedHead("invalid HEAD".into()))?;
-    let pinned: std::collections::BTreeSet<u64> = std::fs::read(paths.pins_file())
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Vec<u64>>(&b).ok())
-        .map(|v| v.into_iter().collect())
-        .unwrap_or_default();
+    let pinned = super::session::read_pins(paths)?;
     let floor = read_gc_floor(paths);
     let mut digests = Vec::new();
     let mut trie_roots = Vec::new();
@@ -269,7 +265,7 @@ fn collect_roots(root: &Path, paths: &WorldPaths, keep: Option<u64>) -> Result<R
     for seq in 0..=head {
         let file = paths.revision_file(seq);
         if !file.exists() {
-            if seq == head {
+            if seq == head || pinned.contains(&seq) {
                 return Err(WorldError::RevisionNotFound(seq));
             }
             continue; // compacted history
