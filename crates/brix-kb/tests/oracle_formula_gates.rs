@@ -4,8 +4,8 @@ mod oracle_ops_support;
 use brix_kb::world::transition_contract::{self as tc, Run};
 use brix_kb::world::transition_policy as tp;
 use brix_kb::world::transition_preview::{proof_publication::v2 as proof, RowId, Rows, Rule};
-use oracle_ops_support::record::{budget, fixture, inputs, meter, schema};
-use oracle_ops_support::{oracle_with_limits, result_of};
+use oracle_ops_support::record::{budget, fixture, inputs, located, meter, schema};
+use oracle_ops_support::{oracle_with_limits, result_of, rows_json};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
@@ -47,6 +47,11 @@ fn incoming(relation: &str, arrow: &str, target: Value) -> Value {
 
 /// `A` is the changed relation; `B` rows link to an `A` and to an `owner`.
 fn policy(prop: Value, limits: &[(&str, u64)]) -> tp::Schema2 {
+    gated("add", prop, limits)
+}
+
+/// [`policy`] with its gate on another change of `A`.
+fn gated(change: &str, prop: Value, limits: &[(&str, u64)]) -> tp::Schema2 {
     let mut doc: Value = serde_json::from_slice(&tc::encode_doc(&schema()).unwrap()).unwrap();
     let body = &mut doc["body"];
     body["catalogue"]["relations"] = json!({
@@ -69,10 +74,12 @@ fn policy(prop: Value, limits: &[(&str, u64)]) -> tp::Schema2 {
         .map(|(name, n)| ((*name).to_owned(), json!(n)))
         .collect();
     body["policy"]["gates"] = json!({"check":{
-        "on":{"kind":"row","relation":"A","change":"add"},"role":"integrity",
+        "on":{"kind":"row","relation":"A","change":change},"role":"integrity",
         "requirement":{"kind":"kernel_holds","prop":prop,"limits":limits},
     }});
-    body["policy"]["actions"][0]["integrity"] = json!(["check"]);
+    let actions = body["policy"]["actions"].as_array_mut().unwrap();
+    let on = json!({"relation":"A","change":change});
+    actions.iter_mut().find(|a| a["on"] == on).unwrap()["integrity"] = json!(["check"]);
     tc::decode_doc_admit(&serde_json::to_vec(&doc).unwrap(), &tc::WireLimits::V1).unwrap()
 }
 
@@ -361,4 +368,191 @@ fn an_exhausted_budget_is_not_a_verdict() {
         .step_by(3)
         .find(|w| status(*w)["status"] != "unfinished");
     assert_eq!(status(enough.unwrap())["status"], "completed");
+}
+
+/// Planning one revision of `a` under a gate, as production and the oracle see
+/// it: `ready` when the gate holds, `blocked` when it fails, and `profile` when
+/// the gate's limits do not allow either to be proved.
+struct Revised {
+    root: PathBuf,
+    policy: tp::Schema2,
+    base: tc::Pin,
+}
+impl Drop for Revised {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+impl Revised {
+    fn new(name: &str, policy: tp::Schema2, closed: Option<usize>) -> Self {
+        let published = publish(name, policy, 5, closed).unwrap();
+        let root = published.root.clone();
+        let policy = published.policy.clone();
+        std::mem::forget(published); // `Revised` removes the world instead.
+        let base = brix_kb::world::transition_preview::current_base(&root).unwrap();
+        Self { root, policy, base }
+    }
+
+    fn goal(&self) -> brix_kb::world::categorical::plot::Goal {
+        use brix_kb::world::categorical::plot::{Goal, MigrationSpec, Revision};
+        let row = RowId {
+            relation: "A".into(),
+            key: "a".into(),
+        };
+        Goal {
+            origin: self.base,
+            dest_origin: self.base,
+            enrolled: vec![],
+            spec_ref: None,
+            spec: MigrationSpec {
+                revise: vec![Revision {
+                    row,
+                    set: [("n".into(), "9".into())].into_iter().collect(),
+                }],
+                ..Default::default()
+            },
+        }
+    }
+
+    fn production(&self) -> &'static str {
+        use brix_kb::world::categorical::execute::{plot, Plot};
+        let plan = plot(
+            &self.root,
+            &self.goal(),
+            self.base,
+            &[],
+            &mut meter(),
+            budget(),
+        );
+        match plan.unwrap() {
+            Run::Finished(Plot::Ready(_)) => "ready",
+            Run::Finished(Plot::Blocked { .. }) => "blocked",
+            Run::Unfinished(stop) if stop.limit == tc::Limit::Profile => "profile",
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The same world under `policy`, which need not be its own.
+    fn oracle(&self, policy: &tp::Schema2) -> String {
+        let rows = rows_json(&oracle_ops_support::record::rows_of(
+            &self.root,
+            self.base.revision_seq,
+        ))["rows"]
+            .clone();
+        let mut supplied = inputs(Value::Null, policy, Value::Null, &self.root);
+        supplied.retain(|i| ["policy", "schema", "profile"].contains(&i.0));
+        if *policy == self.policy {
+            supplied.extend(located(policy, &self.root, self.base.revision_seq));
+        }
+        supplied.extend([
+            ("goal", "brix.world.migration-goal@1", json!(self.goal())),
+            (
+                "intent",
+                "brix.oracle.intent@1",
+                json!({"bindings":[],"adoption_refs":[],"adoptions":[],"target":self.base}),
+            ),
+            (
+                "plan_inputs",
+                "brix.oracle.plan@1",
+                json!({"sources":[{"seq":self.base.revision_seq,"rows":rows}],
+                    "frame":rows,"now":rows,"gates":[]}),
+            ),
+        ]);
+        let (answer, _) = oracle_with_limits("plot", &supplied, json!({}));
+        if answer["status"] == "unfinished" {
+            let stop = answer["stop"].to_string();
+            assert!(stop.contains("profile"), "{answer}");
+            return "profile".into();
+        }
+        result_of(&answer)["outcome"].as_str().unwrap().to_owned()
+    }
+}
+
+/// A formula that fails needs a proof too, of its negation, and either proof may
+/// not fit. The least value of every limit at which the oracle decides is also
+/// the least at which production does, whether the formula holds or fails.
+#[test]
+fn planning_decides_at_exactly_the_limits_production_does() {
+    let open = |var: &str, value: bool| {
+        cmp(
+            "eq",
+            read(bound(var), &["owner"], "open"),
+            lit("bool", json!(value)),
+        )
+    };
+    let weight = |op: &str, n: i64| cmp(op, read(bound("c"), &[], "w"), lit("int", json!(n)));
+    let every = quantified(
+        "for_all",
+        "b",
+        incoming("B", "a", subject()),
+        open("b", true),
+    );
+    let some = quantified(
+        "exists",
+        "c",
+        all("B"),
+        both(
+            "or",
+            both("and", weight("gt", 3), open("c", false)),
+            weight("lt", 0),
+        ),
+    );
+    // The first side alone decides neither outcome of the whole.
+    let mixed = both(
+        "and",
+        cmp("ne", read(subject(), &[], "n"), lit("int", json!(4))),
+        both("or", some.clone(), every.clone()),
+    );
+    let cases = [
+        ("every", every, None, "ready"),
+        ("every", json!(null), Some(2), "blocked"),
+        ("some", some, Some(4), "ready"),
+        ("some", json!(null), None, "blocked"),
+        ("mixed", mixed, None, "ready"),
+        ("mixed", json!(null), Some(1), "blocked"),
+    ];
+    std::thread::scope(|threads| {
+        let mut prop = Value::Null;
+        for (shape, given, closed, decided) in cases {
+            if !given.is_null() {
+                prop = given;
+            }
+            let prop = prop.clone();
+            threads.spawn(move || {
+                let name = format!("edge-{shape}-{decided}");
+                let roomy = Revised::new(&name, gated("update", prop.clone(), &LIMITS), closed);
+                assert_eq!(
+                    (roomy.production(), &*roomy.oracle(&roomy.policy)),
+                    (decided, decided)
+                );
+                for (which, most) in LIMITS {
+                    let with = |n: u64| {
+                        let mut limits = LIMITS;
+                        limits.iter_mut().find(|l| l.0 == which).unwrap().1 = n;
+                        gated("update", prop.clone(), &limits)
+                    };
+                    let (mut under, mut least) = (0, most);
+                    while least - under > 1 {
+                        let n = under + (least - under) / 2;
+                        match &*roomy.oracle(&with(n)) {
+                            "profile" => under = n,
+                            answer => {
+                                assert_eq!(answer, decided, "{name} {which} {n}");
+                                least = n;
+                            }
+                        }
+                    }
+                    for (n, expected) in [(least, decided), (under, "profile")] {
+                        if n == 0 {
+                            continue; // Not an admissible limit.
+                        }
+                        let world = Revised::new(&format!("{name}-{which}-{n}"), with(n), closed);
+                        let seen = (world.production(), world.oracle(&world.policy));
+                        assert_eq!(seen, (expected, expected.to_owned()), "{name} {which} {n}");
+                    }
+                }
+            });
+        }
+    });
 }

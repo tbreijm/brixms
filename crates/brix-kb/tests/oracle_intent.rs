@@ -790,10 +790,13 @@ fn a_plan_with_chained_adoptions_is_verified_against_its_history() {
         "intent_adoptions_are_not_the_documented_ones",
     );
     // Without the world's history nothing can be replayed.
-    for missing in ["world", "history"] {
+    for (missing, reason) in [
+        ("world", "world_not_supplied"),
+        ("history", "intent_pin_is_not_an_authenticated_ancestor"),
+    ] {
         let mut bad = good.clone();
         bad.retain(|i| i.0 != missing);
-        refused(&bad, "adoption_documents_cannot_be_checked");
+        refused(&bad, reason);
     }
     refused(
         &edited("history", &|h| {
@@ -893,6 +896,10 @@ fn a_plan_with_chained_adoptions_is_verified_against_its_history() {
 /// The Studio managed policy over a draft motif with `uses` uses, the last of
 /// which arrives after the goal's origin and joins through its own pin.
 fn studio_world(name: &str, uses: usize) -> (World, Goal) {
+    studio_with_extent(name, uses, 256)
+}
+
+fn studio_with_extent(name: &str, uses: usize, extent: u64) -> (World, Goal) {
     const RETIRE: &str = "input status: Str\n\
         input uses: Int\n\
         propose allow() priority 1 when status == \"draft\" && uses == 0 = true\n\
@@ -908,7 +915,7 @@ fn studio_world(name: &str, uses: usize) -> (World, Goal) {
     // No use still points at the motif that `other` names.
     let unused = |other: Value| {
         json!({"kind":"kernel_holds",
-            "limits":{"nodes":4096,"extent_rows":256,"bytes":65536,"steps":100000,"depth":64},
+            "limits":{"nodes":4096,"extent_rows":extent,"bytes":65536,"steps":100000,"depth":64},
             "prop":{"kind":"for_all","var":"u","scope":{"kind":"all","relation":"use"},"body":{"kind":"cmp","op":"ne",
                 "lhs":{"kind":"field","var":{"kind":"bound","name":"u"},"arrows":["motif"],"field":"id"},"rhs":other}}})
     };
@@ -1066,4 +1073,151 @@ fn visit(value: &Value, report: &mut impl FnMut(&Value)) {
         Value::Array(items) => items.iter().for_each(|v| visit(v, report)),
         _ => {}
     }
+}
+
+#[test]
+fn oracle_plot_observes_the_studio_extent_limit() {
+    let (w, goal) = studio_with_extent("tiny", 2, 1);
+    let intent = intent_of(&goal, vec![], vec![]);
+    let status = plot_with(
+        &w.root,
+        &goal,
+        w.head(),
+        &intent,
+        &[],
+        &mut meter(),
+        budget(),
+    )
+    .unwrap();
+    assert!(matches!(status, Run::Unfinished(stop) if stop.limit == tc::Limit::Profile));
+    let head = w.head();
+    let rows = |seq| rows_json(&w.rows_at(seq))["rows"].clone();
+    let sources: Vec<_> = std::iter::once(&goal.origin)
+        .chain(&goal.enrolled)
+        .map(|pin| json!({"seq":pin.revision_seq,"rows":rows(pin.revision_seq)}))
+        .collect();
+    let mut supplied = inputs(Value::Null, &w.policy, json!(head), &w.root);
+    supplied.retain(|i| !["record", "parent", "base"].contains(&i.0));
+    supplied.extend([
+        ("goal", "brix.world.migration-goal@1", json!(goal)),
+        (
+            "intent",
+            "brix.oracle.intent@1",
+            json!({"bindings":[],"adoption_refs":[],"adoptions":[],"target":head}),
+        ),
+        (
+            "plan_inputs",
+            "brix.oracle.plan@1",
+            json!({"sources":sources,
+            "frame":rows(goal.origin.revision_seq),"now":rows(head.revision_seq),"gates":[]}),
+        ),
+    ]);
+    let (answer, _) = oracle("plot", &supplied);
+    if answer["status"] == "completed" {
+        panic!(
+            "production ran out of profile, oracle returned {}",
+            result_of(&answer)["outcome"]
+        );
+    }
+    assert_eq!(answer["status"], "unfinished");
+}
+
+#[test]
+fn a_plan_without_adoptions_still_checks_the_supplied_world_and_revision() {
+    let (w, goal) = studio_world("bound", 2);
+    let intent = intent_of(&goal, vec![], vec![]);
+    let plan = w.plan(&goal, &intent, &[]);
+    let supplied = w.planned(&goal, &intent, &plan);
+    let pin = json!(w.head());
+    let verify = |data: &[Input]| {
+        oracle_ops_support::oracle_with_roots(
+            "verify_plan",
+            data,
+            json!({}),
+            std::slice::from_ref(&pin),
+        )
+        .0
+    };
+    let result = result_of(&verify(&supplied));
+    assert_eq!(result["verified"], true);
+    assert_eq!(result["inputs_checked"], true);
+    let refused = |bad: &[Input], reason: &str| {
+        let answer = verify(bad);
+        assert_eq!(answer["status"], "refused", "{reason}: {answer}");
+        let detailed = json!({"refusal":reason,"detail":null});
+        let detailed = object("brix.oracle.refusal@1", &detailed).0;
+        assert!(
+            [refusal(reason), detailed].contains(&answer["witness"]),
+            "{reason}: {}",
+            why(&answer)
+        );
+    };
+    let edited = |name: &str, edit: &dyn Fn(&mut Value)| {
+        let mut bad = supplied.clone();
+        edit(&mut bad.iter_mut().find(|i| i.0 == name).unwrap().2);
+        bad
+    };
+    // A plan is only as good as the rows it was derived from.
+    let stray = json!({"id":{"relation":"song","key":"never"},"fields":{}});
+    let add = |rows: &mut Value| rows.as_array_mut().unwrap().push(stray.clone());
+    let elsewhere = "plan_rows_are_not_those_of_its_pins";
+    for source in 0..goal.enrolled.len() + 1 {
+        let bad = edited("plan_inputs", &|p| add(&mut p["sources"][source]["rows"]));
+        refused(&bad, elsewhere);
+    }
+    refused(&edited("plan_inputs", &|p| add(&mut p["frame"])), elsewhere);
+    refused(
+        &edited("plan_inputs", &|p| add(&mut p["now"])),
+        "parent_revision_mismatch",
+    );
+    for id in ["schema", "policy", "program", "profile"] {
+        let bad = edited("plan_inputs", &|p| {
+            let mut ids: Value = serde_json::to_value(
+                brix_kb::world::categorical::PinnedStore::open_proof_world(&w.root)
+                    .unwrap()
+                    .1,
+            )
+            .unwrap();
+            ids[id] = json!("00".repeat(32));
+            p["ids"] = ids;
+        });
+        refused(&bad, "plan_names_other_world_identities");
+    }
+    // Leaving a document out is not a way around the check.
+    for (missing, reason) in [
+        ("world", "world_not_supplied"),
+        ("revision", "missing_parent_revision"),
+        ("history", "intent_pin_is_not_an_authenticated_ancestor"),
+        ("policy", "world_cannot_be_checked_without_its_policy"),
+    ] {
+        let mut bad = supplied.clone();
+        bad.retain(|i| i.0 != missing);
+        refused(&bad, reason);
+    }
+    let (first, _) = w.migrate(&goal, &intent, &[]);
+    let mut accepted = Vec::new();
+    for mode in ["policy", "revision", "world"] {
+        let mut bad = supplied.clone();
+        let body = &mut bad.iter_mut().find(|i| i.0 == mode).unwrap().2;
+        match mode {
+            "policy" => {
+                body["policy"]["gates"]["successor_guard"]["requirement"]["prop"] =
+                    json!({"kind":"true"})
+            }
+            "revision" => body["revision_digest"] = json!("00".repeat(32)),
+            "world" => body["world_id"] = json!("unrelated"),
+            _ => unreachable!(),
+        }
+        let mut record = w.supplied(first);
+        record.iter_mut().find(|i| i.0 == mode).unwrap().2 = body.clone();
+        assert_eq!(oracle("record", &record).0["status"], "refused");
+        let answer = verify(&bad);
+        if answer["status"] == "completed" && result_of(&answer)["verified"] == true {
+            accepted.push(mode);
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "verified with mismatched inputs {accepted:?}"
+    );
 }

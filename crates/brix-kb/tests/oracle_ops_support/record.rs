@@ -41,6 +41,23 @@ pub fn fixture(
     oracle("record", &inputs(record, policy, base, root))
 }
 
+/// The documents that tie a plan's rows and policy to the world at `seq`.
+#[allow(dead_code)]
+pub fn located(
+    policy: &tp::Schema2,
+    root: &std::path::Path,
+    seq: u64,
+) -> Vec<(&'static str, &'static str, Value)> {
+    let mut found = inputs(Value::Null, policy, Value::Null, root);
+    found.retain(|input| input.0 == "world");
+    if seq > 0 {
+        let revision = journal(root, &format!("{seq}.json"));
+        found.push(("revision", "brix.oracle.revision@1", revision));
+    }
+    found.push(("history", "brix.oracle.history@1", history(root, seq)));
+    found
+}
+
 pub fn inputs(
     record: Value,
     policy: &tp::Schema2,

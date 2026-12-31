@@ -6,7 +6,7 @@
 mod decision;
 mod finish;
 mod gates;
-mod ground;
+pub(crate) mod ground;
 mod intent;
 mod wire;
 

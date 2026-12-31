@@ -1070,11 +1070,36 @@ impl PlanRows {
     }
 }
 
+fn meters<'a>(
+    work: &'a mut Work,
+    firings: &'a mut Work,
+    unions: &'a mut Work,
+) -> crate::record::Meters<'a> {
+    crate::record::Meters {
+        work,
+        firings,
+        unions,
+    }
+}
+
+fn planning_halt(e: OErr) -> Result<Answer, OErr> {
+    Ok(match e.reason.as_str() {
+        "work" | "firings" | "unions" => Answer::Unfinished(e.reason),
+        _ => Answer::Invalid(e),
+    })
+}
+
 /// `plot` and `verify_plan` (see [`crate::plan`]). Inputs: `goal`
 /// (`brix.world.migration-goal@1`), `intent` (`brix.oracle.intent@1`),
 /// `schema` (`brix.oracle.schema@1`) and `plan_inputs` (`brix.oracle.plan@1`:
 /// `sources` `[{seq, rows}]`, `frame`, `now`, `gates`, optional `final_check`);
 /// `verify_plan` adds the supplied `plan` (`brix.world.migration-plan@1`).
+///
+/// A `policy` is what ties these inputs to a world. With one, `verify_plan` also
+/// needs `world`, and `revision` and `history` as far back as the goal's pins,
+/// and refuses any row set, policy or identity that is not the one the expected
+/// target commits to. Without one, the gates are the caller's own and the answer
+/// says so: `inputs_checked` is false.
 fn plan_op(fx: &Fixture, verify: bool) -> Result<Answer, OErr> {
     use crate::plan::{decode_gates, diagnose_at, plot_at, MigOut, PlanIn, PlotOut};
     let goal = fx.input("goal", "brix.world.migration-goal@1")?;
@@ -1149,6 +1174,78 @@ fn plan_op(fx: &Fixture, verify: bool) -> Result<Answer, OErr> {
     let mut work = Work::new(fx.lim.work);
     let mut firings = Work::new(fx.lim.firings);
     let mut unions = Work::new(fx.lim.unions);
+    let refuse = |why: &str, detail: J| {
+        Ok(Answer::Refused(J::obj(vec![
+            ("refusal", J::s(why)),
+            ("detail", detail),
+        ])))
+    };
+    // A plan verified under a policy must come from that policy's own world, so
+    // all of it is needed. A plot answers from whatever it is given, but what is
+    // given must still belong to the expected target.
+    let named = |names: &[&str]| names.iter().any(|name| fx.has(name));
+    let mut inputs_checked = false;
+    let past = match &admitted {
+        None if named(&["world", "revision", "history"]) => {
+            return refuse("world_cannot_be_checked_without_its_policy", J::Null)
+        }
+        None => None,
+        Some(policy) => {
+            let mut program = None;
+            if verify && !fx.has("world") {
+                return refuse("world_not_supplied", J::Null);
+            }
+            if fx.has("world") {
+                let world = fx.input("world", "brix.oracle.world@1")?;
+                program = authenticated_program(world, &it.target, policy)?;
+                let Some(program) = program else {
+                    return refuse("policy_manifest_mismatch", J::Null);
+                };
+                let ids = [
+                    ("schema", crate::policy::schema_digest(&policy.schema)),
+                    (
+                        "policy",
+                        crate::policy::policy_digest(&policy.schema.policy),
+                    ),
+                    ("program", program),
+                    ("profile", policy.schema.profile.digest),
+                ];
+                let ids = J::obj(ids.map(|(k, d)| (k, J::s(&hex(&d)))).to_vec());
+                if pi
+                    .get("ids")
+                    .is_some_and(|given| canon(given) != canon(&ids))
+                {
+                    return refuse("plan_names_other_world_identities", J::Null);
+                }
+            }
+            if verify || named(&["revision", "history"]) {
+                let past = match trusted_past(fx, &base, &now, &policy.schema, &mut work)? {
+                    Ok(past) => past,
+                    Err(answer) => return Ok(answer),
+                };
+                inputs_checked = program.is_some();
+                Some((policy, past))
+            } else {
+                None
+            }
+        }
+    };
+    if let (Some((policy, past)), false) = (&past, verify) {
+        // `verify_plan` checks the same rows when it resolves the adoptions.
+        match crate::record::planned_adoptions(
+            goal,
+            None,
+            (&sources, &frame, &now),
+            &policy.schema,
+            &base,
+            past,
+            &mut meters(&mut work, &mut firings, &mut unions),
+        ) {
+            Err(e) => return planning_halt(e),
+            Ok(Err(why)) => return refuse(&why, J::Null),
+            Ok(Ok(_)) => {}
+        }
+    }
     // The migration chase runs over the repaired destination, derived here
     // from the frame, releases, rewires and revisions; the actual current
     // rows stay the diff's and the schedule's starting point.
@@ -1159,12 +1256,6 @@ fn plan_op(fx: &Fixture, verify: bool) -> Result<Answer, OErr> {
     };
     // The migration chase, verified or derived by the oracle's own chase.
     let mut mig = None;
-    let refuse = |why: &str, detail: J| {
-        Ok(Answer::Refused(J::obj(vec![
-            ("refusal", J::s(why)),
-            ("detail", detail),
-        ])))
-    };
     if let Some(plan) = supplied {
         let same = |a: Option<&J>, b: &J| a.is_some_and(|a| canon(a) == canon(b));
         if !same(plan.get("goal"), &goal_ref_j(goal))
@@ -1194,36 +1285,20 @@ fn plan_op(fx: &Fixture, verify: bool) -> Result<Answer, OErr> {
         let (J::Arr(refs), J::Arr(docs)) = (&it.refs, docs) else {
             return refuse("migration_record_is_malformed", J::Null);
         };
-        if !refs.is_empty() || !docs.is_empty() {
-            let (Some(policy), true) = (&admitted, fx.has("world") && fx.has("history")) else {
-                return refuse("adoption_documents_cannot_be_checked", J::Null);
-            };
-            let world = fx.input("world", "brix.oracle.world@1")?;
-            if authenticated_program(world, &it.target, policy)?.is_none() {
-                return refuse("policy_manifest_mismatch", J::Null);
-            }
-            let past = match trusted_past(fx, &base, &now, &policy.schema, &mut work)? {
-                Ok(past) => past,
-                Err(answer) => return Ok(answer),
-            };
-            let mut meters = crate::record::Meters {
-                work: &mut work,
-                firings: &mut firings,
-                unions: &mut unions,
-            };
+        if past.is_none() && !(refs.is_empty() && docs.is_empty()) {
+            return refuse("adoption_documents_cannot_be_checked", J::Null);
+        }
+        if let Some((policy, past)) = &past {
             let resolved = match crate::record::planned_adoptions(
                 goal,
-                (refs, docs),
+                Some((refs, docs)),
                 (&sources, &frame, &now),
                 &policy.schema,
                 &base,
-                &past,
-                &mut meters,
+                past,
+                &mut meters(&mut work, &mut firings, &mut unions),
             ) {
-                Err(e) if matches!(e.reason.as_str(), "work" | "firings" | "unions") => {
-                    return Ok(Answer::Unfinished(e.reason))
-                }
-                Err(e) => return Ok(Answer::Invalid(e)),
+                Err(e) => return planning_halt(e),
                 Ok(Err(why)) => return refuse(&why, J::Null),
                 Ok(Ok(adoptions)) => adoptions,
             };
@@ -1375,6 +1450,7 @@ fn plan_op(fx: &Fixture, verify: bool) -> Result<Answer, OErr> {
                             ("verified", J::Bool(true)),
                             ("steps", J::Int(p.step_ids().len() as i128)),
                             ("units", J::Int(p.units.len() as i128)),
+                            ("inputs_checked", J::Bool(inputs_checked)),
                         ])),
                     }
                 }

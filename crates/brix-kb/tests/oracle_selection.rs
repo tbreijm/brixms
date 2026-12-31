@@ -3,7 +3,7 @@ mod oracle_ops_support;
 use brix_kb::world::transition_contract::{self as tc, Run};
 use brix_kb::world::transition_policy as tp;
 use brix_kb::world::transition_preview::{proof_publication::v2 as proof, RowId, Rows, Rule};
-use oracle_ops_support::record::{budget, inputs, meter};
+use oracle_ops_support::record::{budget, inputs, located, meter};
 use oracle_ops_support::{oracle_with_limits, result_of, rows_json};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -453,6 +453,7 @@ fn check_guarded_plans(
                 serde_json::to_value(tc::ReplayProfile::BETA1).unwrap(),
             ),
         ];
+        inputs.extend(located(policy, root, base.revision_seq));
         if let Some(plan) = plan {
             inputs.push(("plan", "brix.world.migration-plan@1", plan));
         }
@@ -696,6 +697,7 @@ fn a_fresh_key_is_planned_only_at_the_published_parent() {
                 json!(tc::ReplayProfile::BETA1),
             ),
         ];
+        inputs.extend(located(&policy, &case.root, case.base.revision_seq));
         let op = if let Some(plan) = plan {
             inputs.push(("plan", "brix.world.migration-plan@1", plan));
             "verify_plan"

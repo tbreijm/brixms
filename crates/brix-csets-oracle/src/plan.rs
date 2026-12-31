@@ -1145,6 +1145,8 @@ fn row_changes(before: &GRows, after: &GRows) -> Vec<(Id, Change)> {
 
 enum Trial {
     Accept(GRows),
+    /// Nothing refuses the unit, but a gate on it could not be decided.
+    Undecided(GRows),
     Reject(String),
 }
 
@@ -1158,13 +1160,31 @@ struct Sim<'a> {
     work: &'a mut Work,
 }
 
+/// What one gate says about the rows it is asked about.
+enum Say {
+    Holds,
+    Refuses(String),
+    /// Neither the gate nor its negation is established within its limits.
+    Undecided,
+}
+
 impl Sim<'_> {
-    fn gate(
-        &mut self,
-        g: &Gate,
-        rows: &GRows,
-        subject: Option<&Id>,
-    ) -> Result<Option<String>, Stop> {
+    fn gate(&mut self, g: &Gate, rows: &GRows, subject: Option<&Id>) -> Result<Say, Stop> {
+        use crate::policy::Requirement;
+        use crate::record::ground::{judge, Verdict};
+        let violated = || Say::Refuses(format!("gate `{}` is violated", g.name));
+        // An admitted formula is judged within the limits its policy gives it.
+        let admitted = self.policy.map(|p| &p.schema);
+        let requirement =
+            admitted.and_then(|s| Some((s, &s.policy.gates.get(&g.name)?.requirement)));
+        if let Some((schema, Requirement::KernelHolds { prop, limits })) = requirement {
+            return match judge(prop, limits, schema, rows, subject, self.work) {
+                Some(Verdict::Holds(_)) => Ok(Say::Holds),
+                Some(Verdict::Fails) => Ok(violated()),
+                Some(Verdict::Undecided(_)) => Ok(Say::Undecided),
+                None => Err(Stop::Limit("work")),
+            };
+        }
         let verdict = if let Some(program) = self.decisions.get(&g.name) {
             program.evaluate(self.schema, rows, subject.cloned(), self.work)
         } else {
@@ -1180,13 +1200,9 @@ impl Sim<'_> {
             )
         };
         match verdict {
-            GateOutcome::Judged { holds: true, .. } => Ok(None),
-            GateOutcome::Judged { holds: false, .. } => {
-                Ok(Some(format!("gate `{}` is violated", g.name)))
-            }
-            GateOutcome::Unresolved(why) => {
-                Ok(Some(format!("gate `{}` is unresolved: {why}", g.name)))
-            }
+            GateOutcome::Judged { holds: true, .. } => Ok(Say::Holds),
+            GateOutcome::Judged { holds: false, .. } => Ok(violated()),
+            GateOutcome::Unresolved(_) => Ok(Say::Undecided),
             GateOutcome::Stopped(l) => Err(Stop::Limit(l)),
         }
     }
@@ -1201,6 +1217,8 @@ impl Sim<'_> {
     ) -> Result<Trial, Stop> {
         let mut rows = parent.clone();
         let gates = self.gates;
+        // A refusal anywhere outweighs a gate that cannot be decided.
+        let mut undecided = false;
         let mut results = Vec::new();
         for s in steps {
             let before = rows.clone();
@@ -1212,8 +1230,10 @@ impl Sim<'_> {
                 for g in gates {
                     if matches!(&g.on, On::Row(rel, on) if *rel == id.0 && *on == change) {
                         let at = if g.authorization { parent } else { &rows };
-                        if let Some(why) = self.gate(g, at, Some(&id))? {
-                            return Ok(Trial::Reject(why));
+                        match self.gate(g, at, Some(&id))? {
+                            Say::Holds => {}
+                            Say::Undecided => undecided = true,
+                            Say::Refuses(why) => return Ok(Trial::Reject(why)),
                         }
                     }
                 }
@@ -1249,8 +1269,10 @@ impl Sim<'_> {
             for g in gates {
                 if matches!(&g.on, On::Row(rel, on) if *rel == id.0 && *on == change) {
                     let at = if g.authorization { parent } else { &rows };
-                    if let Some(why) = self.gate(g, at, Some(&id))? {
-                        return Ok(Trial::Reject(why));
+                    match self.gate(g, at, Some(&id))? {
+                        Say::Holds => {}
+                        Say::Undecided => undecided = true,
+                        Say::Refuses(why) => return Ok(Trial::Reject(why)),
                     }
                 }
             }
@@ -1258,8 +1280,10 @@ impl Sim<'_> {
         for g in gates {
             if matches!(g.on, On::EveryUnit) {
                 let at = if g.authorization { parent } else { &rows };
-                if let Some(why) = self.gate(g, at, None)? {
-                    return Ok(Trial::Reject(why));
+                match self.gate(g, at, None)? {
+                    Say::Holds => {}
+                    Say::Undecided => undecided = true,
+                    Say::Refuses(why) => return Ok(Trial::Reject(why)),
                 }
             }
         }
@@ -1271,13 +1295,19 @@ impl Sim<'_> {
             }
             for g in gates {
                 if matches!(g.on, On::Finish) {
-                    if let Some(why) = self.gate(g, &rows, None)? {
-                        return Ok(Trial::Reject(why));
+                    match self.gate(g, &rows, None)? {
+                        Say::Holds => {}
+                        Say::Undecided => undecided = true,
+                        Say::Refuses(why) => return Ok(Trial::Reject(why)),
                     }
                 }
             }
         }
-        Ok(Trial::Accept(rows))
+        Ok(if undecided {
+            Trial::Undecided(rows)
+        } else {
+            Trial::Accept(rows)
+        })
     }
 }
 
@@ -1287,8 +1317,10 @@ enum Found {
     Unsupported(String),
 }
 
-/// Finds the first ordered partition of the steps that every check accepts:
-/// fewest units first, then by step order, a shorter equal prefix first.
+/// Finds the first ordered partition of the steps that no check refuses:
+/// fewest units first, then by step order, a shorter equal prefix first. When a
+/// gate on one of its units cannot be decided, there is no answer: that
+/// partition may be the plan, so a later one is not known to be.
 ///
 /// A unit grows one step at a time and each step is judged as it is added, so
 /// nothing that begins with a refused step is ever formed. Every step changes
@@ -1307,6 +1339,8 @@ struct Search<'a, 'b> {
     /// Left empty when the policy judges the order of a unit's steps.
     explored: BTreeSet<(u64, usize, u64)>,
     order_judged: bool,
+    /// Undecided units among those chosen so far.
+    undecided: usize,
     witnesses: Vec<String>,
 }
 
@@ -1342,7 +1376,7 @@ impl Search<'_, '_> {
             for (id, change) in changes_for_step(&step.rule) {
                 for g in gates.iter().filter(|g| g.authorization) {
                     if matches!(&g.on, On::Row(rel, on) if *rel == id.0 && *on == change) {
-                        if let Some(why) = self.sim.gate(g, parent, Some(&id))? {
+                        if let Say::Refuses(why) = self.sim.gate(g, parent, Some(&id))? {
                             self.witness(why);
                             barred |= 1 << i;
                         }
@@ -1453,7 +1487,7 @@ impl Search<'_, '_> {
         for (id, change) in &changes {
             for g in gates.iter().filter(|g| !g.authorization) {
                 if matches!(&g.on, On::Row(rel, on) if *rel == id.0 && on == change) {
-                    if let Some(why) = self.sim.gate(g, &rows, Some(id))? {
+                    if let Say::Refuses(why) = self.sim.gate(g, &rows, Some(id))? {
                         self.witness(why);
                         return Ok(None);
                     }
@@ -1474,20 +1508,22 @@ impl Search<'_, '_> {
         let graph = self.graph;
         let steps: Vec<&Step> = chosen.iter().map(|i| &graph.steps[*i]).collect();
         let last = unit.units_left == 1;
-        match self.sim.trial(unit.parent, &steps, acc.is_empty(), last)? {
+        let (child, undecided) = match self.sim.trial(unit.parent, &steps, acc.is_empty(), last)? {
             Trial::Reject(why) => {
                 self.witness(why);
-                Ok(false)
+                return Ok(false);
             }
-            Trial::Accept(child) => {
-                acc.push(chosen.to_vec());
-                if last || self.solve(&child, unit.after, unit.units_left - 1, acc)? {
-                    return Ok(true);
-                }
-                acc.pop();
-                Ok(false)
-            }
+            Trial::Accept(child) => (child, 0),
+            Trial::Undecided(child) => (child, 1),
+        };
+        acc.push(chosen.to_vec());
+        self.undecided += undecided;
+        if last || self.solve(&child, unit.after, unit.units_left - 1, acc)? {
+            return Ok(true);
         }
+        self.undecided -= undecided;
+        acc.pop();
+        Ok(false)
     }
 }
 
@@ -1534,12 +1570,17 @@ fn schedule(graph: &Graph, now: &GRows, sim: Sim<'_>) -> Result<Found, Stop> {
         barred: BTreeMap::new(),
         explored: BTreeSet::new(),
         order_judged,
+        undecided: 0,
         witnesses: Vec::new(),
     };
     for k in 1..=n {
         let mut acc = Vec::new();
         if search.solve(now, 0, k, &mut acc)? {
-            return Ok(Found::Units(acc));
+            return if search.undecided == 0 {
+                Ok(Found::Units(acc))
+            } else {
+                Err(Stop::Limit("profile"))
+            };
         }
     }
     Ok(Found::Exhausted(search.witnesses))
@@ -1991,6 +2032,7 @@ pub(crate) fn diagnose_at(
                     J::obj(vec![("unit", J::Int(n as i128)), ("reason", J::Str(why))]),
                 )
             }
+            Trial::Undecided(_) => return Err(Stop::Limit("profile")),
             Trial::Accept(child) => rows = child,
         }
         if u.get("after").map(canon) != Some(canon(&J::Str(hex(&rows_digest(&rows))))) {
@@ -2752,6 +2794,14 @@ mod search_tests {
         )
     }
 
+    /// Reads a row that never exists, so it is neither true nor false.
+    fn unreadable() -> J {
+        let row = J::obj(vec![("relation", J::s(&rel(0))), ("key", J::s("never"))]);
+        let field = J::kind("fixed", vec![("row", row), ("field", J::s("id"))]);
+        let sides = [("op", J::s("eq")), ("lhs", field.clone()), ("rhs", field)];
+        J::kind("cmp", sides.to_vec())
+    }
+
     struct Case {
         schema: GSchema,
         graph: Graph,
@@ -2807,13 +2857,16 @@ mod search_tests {
                 } else {
                     Change::Remove
                 };
+                let unread = draw(&mut state, 8) == 0;
                 let mut atom = || {
                     holds(
                         draw(&mut state, STEPS as u64) as usize,
                         draw(&mut state, 2) == 0,
                     )
                 };
-                let formula = if kind < 3 {
+                let formula = if unread {
+                    unreadable()
+                } else if kind < 3 {
                     atom()
                 } else {
                     J::kind("or", vec![("a", atom()), ("b", atom())])
@@ -2855,14 +2908,15 @@ mod search_tests {
             }
         }
 
-        /// Every ordered partition in order, each unit judged only as a whole.
+        /// The first ordered partition with no refused unit, each unit judged
+        /// only as a whole, and whether every gate on it was decided.
         fn enumerate(
             &self,
             rows: &GRows,
             done: u64,
             left: usize,
             unit: &mut Vec<usize>,
-        ) -> Option<Vec<Vec<usize>>> {
+        ) -> Option<(Vec<Vec<usize>>, bool)> {
             let after = unit.iter().fold(done, |m, i| m | 1 << i);
             if !unit.is_empty() && (left == 1) == (after == (1 << STEPS) - 1) {
                 let steps: Vec<&Step> = unit.iter().map(|i| &self.graph.steps[*i]).collect();
@@ -2870,14 +2924,20 @@ mod search_tests {
                 let trial = self
                     .sim(&mut work)
                     .trial(rows, &steps, done == 0, left == 1);
-                if let Trial::Accept(next) = trial.unwrap() {
+                let next = match trial.unwrap() {
+                    Trial::Accept(next) => Some((next, true)),
+                    Trial::Undecided(next) => Some((next, false)),
+                    Trial::Reject(_) => None,
+                };
+                if let Some((next, decided)) = next {
                     if left == 1 {
-                        return Some(vec![unit.clone()]);
+                        return Some((vec![unit.clone()], decided));
                     }
-                    if let Some(mut rest) = self.enumerate(&next, after, left - 1, &mut Vec::new())
+                    if let Some((mut rest, all)) =
+                        self.enumerate(&next, after, left - 1, &mut Vec::new())
                     {
                         rest.insert(0, unit.clone());
-                        return Some(rest);
+                        return Some((rest, all && decided));
                     }
                 }
             }
@@ -2895,8 +2955,8 @@ mod search_tests {
 
     #[test]
     fn judging_steps_early_never_changes_the_schedule() {
-        let (mut found, mut blocked, mut several) = (0, 0, 0);
-        for seed in 0..400 {
+        let (mut found, mut blocked, mut several, mut open, mut past) = (0, 0, 0, 0, 0);
+        for seed in 0..800 {
             let case = case(seed);
             let expected =
                 (1..=STEPS).find_map(|k| case.enumerate(&case.now, 0, k, &mut Vec::new()));
@@ -2912,29 +2972,40 @@ mod search_tests {
                     u64::MAX,
                     64,
                 );
-                assert!(matches!(judged, GateOutcome::Judged { .. }), "seed {seed}");
+                match judged {
+                    GateOutcome::Judged { .. } => {}
+                    GateOutcome::Unresolved(_) => {
+                        assert_eq!(canon(&gate.formula), canon(&unreadable()), "seed {seed}")
+                    }
+                    GateOutcome::Stopped(limit) => panic!("seed {seed}: {limit}"),
+                }
             }
             let mut work = Work::unbounded();
+            let unread = |g: &Gate| canon(&g.formula) == canon(&unreadable());
+            let unread = u32::from(case.gates.iter().any(unread));
             match (
-                schedule(&case.graph, &case.now, case.sim(&mut work)).unwrap(),
+                schedule(&case.graph, &case.now, case.sim(&mut work)),
                 expected,
             ) {
-                (Found::Units(got), Some(want)) => {
+                (Ok(Found::Units(got)), Some((want, true))) => {
                     assert_eq!(got, want, "seed {seed}");
                     found += 1;
                     several += u32::from(got.len() > 1);
+                    past += unread;
                 }
-                (Found::Exhausted(why), None) => {
+                (Ok(Found::Exhausted(why)), None) => {
                     assert!(!why.is_empty(), "seed {seed}: a block must say why");
                     blocked += 1;
+                    past += unread;
                 }
+                (Err(Stop::Limit("profile")), Some((_, false))) => open += 1,
                 (_, want) => panic!("seed {seed}: expected {want:?}"),
             }
         }
         // The comparison means little unless it covers every kind of answer.
         assert!(
-            found > 80 && blocked > 80 && several > 40,
-            "{found} {blocked} {several}"
+            found > 80 && blocked > 80 && several > 40 && open > 80 && past > 20,
+            "{found} {blocked} {several} {open} {past}"
         );
     }
 }

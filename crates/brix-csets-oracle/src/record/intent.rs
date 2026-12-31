@@ -791,9 +791,10 @@ pub(crate) type PlannedRows<'a> = (&'a [(u64, GRows)], &'a GRows, &'a GRows);
 
 /// The adoptions a plan at `base` relies on, replayed from its retained
 /// documents. The rows it was planned from must be those of the pins it names.
+/// Without `adopted`, only the rows are checked.
 pub(crate) fn planned_adoptions(
     goal: &J,
-    (refs, docs): (&[J], &[J]),
+    adopted: Option<(&[J], &[J])>,
     (sources, frame, now): PlannedRows,
     policy: &Schema2,
     base: &Pin,
@@ -806,6 +807,9 @@ pub(crate) fn planned_adoptions(
             goal.sources == sources && goal.origin() == frame && past.at(base)? == now,
             "plan_rows_are_not_those_of_its_pins",
         )?;
+        let Some((refs, docs)) = adopted else {
+            return Ok(Vec::new());
+        };
         let order: Vec<_> = docs.iter().map(|doc| doc_digest(ADOPTION, doc)).collect();
         need(ascending(&order), "intent_adoptions_not_canonical")?;
         goal.resolve(refs, docs, base.revision_seq, m)

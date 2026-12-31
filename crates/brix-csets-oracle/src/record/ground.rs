@@ -24,14 +24,24 @@ pub(super) enum Stop {
     Work,
 }
 
-pub(super) struct Grounded {
-    pub proposition: Vec<u8>,
-    pub term: Vec<u8>,
-    pub reads: J,
+pub(crate) struct Grounded {
+    pub(super) proposition: Vec<u8>,
+    pub(super) term: Vec<u8>,
+    pub(super) reads: J,
 }
 
-/// One grounded subformula. `term` proves `prop` and is empty when it is false:
-/// only a true root is evidence, and a true root never uses a false child.
+/// What a formula's proof limits allow to be said about it.
+pub(crate) enum Verdict {
+    Holds(Grounded),
+    Fails,
+    /// Neither it nor its negation is proved within the limits, or it reads
+    /// something that is not there.
+    Undecided(&'static str),
+}
+
+/// One grounded subformula. `term` proves `prop` when it holds, and otherwise
+/// its dual: conjunction and disjunction swapped, every comparison negated. The
+/// dual has as many nodes and levels as `prop`, so one count serves both.
 struct Node {
     holds: bool,
     prop: Vec<u8>,
@@ -62,30 +72,38 @@ fn leaf(holds: bool, prop: Vec<u8>, term: Vec<u8>) -> Node {
     Node {
         holds,
         prop,
-        term: if holds { term } else { Vec::new() },
+        term,
         props: 1,
-        terms: u64::from(holds),
+        terms: 1,
         depth: 1,
     }
 }
 
 fn truth(holds: bool) -> Node {
-    if holds {
-        let top = constant(Digest::of(Domain::Value, b"brix.kernel.gate.top@1"));
-        leaf(true, tagged(4, &[&top, &top]), tagged(10, &[&top]))
+    // Falsehood is refuted by proving its dual, which is truth.
+    let top = constant(Digest::of(Domain::Value, b"brix.kernel.gate.top@1"));
+    let prop = if holds {
+        tagged(4, &[&top, &top])
     } else {
-        let bot = Digest::of(Domain::Value, b"brix.kernel.gate.bot@1");
-        leaf(false, constant(bot), Vec::new())
-    }
+        constant(Digest::of(Domain::Value, b"brix.kernel.gate.bot@1"))
+    };
+    leaf(holds, prop, tagged(10, &[&top]))
 }
 
-/// A conjunction proves both sides; a disjunction proves its first true side.
+/// A true conjunction and a false disjunction need both sides. The other two
+/// outcomes follow from the first side that has the same outcome.
 fn join(conjunction: bool, a: Node, b: Node) -> Node {
-    let (holds, term, terms) = match (conjunction, a.holds, b.holds) {
-        (true, true, true) => (true, tagged(3, &[&a.term, &b.term]), a.terms + b.terms + 1),
-        (false, true, _) => (true, tagged(6, &[&a.term]), a.terms + 1),
-        (false, false, true) => (true, tagged(7, &[&b.term]), b.terms + 1),
-        _ => (false, Vec::new(), 0),
+    let holds = if conjunction {
+        a.holds && b.holds
+    } else {
+        a.holds || b.holds
+    };
+    let (term, terms) = if holds == conjunction {
+        (tagged(3, &[&a.term, &b.term]), a.terms + b.terms + 1)
+    } else if a.holds == holds {
+        (tagged(6, &[&a.term]), a.terms + 1)
+    } else {
+        (tagged(7, &[&b.term]), b.terms + 1)
     };
     Node {
         holds,
@@ -133,21 +151,31 @@ fn compare(op: Op, a: &Scalar, b: &Scalar) -> Result<Node, Stop> {
         (Scalar::Bool(a), Scalar::Bool(b)) if matches!(op, Op::Eq | Op::Ne) => a.cmp(b),
         _ => return Err(Stop::Refused("gate_comparison_is_not_defined")),
     };
-    let (holds, ordinal) = match op {
-        Op::Lt => (ordering == Ordering::Less, 0),
-        Op::Le => (ordering != Ordering::Greater, 1),
-        Op::Gt => (ordering == Ordering::Greater, 2),
-        Op::Ge => (ordering != Ordering::Less, 3),
-        Op::Eq => (ordering == Ordering::Equal, 4),
-        Op::Ne => (ordering != Ordering::Equal, 5),
+    // Each operator with its number and the number of its complement.
+    let (holds, ordinal, complement) = match op {
+        Op::Lt => (ordering == Ordering::Less, 0, 3),
+        Op::Le => (ordering != Ordering::Greater, 1, 2),
+        Op::Gt => (ordering == Ordering::Greater, 2, 1),
+        Op::Ge => (ordering != Ordering::Less, 3, 0),
+        Op::Eq => (ordering == Ordering::Equal, 4, 5),
+        Op::Ne => (ordering != Ordering::Equal, 5, 4),
     };
     let (left, right) = (scalar_constant(a), scalar_constant(b));
+    let shown = if holds { ordinal } else { complement };
+    // Equality is reflexivity; any other comparison is a computed primitive.
+    let term = if shown == 4 {
+        tagged(10, &[&left])
+    } else {
+        let mut term = CanonWriter::new();
+        term.write_enum(19, |w| {
+            w.write_uint(shown);
+            write_scalar(w, a);
+            write_scalar(w, b);
+        });
+        term.finish()
+    };
     if matches!(op, Op::Eq) {
-        return Ok(leaf(
-            holds,
-            tagged(4, &[&left, &right]),
-            tagged(10, &[&left]),
-        ));
+        return Ok(leaf(holds, tagged(4, &[&left, &right]), term));
     }
     let mut predicate = CanonWriter::new();
     predicate.write_tag("brix.kernel.scalar-cmp@1");
@@ -159,13 +187,7 @@ fn compare(op: Op, a: &Scalar, b: &Scalar) -> Result<Node, Stop> {
         w.write_bytes(predicate.as_bytes());
         w.write_list([left, right]);
     });
-    let mut term = CanonWriter::new();
-    term.write_enum(19, |w| {
-        w.write_uint(ordinal);
-        write_scalar(w, a);
-        write_scalar(w, b);
-    });
-    Ok(leaf(holds, prop.finish(), term.finish()))
+    Ok(leaf(holds, prop.finish(), term))
 }
 
 struct Grounder<'a> {
@@ -396,17 +418,18 @@ impl<'a> Grounder<'a> {
     }
 }
 
-/// Ground `formula`, requiring that it holds and that the kernel would accept
-/// its proof within `limits`: one step for every proposition node and one for
-/// every proof node, and one level of depth for every nesting.
-pub(super) fn ground(
+/// Ground `formula` and require that the kernel would accept a proof of it, or
+/// of its negation, within `limits`: one step for every proposition node and
+/// one for every proof node, and one level of depth for every nesting. `None`
+/// means this verification's own work ran out.
+pub(crate) fn judge(
     formula: &Formula,
     limits: &ProofLimits,
     schema: &Schema2,
     rows: &GRows,
     subject: Option<&Id>,
     work: &mut Work,
-) -> Result<Grounded, Stop> {
+) -> Option<Verdict> {
     let mut reads = CanonWriter::new();
     reads.write_tag("brix.world.gate-reads@1");
     let mut g = Grounder {
@@ -422,18 +445,47 @@ pub(super) fn ground(
         extents: 0,
         reads,
     };
-    let node = g.ground(formula, 0)?;
-    if !node.holds {
-        return Err(Stop::Refused("gate_does_not_hold"));
+    let node = match g.ground(formula, 0) {
+        Ok(node) => node,
+        Err(Stop::Refused(why)) => return Some(Verdict::Undecided(why)),
+        Err(Stop::Work) => return None,
+    };
+    // A proof is stored behind the digest of the context it was checked in.
+    let mut context = CanonWriter::new();
+    context.write_bytes(&[0; 32]);
+    let bytes = context.finish().len() + node.term.len();
+    if node.props + node.terms > limits.steps
+        || node.depth > limits.depth.min(KERNEL_DEPTH)
+        || bytes > limits.bytes as usize
+    {
+        return Some(Verdict::Undecided("gate_proof_exceeds_its_limits"));
     }
-    if node.props + node.terms > limits.steps || node.depth > limits.depth.min(KERNEL_DEPTH) {
-        return Err(Stop::Refused("gate_proof_exceeds_its_limits"));
-    }
-    Ok(Grounded {
-        proposition: node.prop,
-        term: node.term,
-        reads: reads_doc(g.reads, g.extents, g.lookups),
+    Some(if node.holds {
+        Verdict::Holds(Grounded {
+            proposition: node.prop,
+            term: node.term,
+            reads: reads_doc(g.reads, g.extents, g.lookups),
+        })
+    } else {
+        Verdict::Fails
     })
+}
+
+/// [`judge`] for a record, which must carry the proof of a formula that holds.
+pub(super) fn ground(
+    formula: &Formula,
+    limits: &ProofLimits,
+    schema: &Schema2,
+    rows: &GRows,
+    subject: Option<&Id>,
+    work: &mut Work,
+) -> Result<Grounded, Stop> {
+    match judge(formula, limits, schema, rows, subject, work) {
+        Some(Verdict::Holds(grounded)) => Ok(grounded),
+        Some(Verdict::Fails) => Err(Stop::Refused("gate_does_not_hold")),
+        Some(Verdict::Undecided(why)) => Err(Stop::Refused(why)),
+        None => Err(Stop::Work),
+    }
 }
 
 pub(super) fn reads_doc(reads: CanonWriter, extents: u64, lookups: u64) -> J {
