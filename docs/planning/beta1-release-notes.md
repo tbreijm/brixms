@@ -69,22 +69,17 @@ The oracle checks the profile and resolves fixed fields, subject fields, paths a
 
 ## Release decision
 
-Go. The full gate passed on 2026-12-31 on commit `d1e1234`, and only this document has changed since. No blocker is known.
+On hold. The go given on 2026-12-31 for commit `d1e1234` was withdrawn when the branch first ran on Linux.
 
-An earlier go on commit `c7af67c` was withdrawn the same day. A review found that the names of the gates could change the planner's answer. Commit `d1e1234` fixes that and the other findings of the review.
+- The supply-chain check refused `rustix` 1.1.4 because of advisory RUSTSEC-2026-0486. BrixMS uses that package only to flush files on a Mac and calls none of the affected functions. It now requires a patched version.
+- Three tests of the independent verifier failed because they looked for the program where it was built. They now look it up when they run.
+- One test with two competing writers accepted only one of the two valid refusals. A commit that waits too long for the lock is refused and publishes nothing.
 
-- All 3,284 workspace tests, the doctests, formatting, lint and the inventory checks pass.
-- All 150 tests with the Lean trace checker pass, using Lean 4.19.0.
-- The Studio cutover, the world atlas and the packaged archive pass their end-to-end checks.
-- The 5,000-row scale test passes.
-- The two planners were compared on 364 random policies. They agreed on all 270 that permit the starting rows, and every plan they found was published and verified.
+A new go needs all required checks to pass on Linux and the full gate to pass on the final commit.
 
-These checks ran on commit `c7af67c` and were not repeated. The fix changes no platform-specific code, and in the node store only how nodes are counted and packs are listed.
+These checks ran on commit `c7af67c` and were not repeated. Later commits change the node store only in how nodes are counted and packs are listed.
 
 - On copies of a Studio world with 8,122 packs, all 145 relations read the same before and after merging, and no node was lost. Alpha.12 and Beta 1 produced the same revision digests for the same nine commits, and took turns on one merged copy. A full audit of state and storage passed afterwards.
-- The code compiles and passes lint for Linux.
-
-The gate ran on an Apple silicon Mac. The tests have not run on Linux yet. The release workflow has to pass before anything is published.
 
 The four evidence gaps listed in the previous candidate are closed: retained migration intent, compound and quantified formulas, finite decision bundles, and fresh keys in later planned units.
 
