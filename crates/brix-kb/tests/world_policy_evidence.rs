@@ -110,10 +110,14 @@ fn request_use_reload_and_independent_check_agree_across_world_updates() {
     world
         .apply_batch(WorldBatch::new(2, "invalidate", vec![order("o1", "0")]))
         .unwrap();
-    assert!(matches!(
-        world.request_dispatch(3, "orders", "o1", DISPATCH_POLICY),
-        Err(PolicyError::Refused(Disposition::Violated { .. }))
-    ));
+    let refused = world.request_dispatch(3, "orders", "o1", DISPATCH_POLICY);
+    assert!(
+        matches!(
+            refused,
+            Err(PolicyError::Refused(Disposition::Violated { .. }))
+        ),
+        "{refused:?}"
+    );
     assert!(world
         .use_dispatch_evidence(&evidence, 3, "orders", "o1", DISPATCH_POLICY)
         .is_err());
@@ -489,6 +493,24 @@ fn concurrent_requests_publish_one_complete_artifact() {
         fs::read(reopened.dispatch_evidence_path(&final_evidence.target)).unwrap(),
         final_evidence.encode().unwrap()
     );
+}
+
+/// As commits do: whoever holds the lock for a moment only delays the request.
+#[test]
+fn a_request_waits_for_a_lock_that_is_held_briefly() {
+    use brix_kb::world::session::WorldLockGuard;
+    let dir = TestDir::new("brief-lock");
+    let mut world = dir.world("A");
+    let lock = WorldLockGuard::acquire(&dir.0.join("A")).unwrap();
+    std::thread::scope(|threads| {
+        threads.spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            drop(lock);
+        });
+        world
+            .request_dispatch(1, "orders", "o1", DISPATCH_POLICY)
+            .unwrap();
+    });
 }
 
 #[test]

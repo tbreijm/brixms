@@ -909,8 +909,9 @@ pub struct CommittedBatchInfo {
 }
 
 /// How long a commit waits for the writer lock before reporting `WorldLocked` (readers hold
-/// it only for sub-millisecond publish steps; see [`WorldLockGuard::acquire_wait`]).
-const COMMIT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+/// it only for sub-millisecond publish steps; see [`WorldLockGuard::acquire_wait`]). A process
+/// that another thread is just starting also holds a copy of the lock for a moment.
+pub(crate) const COMMIT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// RAII guard representing exclusive writer ownership over a world directory.
 pub struct WorldLockGuard {

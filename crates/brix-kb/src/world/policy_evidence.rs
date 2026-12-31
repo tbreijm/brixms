@@ -384,7 +384,7 @@ impl WorldSession {
         order: &str,
         policy: &str,
     ) -> Result<DispatchEvidence, PolicyError> {
-        let _lock = WorldLockGuard::acquire(&self.root)?;
+        let _lock = WorldLockGuard::acquire_wait(&self.root, super::session::COMMIT_LOCK_WAIT)?;
         self.sync_gc_epoch()?;
         let target = self.dispatch_target(revision, relation, order, policy)?;
         if policy != DISPATCH_POLICY {

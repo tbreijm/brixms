@@ -1245,7 +1245,7 @@ impl WorldSession {
         grants: Vec<String>,
         include_bundle: bool,
     ) -> Result<DecisionEvidence, PolicyError> {
-        let _lock = WorldLockGuard::acquire(&self.root)?;
+        let _lock = WorldLockGuard::acquire_wait(&self.root, super::session::COMMIT_LOCK_WAIT)?;
         self.sync_gc_epoch()?;
         let target = self.decision_target_with_caller(revision, decide, entity, caller, grants)?;
         let path = self.decision_evidence_path(&target);

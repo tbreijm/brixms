@@ -25,6 +25,8 @@ This candidate has passed qualification. It is not released until the owner appr
 - The Rust functions that count nodes and list packs take into account that another process may have merged the packs. `FileNodeStore::node_count` now returns a `Result`, because a pack that cannot be read used to be left out of the count without a word.
 - Looking up a node in a world with many packs uses one table in memory instead of asking each pack.
 - Stop older programs before Beta 1 commits to a world they have open. An alpha.12 process does not notice that packs were merged and reports a missing file until it opens the world again. The same already applied to `brix world gc`. After that it can read and write the world as before.
+- Alpha.12 cannot open a world that Beta 1 created. It reports an unsupported execution profile. A world that alpha.12 created stays usable by both, also after Beta 1 has committed to it, collected its garbage or upgraded its program.
+- A request for dispatch or decision evidence waits up to half a second for the writer lock, as a commit does. It used to be refused at once.
 - On a Mac, a commit empties the drive's cache 3 times instead of 11. A one-row commit to a small world took 15 ms instead of 51 ms on the test machine. The guarantee is unchanged: an acknowledged commit survives a power cut, and an unfinished one leaves the previous revision intact. The scratch worlds that the planner deletes afterwards are no longer flushed at all.
 - Use native dates for chronological comparisons. Finite decisions still lack string ordering. The compiler rejects `<` on strings, and `<=`, `>` and `>=` can fault at runtime.
 - The Rust workspace uses `0.1.0-beta.1` and the Python package uses `0.1.0b1`. The current runtime retains support for alpha.12 execution profiles.
@@ -81,7 +83,9 @@ On hold. The go given on 2026-12-31 for commit `d1e1234` was withdrawn when the 
 
 An independent review of commit `ae85e27` then found three faults: the skipped finish gates, the undecided finish gate reported as blocked, and the loss of history in `brix world gc`. All three are fixed, and each has a test that fails without its fix. The review stopped before its end, twice, because a content filter of the service it runs on flagged it. The second part left tests that showed further faults in checkpoint pins, which are fixed too. It gave no verdict on the fixed code, and it did not reach altered records, the lowering change, the latest fixes or the branch as a whole.
 
-A new go needs an answer to that, all required checks to pass on Linux and the full gate to pass on the final commit.
+Two of those gaps have since been tested by the author of the fixes, which does not replace the review. The verifier refuses two published records and a plan when any single field is changed or left out. The one exception is the caller's own name for a request in a record without gate reports. Alpha.12 and Beta 1 produced the same digests for 45 commits to an example world, apart and taking turns, and verified each other's audits.
+
+A new go needs an answer to the review, all required checks to pass on Linux and the full gate to pass on the final commit.
 
 These checks ran on commit `c7af67c` and were not repeated. Later commits change the node store only in how nodes are counted and packs are listed.
 

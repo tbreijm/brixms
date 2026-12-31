@@ -1613,3 +1613,96 @@ fn a_plan_without_adoptions_still_checks_the_supplied_world_and_revision() {
         "verified with mismatched inputs {accepted:?}"
     );
 }
+
+/// Every way to change one place of `value`: another scalar, or an entry left out.
+fn single_changes(value: &Value, path: &str, out: &mut Vec<(String, Value)>) {
+    let mut push = |what: String, v: Value| out.push((what, v));
+    match value {
+        Value::Null => push(format!("{path} null"), json!("x")),
+        Value::Bool(b) => push(format!("{path} flipped"), json!(!b)),
+        Value::Number(n) => push(format!("{path} + 1"), json!(n.as_i64().unwrap() + 1)),
+        Value::String(s) => {
+            let mut chars: Vec<char> = s.chars().collect();
+            match chars.last_mut() {
+                Some(c) => *c = if *c == '0' { '1' } else { '0' },
+                None => chars.push('0'),
+            }
+            push(
+                format!("{path} text"),
+                json!(chars.iter().collect::<String>()),
+            );
+        }
+        Value::Array(items) => {
+            for i in 0..items.len() {
+                let mut less = items.clone();
+                less.remove(i);
+                push(format!("{path}[{i}] left out"), json!(less));
+            }
+            for (i, item) in items.iter().enumerate() {
+                let mut inner = Vec::new();
+                single_changes(item, &format!("{path}[{i}]"), &mut inner);
+                for (what, v) in inner {
+                    let mut all = items.clone();
+                    all[i] = v;
+                    out.push((what, json!(all)));
+                }
+            }
+        }
+        Value::Object(fields) => {
+            for (k, field) in fields {
+                let mut less = fields.clone();
+                less.remove(k);
+                out.push((format!("{path}.{k} left out"), json!(less)));
+                let mut inner = Vec::new();
+                single_changes(field, &format!("{path}.{k}"), &mut inner);
+                for (what, v) in inner {
+                    let mut all = fields.clone();
+                    all.insert(k.clone(), v);
+                    out.push((what, json!(all)));
+                }
+            }
+        }
+    }
+}
+
+/// No field of a record or a plan is there without being checked. The one that is
+/// free is the caller's name for a request, which only gate reports are bound to.
+#[test]
+fn one_changed_field_is_enough_to_refuse_a_record_or_a_plan() {
+    let (w, goal) = studio_world("single", 2);
+    let intent = intent_of(&goal, vec![], vec![]);
+    let plan = w.planned(&goal, &intent, &w.plan(&goal, &intent, &[]));
+    let (first, last) = w.migrate(&goal, &intent, &[]);
+    let name = "record.request.request_key text";
+    for (op, input, good, free) in [
+        ("record", "record", w.supplied(first), &[name][..]),
+        ("record", "record", w.supplied(last), &[]),
+        ("verify_plan", "plan", plan, &[]),
+    ] {
+        assert_eq!(oracle(op, &good).0["status"], "completed", "{op}");
+        let at = good.iter().position(|i| i.0 == input).unwrap();
+        let mut changes = Vec::new();
+        single_changes(&good[at].2, input, &mut changes);
+        let accepted = std::sync::Mutex::new(Vec::new());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|threads| {
+            for _ in 0..4 {
+                threads.spawn(|| loop {
+                    let n = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((what, value)) = changes.get(n) else {
+                        break;
+                    };
+                    let mut bad = good.clone();
+                    bad[at].2 = value.clone();
+                    if oracle(op, &bad).0["status"] == "completed" {
+                        accepted.lock().unwrap().push(what.clone());
+                    }
+                });
+            }
+        });
+        let mut accepted = accepted.into_inner().unwrap();
+        accepted.sort();
+        assert_eq!(accepted, free, "{op}");
+        assert!(changes.len() > 300, "{op}: {}", changes.len());
+    }
+}
