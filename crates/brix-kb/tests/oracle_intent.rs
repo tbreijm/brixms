@@ -1,7 +1,7 @@
 //! Production migrations whose retained goal is re-derived by the oracle.
 mod oracle_ops_support;
 use brix_kb::world::categorical::execute::{
-    drive_with, plot_with, BoundIntent, DriveOutcome, Plan, Plot,
+    check_goal, drive_with, plot_with, BoundIntent, DriveOutcome, Finish, Plan, Plot,
 };
 use brix_kb::world::categorical::final_goal::FinalGoal;
 use brix_kb::world::categorical::migrate_chase::{birth_of, AdoptionDoc, MEvent};
@@ -1117,6 +1117,7 @@ fn planned_by_both(w: &World, goal: &Goal) -> [Value; 2] {
     let production = match plot.unwrap() {
         Run::Finished(Plot::Ready(plan)) => json!({"ready":units_of(&json!(plan.units))}),
         Run::Finished(Plot::Blocked { .. }) => json!("blocked"),
+        Run::Finished(Plot::Satisfied(_)) => json!("satisfied"),
         Run::Unfinished(stop) => json!({"unfinished":stop.limit}),
         other => panic!("{other:?}"),
     };
@@ -1412,6 +1413,75 @@ fn any_gates_get_the_same_plan_from_both() {
         answers.len() == 3 && answers.values().all(|n| *n > 4),
         "{answers:?}"
     );
+}
+
+/// A goal that needs no change has no unit to judge the finish gates on. Both
+/// still ask them, on the rows as they are.
+#[test]
+fn any_finish_gates_get_the_same_answer_on_a_goal_already_met() {
+    let answers = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    std::thread::scope(|threads| {
+        for worker in 0..4 {
+            let answers = &answers;
+            threads.spawn(move || {
+                for seed in (worker..64).step_by(4) {
+                    let mut d = Draw(seed);
+                    let mut gates = serde_json::Map::new();
+                    for n in 0..1 + d.below(3) {
+                        let limits = json!({"nodes":4096,"extent_rows":d.pick(&[1, 256, 256]),
+                            "bytes":d.pick(&[1, 65536, 65536]),"steps":100_000,"depth":64});
+                        let prop = any_formula(&mut d, None, 2, &mut 0);
+                        gates.insert(
+                            format!("{}{n}", d.pick(&["a", "k", "z"])),
+                            json!({"on":{"kind":"finish_integrity"},"role":"integrity",
+                                "requirement":{"kind":"kernel_holds","limits":limits,"prop":prop}}),
+                        );
+                    }
+                    let gates = json!(gates);
+                    let (w, _) = studio_with("met", 1, 256, |own| *own = gates.clone());
+                    let same = json!([{"row":row("motif","draft"),"set":{"status":"draft"}}]);
+                    let met = json!({"rewires":[],"retire":[],"revise":same});
+                    let [production, oracle] = planned_by_both(&w, &goal_of(w.head(), vec![], met));
+                    assert_eq!(production, oracle, "seed {seed}: {gates:#}");
+                    let kind = production.as_str().unwrap_or("unfinished").to_owned();
+                    *answers.lock().unwrap().entry(kind).or_insert(0) += 1;
+                }
+            });
+        }
+    });
+    let answers = answers.into_inner().unwrap();
+    assert!(
+        answers.len() == 3 && answers.values().all(|n| *n > 4),
+        "{answers:?}"
+    );
+}
+
+/// What a goal still lacks is certain, whatever a finish gate cannot decide.
+#[test]
+fn an_undecided_finish_gate_does_not_hide_what_is_missing() {
+    let (w, unmet) = studio_with("missing", 1, 256, |gates| {
+        *gates = json!({"f":{"on":{"kind":"finish_integrity"},"role":"integrity","requirement":{
+            "kind":"kernel_holds","prop":{"kind":"true"},
+            "limits":{"nodes":64,"extent_rows":8,"bytes":1,"steps":100000,"depth":16}}}});
+    });
+    let same = json!([{"row":row("motif","draft"),"set":{"status":"draft"}}]);
+    let met = goal_of(
+        w.head(),
+        vec![],
+        json!({"rewires":[],"retire":[],"revise":same}),
+    );
+    let check = |goal: &Goal| check_goal(&w.root, goal, w.head(), &[], &mut meter()).unwrap();
+    match check(&unmet) {
+        Run::Finished(Finish::Remaining(items)) => {
+            assert!(items.iter().any(|i| !i.satisfied));
+            assert!(items.iter().all(|i| !i.item.starts_with("finish-gate:")));
+        }
+        other => panic!("{other:?}"),
+    }
+    match check(&met) {
+        Run::Unfinished(stop) => assert_eq!(stop.limit, tc::Limit::Profile),
+        other => panic!("{other:?}"),
+    }
 }
 
 /// Too small a budget leaves the plan unfinished wherever it runs out, also

@@ -1944,10 +1944,10 @@ pub const FINISH_GATE_BUDGET: (usize, usize) = (5_000_000, 64);
 
 /// The shared finish-gate verifier as `CheckItem`s: one `finish-gate:<name>`
 /// item per policy `FinishIntegrity` gate, replayed at the exact `target`
-/// under the exact finish intent. A refused or inconclusive gate is
-/// unsatisfied (fail closed); an exhausted allowance is an interruption,
-/// never a verdict. The kernel allowance is the caller's: it is drawn from the
-/// meter and what remains is handed back.
+/// under the exact finish intent. A refused gate is unsatisfied. A gate that
+/// cannot be decided (`Limit::Profile`) or an exhausted allowance
+/// (`Limit::Work`) is an interruption, never a verdict. The kernel allowance is
+/// the caller's: it is drawn from the meter and what remains is handed back.
 fn finish_gates(
     root: &Path,
     target: Pin,
@@ -1986,10 +1986,13 @@ fn finish_gates(
                 goal_ref,
             )))
         }
-        Err(PreviewError::GateInconclusive { gate, .. }) => vec![CheckItem {
-            item: format!("finish-gate:{gate}"),
-            satisfied: false,
-        }],
+        Err(PreviewError::GateInconclusive { .. }) => {
+            return Ok(Run::Unfinished(stop_at(
+                Limit::Profile,
+                Phase::Finish,
+                goal_ref,
+            )))
+        }
         Err(e) => return Err(e.into()),
     }))
 }
@@ -2126,6 +2129,9 @@ fn check_goal_known(
     // target, so a zero-step plot, finish and verify-completion can never
     // certify a world a finish gate refuses (Astra 6.3 blocker 2).
     match finish_gates(root, target, &ctx.goal_ref, intent, meter)? {
+        // What is already missing outweighs a gate that cannot be decided.
+        Run::Unfinished(stop)
+            if stop.limit == Limit::Profile && items.iter().any(|i| !i.satisfied) => {}
         Run::Unfinished(stop) => return Ok(Run::Unfinished(stop)),
         Run::Finished(gates) => items.extend(gates),
     }

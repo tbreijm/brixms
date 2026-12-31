@@ -1821,28 +1821,49 @@ pub(crate) fn plot_at(inp: &PlanIn, base: Option<&Pin>, work: &mut Work) -> Resu
     }
     let graph = diff(inp.schema, &inp.now, &target, work)?;
     if graph.steps.is_empty() {
-        return Ok(match inp.final_check {
-            None => PlotOut::Satisfied { checked: false },
-            Some(check) => {
-                match crate::goal::check(check, &inp.now, work)
-                    .map_err(|e| Stop::Invalid(e.reason))?
-                {
-                    crate::goal::GoalOutcome::Stopped(l) => return Err(Stop::Limit(l)),
-                    crate::goal::GoalOutcome::Checked(items) => {
-                        let open: Vec<J> = items
-                            .iter()
-                            .filter(|i| !i.satisfied)
-                            .map(|i| blocker("unit", vec![("reason", J::s(&i.name))]))
-                            .collect();
-                        if open.is_empty() {
-                            PlotOut::Satisfied { checked: true }
-                        } else {
-                            PlotOut::Blocked(open)
-                        }
-                    }
+        // No unit will run, so the finish gates are judged here instead.
+        let mut open = Vec::new();
+        if let Some(check) = inp.final_check {
+            match crate::goal::check(check, &inp.now, work).map_err(|e| Stop::Invalid(e.reason))? {
+                crate::goal::GoalOutcome::Stopped(l) => return Err(Stop::Limit(l)),
+                crate::goal::GoalOutcome::Checked(items) => {
+                    open.extend(items.into_iter().filter(|i| !i.satisfied).map(|i| i.name))
                 }
             }
-        });
+        }
+        let mut sim = Sim {
+            base,
+            schema: inp.schema,
+            gates: &inp.gates,
+            decisions,
+            policy: inp.policy,
+            target: &target.rows,
+            work,
+        };
+        let mut undecided = false;
+        for g in inp.gates.iter().filter(|g| matches!(g.on, On::Finish)) {
+            match sim.gate(g, &inp.now, None)? {
+                Say::Holds => {}
+                Say::Undecided => undecided = true,
+                Say::Refuses(_) => {
+                    open.push(format!("finish-gate:{}", g.name));
+                    break;
+                }
+            }
+        }
+        return if !open.is_empty() {
+            Ok(PlotOut::Blocked(
+                open.into_iter()
+                    .map(|name| blocker("unit", vec![("reason", J::Str(name))]))
+                    .collect(),
+            ))
+        } else if undecided {
+            Err(Stop::Limit("profile"))
+        } else {
+            Ok(PlotOut::Satisfied {
+                checked: inp.final_check.is_some(),
+            })
+        };
     }
     match schedule(
         &graph,
