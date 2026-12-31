@@ -1451,7 +1451,7 @@ impl Simulator for WorldSim {
                 }
             }
         };
-        let request = match v2::preview_steps(
+        let request = match v2::preview_trial(
             &parent.root,
             parent.base,
             unit.to_vec(),
@@ -1467,11 +1467,11 @@ impl Simulator for WorldSim {
             self.budget,
         ) {
             Ok(r) => r,
-            Err(PreviewError::BudgetExceeded) => return Err(SimError::Limit(Limit::Work)),
-            Err(PreviewError::GateInconclusive { .. }) => {
+            Err((PreviewError::BudgetExceeded, _)) => return Err(SimError::Limit(Limit::Work)),
+            Err((PreviewError::GateInconclusive { .. }, _)) => {
                 return Err(SimError::Limit(Limit::Profile))
             }
-            Err(
+            Err((
                 e @ (PreviewError::PolicyDenied { .. }
                 | PreviewError::ProofViolated { .. }
                 | PreviewError::Blocked(_)
@@ -1481,8 +1481,14 @@ impl Simulator for WorldSim {
                 | PreviewError::InvalidInterface(_)
                 | PreviewError::ResultMismatch
                 | PreviewError::FinishViolated { .. }),
-            ) => return Ok(Trial::Reject(format!("{e:?}"))),
-            Err(e) => return Err(SimError::Fatal(format!("{e:?}"))),
+                reach,
+            )) => {
+                return Ok(Trial::Reject {
+                    reason: format!("{e:?}"),
+                    reach,
+                })
+            }
+            Err((e, _)) => return Err(SimError::Fatal(format!("{e:?}"))),
         };
         if last {
             return Ok(Trial::Accept(None));

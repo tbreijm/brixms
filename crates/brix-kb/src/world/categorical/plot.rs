@@ -10,6 +10,7 @@ use super::super::transition_contract::{
     doc_digest, InputError, Limit, Meter, Pin, Ref, WireDoc, D,
 };
 use super::super::transition_contract::{Row, Rule2};
+pub use super::super::transition_preview::proof_publication::v2::Reach;
 use super::super::transition_preview::proof_publication::v2::StepDto;
 use super::super::transition_preview::{RowId, Rows, Rule, Schema};
 use brix_canon::{CanonWriter, Domain};
@@ -18,9 +19,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const STEP_FORMAT: &str = "brix.world.plan-step@1";
 
-/// Largest step count the exhaustive schedule search accepts. A semantic
-/// profile constant: a bigger diff yields a named residual, never a guess.
-pub const MAX_SEARCH_STEPS: usize = 10;
+/// Largest step count the schedule search accepts, which is also the most steps
+/// one unit may hold. A semantic profile constant: a bigger diff yields a named
+/// residual, never a guess.
+pub const MAX_SEARCH_STEPS: usize = 64;
+/// Up to this many steps the search always runs to its answer (or the meter's).
+pub const EXHAUSTIVE_STEPS: usize = 10;
+/// A larger diff that needs more simulated units than this stops unfinished.
+pub const MAX_LARGE_TRIALS: u64 = 5_000;
 
 // ---------------------------------------------------------------------------
 // Wire: steps and edges
@@ -617,7 +623,12 @@ pub enum Trial<N> {
     /// The unit passed every check; the node is the simulated child (`None`
     /// for the final unit, which has no successor to explore).
     Accept(Option<N>),
-    Reject(String),
+    /// The unit is refused. `reach` says which other units the same refusal
+    /// rules out; positions index the simulated unit.
+    Reject {
+        reason: String,
+        reach: Option<Reach>,
+    },
 }
 
 pub enum SimError {
@@ -652,6 +663,11 @@ pub enum Schedule {
 /// Search ordered partitions of the fixed finite diff: fewest units first,
 /// then lexicographically by the (kind rank, step id) sequence of each unit,
 /// a shorter equal prefix first. No empty unit; every trial is charged.
+///
+/// The result is the first partition in that order that simulates. A partition
+/// is skipped without a trial only when an earlier refusal already decides it:
+/// each step changes its own rows from fixed values to fixed values, so the
+/// rows at any point depend on which steps ran and not on their order.
 pub fn schedule<S: Simulator>(graph: &StepGraph, sim: &mut S, meter: &mut Meter) -> Schedule {
     let n = graph.steps.len();
     if n == 0 {
@@ -659,7 +675,7 @@ pub fn schedule<S: Simulator>(graph: &StepGraph, sim: &mut S, meter: &mut Meter)
     }
     if n > MAX_SEARCH_STEPS {
         return Schedule::Unsupported(format!(
-            "diff has {n} steps; the exhaustive search profile allows {MAX_SEARCH_STEPS}"
+            "diff has {n} steps; the search profile allows {MAX_SEARCH_STEPS}"
         ));
     }
     let index: BTreeMap<D, usize> = graph
@@ -668,135 +684,22 @@ pub fn schedule<S: Simulator>(graph: &StepGraph, sim: &mut S, meter: &mut Meter)
         .enumerate()
         .map(|(i, s)| (s.id, i))
         .collect();
-    let mut prereq = vec![0u32; n];
+    let mut prereq = vec![0u64; n];
     for e in graph.edges.iter().filter(|e| e.kind.requires()) {
         let (Some(&a), Some(&b)) = (index.get(&e.from), index.get(&e.to)) else {
             return Schedule::Unsupported("edge names an unknown step".into());
         };
         prereq[b] |= 1 << a;
     }
+    let full = u64::MAX >> (64 - n);
     // Reject a structural cycle (Kahn).
     {
-        let mut done = 0u32;
-        loop {
-            let next = (0..n).find(|i| done & (1 << i) == 0 && prereq[*i] & !done == 0);
-            match next {
-                Some(i) => done |= 1 << i,
-                None => break,
-            }
+        let mut done = 0u64;
+        while let Some(i) = (0..n).find(|i| done & (1 << i) == 0 && prereq[*i] & !done == 0) {
+            done |= 1 << i;
         }
-        if done != (1u32 << n) - 1 {
+        if done != full {
             return Schedule::Unsupported("structural prerequisites are cyclic".into());
-        }
-    }
-    let full = (1u32 << n) - 1;
-    struct Search<'a, S: Simulator> {
-        sim: &'a mut S,
-        graph: &'a StepGraph,
-        prereq: Vec<u32>,
-        full: u32,
-        meter: &'a mut Meter,
-        failed: BTreeSet<(u32, usize)>,
-        witnesses: Vec<String>,
-        nodes: u64,
-    }
-    impl<S: Simulator> Search<'_, S> {
-        fn solve(
-            &mut self,
-            node: &S::Node,
-            done: u32,
-            units_left: usize,
-            acc: &mut Vec<Vec<usize>>,
-        ) -> Result<bool, SimError> {
-            if units_left == 0 {
-                return Ok(false);
-            }
-            if self.failed.contains(&(done, units_left)) {
-                return Ok(false);
-            }
-            let mut chosen = Vec::new();
-            let ok = self.extend(node, done, units_left, &mut chosen, 0, acc)?;
-            if !ok {
-                self.failed.insert((done, units_left));
-            }
-            Ok(ok)
-        }
-
-        fn extend(
-            &mut self,
-            node: &S::Node,
-            done: u32,
-            units_left: usize,
-            chosen: &mut Vec<usize>,
-            mask: u32,
-            acc: &mut Vec<Vec<usize>>,
-        ) -> Result<bool, SimError> {
-            if !chosen.is_empty() {
-                let after = done | mask;
-                let covers = after == self.full;
-                // No empty-unit retry: the last unit must cover the rest, an
-                // earlier one must leave something.
-                if (units_left == 1) == covers {
-                    if let Some(found) =
-                        self.try_unit(node, done, units_left, chosen, after, acc)?
-                    {
-                        return Ok(found);
-                    }
-                }
-            }
-            for i in 0..self.graph.steps.len() {
-                let bit = 1u32 << i;
-                if (done | mask) & bit != 0 || self.prereq[i] & !(done | mask) != 0 {
-                    continue;
-                }
-                chosen.push(i);
-                let found = self.extend(node, done, units_left, chosen, mask | bit, acc)?;
-                chosen.pop();
-                if found {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        }
-
-        fn try_unit(
-            &mut self,
-            node: &S::Node,
-            _done: u32,
-            units_left: usize,
-            chosen: &[usize],
-            after: u32,
-            acc: &mut Vec<Vec<usize>>,
-        ) -> Result<Option<bool>, SimError> {
-            self.meter
-                .charge(Limit::Work, 1 + chosen.len() as u64)
-                .map_err(SimError::Limit)?;
-            self.nodes += 1;
-            let rules: Vec<StepDto> = chosen
-                .iter()
-                .flat_map(|i| lower2(&self.graph.steps[*i]))
-                .collect();
-            let last = units_left == 1;
-            match self.sim.trial(node, &rules, last)? {
-                Trial::Reject(reason) => {
-                    if self.witnesses.len() < 16 && !self.witnesses.contains(&reason) {
-                        self.witnesses.push(reason);
-                    }
-                    Ok(None)
-                }
-                Trial::Accept(child) => {
-                    acc.push(chosen.to_vec());
-                    if last {
-                        return Ok(Some(true));
-                    }
-                    let child = child.ok_or_else(|| SimError::Fatal("missing child".into()))?;
-                    if self.solve(&child, after, units_left - 1, acc)? {
-                        return Ok(Some(true));
-                    }
-                    acc.pop();
-                    Ok(None)
-                }
-            }
         }
     }
     let root = sim.root();
@@ -807,6 +710,13 @@ pub fn schedule<S: Simulator>(graph: &StepGraph, sim: &mut S, meter: &mut Meter)
         full,
         meter,
         failed: BTreeSet::new(),
+        barred: BTreeMap::new(),
+        dead: BTreeSet::new(),
+        spent: BTreeSet::new(),
+        refused: BTreeSet::new(),
+        explored: BTreeSet::new(),
+        order_dependent: 0,
+        never: false,
         witnesses: Vec::new(),
         nodes: 0,
     };
@@ -814,6 +724,7 @@ pub fn schedule<S: Simulator>(graph: &StepGraph, sim: &mut S, meter: &mut Meter)
         let mut acc = Vec::new();
         match search.solve(&root, 0, k, &mut acc) {
             Ok(true) => return Schedule::Found(acc),
+            Ok(false) if search.never => break,
             Ok(false) => {}
             Err(SimError::Limit(limit)) => {
                 return Schedule::Interrupted {
@@ -827,6 +738,225 @@ pub fn schedule<S: Simulator>(graph: &StepGraph, sim: &mut S, meter: &mut Meter)
     }
     Schedule::Exhausted {
         witnesses: search.witnesses,
+    }
+}
+
+/// What the search does after a unit, or everything that begins with it.
+enum Next {
+    Found,
+    /// Try the next sequence in order.
+    On,
+    /// No unit that begins with this many of the chosen steps succeeds.
+    Cut(usize),
+}
+
+/// The search and what its refusals have ruled out. A set of steps is a bit
+/// mask; `done` names a unit's parent by the steps already published there.
+struct Search<'a, S: Simulator> {
+    sim: &'a mut S,
+    graph: &'a StepGraph,
+    prereq: Vec<u64>,
+    full: u64,
+    meter: &'a mut Meter,
+    /// `(done, units left)` with no completion.
+    failed: BTreeSet<(u64, usize)>,
+    /// The steps refused on the rows of `done` themselves.
+    barred: BTreeMap<u64, u64>,
+    /// `(done, sequence)` refused at its last step.
+    dead: BTreeSet<(u64, Vec<usize>)>,
+    /// `(done, after)` refused on the rows of `after`.
+    spent: BTreeSet<(u64, u64)>,
+    /// `(done, unit)` refused for a reason that may depend on its order.
+    refused: BTreeSet<(u64, Vec<usize>)>,
+    /// `(done, units left, after)` whose every extension failed, none of them
+    /// for a reason that may depend on the order.
+    explored: BTreeSet<(u64, usize, u64)>,
+    /// How many refusals so far may depend on the order.
+    order_dependent: u64,
+    /// The policy never permits one of the steps, so nothing succeeds.
+    never: bool,
+    witnesses: Vec<String>,
+    nodes: u64,
+}
+
+impl<S: Simulator> Search<'_, S> {
+    /// Known to have no completion. A last unit takes every remaining step, so
+    /// one that is refused at its parent decides it.
+    fn hopeless(&self, done: u64, units_left: usize) -> bool {
+        units_left == 0
+            || self.never
+            || self.failed.contains(&(done, units_left))
+            || (units_left == 1 && self.barred_at(done) & !done != 0)
+    }
+
+    fn barred_at(&self, done: u64) -> u64 {
+        self.barred.get(&done).copied().unwrap_or(0)
+    }
+
+    /// Skipping is cheap but not free, so an exhausted meter still stops it.
+    fn skip(&mut self) -> Result<(), SimError> {
+        self.meter.charge(Limit::Work, 1).map_err(SimError::Limit)
+    }
+
+    fn solve(
+        &mut self,
+        node: &S::Node,
+        done: u64,
+        units_left: usize,
+        acc: &mut Vec<Vec<usize>>,
+    ) -> Result<bool, SimError> {
+        if self.hopeless(done, units_left) {
+            return Ok(false);
+        }
+        let next = self.extend(node, done, units_left, &mut Vec::new(), 0, acc)?;
+        let found = matches!(next, Next::Found);
+        if !found {
+            self.failed.insert((done, units_left));
+        }
+        Ok(found)
+    }
+
+    fn extend(
+        &mut self,
+        node: &S::Node,
+        done: u64,
+        units_left: usize,
+        chosen: &mut Vec<usize>,
+        mask: u64,
+        acc: &mut Vec<Vec<usize>>,
+    ) -> Result<Next, SimError> {
+        let after = done | mask;
+        if self.explored.contains(&(done, units_left, after)) {
+            self.skip()?;
+            return Ok(Next::On);
+        }
+        let order_dependent = self.order_dependent;
+        // No empty-unit retry: the last unit must cover the rest, an earlier
+        // one must leave something.
+        if !chosen.is_empty() && (units_left == 1) == (after == self.full) {
+            let next = self.try_unit(node, done, units_left, chosen, after, acc)?;
+            if !matches!(next, Next::On) {
+                return Ok(next);
+            }
+        }
+        for i in 0..self.graph.steps.len() {
+            let bit = 1u64 << i;
+            if (after | self.barred_at(done)) & bit != 0 || self.prereq[i] & !after != 0 {
+                continue;
+            }
+            chosen.push(i);
+            let next = if self.dead.contains(&(done, chosen.clone())) {
+                self.skip()?;
+                Next::On
+            } else {
+                self.extend(node, done, units_left, chosen, mask | bit, acc)?
+            };
+            chosen.pop();
+            match next {
+                Next::Found => return Ok(Next::Found),
+                Next::Cut(kept) if kept <= chosen.len() => return Ok(Next::Cut(kept)),
+                Next::Cut(_) | Next::On => {}
+            }
+        }
+        if self.order_dependent == order_dependent {
+            self.explored.insert((done, units_left, after));
+        }
+        Ok(Next::On)
+    }
+
+    fn try_unit(
+        &mut self,
+        node: &S::Node,
+        done: u64,
+        units_left: usize,
+        chosen: &[usize],
+        after: u64,
+        acc: &mut Vec<Vec<usize>>,
+    ) -> Result<Next, SimError> {
+        let last = units_left == 1;
+        if self.spent.contains(&(done, after)) || (!last && self.hopeless(after, units_left - 1)) {
+            self.skip()?;
+            return Ok(Next::On);
+        }
+        if self.refused.contains(&(done, chosen.to_vec())) {
+            self.order_dependent += 1;
+            self.skip()?;
+            return Ok(Next::On);
+        }
+        if self.graph.steps.len() > EXHAUSTIVE_STEPS && self.nodes >= MAX_LARGE_TRIALS {
+            return Err(SimError::Limit(Limit::Attempts));
+        }
+        self.meter
+            .charge(Limit::Work, 1 + chosen.len() as u64)
+            .map_err(SimError::Limit)?;
+        self.nodes += 1;
+        // Every step lowers to one rule, so positions in the two agree.
+        let rules: Vec<StepDto> = chosen
+            .iter()
+            .flat_map(|i| lower2(&self.graph.steps[*i]))
+            .collect();
+        match self.sim.trial(node, &rules, last)? {
+            Trial::Reject { reason, reach } => {
+                if self.witnesses.len() < 16 && !self.witnesses.contains(&reason) {
+                    self.witnesses.push(reason);
+                }
+                Ok(self.learn(done, chosen, after, last, reach))
+            }
+            Trial::Accept(child) => {
+                acc.push(chosen.to_vec());
+                if last {
+                    return Ok(Next::Found);
+                }
+                let child = child.ok_or_else(|| SimError::Fatal("missing child".into()))?;
+                let order_dependent = self.order_dependent;
+                if self.solve(&child, after, units_left - 1, acc)? {
+                    return Ok(Next::Found);
+                }
+                // Later units start from the rows of `after`, whatever order
+                // this unit took to reach them.
+                self.order_dependent = order_dependent;
+                acc.pop();
+                Ok(if self.never { Next::Cut(0) } else { Next::On })
+            }
+        }
+    }
+
+    /// Record what a refusal rules out.
+    fn learn(
+        &mut self,
+        done: u64,
+        chosen: &[usize],
+        after: u64,
+        last: bool,
+        reach: Option<Reach>,
+    ) -> Next {
+        match reach {
+            Some(Reach::Never(_)) => {
+                self.never = true;
+                Next::Cut(0)
+            }
+            Some(Reach::Parent(at)) => {
+                *self.barred.entry(done).or_default() |= 1 << chosen[at];
+                Next::Cut(if last { 0 } else { at + 1 })
+            }
+            Some(Reach::Prefix(at)) => {
+                self.dead.insert((done, chosen[..=at].to_vec()));
+                Next::Cut(at + 1)
+            }
+            Some(Reach::FinalRows) => {
+                self.spent.insert((done, after));
+                if last {
+                    Next::Cut(0)
+                } else {
+                    Next::On
+                }
+            }
+            None => {
+                self.refused.insert((done, chosen.to_vec()));
+                self.order_dependent += 1;
+                Next::On
+            }
+        }
     }
 }
 

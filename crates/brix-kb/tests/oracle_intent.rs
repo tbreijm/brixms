@@ -79,21 +79,21 @@ impl World {
         Self::managed(name, relations, gates)
     }
 
-    /// Every change is permitted; an authorization gate on a row change is
-    /// required for that change.
+    /// Every change is permitted; a gate on a row change is required for that
+    /// change.
     fn managed(name: &str, relations: Value, gates: Value) -> Self {
         let mut actions = Vec::new();
         for relation in relations.as_object().unwrap().keys() {
             for change in ["add", "remove", "update"] {
                 let on = json!({"kind":"row","relation":relation,"change":change});
-                let gated: Vec<_> = gates
-                    .as_object()
-                    .unwrap()
-                    .iter()
-                    .filter(|(_, g)| g["on"] == on && g["role"] == "authorization")
-                    .map(|(name, _)| name)
-                    .collect();
-                actions.push(json!({"on":{"relation":relation,"change":change},"grant":{"kind":"schema_permit","name":"open"},"authorization":gated,"integrity":[],"successors":[],"selection_guard":null}));
+                let gated = |role: &str| -> Vec<_> {
+                    let gates = gates.as_object().unwrap().iter();
+                    gates
+                        .filter(|(_, g)| g["on"] == on && g["role"] == role)
+                        .map(|(name, _)| name.clone())
+                        .collect()
+                };
+                actions.push(json!({"on":{"relation":relation,"change":change},"grant":{"kind":"schema_permit","name":"open"},"authorization":gated("authorization"),"integrity":gated("integrity"),"successors":[],"selection_guard":null}));
             }
         }
         let document = json!({"format":"brix.world.transition-schema@2","body":{
@@ -196,6 +196,10 @@ impl World {
         oracle_ops_support::note_root(&self.root);
         let head = self.head();
         let rows = |seq| rows_json(&self.rows_at(seq))["rows"].clone();
+        let sources: Vec<_> = std::iter::once(&goal.origin)
+            .chain(&goal.enrolled)
+            .map(|pin| json!({"seq":pin.revision_seq,"rows":rows(pin.revision_seq)}))
+            .collect();
         let mut supplied = inputs(Value::Null, &self.policy, json!(head), &self.root);
         supplied.retain(|i| !["record", "parent", "base"].contains(&i.0));
         supplied.extend([
@@ -204,7 +208,7 @@ impl World {
             ("goal", "brix.world.migration-goal@1", json!(goal)),
             ("intent", "brix.oracle.intent@1", json!({"bindings":intent.bindings,"adoption_refs":intent.adoptions,"adoptions":[],"target":head})),
             ("plan_inputs", "brix.oracle.plan@1", json!({
-                "sources":[{"seq":goal.origin.revision_seq,"rows":rows(goal.origin.revision_seq)}],
+                "sources":sources,
                 "frame":rows(goal.origin.revision_seq),"now":rows(head.revision_seq),"gates":[]})),
             ("plan", "brix.world.migration-plan@1", json!(plan)),
         ]);
@@ -317,8 +321,7 @@ fn row(relation: &str, key: &str) -> Value {
     json!({"relation":relation,"key":key})
 }
 
-/// Two replaceable motifs. Unit search is exhaustive, so each goal keeps only
-/// the steps its own case needs.
+/// Two replaceable motifs. Each goal keeps only the steps its own case needs.
 fn motif_world(name: &str, extra: &[Item<'_>]) -> (World, Pin) {
     let w = World::new(name);
     let mut seed = rows(&[
@@ -887,12 +890,9 @@ fn a_plan_with_chained_adoptions_is_verified_against_its_history() {
     w.accept(done);
 }
 
-/// The Studio motif replacement under its own policy: a finite decision and two
-/// quantified formulas authorize the removals, and a fourth gate guards the
-/// result. Every published record must be verified, one kind of evidence
-/// beside the other. Unit search is exhaustive, so two uses are enough.
-#[test]
-fn the_studio_motif_replacement_is_verified_record_by_record() {
+/// The Studio managed policy over a draft motif with `uses` uses, the last of
+/// which arrives after the goal's origin and joins through its own pin.
+fn studio_world(name: &str, uses: usize) -> (World, Goal) {
     const RETIRE: &str = "input status: Str\n\
         input uses: Int\n\
         propose allow() priority 1 when status == \"draft\" && uses == 0 = true\n\
@@ -924,22 +924,19 @@ fn the_studio_motif_replacement_is_verified_record_by_record() {
         "directive_removal_guard":{"on":removal("cons"),"role":"authorization","requirement":unused(subject(json!(["from"])))},
         "successor_guard":{"on":{"kind":"finish_integrity"},"role":"integrity","requirement":unused(json!({"kind":"lit","value":{"kind":"str","value":"draft"}}))},
     });
-    let w = World::managed("studio", relations, gates);
-    let origin = w.publish(
-        rows(&[
-            ("motif", "draft", &[("status", "draft")]),
-            ("motif", "final", &[("status", "canonical")]),
-            ("cons", "c1", &[("from", "draft"), ("into", "final")]),
-            ("song", "s1", &[]),
-            ("use", "u1", &[("motif", "draft"), ("song", "s1")]),
-        ]),
-        "seed",
-    );
-    // A use that arrives after the goal's origin joins through its own pin.
-    let late = w.publish(
-        rows(&[("use", "u2", &[("motif", "draft"), ("song", "s1")])]),
-        "late-use",
-    );
+    let w = World::managed(name, relations, gates);
+    let keys: Vec<String> = (1..=uses).map(|n| format!("u{n}")).collect();
+    let used = |key| ("use", key, &[("motif", "draft"), ("song", "s1")][..]);
+    let (last, first) = keys.split_last().unwrap();
+    let mut seed = vec![
+        ("motif", "draft", &[("status", "draft")][..]),
+        ("motif", "final", &[("status", "canonical")][..]),
+        ("cons", "c1", &[("from", "draft"), ("into", "final")][..]),
+        ("song", "s1", &[][..]),
+    ];
+    seed.extend(first.iter().map(|key| used(key.as_str())));
+    let origin = w.publish(rows(&seed), "seed");
+    let late = w.publish(rows(&[used(last)]), "late-use");
     let goal = goal_of(
         origin,
         vec![late],
@@ -948,6 +945,93 @@ fn the_studio_motif_replacement_is_verified_record_by_record() {
             "retire":[{"relation":"cons","arrow":"from","victim":row("motif","draft")}],
         }),
     );
+    (w, goal)
+}
+
+/// A gate on the rows a step leaves may hold only after other steps of the same
+/// unit. Being refused too early in a unit must not bar the step from it.
+#[test]
+fn a_step_may_wait_for_other_steps_of_its_unit() {
+    let relation = |arrows: Value| json!({"key_field":"id","attributes":{},"arrows":arrows});
+    let relations = json!({
+        "motif": relation(json!({})),
+        "song": relation(json!({})),
+        "use": relation(json!({"motif":"motif","song":"song"})),
+        "cons": relation(json!({"from":"motif"})),
+    });
+    let limits = json!({"nodes":4096,"extent_rows":256,"bytes":65536,"steps":100000,"depth":64});
+    let gates = json!({"directive_goes_after_the_uses":{
+        "on":{"kind":"row","relation":"cons","change":"remove"},"role":"integrity",
+        "requirement":{"kind":"kernel_holds","limits":limits,"prop":{
+            "kind":"for_all","var":"u","scope":{"kind":"all","relation":"use"},"body":{"kind":"cmp","op":"ne",
+                "lhs":{"kind":"field","var":{"kind":"bound","name":"u"},"arrows":["motif"],"field":"id"},
+                "rhs":{"kind":"lit","value":{"kind":"str","value":"draft"}}}}}}});
+    let w = World::managed("wait", relations, gates);
+    let origin = w.publish(
+        rows(&[
+            ("motif", "draft", &[]),
+            ("motif", "final", &[]),
+            ("cons", "c1", &[("from", "draft")]),
+            ("song", "s1", &[]),
+            ("use", "u1", &[("motif", "draft"), ("song", "s1")]),
+            ("use", "u2", &[("motif", "draft"), ("song", "s1")]),
+            ("use", "u3", &[("motif", "draft"), ("song", "s1")]),
+        ]),
+        "seed",
+    );
+    let goal = goal_of(
+        origin,
+        vec![],
+        json!({
+            "rewires":[{"victim":row("motif","draft"),"into":row("motif","final")}],
+            "retire":[{"relation":"cons","arrow":"from","victim":row("motif","draft")}],
+        }),
+    );
+    let intent = intent_of(&goal, vec![], vec![]);
+    let plan = w.plan(&goal, &intent, &[]);
+    let planned: Vec<_> = plan
+        .units
+        .iter()
+        .flat_map(|u| &u.steps)
+        .map(|id| id.0)
+        .collect();
+    let listed: Vec<_> = plan.steps.iter().map(|s| s.id).collect();
+    assert_eq!((plan.units.len(), planned.len()), (1, 8));
+    assert_ne!(
+        planned, listed,
+        "the first order tried must be a refused one"
+    );
+    let (answer, _) = oracle("verify_plan", &w.planned(&goal, &intent, &plan));
+    assert_eq!(answer["status"], "completed", "{}", why(&answer));
+    let (first, last) = w.migrate(&goal, &intent, &[]);
+    assert_eq!(first, last);
+    w.accept(last);
+}
+
+/// Two steps for each use, one for the motif and one for its directive. Every
+/// published record is replayed by production and verified by the oracle.
+#[test]
+fn a_motif_with_many_uses_is_replaced_and_verified() {
+    let (w, goal) = studio_world("many-uses", 8);
+    let plan = w.plan(&goal, &intent_of(&goal, vec![], vec![]), &[]);
+    let sizes: Vec<_> = plan.units.iter().map(|u| u.steps.len()).collect();
+    assert_eq!(sizes, [16, 2]);
+    let intent = intent_of(&goal, vec![], vec![]);
+    let (answer, _) = oracle("verify_plan", &w.planned(&goal, &intent, &plan));
+    assert_eq!(answer["status"], "completed", "{}", why(&answer));
+    let (first, last) = w.migrate(&goal, &intent, &[]);
+    assert_eq!(last, first + 1);
+    w.accept(first);
+    w.accept(last);
+}
+
+/// The Studio motif replacement under its own policy: a finite decision and two
+/// quantified formulas authorize the removals, and a fourth gate guards the
+/// result. Every published record must be verified, one kind of evidence
+/// beside the other.
+#[test]
+fn the_studio_motif_replacement_is_verified_record_by_record() {
+    let (w, goal) = studio_world("studio", 2);
     let (first, last) = w.migrate(&goal, &intent_of(&goal, vec![], vec![]), &[]);
     assert_eq!(last, first + 1, "the removals wait for the replaced uses");
     w.accept(first);

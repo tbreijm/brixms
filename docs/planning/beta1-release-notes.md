@@ -65,6 +65,6 @@ These limits remain. Each one produces a refusal or a blocked plan, never an unc
 - A goal that names the trace refutation profile cannot be verified independently.
 - The planner blocks a removal when the same migration updates one of the rows it depends on.
 - The verifier needs the Schema2 document that a world was initialized with. It cannot verify records from a proof policy built without one.
-- The planner tries every ordering of a migration's steps and accepts at most 10. Replacing a motif takes two steps for each use, one for the motif and one for its directive, so four uses is the maximum. Planning time rises steeply as the count approaches the limit. A larger migration is blocked with a named reason.
+- A migration may have at most 64 steps. Replacing a motif takes two steps for each use, one for the motif and one for its directive, so 31 uses is the maximum. A larger migration is blocked with a named reason. With more than 10 steps, the planner stops as unfinished if 5,000 simulated units have not settled the answer.
 
 The GPU changes and integration-test reorganization on the main checkout are outside this candidate.

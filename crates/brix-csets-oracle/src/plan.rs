@@ -35,8 +35,8 @@ pub type Id = (String, String);
 type Fields = BTreeMap<String, String>;
 
 pub const STEP_FORMAT: &str = "brix.world.plan-step@1";
-/// Largest diff the exhaustive schedule search accepts (a profile constant).
-pub const MAX_STEPS: usize = 10;
+/// Largest diff the schedule search accepts (a profile constant).
+pub const MAX_STEPS: usize = 64;
 
 #[derive(Debug)]
 pub enum Stop {
@@ -145,6 +145,16 @@ pub enum Change {
     Add,
     Remove,
     Update,
+}
+
+impl Change {
+    fn policy(self) -> crate::policy::Change {
+        match self {
+            Change::Add => crate::policy::Change::Add,
+            Change::Remove => crate::policy::Change::Remove,
+            Change::Update => crate::policy::Change::Update,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1277,88 +1287,201 @@ enum Found {
     Unsupported(String),
 }
 
+/// Finds the first ordered partition of the steps that every check accepts:
+/// fewest units first, then by step order, a shorter equal prefix first.
+///
+/// A unit grows one step at a time and each step is judged as it is added, so
+/// nothing that begins with a refused step is ever formed. Every step changes
+/// its own rows from fixed values to fixed values, so a set of steps, held as a
+/// bit mask, names the rows it leads to.
 struct Search<'a, 'b> {
     sim: Sim<'a>,
     graph: &'b Graph,
-    prereq: Vec<u32>,
-    full: u32,
-    failed: BTreeSet<(u32, usize)>,
+    prereq: Vec<u64>,
+    full: u64,
+    /// `(done, units left)` with no completion.
+    failed: BTreeSet<(u64, usize)>,
+    /// The steps whose authorization fails on the rows of a unit's parent.
+    barred: BTreeMap<u64, u64>,
+    /// `(done, units left, steps so far)` with no completion in any order.
+    /// Left empty when the policy judges the order of a unit's steps.
+    explored: BTreeSet<(u64, usize, u64)>,
+    order_judged: bool,
     witnesses: Vec<String>,
 }
 
+/// A unit under construction: its parent, and the rows its steps lead to.
+#[derive(Clone, Copy)]
+struct Partial<'r> {
+    parent: &'r GRows,
+    done: u64,
+    units_left: usize,
+    rows: &'r GRows,
+    after: u64,
+}
+
 impl Search<'_, '_> {
+    fn witness(&mut self, why: String) {
+        if self.witnesses.len() < 16 && !self.witnesses.contains(&why) {
+            self.witnesses.push(why);
+        }
+    }
+
+    /// Authorization reads the unit's parent alone, so it is settled for every
+    /// remaining step before any unit is formed there.
+    fn barred(&mut self, parent: &GRows, done: u64) -> Result<u64, Stop> {
+        if let Some(known) = self.barred.get(&done) {
+            return Ok(*known);
+        }
+        let (graph, gates) = (self.graph, self.sim.gates);
+        let mut barred = 0u64;
+        for (i, step) in graph.steps.iter().enumerate() {
+            if done & (1 << i) != 0 {
+                continue;
+            }
+            for (id, change) in changes_for_step(&step.rule) {
+                for g in gates.iter().filter(|g| g.authorization) {
+                    if matches!(&g.on, On::Row(rel, on) if *rel == id.0 && *on == change) {
+                        if let Some(why) = self.sim.gate(g, parent, Some(&id))? {
+                            self.witness(why);
+                            barred |= 1 << i;
+                        }
+                    }
+                }
+            }
+        }
+        self.barred.insert(done, barred);
+        Ok(barred)
+    }
+
     fn solve(
         &mut self,
         rows: &GRows,
-        done: u32,
+        done: u64,
         units_left: usize,
         acc: &mut Vec<Vec<usize>>,
     ) -> Result<bool, Stop> {
         if units_left == 0 || self.failed.contains(&(done, units_left)) {
             return Ok(false);
         }
-        let mut chosen = Vec::new();
-        let ok = self.extend(rows, done, units_left, &mut chosen, 0, acc)?;
-        if !ok {
+        // The last unit takes every remaining step.
+        let found = (units_left > 1 || self.barred(rows, done)? == 0) && {
+            let empty = Partial {
+                parent: rows,
+                done,
+                units_left,
+                rows,
+                after: done,
+            };
+            self.extend(empty, &mut Vec::new(), acc)?
+        };
+        if !found {
             self.failed.insert((done, units_left));
         }
-        Ok(ok)
+        Ok(found)
     }
 
     fn extend(
         &mut self,
-        rows: &GRows,
-        done: u32,
-        units_left: usize,
+        unit: Partial<'_>,
         chosen: &mut Vec<usize>,
-        mask: u32,
         acc: &mut Vec<Vec<usize>>,
     ) -> Result<bool, Stop> {
-        // A shorter equal prefix comes first: try the unit as it stands.
-        if !chosen.is_empty() {
-            let after = done | mask;
-            if (units_left == 1) == (after == self.full)
-                && self.try_unit(rows, units_left, chosen, after, acc)?
-            {
-                return Ok(true);
-            }
+        charge(self.sim.work, 1)?;
+        let key = (unit.done, unit.units_left, unit.after);
+        if self.explored.contains(&key) {
+            return Ok(false);
         }
+        // A shorter equal prefix comes first: try the unit as it stands.
+        if !chosen.is_empty()
+            && (unit.units_left == 1) == (unit.after == self.full)
+            && self.try_unit(unit, chosen, acc)?
+        {
+            return Ok(true);
+        }
+        let barred = self.barred(unit.parent, unit.done)?;
         for i in 0..self.graph.steps.len() {
-            let bit = 1u32 << i;
-            if (done | mask) & bit != 0 || self.prereq[i] & !(done | mask) != 0 {
+            let bit = 1u64 << i;
+            if (unit.after | barred) & bit != 0 || self.prereq[i] & !unit.after != 0 {
                 continue;
             }
+            let Some(rows) = self.add_step(unit.rows, i)? else {
+                continue;
+            };
+            let longer = Partial {
+                rows: &rows,
+                after: unit.after | bit,
+                ..unit
+            };
             chosen.push(i);
-            let found = self.extend(rows, done, units_left, chosen, mask | bit, acc)?;
+            let found = self.extend(longer, chosen, acc)?;
             chosen.pop();
             if found {
                 return Ok(true);
             }
         }
+        if !self.order_judged {
+            self.explored.insert(key);
+        }
         Ok(false)
     }
 
+    /// The rows after step `i`, or nothing when the step is refused there.
+    fn add_step(&mut self, before: &GRows, i: usize) -> Result<Option<GRows>, Stop> {
+        let mut rows = before.clone();
+        if let Err(why) = apply_checked(&mut rows, self.sim.schema, &self.graph.steps[i].rule) {
+            self.witness(why);
+            return Ok(None);
+        }
+        let changes = row_changes(before, &rows);
+        if let Some(policy) = self.sim.policy {
+            let named: Vec<_> = changes
+                .iter()
+                .map(|(id, change)| (id.clone(), change.policy()))
+                .collect();
+            match policy.check_step(&named, &rows, self.sim.work) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.witness("policy denies the unit".into());
+                    return Ok(None);
+                }
+                Err(e) if e.reason == "work" => return Err(Stop::Limit("work")),
+                Err(e) => return Err(Stop::Invalid(e.reason)),
+            }
+        }
+        let gates = self.sim.gates;
+        for (id, change) in &changes {
+            for g in gates.iter().filter(|g| !g.authorization) {
+                if matches!(&g.on, On::Row(rel, on) if *rel == id.0 && on == change) {
+                    if let Some(why) = self.sim.gate(g, &rows, Some(id))? {
+                        self.witness(why);
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        Ok(Some(rows))
+    }
+
+    /// Judge a complete unit in full, then place the remaining steps after it.
     fn try_unit(
         &mut self,
-        rows: &GRows,
-        units_left: usize,
+        unit: Partial<'_>,
         chosen: &[usize],
-        after: u32,
         acc: &mut Vec<Vec<usize>>,
     ) -> Result<bool, Stop> {
         charge(self.sim.work, 1 + chosen.len() as u64)?;
-        let steps: Vec<&Step> = chosen.iter().map(|i| &self.graph.steps[*i]).collect();
-        let last = units_left == 1;
-        match self.sim.trial(rows, &steps, acc.is_empty(), last)? {
+        let graph = self.graph;
+        let steps: Vec<&Step> = chosen.iter().map(|i| &graph.steps[*i]).collect();
+        let last = unit.units_left == 1;
+        match self.sim.trial(unit.parent, &steps, acc.is_empty(), last)? {
             Trial::Reject(why) => {
-                if self.witnesses.len() < 16 && !self.witnesses.contains(&why) {
-                    self.witnesses.push(why);
-                }
+                self.witness(why);
                 Ok(false)
             }
             Trial::Accept(child) => {
                 acc.push(chosen.to_vec());
-                if last || self.solve(&child, after, units_left - 1, acc)? {
+                if last || self.solve(&child, unit.after, unit.units_left - 1, acc)? {
                     return Ok(true);
                 }
                 acc.pop();
@@ -1370,9 +1493,12 @@ impl Search<'_, '_> {
 
 fn schedule(graph: &Graph, now: &GRows, sim: Sim<'_>) -> Result<Found, Stop> {
     let n = graph.steps.len();
+    if n == 0 {
+        return Ok(Found::Units(Vec::new()));
+    }
     if n > MAX_STEPS {
         return Ok(Found::Unsupported(format!(
-            "diff has {n} steps; the exhaustive search profile allows {MAX_STEPS}"
+            "diff has {n} steps; the search profile allows {MAX_STEPS}"
         )));
     }
     let index: BTreeMap<Digest32, usize> = graph
@@ -1381,15 +1507,15 @@ fn schedule(graph: &Graph, now: &GRows, sim: Sim<'_>) -> Result<Found, Stop> {
         .enumerate()
         .map(|(i, s)| (s.id, i))
         .collect();
-    let mut prereq = vec![0u32; n];
+    let mut prereq = vec![0u64; n];
     for e in graph.edges.iter().filter(|e| e.kind != 4) {
         let (Some(&a), Some(&b)) = (index.get(&e.from), index.get(&e.to)) else {
             return Ok(Found::Unsupported("edge names an unknown step".into()));
         };
         prereq[b] |= 1 << a;
     }
-    let full = (1u32 << n) - 1;
-    let mut done = 0u32;
+    let full = u64::MAX >> (64 - n);
+    let mut done = 0u64;
     while let Some(i) = (0..n).find(|i| done & (1 << i) == 0 && prereq[*i] & !done == 0) {
         done |= 1 << i;
     }
@@ -1398,12 +1524,16 @@ fn schedule(graph: &Graph, now: &GRows, sim: Sim<'_>) -> Result<Found, Stop> {
             "structural prerequisites are cyclic".into(),
         ));
     }
+    let order_judged = sim.policy.is_some_and(|p| p.judges_order());
     let mut search = Search {
         sim,
         graph,
         prereq,
         full,
         failed: BTreeSet::new(),
+        barred: BTreeMap::new(),
+        explored: BTreeSet::new(),
+        order_judged,
         witnesses: Vec::new(),
     };
     for k in 1..=n {
@@ -1811,12 +1941,12 @@ pub(crate) fn diagnose_at(
     }
     // Units: replay the supplied schedule independently.
     let index: BTreeMap<Digest32, usize> = want.iter().enumerate().map(|(i, d)| (*d, i)).collect();
-    let mut prereq = vec![0u32; want.len()];
+    let mut prereq = vec![BTreeSet::new(); want.len()];
     for e in derived.graph.edges.iter().filter(|e| e.kind != 4) {
-        prereq[index[&e.to]] |= 1 << index[&e.from];
+        prereq[index[&e.to]].insert(index[&e.from]);
     }
     let units = arr(supplied, "units");
-    let mut done = 0u32;
+    let mut done = BTreeSet::new();
     let mut rows = inp.now.clone();
     let mut sim = Sim {
         base,
@@ -1836,18 +1966,18 @@ pub(crate) fn diagnose_at(
             }) else {
                 return refuse("unit_names_an_unknown_step", J::Int(n as i128));
             };
-            if done & (1 << i) != 0 || chosen.contains(&i) {
+            if done.contains(&i) {
                 return refuse("unit_repeats_a_step", J::Int(n as i128));
             }
-            if prereq[i] & !(done | chosen.iter().fold(0, |m, c| m | (1u32 << c))) != 0 {
+            if !prereq[i].is_subset(&done) {
                 return refuse("unit_order_violates_an_edge", J::Int(n as i128));
             }
+            done.insert(i);
             chosen.push(i);
         }
         if chosen.is_empty() {
             return refuse("unit_is_empty", J::Int(n as i128));
         }
-        done |= chosen.iter().fold(0, |m, c| m | (1u32 << c));
         let last = n + 1 == units.len();
         let steps: Vec<&Step> = chosen.iter().map(|i| &derived.graph.steps[*i]).collect();
         let before = rows_digest(&rows);
@@ -1867,7 +1997,7 @@ pub(crate) fn diagnose_at(
             return refuse("unit_digest_mismatch", J::Int(n as i128));
         }
     }
-    if done != (1u32 << want.len()) - 1 {
+    if done.len() != want.len() {
         return refuse("plan_does_not_cover_the_diff", J::Null);
     }
     // A valid schedule that is not the winner is still refused.
@@ -2407,6 +2537,79 @@ mod policy_site_tests {
         ));
     }
     #[test]
+    fn the_largest_plan_is_verified_whole() {
+        let schema = GSchema::decode(&J::obj(vec![("relations", J::Obj(vec![]))])).unwrap();
+        let mut steps: Vec<Step> = (0..MAX_STEPS)
+            .map(|i| {
+                let mut add = step(("item".into(), format!("n{i}")), true);
+                add.id = doc_digest(STEP_FORMAT, &body_j(&add));
+                add
+            })
+            .collect();
+        steps.sort_by_key(|s| s.id);
+        let after: GRows = steps.iter().flat_map(|s| s.rule.right.clone()).collect();
+        let unit = Unit {
+            steps: (0..MAX_STEPS).collect(),
+            before: rows_digest(&GRows::new()),
+            after: rows_digest(&after),
+            gates: vec![],
+        };
+        let plan = Plan {
+            graph: Graph {
+                steps,
+                edges: vec![],
+            },
+            units: vec![unit],
+            target: after,
+        };
+        let supplied = |units: J| {
+            J::obj(vec![
+                ("steps", plan.steps_j()),
+                ("edges", plan.edges_j()),
+                ("units", units),
+            ])
+        };
+        let goal = J::Null;
+        let inp = PlanIn {
+            schema: &schema,
+            goal: &goal,
+            sources: vec![],
+            frame: GRows::new(),
+            now: GRows::new(),
+            gates: vec![],
+            policy: None,
+            final_check: None,
+            mig: None,
+        };
+        let judge = |units: J| {
+            diagnose(&plan, &supplied(units), &inp, &mut Work::unbounded())
+                .unwrap()
+                .map(|(why, _)| why)
+        };
+        assert_eq!(judge(plan.units_j()), None);
+        // Leaving out or repeating any one step is noticed, whatever its place.
+        for place in [0, 31, 32, 63] {
+            for repeat in [false, true] {
+                let mut units = plan.units_j();
+                let J::Arr(list) = &mut units else { panic!() };
+                let J::Obj(fields) = &mut list[0] else {
+                    panic!()
+                };
+                let J::Arr(ids) = &mut fields.iter_mut().find(|(k, _)| k == "steps").unwrap().1
+                else {
+                    panic!()
+                };
+                if repeat {
+                    ids[(place + 1) % 64] = ids[place].clone();
+                    assert_eq!(judge(units), Some("unit_repeats_a_step"));
+                } else {
+                    ids.remove(place);
+                    assert_eq!(judge(units), Some("unit_gate_or_application_fails"));
+                }
+            }
+        }
+    }
+    #[test]
     fn admitted_denied_action_blocks_scheduling() {
         use crate::policy::{
             ActionPolicy, Admitted, Catalogue, Change as PC, Grant, Policy, Relation, Schema2,
@@ -2490,5 +2693,248 @@ mod policy_site_tests {
             sim.trial(&parent, &[&add], true, true).unwrap(),
             Trial::Reject(_)
         ));
+    }
+}
+
+/// The search against the definition it must implement.
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+
+    const STEPS: usize = 5;
+
+    fn rel(i: usize) -> String {
+        format!("r{i}")
+    }
+
+    fn row(i: usize) -> (Id, Fields) {
+        ((rel(i), "k".into()), Fields::new())
+    }
+
+    /// A repeatable value below `bound`.
+    fn draw(state: &mut u64, bound: u64) -> u64 {
+        *state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (*state >> 33) % bound
+    }
+
+    /// Holds exactly while relation `i` has its row (or lacks it).
+    fn holds(i: usize, present: bool) -> J {
+        let (quantifier, op) = if present {
+            ("exists", "eq")
+        } else {
+            ("for_all", "ne")
+        };
+        let id = J::kind("bound", vec![("name", J::s("x"))]);
+        let field = J::kind(
+            "field",
+            vec![
+                ("var", id),
+                ("arrows", J::Arr(vec![])),
+                ("field", J::s("id")),
+            ],
+        );
+        let key = J::kind(
+            "lit",
+            vec![("value", J::kind("str", vec![("value", J::s("k"))]))],
+        );
+        J::kind(
+            quantifier,
+            vec![
+                ("var", J::s("x")),
+                ("scope", J::kind("all", vec![("relation", J::s(&rel(i)))])),
+                (
+                    "body",
+                    J::kind("cmp", vec![("op", J::s(op)), ("lhs", field), ("rhs", key)]),
+                ),
+            ],
+        )
+    }
+
+    struct Case {
+        schema: GSchema,
+        graph: Graph,
+        now: GRows,
+        target: GRows,
+        gates: Vec<Gate>,
+    }
+
+    /// One step per relation, each adding or deleting its row, under a few
+    /// gates over which rows exist.
+    fn case(seed: u64) -> Case {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let relation = || {
+            J::obj(vec![
+                ("key_field", J::s("id")),
+                ("attributes", J::Obj(vec![])),
+                ("arrows", J::Obj(vec![])),
+            ])
+        };
+        let relations = (0..STEPS).map(|i| (rel(i), relation())).collect();
+        let schema = GSchema::decode(&J::obj(vec![("relations", J::Obj(relations))])).unwrap();
+        let (mut now, mut target, mut steps) = (GRows::new(), GRows::new(), Vec::new());
+        for i in 0..STEPS {
+            let add = draw(&mut state, 2) == 0;
+            let one = GRows::from([row(i)]);
+            if add { &mut target } else { &mut now }.extend(one.clone());
+            let (left, right) = if add {
+                (GRows::new(), one)
+            } else {
+                (one, GRows::new())
+            };
+            steps.push(Step {
+                id: [i as u8; 32],
+                kind: if add { Kind::Add } else { Kind::Delete },
+                origins: BTreeSet::new(),
+                owner: Owner::Row(row(i).0),
+                rule: Rule {
+                    left,
+                    interface: GRows::new(),
+                    right,
+                },
+                members: Vec::new(),
+                context: BTreeSet::new(),
+                reads_new: false,
+            });
+        }
+        let gates = (0..1 + draw(&mut state, 5))
+            .map(|n| {
+                let at = draw(&mut state, STEPS as u64) as usize;
+                let kind = draw(&mut state, 5);
+                let change = if steps[at].kind == Kind::Add {
+                    Change::Add
+                } else {
+                    Change::Remove
+                };
+                let mut atom = || {
+                    holds(
+                        draw(&mut state, STEPS as u64) as usize,
+                        draw(&mut state, 2) == 0,
+                    )
+                };
+                let formula = if kind < 3 {
+                    atom()
+                } else {
+                    J::kind("or", vec![("a", atom()), ("b", atom())])
+                };
+                Gate {
+                    name: format!("g{n}"),
+                    authorization: kind < 2,
+                    on: match kind {
+                        0..=3 => On::Row(rel(at), change),
+                        _ => On::EveryUnit,
+                    },
+                    formula,
+                }
+            })
+            .collect();
+        let graph = Graph {
+            steps,
+            edges: Vec::new(),
+        };
+        Case {
+            schema,
+            graph,
+            now,
+            target,
+            gates,
+        }
+    }
+
+    impl Case {
+        fn sim<'a>(&'a self, work: &'a mut Work) -> Sim<'a> {
+            Sim {
+                base: None,
+                schema: &self.schema,
+                gates: &self.gates,
+                decisions: BTreeMap::new(),
+                policy: None,
+                target: &self.target,
+                work,
+            }
+        }
+
+        /// Every ordered partition in order, each unit judged only as a whole.
+        fn enumerate(
+            &self,
+            rows: &GRows,
+            done: u64,
+            left: usize,
+            unit: &mut Vec<usize>,
+        ) -> Option<Vec<Vec<usize>>> {
+            let after = unit.iter().fold(done, |m, i| m | 1 << i);
+            if !unit.is_empty() && (left == 1) == (after == (1 << STEPS) - 1) {
+                let steps: Vec<&Step> = unit.iter().map(|i| &self.graph.steps[*i]).collect();
+                let mut work = Work::unbounded();
+                let trial = self
+                    .sim(&mut work)
+                    .trial(rows, &steps, done == 0, left == 1);
+                if let Trial::Accept(next) = trial.unwrap() {
+                    if left == 1 {
+                        return Some(vec![unit.clone()]);
+                    }
+                    if let Some(mut rest) = self.enumerate(&next, after, left - 1, &mut Vec::new())
+                    {
+                        rest.insert(0, unit.clone());
+                        return Some(rest);
+                    }
+                }
+            }
+            for i in (0..STEPS).filter(|i| after & (1 << i) == 0) {
+                unit.push(i);
+                let found = self.enumerate(rows, done, left, unit);
+                unit.pop();
+                if found.is_some() {
+                    return found;
+                }
+            }
+            None
+        }
+    }
+
+    #[test]
+    fn judging_steps_early_never_changes_the_schedule() {
+        let (mut found, mut blocked, mut several) = (0, 0, 0);
+        for seed in 0..400 {
+            let case = case(seed);
+            let expected =
+                (1..=STEPS).find_map(|k| case.enumerate(&case.now, 0, k, &mut Vec::new()));
+            for gate in &case.gates {
+                // A malformed formula would refuse everything and compare nothing.
+                let subject = Some(row(0).0).filter(|id| case.now.contains_key(id));
+                let judged = evaluate(
+                    &case.schema,
+                    &case.now,
+                    subject,
+                    &gate.formula,
+                    &mut Work::unbounded(),
+                    u64::MAX,
+                    64,
+                );
+                assert!(matches!(judged, GateOutcome::Judged { .. }), "seed {seed}");
+            }
+            let mut work = Work::unbounded();
+            match (
+                schedule(&case.graph, &case.now, case.sim(&mut work)).unwrap(),
+                expected,
+            ) {
+                (Found::Units(got), Some(want)) => {
+                    assert_eq!(got, want, "seed {seed}");
+                    found += 1;
+                    several += u32::from(got.len() > 1);
+                }
+                (Found::Exhausted(why), None) => {
+                    assert!(!why.is_empty(), "seed {seed}: a block must say why");
+                    blocked += 1;
+                }
+                (_, want) => panic!("seed {seed}: expected {want:?}"),
+            }
+        }
+        // The comparison means little unless it covers every kind of answer.
+        assert!(
+            found > 80 && blocked > 80 && several > 40,
+            "{found} {blocked} {several}"
+        );
     }
 }

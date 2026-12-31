@@ -6,6 +6,7 @@ use crate::gate::GSchema;
 use crate::goal::typed_instance;
 use crate::matcher::{all_matches_work, Inst, Work};
 use crate::model::{hex, valid_const, Attr, Match, Mode, Require, Sort, Test, Value};
+use crate::plan::Id;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "selection.rs"]
@@ -253,6 +254,63 @@ impl Admitted {
         !self.templates.is_empty()
     }
 
+    /// Whether the verdict on a unit can depend on the order of its steps and
+    /// not only on the rows each step meets.
+    pub(crate) fn judges_order(&self) -> bool {
+        let actions = &self.schema.policy.actions;
+        self.has_guards() || actions.iter().any(|a| !a.successors.is_empty())
+    }
+
+    /// The part of `check_unit` that one step settles for every unit it is in:
+    /// its changes are granted and no denial holds on the rows it leaves.
+    pub(crate) fn check_step(
+        &self,
+        changes: &[(Id, Change)],
+        after: &GRows,
+        work: &mut Work,
+    ) -> Result<bool, OErr> {
+        for (id, change) in changes {
+            require(work.charge(1), "work")?;
+            if self.granted(id, *change, false).is_none() {
+                return Ok(false);
+            }
+        }
+        self.undenied(after, work)
+    }
+
+    /// The action that permits `change` to the row, if one does.
+    fn granted(&self, id: &Id, change: Change, issuing: bool) -> Option<&ActionPolicy> {
+        let action = self
+            .schema
+            .policy
+            .actions
+            .iter()
+            .find(|a| a.on.relation == id.0 && a.on.change == change)?;
+        let allowed = self.credentials.contains(&id.0) == issuing
+            && match &action.grant {
+                Grant::Deny => false,
+                Grant::Protected { permits } => self.permits[&permits.digest].iter().any(|p| {
+                    p.action == action.on && p.subject.as_ref().is_none_or(|s| s.key == id.1)
+                }),
+                _ => true,
+            };
+        allowed.then_some(action)
+    }
+
+    fn undenied(&self, rows: &GRows, work: &mut Work) -> Result<bool, OErr> {
+        let denials = &self.schema.policy.denials;
+        if denials.is_empty() {
+            return Ok(true);
+        }
+        let inst = typed_instance(&self.catalogue, rows);
+        for d in denials {
+            if !scan(&inst, d, Map::new(), work)?.is_empty() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Check every intermediate transition as well as the net transition.
     /// Guarded writes need a separately verified expansion, so the plain
     /// step interface cannot authorize them.
@@ -307,28 +365,11 @@ impl Admitted {
                     (Some(a), Some(b)) if a != b => Change::Update,
                     _ => continue,
                 };
-                let Some(a) = policy
-                    .actions
-                    .iter()
-                    .find(|a| a.on.relation == id.0 && a.on.change == change)
-                else {
+                let Some(a) = self.granted(id, change, issuing) else {
                     return Ok(false);
                 };
-                if (!checked_selection && a.selection_guard.is_some())
-                    || self.credentials.contains(&id.0) != issuing
-                {
+                if !checked_selection && a.selection_guard.is_some() {
                     return Ok(false);
-                }
-                match &a.grant {
-                    Grant::Deny => return Ok(false),
-                    Grant::Protected { permits }
-                        if !self.permits[&permits.digest].iter().any(|p| {
-                            p.action == a.on && p.subject.as_ref().is_none_or(|s| s.key == id.1)
-                        }) =>
-                    {
-                        return Ok(false)
-                    }
-                    _ => {}
                 }
                 for rep in &a.successors {
                     if !self.successor(rep, id, change, (before, after), last, work)? {
@@ -336,13 +377,8 @@ impl Admitted {
                     }
                 }
             }
-            if !policy.denials.is_empty() {
-                let inst = typed_instance(&self.catalogue, after);
-                for d in &policy.denials {
-                    if !scan(&inst, d, Map::new(), work)?.is_empty() {
-                        return Ok(false);
-                    }
-                }
+            if !self.undenied(after, work)? {
+                return Ok(false);
             }
         }
         Ok(true)

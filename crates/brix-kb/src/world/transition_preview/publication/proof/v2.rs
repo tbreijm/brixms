@@ -1470,7 +1470,29 @@ impl GateViolation {
     }
 }
 
-type ViolationSlot = std::cell::RefCell<Option<GateViolation>>;
+/// How far a refusal reaches beyond the unit it was found in. Indices are
+/// positions in the refused unit's step list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// The policy never permits the change this step makes.
+    Never(usize),
+    /// This step is refused on the unit's parent rows, whatever precedes it.
+    Parent(usize),
+    /// This step is refused on the rows that it and the steps before it
+    /// produce, so every unit that begins the same way is refused.
+    Prefix(usize),
+    /// The final rows are refused, and any order of the same steps ends there.
+    FinalRows,
+}
+
+/// What a refused derivation leaves behind.
+#[derive(Default)]
+struct RefusalSlot {
+    /// The dual evidence of a violated gate.
+    violation: std::cell::RefCell<Option<GateViolation>>,
+    /// The reach of the check that is running; `None` when it is not known.
+    reach: std::cell::Cell<Option<Reach>>,
+}
 
 struct Ctx<'a> {
     policy: &'a ProofPolicyV2,
@@ -1480,7 +1502,7 @@ struct Ctx<'a> {
     parent: Rows,
     parent_digest: Digest,
     unit_result: Digest,
-    violation: &'a ViolationSlot,
+    refusal: &'a RefusalSlot,
 }
 
 impl Ctx<'_> {
@@ -1566,7 +1588,7 @@ impl Ctx<'_> {
         };
         if !report.is_positive() {
             // Publish nothing; keep the dual so the refusal can be replayed.
-            *self.violation.borrow_mut() = Some(GateViolation {
+            *self.refusal.violation.borrow_mut() = Some(GateViolation {
                 request: self.request_digest,
                 site: site.clone(),
                 report,
@@ -1593,7 +1615,7 @@ fn derive(
         request,
         parent,
         budget,
-        &ViolationSlot::default(),
+        &RefusalSlot::default(),
         mode,
     )
 }
@@ -1603,7 +1625,7 @@ fn derive_with(
     request: &UnitRequest,
     parent: Rows,
     budget: &mut Budget,
-    violation: &ViolationSlot,
+    refusal: &RefusalSlot,
     mode: DeriveMode,
 ) -> Result<Derived, PreviewError> {
     let issuing = issuing(mode, request)?;
@@ -1617,7 +1639,7 @@ fn derive_with(
         parent_digest: result_digest(&parent, schema),
         unit_result: request.expected_result_digest,
         parent,
-        violation,
+        refusal,
     };
 
     // Stage every concrete step against the preceding intermediate.
@@ -1702,9 +1724,11 @@ fn derive_with(
     }
 
     // Policy denials hold at every intermediate result and at the unit result.
-    for rows in &results {
+    for (i, rows) in results.iter().enumerate() {
+        refusal.reach.set(Some(Reach::Prefix(i)));
         check_denials(policy, &cat, rows, budget)?;
     }
+    refusal.reach.set(None);
     check_immutable_fields(policy, &ctx.parent, &results, budget)?;
     check_successors(
         policy,
@@ -1724,11 +1748,16 @@ fn derive_with(
     let mut before_digest = ctx.parent_digest;
     for (i, (rows, changes)) in results.iter().zip(&step_changes).enumerate() {
         let site = Site::Step { index: i as u32 };
+        refusal.reach.set(Some(Reach::Never(i)));
         check_grants(policy, changes, issuing, budget)?;
         let after_digest = result_digest(rows, schema);
         let reqs = requirements(policy, changes, false, false, budget)?;
         let mut reports = Vec::new();
         for req in &reqs {
+            refusal.reach.set(Some(match req.decl.role {
+                ProofGateRole::Authorization => Reach::Parent(i),
+                ProofGateRole::Integrity => Reach::Prefix(i),
+            }));
             reports.push(ctx.judge(&site, before_digest, after_digest, rows, req, budget)?);
         }
         sites.push(SiteRecord {
@@ -1743,6 +1772,7 @@ fn derive_with(
     let _ = before_rows;
 
     // Net site: the unit delta, plus every EveryUnit gate even if the net is empty.
+    refusal.reach.set(Some(Reach::FinalRows));
     let net = diff(&ctx.parent, &final_rows);
     check_grants(policy, &net, issuing, budget)?;
     // Net requirements come from the full net diff: a step that touched the
@@ -2139,15 +2169,51 @@ pub fn preview_steps_with_maps(
     request_key: &str,
     purpose: Purpose,
     intent: Option<Box<RetainedIntent>>,
-    mut budget: Budget,
+    budget: Budget,
 ) -> Result<(UnitRequest, Vec<Rows>), PreviewError> {
-    let (request, policy, parent) = plan_request(root, base, steps, request_key, purpose, intent)?;
+    preview_refusable(
+        root,
+        base,
+        steps,
+        (request_key, purpose, intent),
+        budget,
+        &RefusalSlot::default(),
+    )
+}
+
+/// `preview_steps` for the planner: a refusal also says how far it reaches.
+pub(crate) fn preview_trial(
+    root: &Path,
+    base: Base,
+    steps: Vec<StepDto>,
+    request_key: &str,
+    purpose: Purpose,
+    budget: Budget,
+) -> Result<UnitRequest, (PreviewError, Option<Reach>)> {
+    let refusal = RefusalSlot::default();
+    let named = (request_key, purpose, None);
+    preview_refusable(root, base, steps, named, budget, &refusal)
+        .map(|(request, _)| request)
+        .map_err(|error| (error, refusal.reach.get()))
+}
+
+fn preview_refusable(
+    root: &Path,
+    base: Base,
+    steps: Vec<StepDto>,
+    (request_key, purpose, intent): (&str, Purpose, Option<Box<RetainedIntent>>),
+    mut budget: Budget,
+    refusal: &RefusalSlot,
+) -> Result<(UnitRequest, Vec<Rows>), PreviewError> {
+    let (request, policy, parent) =
+        plan_refusable(root, base, steps, (request_key, purpose, intent), refusal)?;
     check_intent(root, &request)?;
-    let derived = derive(
+    let derived = derive_with(
         &policy,
         &request,
         parent.clone(),
         &mut budget,
+        refusal,
         DeriveMode::Ordinary,
     )?;
     let mut maps = vec![parent];
@@ -2336,6 +2402,17 @@ fn plan_request(
     purpose: Purpose,
     intent: Option<Box<RetainedIntent>>,
 ) -> Result<(UnitRequest, ProofPolicyV2, Rows), PreviewError> {
+    let named = (request_key, purpose, intent);
+    plan_refusable(root, base, steps, named, &RefusalSlot::default())
+}
+
+fn plan_refusable(
+    root: &Path,
+    base: Base,
+    steps: Vec<StepDto>,
+    (request_key, purpose, intent): (&str, Purpose, Option<Box<RetainedIntent>>),
+    refusal: &RefusalSlot,
+) -> Result<(UnitRequest, ProofPolicyV2, Rows), PreviewError> {
     let world = WorldSession::open_transition_for_views(root)?;
     let policy = load_v2(&world)?;
     let snap = pinned_snapshot_with_program(&world, base, &policy.schema, policy.digest()?)?;
@@ -2347,9 +2424,11 @@ fn plan_request(
     // The result digest is determined by the steps alone.
     let mut rows = parent.clone();
     let mut staging = Budget::new(usize::MAX / 2, 64);
-    for step in &steps {
+    for (i, step) in steps.iter().enumerate() {
+        refusal.reach.set(Some(Reach::Prefix(i)));
         rows = step.stage(rows, &policy.schema, &mut staging)?.1;
     }
+    refusal.reach.set(None);
     let request = UnitRequest::with_steps(
         base,
         steps,
@@ -2378,16 +2457,16 @@ type Applied = (
 
 /// Apply, and on a violated gate retain its dual under `<root>/violations`.
 fn apply_inner(root: &Path, request: &UnitRequest, budget: Budget, issuing: bool) -> Applied {
-    let slot = ViolationSlot::default();
+    let slot = RefusalSlot::default();
     let out = WorldSession::with_transition_writer(root, |world| {
         let result = apply_core(world, request, budget, &slot, issuing);
-        let evidence = match (&result, slot.borrow().as_ref()) {
+        let evidence = match (&result, slot.violation.borrow().as_ref()) {
             (Err(PreviewError::ProofViolated { .. }), Some(v)) => persist_violation(root, v).ok(),
             _ => None,
         };
         Ok::<_, PreviewError>((result, evidence))
     });
-    let violation = slot.into_inner();
+    let violation = slot.violation.into_inner();
     match out {
         Ok((result, evidence)) => (result, violation, evidence),
         Err(e) => (Err(e), violation, None),
@@ -2756,7 +2835,7 @@ pub fn verify_violation(
     let snap =
         pinned_snapshot_with_program(&world, request.base, &policy.schema, policy.digest()?)?;
     let parent = scan(&snap, &policy.schema)?;
-    let slot = ViolationSlot::default();
+    let slot = RefusalSlot::default();
     match derive_with(
         &policy,
         &request,
@@ -2771,7 +2850,7 @@ pub fn verify_violation(
         Err(PreviewError::BudgetExceeded) => return Err(PreviewError::BudgetExceeded),
         _ => return Err(PreviewError::InvalidRecord),
     }
-    if slot.into_inner().as_ref() != Some(&blob) {
+    if slot.violation.into_inner().as_ref() != Some(&blob) {
         return Err(PreviewError::InvalidRecord);
     }
     Ok(VerifiedViolation {
@@ -3028,7 +3107,7 @@ fn finish_run(
         steps: Vec::new(),
         intent: None,
     };
-    let slot = ViolationSlot::default();
+    let slot = RefusalSlot::default();
     let ctx = Ctx {
         policy: &policy,
         ids: policy.world_ids()?,
@@ -3039,7 +3118,7 @@ fn finish_run(
         parent: rows.clone(),
         parent_digest: rows_digest,
         unit_result: rows_digest,
-        violation: &slot,
+        refusal: &slot,
     };
     let mut out = Vec::new();
     for req in requirements(&policy, &[], false, true, budget)? {
@@ -3049,7 +3128,10 @@ fn finish_run(
         match ctx.judge(&Site::Finish, rows_digest, rows_digest, &rows, &req, budget) {
             Ok(report) => out.push(report),
             Err(PreviewError::ProofViolated { .. }) => {
-                let v = slot.into_inner().ok_or(PreviewError::InvalidRecord)?;
+                let v = slot
+                    .violation
+                    .into_inner()
+                    .ok_or(PreviewError::InvalidRecord)?;
                 return Ok(FinishRun::Violated(Box::new(v)));
             }
             Err(e) => return Err(e),
@@ -3163,7 +3245,7 @@ pub fn recheck_proposed_gate(
     let snap =
         pinned_snapshot_with_program(&world, request.base, &policy.schema, policy.digest()?)?;
     let parent = scan(&snap, &policy.schema)?;
-    let slot = ViolationSlot::default();
+    let slot = RefusalSlot::default();
     let evidence = Ref {
         format: "brix.world.transition.request@2".to_owned(),
         digest: request.digest()?,
@@ -3188,7 +3270,7 @@ pub fn recheck_proposed_gate(
             )
         }
         Err(PreviewError::ProofViolated { .. }) => {
-            let Some(v) = slot.into_inner() else {
+            let Some(v) = slot.violation.into_inner() else {
                 return Ok(ProposedGate::Unresolved("violation_not_retained".into()));
             };
             let same = v.site == *site
@@ -3219,14 +3301,14 @@ fn apply_locked(
     request: &UnitRequest,
     budget: Budget,
 ) -> Result<ProofPublicationReceipt, PreviewError> {
-    apply_core(world, request, budget, &ViolationSlot::default(), false)
+    apply_core(world, request, budget, &RefusalSlot::default(), false)
 }
 
 fn apply_core(
     world: &mut WorldSession,
     request: &UnitRequest,
     mut budget: Budget,
-    violation: &ViolationSlot,
+    refusal: &RefusalSlot,
     issuing: bool,
 ) -> Result<ProofPublicationReceipt, PreviewError> {
     // An ordinary writer never publishes an issuance unit, and the owner entry
@@ -3305,7 +3387,7 @@ fn apply_core(
         &request,
         parent.clone(),
         &mut budget,
-        violation,
+        refusal,
         mode,
     )?;
     let result = derived.results.last().ok_or(PreviewError::InvalidRecord)?;
