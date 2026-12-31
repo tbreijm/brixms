@@ -68,7 +68,8 @@ impl StateCache {
     pub fn write_tmp(&self, tmp: &Path) -> std::io::Result<()> {
         let mut f = fs::File::create(tmp)?;
         f.write_all(&serde_json::to_vec_pretty(&self.to_json())?)?;
-        f.sync_all()
+        drop(f);
+        super::durable::full(tmp)
     }
 }
 

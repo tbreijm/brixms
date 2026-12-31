@@ -28,7 +28,7 @@ impl FileNodeStore {
             .state
             .lock()
             .map_err(|_| invalid("poisoned pack index"))?;
-        Ok(state.packs.iter().map(|p| p.path.to_path_buf()).collect())
+        Ok(state.live_packs().map(|p| p.path.to_path_buf()).collect())
     }
 
     /// Bytes buffered or written to the pending (unpublished) pack.
@@ -85,19 +85,23 @@ impl FileNodeStore {
         packs: &[PathBuf],
         after_each: &mut dyn FnMut(usize) -> io::Result<()>,
     ) -> io::Result<u64> {
+        let left;
         {
             let mut state = self
                 .state
                 .lock()
                 .map_err(|_| invalid("poisoned pack index"))?;
             self.check()?;
-            // Pack numbers shift: the shared index and the idx handles start again.
             let gone: std::collections::BTreeSet<&PathBuf> = packs.iter().collect();
             let kept = std::mem::take(&mut state.packs)
                 .into_iter()
-                .filter(|p| !gone.contains(&*p.path))
+                .filter(|p| !p.retired && !gone.contains(&*p.path))
                 .collect();
             state.set_packs(kept);
+            left = state
+                .live_packs()
+                .map(|p| (*p.path).clone())
+                .collect::<Vec<_>>();
             state.pack_files.retain(|(p, _)| !gone.contains(&**p));
             state.known.clear();
             state.node_cache.clear();
@@ -108,21 +112,7 @@ impl FileNodeStore {
             // no longer holds for nodes that lived only in the retired packs.
             self.decoded.clear();
         }
-        let mut freed = 0;
-        for (i, pack) in packs.iter().enumerate() {
-            let idx = pack.with_extension("idx");
-            for path in [pack, &idx] {
-                match fs::metadata(path) {
-                    Ok(meta) => {
-                        freed += meta.len();
-                        fs::remove_file(path)?;
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e),
-                }
-            }
-            after_each(i)?;
-        }
+        let freed = self.unlink_packs(packs, &left, after_each)?;
         File::open(&self.objects_dir)?.sync_all()?;
         Ok(freed)
     }
@@ -141,23 +131,16 @@ impl FileNodeStore {
             .lock()
             .map_err(|_| invalid("poisoned pack index"))?;
         state.writer_format = read_writer_format(&self.objects_dir)?;
-        let mut packs = Vec::new();
-        for item in fs::read_dir(&self.objects_dir)? {
-            let path = item?.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("pack") {
-                packs.push(path);
-            }
-        }
-        packs.sort();
+        let (packs, shards) = self.list_packs()?;
         let mut fresh = Vec::with_capacity(packs.len());
         for path in packs {
             fresh.push(self.open_pack(&path)?);
         }
         for (i, flag) in self.legacy_shards.iter().enumerate() {
-            let present = self.objects_dir.join(format!("{i:02x}")).is_dir();
-            flag.store(present, Ordering::Relaxed);
+            flag.store(shards.contains(&(i as u8)), Ordering::Relaxed);
         }
         state.set_packs(fresh);
+        state.merging_failed = false;
         state.pack_files.clear();
         state.known.clear();
         state.node_cache.clear();
@@ -192,8 +175,7 @@ impl FileNodeStore {
                 .lock()
                 .map_err(|_| invalid("poisoned pack index"))?;
             state
-                .packs
-                .iter()
+                .live_packs()
                 .map(|p| (p.idx_path.clone(), p.count, p.format.idx_record_len()))
                 .collect()
         };
@@ -282,21 +264,36 @@ impl FileNodeStore {
     /// (O(total bytes)). Damage is `InvalidData`. Does not decode nodes, so it cannot tell a
     /// wrongly addressed node from a right one; the Merkle digest is checked on trie reads.
     pub fn verify_store(&self) -> io::Result<StoreVerifyReport> {
-        self.verify_indexes()?;
-        let paths = self.published_packs()?;
+        self.require_writable()?;
+        // Another process may merge packs meanwhile. One that is gone was copied, body checks
+        // included, into one that the next listing shows.
+        let mut checked: BTreeMap<PathBuf, (u64, u64)> = BTreeMap::new();
+        let packs = loop {
+            let (packs, _) = self.list_packs()?;
+            let mut gone = false;
+            for path in &packs {
+                if checked.contains_key(path) {
+                    continue;
+                }
+                match self.audit_pack(path) {
+                    Ok(found) => {
+                        checked.insert(path.clone(), found);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound && !path.exists() => gone = true,
+                    Err(e) => return Err(e),
+                }
+            }
+            if !gone {
+                break packs;
+            }
+        };
         let mut report = StoreVerifyReport {
-            packs: paths.len(),
+            packs: packs.len(),
             ..Default::default()
         };
-        for path in paths {
-            let (entries, _, format, blocks) = self.scan_pack(&path)?;
-            let file = File::open(&path)?;
-            let mut audit_block = None;
-            for (_, entry) in &entries {
-                self.read_entry_for_audit(&file, &path, format, &blocks, entry, &mut audit_block)?;
-                report.nodes += 1;
-                report.body_bytes += entry.length;
-            }
+        for path in &packs {
+            report.nodes += checked[path].0;
+            report.body_bytes += checked[path].1;
         }
         for item in fs::read_dir(&self.objects_dir)? {
             let path = item?.path();
@@ -308,5 +305,18 @@ impl FileNodeStore {
             }
         }
         Ok(report)
+    }
+
+    /// Check one pack's framing, chain, idx and bodies. Its nodes and their bytes.
+    fn audit_pack(&self, path: &Path) -> io::Result<(u64, u64)> {
+        self.verify_index(path)?;
+        let (entries, _, format, blocks) = self.scan_pack(path)?;
+        let file = File::open(path)?;
+        let (mut block, mut bytes) = (None, 0);
+        for (_, entry) in &entries {
+            self.read_entry_for_audit(&file, path, format, &blocks, entry, &mut block)?;
+            bytes += entry.length;
+        }
+        Ok((entries.len() as u64, bytes))
     }
 }

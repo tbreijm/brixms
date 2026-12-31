@@ -114,6 +114,9 @@ impl State {
         let mut listed = self.shared.listed;
         for &n in &self.shared.unlisted {
             let pack = &self.packs[n];
+            if pack.retired {
+                continue; // Its files are gone.
+            }
             let total = self.shared.prefixes.len() + added.len() + pack.count as usize;
             if pack.count > MAX_LISTED_PACK || total > MAX_LISTED_RECORDS {
                 unlisted.push(n);

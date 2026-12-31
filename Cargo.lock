@@ -134,6 +134,7 @@ dependencies = [
  "brix-semantic",
  "brix-syntax",
  "proptest",
+ "rustix",
  "serde",
  "serde_json",
  "soc-core",

@@ -3345,10 +3345,7 @@ fn apply_core(
             is_idempotent_replay: true,
         };
         verify_committed(world, &policy, &receipt, &mut budget)?;
-        if std::fs::File::open(&world.root)
-            .and_then(|dir| dir.sync_all())
-            .is_err()
-        {
+        if crate::world::durable::full(&world.root).is_err() {
             return Err(PreviewError::DeliveryIndeterminate {
                 base: Box::new(request.base),
                 request_key: request.request_key.clone(),

@@ -1661,7 +1661,9 @@ pub fn decode_node_verified<K: CanonDecode + Canonical + Ord, V: CanonDecode + C
 }
 
 mod file;
-pub use file::{FileNodeStore, StoreIoStats, StoreVerifyReport};
+pub use file::{
+    FileNodeStore, MergePoint, PackMerge, StoreIoStats, StoreVerifyReport, MERGE_PACKS,
+};
 
 fn resolve_node<
     K: CanonDecode + Canonical + Ord + 'static + Send + Sync,

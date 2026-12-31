@@ -20,6 +20,10 @@ serde_json = { workspace = true }
 serde = { workspace = true }
 tempfile = { version = "3.27.0", optional = true }
 
+# `fsync` without the drive-wide flush that the standard library adds on these systems.
+[target.'cfg(target_vendor = "apple")'.dependencies]
+rustix = { workspace = true }
+
 [dev-dependencies]
 brix-canon = { workspace = true }
 brix-csets-oracle = { path = "../brix-csets-oracle" }

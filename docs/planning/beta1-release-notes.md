@@ -14,6 +14,10 @@ This branch is for qualification. No Beta 1 release has been approved.
 - A migration goal that declares its replacements out of order now replays. Earlier candidates published such a goal, then refused their own record. Production derives the finish requirement in canonical order.
 - Production refuses an adoption document that no adoption names, including when the goal has no source rules.
 - Lowering a program now works out each operator's field types once. The time was quadratic in program size. A studio program with 3,436 operators lowers in about 18 ms instead of 3.3 s in a release build. The result is unchanged.
+- A world no longer slows down with its number of commits. Each commit still writes one pack, and the writer now merges 32 packs of similar size into one when that many have collected. Every node is kept, so history and old revisions read as before. `brix world gc` is still the way to remove what no revision needs. An existing world catches up by one merge for each commit. The pack format is unchanged.
+- Looking up a node in a world with many packs uses one table in memory instead of asking each pack.
+- Stop older programs before Beta 1 commits to a world they have open. An alpha.12 process does not notice that packs were merged and reports a missing file until it opens the world again. The same already applied to `brix world gc`.
+- On a Mac, a commit empties the drive's cache 3 times instead of 11. A one-row commit to a small world took 15 ms instead of 51 ms on the test machine. The guarantee is unchanged: an acknowledged commit survives a power cut, and an unfinished one leaves the previous revision intact. The scratch worlds that the planner deletes afterwards are no longer flushed at all.
 - Use native dates for chronological comparisons. Finite decisions still lack string ordering. The compiler rejects `<` on strings, and `<=`, `>` and `>=` can fault at runtime.
 - The Rust workspace uses `0.1.0-beta.1` and the Python package uses `0.1.0b1`. The current runtime retains support for alpha.12 execution profiles.
 
@@ -39,13 +43,17 @@ A migration record retains its goal and any adoption documents. Supply `history`
 
 The oracle derives the finish requirement and final obligations from the retained goal. It refuses a request that omits or changes any of them. It replays each adoption at its own base under the adoptions agreed before it, and the adopted class must have fired there.
 
-`verify_plan` accepts plans that rely on adoptions when given `policy`, `world`, `revision` and `history`. The `now`, `frame` and source rows must be those of the pins that the plan names. `plot` still requires every document an adoption refers to as an object in the fixture.
+`verify_plan` requires `world` whenever a `policy` is supplied, and `revision` and `history` back to the goal's pins, whether or not the plan relies on adoptions. The policy must be the one the world was initialized with. The revision numbers, digests and world identities in the plan, and its `now`, `frame` and source rows, must be those of the pins that the plan names. The answer then says `inputs_checked: true`. `plot` compares what it is given. It still requires every document an adoption refers to as an object in the fixture.
 
 ### Selection guards in plans
 
 With Schema2, both `plot` and `verify_plan` expand each triggered `Unique`, `Explicit` or `ForEach` guard on the unit parent. Each unit must match the complete ordered expansion, including unchanged fields and referenced rows. A guard may apply to an intermediate step even when its effect disappears from the net change.
 
 A fresh key names the exact revision it is created at. The planner uses the supplied intent target for the first unit. The revision that a later unit starts from does not exist yet, so a schedule that creates a fresh key there is rejected and the search continues. If no other schedule works, the plan is blocked. Publish the earlier units, then plan again from the new revision. Production follows the same rule.
+
+### Formula gates in plans
+
+The independent planner applies the policy's proof limits to every formula gate, for a formula that fails as well as for one that holds, since both need a proof. A gate that cannot be decided within the limits, or that reads a missing row, is undecided. A plan with an undecided gate is unfinished, unless another gate of the same unit refuses it.
 
 ### Decision gates in plans
 

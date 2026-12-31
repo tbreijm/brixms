@@ -619,10 +619,7 @@ fn apply_locked(
         // A prior publish may have renamed HEAD but failed to fsync its
         // directory. Complete that durability boundary before acknowledging
         // an exact journal retry.
-        if std::fs::File::open(&world.root)
-            .and_then(|dir| dir.sync_all())
-            .is_err()
-        {
+        if crate::world::durable::full(&world.root).is_err() {
             return Err(PreviewError::DeliveryIndeterminate {
                 base: Box::new(request.base),
                 request_key: request.request_key.clone(),

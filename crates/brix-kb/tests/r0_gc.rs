@@ -449,3 +449,34 @@ fn gc_keeps_the_idempotency_index_root_alive() {
         assert!(s.idempotency_lookup(k).unwrap().is_some(), "{k}");
     }
 }
+
+/// Every commit publishes a pack, and merges some once there are many. Nobody can tell.
+#[test]
+fn commits_keep_the_number_of_packs_down() {
+    let dir = TempDir::new("packs");
+    let mut s = create(&dir);
+    let mut rng = Lcg(0x0BAD_CAFE_0000_0001);
+    let mut next = [0u64; 3];
+    let mut seen = Vec::new();
+    let mut most = 0;
+    for step in 0..90 {
+        commit(&mut s, &format!("g{step}"), fuzz_ops(&mut rng, &mut next));
+        most = most.max(files_with_ext(dir.path(), "pack").len());
+        if step % 20 == 10 {
+            // A session of another process, which reads on while packs go away.
+            let other = WorldSession::open_read_only(dir.path()).unwrap();
+            let want = format!("{:?}", other.all_settlements().unwrap());
+            seen.push((other, want));
+        }
+    }
+    assert!(most < 64, "{most} packs");
+    for (other, want) in &seen {
+        assert_eq!(&format!("{:?}", other.all_settlements().unwrap()), want);
+        other.verify_state().unwrap();
+    }
+    verify_store(dir.path()).unwrap();
+    let want = fingerprint(dir.path());
+    drop(s);
+    gc_world(dir.path(), &GcOptions::default()).unwrap();
+    assert_eq!(fingerprint(dir.path()), want);
+}

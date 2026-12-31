@@ -23,6 +23,7 @@ use super::chunk_policy::{
 use super::codec::{encode_secondary_key, extract_indexed_field, TupleRecord};
 use super::cost_profile::CommitCostProfileV1;
 use super::decision_codec::compute_decision_root;
+use super::durable;
 use super::error::{CrashPoint, WorldError};
 use super::idempotency::{IdempotencyIndex, IdempotencySource};
 use super::manifest::{
@@ -516,7 +517,7 @@ fn apply_ops_chunked(
             decision = policy.chunk_plan(&input);
             if decision.flush_pack {
                 let started = Instant::now();
-                sn.state_store().flush()?;
+                sn.state_store().flush_soon()?;
                 run.persist_ms += ms_since(started);
                 if crash == Some(CrashPoint::AfterIntermediatePackFlush) {
                     return Err(WorldError::InjectedCrash(
@@ -691,10 +692,11 @@ pub(super) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), WorldError> 
         .open(&temp)?;
     use std::io::Write;
     file.write_all(bytes)?;
-    file.sync_all()?;
+    drop(file);
+    durable::full(&temp)?;
     fs::rename(&temp, path)?;
     if let Some(parent) = path.parent() {
-        fs::File::open(parent)?.sync_all()?;
+        durable::full(parent)?;
     }
     Ok(())
 }
@@ -2495,7 +2497,7 @@ impl WorldSession {
         if self.crash_injector == Some(CrashPoint::SidecarBeforeFlush) {
             return Err(WorldError::InjectedCrash(CrashPoint::SidecarBeforeFlush));
         }
-        self.node_store.flush()?;
+        durable::flush(&self.node_store)?;
         let _relock = match held {
             Some(_) => None,
             None => Some(WorldLockGuard::acquire(&self.root)?),
@@ -2530,7 +2532,7 @@ impl WorldSession {
             ));
         }
         fs::rename(self.paths.state_cache_tmp(), self.paths.state_cache_file())?;
-        fs::File::open(&self.root)?.sync_all()?;
+        durable::full(&self.root)?;
         if self.crash_injector == Some(CrashPoint::SidecarAfterRename) {
             return Err(WorldError::InjectedCrash(CrashPoint::SidecarAfterRename));
         }
@@ -3166,7 +3168,7 @@ impl WorldSession {
         }
 
         // Fsync newly written objects
-        self.node_store.flush()?;
+        durable::flush_soon(&self.node_store)?;
         phase!("flush");
 
         // Crash injection seam 2
@@ -3185,12 +3187,8 @@ impl WorldSession {
         if let Some(ref body) = decision_delta_body {
             let tmp_delta_file = self.paths.decision_delta_tmp_file(new_seq);
             fs::write(&tmp_delta_file, body)?;
-            {
-                let f = fs::File::open(&tmp_delta_file)?;
-                f.sync_all()?;
-            }
+            durable::soon(&tmp_delta_file)?;
             fs::rename(&tmp_delta_file, self.paths.decision_delta_file(new_seq))?;
-            fs::File::open(self.paths.revisions_dir())?.sync_all()?;
         }
 
         if self.crash_injector == Some(CrashPoint::AfterDecisionDeltaFsyncBeforeRevisionFsync) {
@@ -3206,12 +3204,9 @@ impl WorldSession {
 
         let tmp_rev_file = self.paths.revision_tmp_file(new_seq);
         fs::write(&tmp_rev_file, rev_json)?;
-        {
-            let f = fs::File::open(&tmp_rev_file)?;
-            f.sync_all()?;
-        }
+        durable::soon(&tmp_rev_file)?;
         fs::rename(&tmp_rev_file, self.paths.revision_file(new_seq))?;
-        fs::File::open(self.paths.revisions_dir())?.sync_all()?;
+        durable::soon(&self.paths.revisions_dir())?;
 
         // Durable idempotency receipt (preserved independently across compaction)
         let receipt_info = serde_json::json!({
@@ -3224,12 +3219,9 @@ impl WorldSession {
             .map_err(|e| WorldError::Json(e.to_string()))?;
         let tmp_receipt_file = self.paths.receipt_tmp_file(new_seq);
         fs::write(&tmp_receipt_file, receipt_json)?;
-        {
-            let f = fs::File::open(&tmp_receipt_file)?;
-            f.sync_all()?;
-        }
+        durable::soon(&tmp_receipt_file)?;
         fs::rename(&tmp_receipt_file, self.paths.receipt_file(new_seq))?;
-        fs::File::open(self.paths.receipts_dir())?.sync_all()?;
+        durable::soon(&self.paths.receipts_dir())?;
 
         // Crash injection seam 3
         if self.crash_injector == Some(CrashPoint::AfterRevisionFsyncBeforeHeadRename) {
@@ -3241,10 +3233,8 @@ impl WorldSession {
         // 7. Atomically publish HEAD pointer
         let head_content = format!("{} {}\n", new_seq, new_revision.revision_digest.to_hex());
         fs::write(self.paths.head_tmp(), &head_content)?;
-        {
-            let f = fs::File::open(self.paths.head_tmp())?;
-            f.sync_all()?;
-        }
+        // Everything HEAD is about to name is on the drive by now, so this makes it durable too.
+        durable::full(&self.paths.head_tmp())?;
         fs::rename(self.paths.head_tmp(), self.paths.head())?;
 
         // Crash injection seam 4
@@ -3255,7 +3245,7 @@ impl WorldSession {
         }
 
         // Fsync parent directory
-        fs::File::open(&self.root)?.sync_all()?;
+        durable::full(&self.root)?;
 
         phase!("publish");
         // 8. Update in-memory session state
@@ -3289,6 +3279,14 @@ impl WorldSession {
         }
 
         phases.push(("dehydrate", ms_since(phase_started)));
+        // Also best effort: it copies nodes and forgets none, and every step of it leaves a
+        // store that reads the same. Without it the number of packs grows with every commit.
+        let merge_started = Instant::now();
+        if !durable::is_scratch(&self.root) {
+            if let Ok(Some(_)) = self.node_store.merge_small_packs(&mut |_| Ok(())) {
+                phases.push(("merge_packs", ms_since(merge_started)));
+            }
+        }
         let io_after = self
             .network
             .as_ref()
@@ -3406,12 +3404,9 @@ impl WorldSession {
             serde_json::to_vec_pretty(&list).map_err(|e| WorldError::Json(e.to_string()))?;
         let tmp = self.paths.pins_tmp_file();
         fs::write(&tmp, bytes)?;
-        {
-            let f = fs::File::open(&tmp)?;
-            f.sync_all()?;
-        }
+        durable::full(&tmp)?;
         fs::rename(&tmp, self.paths.pins_file())?;
-        fs::File::open(&self.root)?.sync_all()?;
+        durable::full(&self.root)?;
         Ok(())
     }
 
@@ -4593,7 +4588,7 @@ impl WorldSession {
         // Replay built tries that were never persisted; write them once and drop the
         // in-memory copies so the first commit does not rewrite O(world).
         network.persist_state()?;
-        self.node_store.flush()?;
+        durable::flush(&self.node_store)?;
         self.network = Some(network.dehydrated()?);
         Ok(())
     }
@@ -4708,7 +4703,7 @@ impl WorldSession {
             let bytes = serde_json::to_vec_pretty(&artifact)
                 .map_err(|e| WorldError::Json(e.to_string()))?;
             atomic_write(&path, &bytes)?;
-            fs::File::open(&self.root)?.sync_all()?;
+            durable::full(&self.root)?;
         }
 
         self.manifest.program_digest = program;
@@ -5644,7 +5639,7 @@ impl WorldSession {
 
     /// Close the session.
     pub fn close(self) -> Result<(), WorldError> {
-        self.node_store.flush()?;
+        durable::flush(&self.node_store)?;
         Ok(())
     }
 

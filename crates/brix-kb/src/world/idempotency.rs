@@ -330,7 +330,7 @@ impl IdempotencyIndex {
             return Ok(false);
         }
         self.stage(store);
-        store.flush()?;
+        super::durable::flush(store)?;
         if self.walk(store).is_err() {
             store.clear_corruption_latch();
             return Ok(false);

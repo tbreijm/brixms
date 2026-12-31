@@ -128,9 +128,21 @@ impl StateStore {
 
     /// Make pending writes durable (no-op for memory stores).
     pub fn flush(&self) -> Result<(), StateError> {
+        self.flush_file(super::durable::flush)
+    }
+
+    /// [`Self::flush`] for a commit that has its `HEAD` still to write.
+    pub(crate) fn flush_soon(&self) -> Result<(), StateError> {
+        self.flush_file(super::durable::flush_soon)
+    }
+
+    fn flush_file(
+        &self,
+        flush: fn(&FileNodeStore) -> std::io::Result<()>,
+    ) -> Result<(), StateError> {
         let backend = self.inner.backend.read().expect("state store lock");
         if let Backend::File(f) = &*backend {
-            f.flush().map_err(|e| StateError::Io(e.to_string()))?;
+            flush(f).map_err(|e| StateError::Io(e.to_string()))?;
         }
         Ok(())
     }

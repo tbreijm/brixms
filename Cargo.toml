@@ -42,6 +42,7 @@ indexmap = "2"
 camino = { version = "1", features = ["serde1"] }
 unicode-normalization = "0.1"
 libc = "0.2"
+rustix = { version = "1.1.4", default-features = false, features = ["std", "fs"] }
 # Internal Ring 0 crates, centralized here like the external deps above so every
 # lane pins through `{ workspace = true }` rather than an ad hoc path string.
 brix-canon = { path = "crates/brix-canon" }

@@ -65,7 +65,9 @@ const BUCKET_READ: u64 = 256;
 const KNOWN_CAP: usize = 1 << 18;
 
 mod block_codec;
+mod merge;
 mod shared_index;
+pub use merge::{MergePoint, PackMerge, MERGE_PACKS};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PackFormat {
@@ -215,6 +217,8 @@ struct PackRef {
     /// read one small window of records instead of bisecting the idx with several reads.
     sparse: Option<Sparse>,
     probes: u32,
+    /// Merged into another pack: its number stays used, but it is never read again.
+    retired: bool,
 }
 
 /// Records between two samples of a [`Sparse`] table.
@@ -390,6 +394,8 @@ struct State {
     /// Which small packs may hold a digest; derived from their idx files.
     shared: shared_index::SharedIndex,
     unopened_packs: Vec<PathBuf>,
+    /// A merge failed on this handle, which then leaves the packs as they are.
+    merging_failed: bool,
     /// Bounded LRU of open idx files, most recent last: (pack number, file).
     idx_files: Vec<(usize, File)>,
     /// Bounded cache of open pack files (positional reads, no shared offset).
@@ -517,6 +523,9 @@ impl State {
     fn find_in_pack(&mut self, n: usize, digest: &Digest) -> io::Result<Option<LocatedPackEntry>> {
         let first = digest.as_bytes()[0] as usize;
         let pack = &self.packs[n];
+        if pack.retired {
+            return Ok(None);
+        }
         let lo = if first == 0 {
             0
         } else {
@@ -642,6 +651,7 @@ impl Default for State {
             packs: Vec::new(),
             shared: Default::default(),
             unopened_packs: Vec::new(),
+            merging_failed: false,
             idx_files: Vec::new(),
             pack_files: Vec::new(),
             #[allow(clippy::disallowed_types)]
@@ -831,28 +841,23 @@ impl FileNodeStore {
             .state
             .lock()
             .map_err(|_| invalid("poisoned pack index"))?;
-        let mut packs = Vec::new();
-        for item in fs::read_dir(&store.objects_dir)? {
-            let path = item?.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("pack") {
-                packs.push(path);
-            } else if path.is_dir() {
-                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    if name.len() == 2 {
-                        if let Ok(byte) = u8::from_str_radix(name, 16) {
-                            store.legacy_shards[byte as usize].store(true, Ordering::Relaxed);
-                        }
-                    }
-                }
-            }
+        let (packs, shards) = store.list_packs()?;
+        for shard in shards {
+            store.legacy_shards[shard as usize].store(true, Ordering::Relaxed);
         }
-        packs.sort();
         if read_only {
             state.unopened_packs = packs;
         } else {
             for path in packs {
-                let pack = store.open_pack(&path)?;
-                state.add_pack(pack);
+                match store.open_pack(&path) {
+                    Ok(pack) => state.add_pack(pack),
+                    // Merged into another pack since it was listed.
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        store.relist(&mut state)?;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         }
         drop(state);
@@ -860,6 +865,14 @@ impl FileNodeStore {
     }
 
     fn find_published(
+        &self,
+        state: &mut State,
+        digest: &Digest,
+    ) -> io::Result<Option<LocatedPackEntry>> {
+        self.relisting(state, |state| self.search_packs(state, digest))
+    }
+
+    fn search_packs(
         &self,
         state: &mut State,
         digest: &Digest,
@@ -882,12 +895,14 @@ impl FileNodeStore {
                 };
                 match self.open_pack(&path) {
                     Ok(pack) => state.add_pack(pack),
-                    // Damage in a pack the search may never need is reported once it does.
-                    Err(_) if opened > 0 => {
+                    Err(error) => {
                         state.unopened_packs.push(path);
+                        if opened == 0 {
+                            return Err(error);
+                        }
+                        // Damage in a pack the search may never need is reported once it does.
                         break;
                     }
-                    Err(error) => return Err(error),
                 }
             }
             if let Some(entry) = state.find(digest, index, &self.io)? {
@@ -1160,6 +1175,7 @@ impl FileNodeStore {
             Err(_) => {
                 let (mut entries, chain, _, _) = self.scan_pack(path)?;
                 let tmp = self.write_idx_tmp(&idx_path, &mut entries, &chain, format)?;
+                File::open(&tmp)?.sync_all()?;
                 fs::rename(&tmp, &idx_path)?;
                 self.read_idx_header(&idx_path, count, &chain, format)?
             }
@@ -1175,6 +1191,7 @@ impl FileNodeStore {
             filter: None,
             sparse: None,
             probes: 0,
+            retired: false,
         })
     }
 
@@ -1220,7 +1237,7 @@ impl FileNodeStore {
         Ok(fanout)
     }
 
-    /// Write a sorted idx to a unique temp file (fsynced); caller renames it.
+    /// Write a sorted idx to a unique temp file; the caller makes it durable and renames it.
     fn write_idx_tmp(
         &self,
         idx_path: &Path,
@@ -1300,7 +1317,6 @@ impl FileNodeStore {
         }
         writer.write_all(chain.as_bytes())?;
         writer.flush()?;
-        writer.get_ref().file.sync_all()?;
         Ok(tmp)
     }
 
@@ -1312,21 +1328,31 @@ impl FileNodeStore {
             .state
             .lock()
             .map_err(|_| invalid("poisoned pack index"))?;
-        for pack in &state.packs {
-            let (mut entries, chain, format, _) = self.scan_pack(&pack.path)?;
-            let tmp = self.write_idx_tmp(&pack.idx_path, &mut entries, &chain, format)?;
-            let expected = fs::read(&tmp);
-            let _ = fs::remove_file(&tmp);
-            if expected? != fs::read(&pack.idx_path)? {
-                return Err(invalid("idx does not match its pack"));
-            }
+        for pack in state.live_packs() {
+            self.verify_index(&pack.path)?;
+        }
+        Ok(())
+    }
+
+    fn verify_index(&self, pack: &Path) -> io::Result<()> {
+        let idx = pack.with_extension("idx");
+        let (mut entries, chain, format, _) = self.scan_pack(pack)?;
+        let tmp = self.write_idx_tmp(&idx, &mut entries, &chain, format)?;
+        let expected = fs::read(&tmp);
+        let _ = fs::remove_file(&tmp);
+        if expected? != fs::read(&idx)? {
+            return Err(invalid("idx does not match its pack"));
         }
         Ok(())
     }
 
     /// Number of pack indexes opened by this handle and its clones.
     pub fn opened_pack_indexes(&self) -> usize {
-        self.state.lock().expect("poisoned pack index").packs.len()
+        self.state
+            .lock()
+            .expect("poisoned pack index")
+            .live_packs()
+            .count()
     }
 
     pub fn io_stats(&self) -> StoreIoStats {
@@ -1498,7 +1524,7 @@ impl FileNodeStore {
             .map(|pack| pack.count as usize)
             .sum::<usize>();
         let mut count = unopened
-            + state.packs.iter().map(|p| p.count as usize).sum::<usize>()
+            + state.live_packs().map(|p| p.count as usize).sum::<usize>()
             + state.pending.as_ref().map_or(0, |p| p.entries.len());
         if let Ok(dirs) = fs::read_dir(&self.objects_dir) {
             for dir in dirs.flatten() {
@@ -1545,7 +1571,22 @@ impl FileNodeStore {
         total
     }
 
+    /// Publish the pending nodes, durably.
     pub fn flush(&self) -> io::Result<()> {
+        let sync = |path: &Path| File::open(path)?.sync_all();
+        self.flush_with(sync, sync)
+    }
+
+    /// [`Self::flush`] with the caller's own calls for making a file or folder durable.
+    /// `sync_rest` may leave that to a later call of `sync_pack`, which must then make durable
+    /// everything that `sync_rest` was given before. So the pack and its idx, which nothing
+    /// may ever see torn, are whole before they get their names. The names themselves, and with
+    /// them the nodes, then depend on a flush that the caller still has to do.
+    pub fn flush_with(
+        &self,
+        sync_pack: impl Fn(&Path) -> io::Result<()>,
+        sync_rest: impl Fn(&Path) -> io::Result<()>,
+    ) -> io::Result<()> {
         self.require_writable()?;
         self.latch((|| {
             let mut state = self
@@ -1582,21 +1623,22 @@ impl FileNodeStore {
             pending.writer.write_all(chain.as_bytes())?;
             pending.writer.write_all(pending.format.end_magic())?;
             pending.writer.flush()?;
-            pending.writer.get_ref().file.sync_all()?;
-            self.io.files_synced.fetch_add(1, Ordering::Relaxed);
             let published = pending.path.with_extension("pack");
             let idx_path = published.with_extension("idx");
             let mut sorted = pending.entries.clone();
             let idx_tmp = self.write_idx_tmp(&idx_path, &mut sorted, &chain, pending.format)?;
+            sync_rest(&idx_tmp)?;
+            sync_pack(&pending.path)?;
+            self.io.files_synced.fetch_add(1, Ordering::Relaxed);
             // Index first: readers discover packs by listing `.pack` files, so a
             // pack must never be visible before the index they need to open it.
             // An index without its pack is ignored.
             fs::rename(&idx_tmp, &idx_path)?;
             fs::rename(&pending.path, &published)?;
-            File::open(&self.objects_dir)?.sync_all()?;
+            sync_rest(&self.objects_dir)?;
             self.io.directories_synced.fetch_add(1, Ordering::Relaxed);
             if !state.root_synced {
-                File::open(self.objects_dir.parent().expect("objects parent"))?.sync_all()?;
+                sync_rest(self.objects_dir.parent().expect("objects parent"))?;
                 self.io.directories_synced.fetch_add(1, Ordering::Relaxed);
                 state.root_synced = true;
             }
@@ -1631,6 +1673,7 @@ impl FileNodeStore {
                 filter: Some(filter),
                 sparse: Some(sparse),
                 probes: 0,
+                retired: false,
             });
             Ok(())
         })())
@@ -1832,16 +1875,18 @@ impl FileNodeStore {
                         .lock()
                         .map_err(|_| invalid("poisoned pack index"))?;
                     self.check()?;
-                    if let Some((path, entry, format, blocks)) =
-                        self.find_published(&mut state, digest)?
-                    {
-                        Some((
-                            state.pack_file(&path)?,
-                            path.as_ref().clone(),
-                            format,
-                            blocks,
-                            entry,
-                        ))
+                    // The pack is opened here too: once open, it can be read after it is unlinked.
+                    let published = self.relisting(&mut state, |state| {
+                        let Some((path, entry, format, blocks)) =
+                            self.search_packs(state, digest)?
+                        else {
+                            return Ok(None);
+                        };
+                        let file = state.pack_file(&path)?;
+                        Ok(Some((file, path.as_ref().clone(), format, blocks, entry)))
+                    })?;
+                    if published.is_some() {
+                        published
                     } else if let Some(pending) = state.pending.as_mut() {
                         if let Some(&idx) = pending.lookup.get(digest) {
                             // Flush the buffer only when the node is not yet in the file.
@@ -1918,7 +1963,7 @@ impl FileNodeStore {
                 .map_err(|_| invalid("poisoned pack index"))?;
             self.check()?;
             if check_existing
-                && (state.find(&digest, 0, &self.io)?.is_some()
+                && (self.find_published(&mut state, &digest)?.is_some()
                     || state
                         .pending
                         .as_ref()

@@ -120,8 +120,8 @@ pub fn load_or_create_key(paths: &WorldPaths) -> Option<CheckpointKey> {
         }
         let mut f = opts.open(&tmp)?;
         f.write_all(&key)?;
-        f.sync_all()?;
         drop(f);
+        super::durable::full(&tmp)?;
         // Two creators race benignly: the loser's rename is skipped when a key now exists.
         if load_key(paths).is_some() {
             let _ = fs::remove_file(&tmp);

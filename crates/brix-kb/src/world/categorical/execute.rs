@@ -22,6 +22,7 @@ use super::plot::{
 };
 use super::witness::{self, Known};
 use super::{scan_at, PinnedStore};
+use crate::world::durable::Scratch;
 use crate::world::transition_contract::{
     doc_digest, doc_ref, encode_doc, Atom, Const, Cursor, InputError, Limit, Meter, Phase, Pin,
     Ref, Run, Stop, Term, WireDoc, WorkScope, WorldIds, D,
@@ -1335,13 +1336,6 @@ fn reject_bindings(binds: &[Bind]) -> Result<(), ExecError> {
 // a scratch copy of the world, never in the real one.
 // ---------------------------------------------------------------------------
 
-struct Scratch(PathBuf);
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 #[derive(Clone)]
 struct SimNode {
     root: PathBuf,
@@ -1359,18 +1353,39 @@ struct WorldSim {
     final_goal: FinalGoal,
 }
 
-fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(to)?;
-    for entry in std::fs::read_dir(from)? {
-        let entry = entry?;
-        let target = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_tree(&entry.path(), &target)?;
-        } else {
-            std::fs::copy(entry.path(), target)?;
+/// Copy a world, except the journal files `skip` names. The node store copies its own part,
+/// since another process may be merging packs in a live world.
+fn copy_world(
+    from: &Path,
+    to: &Path,
+    skip: &dyn Fn(&std::ffi::OsStr) -> bool,
+) -> std::io::Result<()> {
+    fn copy(
+        from: &Path,
+        to: &Path,
+        depth: usize,
+        journal: bool,
+        skip: &dyn Fn(&std::ffi::OsStr) -> bool,
+    ) -> std::io::Result<()> {
+        std::fs::create_dir_all(to)?;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let target = to.join(&name);
+            if entry.file_type()?.is_dir() {
+                if depth == 0 && name == "objects" {
+                    soc_core::store::FileNodeStore::open_read_only_lazy(from)?.copy_to(to)?;
+                } else {
+                    let journal = journal || name == "revisions" || name == "receipts";
+                    copy(&entry.path(), &target, depth + 1, journal, skip)?;
+                }
+            } else if !(journal && skip(&name)) {
+                std::fs::copy(entry.path(), target)?;
+            }
         }
+        Ok(())
     }
-    Ok(())
+    copy(from, to, 0, false, skip)
 }
 
 /// The leading revision number of a journal file name (`3.json`, `3.transition`,
@@ -1396,24 +1411,9 @@ fn journal_seq(name: &std::ffi::OsStr) -> Option<u64> {
 /// must already be verified on the journal of the live world. The live world is
 /// only read.
 fn historical_world(root: &Path, pin: Pin, into: &Path) -> std::io::Result<()> {
-    fn copy(from: &Path, to: &Path, pin: Pin, journal: bool) -> std::io::Result<()> {
-        std::fs::create_dir_all(to)?;
-        for entry in std::fs::read_dir(from)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let target = to.join(&name);
-            if entry.file_type()?.is_dir() {
-                let is_journal = journal || name == "revisions" || name == "receipts";
-                copy(&entry.path(), &target, pin, is_journal)?;
-            } else if journal && journal_seq(&name).is_some_and(|s| s > pin.revision_seq) {
-                continue;
-            } else {
-                std::fs::copy(entry.path(), target)?;
-            }
-        }
-        Ok(())
-    }
-    copy(root, into, pin, false)?;
+    copy_world(root, into, &|name| {
+        journal_seq(name).is_some_and(|seq| seq > pin.revision_seq)
+    })?;
     std::fs::write(
         into.join("HEAD"),
         format!("{} {}\n", pin.revision_seq, pin.revision_digest.to_hex()),
@@ -1494,15 +1494,15 @@ impl Simulator for WorldSim {
             return Ok(Trial::Accept(None));
         }
         let dir = self.scratch_root.join(format!("n{}", self.counter));
-        let scratch = Rc::new(Scratch(dir.clone()));
-        let world = dir.join("world");
-        copy_tree(&parent.root, &world).map_err(|e| SimError::Fatal(e.to_string()))?;
+        let scratch = Scratch::create(dir).map_err(|e| SimError::Fatal(e.to_string()))?;
+        let world = scratch.path().join("world");
+        copy_world(&parent.root, &world, &|_| false).map_err(|e| SimError::Fatal(e.to_string()))?;
         let receipt = v2::apply_unit(&world, &request, self.budget)
             .map_err(|e| SimError::Fatal(format!("scratch apply: {e:?}")))?;
         Ok(Trial::Accept(Some(SimNode {
             root: world,
             base: receipt.child,
-            _keep: Some(scratch),
+            _keep: Some(Rc::new(scratch)),
         })))
     }
 }
@@ -1741,13 +1741,13 @@ fn plot_known(
     for gate in unit_gates(policy.as_deref(), &required, true) {
         known.obligation(gate);
     }
-    let scratch_root = std::env::temp_dir().join(format!(
+    let scratch = Scratch::create(std::env::temp_dir().join(format!(
         "brix-plot-sim-{}-{}-{}",
         std::process::id(),
         SIM_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         doc_digest_hex(&ctx.goal_ref, now)
-    ));
-    let _ = std::fs::remove_dir_all(&scratch_root);
+    )))
+    .map_err(|e| ExecError::Refused(format!("no scratch folder: {e}")))?;
     // The simulator applies units in scratch copies, which need HEAD == base. At
     // a historical pin the live (advanced) world is never the parent: the exact
     // pin is checked on the authenticated journal, then rewound into scratch.
@@ -1755,16 +1755,14 @@ fn plot_known(
         root.to_path_buf()
     } else {
         if let Run::Unfinished(stop) = ctx.store.verify_proof_history(now, now, meter)? {
-            let _ = std::fs::remove_dir_all(&scratch_root);
             return Ok(Run::Unfinished(with_cursor(
                 stop,
                 Phase::Plot,
                 &ctx.goal_ref,
             )));
         }
-        let hist = scratch_root.join("historical");
+        let hist = scratch.path().join("historical");
         if let Err(e) = historical_world(root, now, &hist) {
-            let _ = std::fs::remove_dir_all(&scratch_root);
             return Err(ExecError::Refused(format!(
                 "historical pin unreadable: {e}"
             )));
@@ -1776,7 +1774,7 @@ fn plot_known(
         base: now,
         budget,
         counter: 0,
-        scratch_root: scratch_root.clone(),
+        scratch_root: scratch.path().to_path_buf(),
         finish: build_finish_spec(&ctx, goal, &inputs)?,
         final_goal: match final_goal(ctx.store.catalogue().schema(), goal, &inputs) {
             Ok(f) => f,
@@ -1785,7 +1783,7 @@ fn plot_known(
     };
     let outcome = schedule(&graph, &mut sim, meter);
     drop(sim);
-    let _ = std::fs::remove_dir_all(&scratch_root);
+    drop(scratch);
     let order = match outcome {
         Schedule::Found(order) => order,
         Schedule::Exhausted { witnesses } => {
