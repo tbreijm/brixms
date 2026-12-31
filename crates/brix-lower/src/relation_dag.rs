@@ -689,6 +689,36 @@ pub fn lower_relations_located(
         .map_err(|error| (subject, error))
 }
 
+type FieldTypes = BTreeMap<String, ast::Ty>;
+
+/// A DAG being lowered, with the field types of the nodes it has so far.
+///
+/// Lowering only appends nodes and a node's types follow from those before it,
+/// so each is worked out once, when it is added. The types stay in here rather
+/// than in [`RelationDag`]: a finished DAG's nodes can be rewritten (the network
+/// resolves scan schemas in place), which would leave retained types stale.
+struct Lowering<'p> {
+    dag: RelationDag,
+    program: &'p LinkedProgram,
+    types: Vec<FieldTypes>,
+}
+
+impl Lowering<'_> {
+    fn add_node(&mut self, node: OperatorNode) -> OperatorId {
+        let types = node_field_types(&node, &self.types, self.program);
+        self.types.push(types);
+        self.dag.add_node(node)
+    }
+}
+
+impl std::ops::Deref for Lowering<'_> {
+    type Target = RelationDag;
+
+    fn deref(&self) -> &RelationDag {
+        &self.dag
+    }
+}
+
 fn lower_relations_impl(
     program: &LinkedProgram,
     mut enter_relation: impl FnMut(&str),
@@ -832,9 +862,13 @@ fn lower_relations_impl(
     let order = topological_sort(&dependencies)?;
 
     // 5. Lower into Operator DAG
-    let mut dag = RelationDag::new();
-    dag.relation_dependencies = dependencies;
-    dag.relation_checks = program
+    let mut dag = Lowering {
+        dag: RelationDag::new(),
+        program,
+        types: Vec::new(),
+    };
+    dag.dag.relation_dependencies = dependencies;
+    dag.dag.relation_checks = program
         .rel_derived
         .iter()
         .filter_map(|(name, relation)| {
@@ -881,7 +915,7 @@ fn lower_relations_impl(
                     schema: input_decl.ty.clone(),
                     key_fields: input_decl.key_fields.clone(),
                 });
-                dag.relation_outputs.insert(rel_name, op);
+                dag.dag.relation_outputs.insert(rel_name, op);
             }
             RelationSource::Derived(derived) => {
                 let op = lower_derived_query(
@@ -891,7 +925,7 @@ fn lower_relations_impl(
                     program,
                     &mut dag,
                 )?;
-                dag.relation_outputs.insert(rel_name, op);
+                dag.dag.relation_outputs.insert(rel_name, op);
             }
             RelationSource::Decision(decide) => {
                 let source_rel = match &decide.list {
@@ -901,7 +935,7 @@ fn lower_relations_impl(
                     _ => unreachable!("decision relation source validated above"),
                 };
                 let source_op = dag.relation_outputs[&source_rel];
-                let source_fields = decision_field_schemas(&dag, program)[source_op.0].clone();
+                let source_fields = dag.types[source_op.0].clone();
                 let mut decide_types = source_fields.clone();
                 let binder_fields = source_fields
                     .iter()
@@ -986,7 +1020,7 @@ fn lower_relations_impl(
                     decide: rel_name.clone(),
                     schema,
                 });
-                dag.relation_outputs.insert(rel_name, op);
+                dag.dag.relation_outputs.insert(rel_name, op);
             }
         }
     }
@@ -998,7 +1032,11 @@ fn lower_relations_impl(
     // finite-decision profile (ADR-0043) and is out of scope here — this is
     // the same resolution rule `network.rs` and `reference.rs` use to decide
     // which `decide` blocks they instantiate.
-    let schemas = decision_field_schemas(&dag, program);
+    let Lowering {
+        mut dag,
+        types: schemas,
+        ..
+    } = dag;
     for (rel_name, op) in &dag.relation_outputs {
         dag.relation_schemas
             .insert(rel_name.clone(), schemas[op.0].clone());
@@ -1145,159 +1183,166 @@ pub fn decision_field_schemas(
     dag: &RelationDag,
     program: &LinkedProgram,
 ) -> Vec<BTreeMap<String, ast::Ty>> {
-    let mut schemas: Vec<BTreeMap<String, ast::Ty>> = Vec::new();
+    let mut schemas = Vec::with_capacity(dag.nodes.len());
     for node in &dag.nodes {
-        let fields = match node {
-            OperatorNode::Scan {
-                relation, schema, ..
-            } => {
-                let owner = owner_module(relation);
-                let (cfg_module, fields) = match schema {
-                    ast::Ty::Record(f) => (owner, Some(f)),
-                    ast::Ty::Named(name) => {
-                        match crate::world_type::lookup_config(name, owner, program) {
-                            Some((cfg_module, c)) => match &c.body {
-                                ast::ConfigBody::Record(f) => (cfg_module, Some(f)),
-                                _ => (owner, None),
-                            },
-                            None => (owner, None),
-                        }
-                    }
-                    _ => (owner, None),
-                };
-                fields
-                    .into_iter()
-                    .flatten()
-                    .map(|f| {
-                        (
-                            f.name.clone(),
-                            crate::world_type::qualify_ty(&f.ty, cfg_module, program),
-                        )
-                    })
-                    .collect()
-            }
-            OperatorNode::DecisionRows { schema, .. } => match schema {
-                ast::Ty::Record(fields) => fields
-                    .iter()
-                    .map(|f| (f.name.clone(), f.ty.clone()))
-                    .collect(),
-                _ => BTreeMap::new(),
-            },
-            OperatorNode::Bind { input, alias } => {
-                let mut map = BTreeMap::new();
-                for (k, v) in &schemas[input.0] {
-                    map.insert(format!("{alias}.{k}"), v.clone());
-                    map.insert(k.clone(), v.clone());
-                }
-                map
-            }
-            OperatorNode::Filter { input, .. } | OperatorNode::Distinct { input } => {
-                schemas[input.0].clone()
-            }
-            OperatorNode::EquiJoin { left, right, .. } => {
-                let mut f = schemas[left.0].clone();
-                f.extend(schemas[right.0].clone());
-                f
-            }
-            OperatorNode::AntiJoin { left, .. } | OperatorNode::DisjointUnion { left, .. } => {
-                schemas[left.0].clone()
-            }
-            OperatorNode::UnionDistinct { sources } => schemas[sources[0].0].clone(),
-            OperatorNode::ParentCount {
-                left,
-                left_key,
-                output_key,
-                output_count,
-                ..
-            } => {
-                let mut fields = BTreeMap::new();
-                if let Some(ty) = schemas[left.0]
-                    .get(&format!("{}.{}", left_key.binding, left_key.field))
-                    .or_else(|| schemas[left.0].get(&left_key.field))
-                {
-                    fields.insert(output_key.clone(), ty.clone());
-                }
-                fields.insert(output_count.clone(), ast::Ty::Named("Int".into()));
-                fields
-            }
-            OperatorNode::Project { input, projections } => projections
-                .iter()
-                .map(|(k, e)| {
-                    let ty = crate::world_type::infer(e, &schemas[input.0], "", program)
-                        .unwrap_or_else(|| ast::Ty::Named("Any".into()));
-                    (k.clone(), ty)
-                })
-                .collect(),
-            OperatorNode::Reachability {
-                input,
-                from,
-                witness,
-                ..
-            } => {
-                let endpoint = schemas[input.0]
-                    .get(from)
-                    .cloned()
-                    .unwrap_or(ast::Ty::Named("Any".into()));
-                let mut fields = BTreeMap::from([
-                    ("source".into(), endpoint.clone()),
-                    ("target".into(), endpoint.clone()),
-                ]);
-                if *witness {
-                    fields.insert("path".into(), ast::Ty::App("List".into(), vec![endpoint]));
-                }
-                fields
-            }
-            OperatorNode::GroupedCount {
-                input,
-                group_keys,
-                projections,
-            } => projections
-                .iter()
-                .filter_map(|(k, p)| match p {
-                    GroupProjection::Count
-                    | GroupProjection::CountIf(_)
-                    | GroupProjection::SumInt(_) => Some((k.clone(), ast::Ty::Named("Int".into()))),
-                    GroupProjection::SumDecimal(_) => {
-                        Some((k.clone(), ast::Ty::Named("Decimal".into())))
-                    }
-                    GroupProjection::Min(expr) | GroupProjection::Max(expr) => {
-                        crate::world_type::infer(expr, &schemas[input.0], "", program)
-                            .map(|t| (k.clone(), t))
-                    }
-                    GroupProjection::Key(i) => {
-                        crate::world_type::infer(&group_keys[*i], &schemas[input.0], "", program)
-                            .map(|t| (k.clone(), t))
-                    }
-                    GroupProjection::Collect { expr, .. } => {
-                        let elem_ty =
-                            crate::world_type::infer(expr, &schemas[input.0], "", program)
-                                .unwrap_or_else(|| ast::Ty::Named("Str".into()));
-                        Some((k.clone(), ast::Ty::App("List".into(), vec![elem_ty])))
-                    }
-                    GroupProjection::CollectTake { expr, .. } => {
-                        let elem_ty =
-                            crate::world_type::infer(expr, &schemas[input.0], "", program)
-                                .unwrap_or_else(|| ast::Ty::Named("Str".into()));
-                        Some((
-                            k.clone(),
-                            ast::Ty::Record(vec![
-                                ast::FieldDecl {
-                                    name: "items".into(),
-                                    ty: ast::Ty::App("List".into(), vec![elem_ty]),
-                                },
-                                ast::FieldDecl {
-                                    name: "truncated".into(),
-                                    ty: ast::Ty::Named("Bool".into()),
-                                },
-                            ]),
-                        ))
-                    }
-                })
-                .collect(),
-        };
+        let fields = node_field_types(node, &schemas, program);
         schemas.push(fields);
     }
     schemas
+}
+
+/// One node's output field types, from those of the nodes before it.
+fn node_field_types(
+    node: &OperatorNode,
+    schemas: &[FieldTypes],
+    program: &LinkedProgram,
+) -> FieldTypes {
+    match node {
+        OperatorNode::Scan {
+            relation, schema, ..
+        } => {
+            let owner = owner_module(relation);
+            let (cfg_module, fields) = match schema {
+                ast::Ty::Record(f) => (owner, Some(f)),
+                ast::Ty::Named(name) => {
+                    match crate::world_type::lookup_config(name, owner, program) {
+                        Some((cfg_module, c)) => match &c.body {
+                            ast::ConfigBody::Record(f) => (cfg_module, Some(f)),
+                            _ => (owner, None),
+                        },
+                        None => (owner, None),
+                    }
+                }
+                _ => (owner, None),
+            };
+            fields
+                .into_iter()
+                .flatten()
+                .map(|f| {
+                    (
+                        f.name.clone(),
+                        crate::world_type::qualify_ty(&f.ty, cfg_module, program),
+                    )
+                })
+                .collect()
+        }
+        OperatorNode::DecisionRows { schema, .. } => match schema {
+            ast::Ty::Record(fields) => fields
+                .iter()
+                .map(|f| (f.name.clone(), f.ty.clone()))
+                .collect(),
+            _ => BTreeMap::new(),
+        },
+        OperatorNode::Bind { input, alias } => {
+            let mut map = BTreeMap::new();
+            for (k, v) in &schemas[input.0] {
+                map.insert(format!("{alias}.{k}"), v.clone());
+                map.insert(k.clone(), v.clone());
+            }
+            map
+        }
+        OperatorNode::Filter { input, .. } | OperatorNode::Distinct { input } => {
+            schemas[input.0].clone()
+        }
+        OperatorNode::EquiJoin { left, right, .. } => {
+            let mut f = schemas[left.0].clone();
+            f.extend(schemas[right.0].clone());
+            f
+        }
+        OperatorNode::AntiJoin { left, .. } | OperatorNode::DisjointUnion { left, .. } => {
+            schemas[left.0].clone()
+        }
+        OperatorNode::UnionDistinct { sources } => schemas[sources[0].0].clone(),
+        OperatorNode::ParentCount {
+            left,
+            left_key,
+            output_key,
+            output_count,
+            ..
+        } => {
+            let mut fields = BTreeMap::new();
+            if let Some(ty) = schemas[left.0]
+                .get(&format!("{}.{}", left_key.binding, left_key.field))
+                .or_else(|| schemas[left.0].get(&left_key.field))
+            {
+                fields.insert(output_key.clone(), ty.clone());
+            }
+            fields.insert(output_count.clone(), ast::Ty::Named("Int".into()));
+            fields
+        }
+        OperatorNode::Project { input, projections } => projections
+            .iter()
+            .map(|(k, e)| {
+                let ty = crate::world_type::infer(e, &schemas[input.0], "", program)
+                    .unwrap_or_else(|| ast::Ty::Named("Any".into()));
+                (k.clone(), ty)
+            })
+            .collect(),
+        OperatorNode::Reachability {
+            input,
+            from,
+            witness,
+            ..
+        } => {
+            let endpoint = schemas[input.0]
+                .get(from)
+                .cloned()
+                .unwrap_or(ast::Ty::Named("Any".into()));
+            let mut fields = BTreeMap::from([
+                ("source".into(), endpoint.clone()),
+                ("target".into(), endpoint.clone()),
+            ]);
+            if *witness {
+                fields.insert("path".into(), ast::Ty::App("List".into(), vec![endpoint]));
+            }
+            fields
+        }
+        OperatorNode::GroupedCount {
+            input,
+            group_keys,
+            projections,
+        } => projections
+            .iter()
+            .filter_map(|(k, p)| match p {
+                GroupProjection::Count
+                | GroupProjection::CountIf(_)
+                | GroupProjection::SumInt(_) => Some((k.clone(), ast::Ty::Named("Int".into()))),
+                GroupProjection::SumDecimal(_) => {
+                    Some((k.clone(), ast::Ty::Named("Decimal".into())))
+                }
+                GroupProjection::Min(expr) | GroupProjection::Max(expr) => {
+                    crate::world_type::infer(expr, &schemas[input.0], "", program)
+                        .map(|t| (k.clone(), t))
+                }
+                GroupProjection::Key(i) => {
+                    crate::world_type::infer(&group_keys[*i], &schemas[input.0], "", program)
+                        .map(|t| (k.clone(), t))
+                }
+                GroupProjection::Collect { expr, .. } => {
+                    let elem_ty = crate::world_type::infer(expr, &schemas[input.0], "", program)
+                        .unwrap_or_else(|| ast::Ty::Named("Str".into()));
+                    Some((k.clone(), ast::Ty::App("List".into(), vec![elem_ty])))
+                }
+                GroupProjection::CollectTake { expr, .. } => {
+                    let elem_ty = crate::world_type::infer(expr, &schemas[input.0], "", program)
+                        .unwrap_or_else(|| ast::Ty::Named("Str".into()));
+                    Some((
+                        k.clone(),
+                        ast::Ty::Record(vec![
+                            ast::FieldDecl {
+                                name: "items".into(),
+                                ty: ast::Ty::App("List".into(), vec![elem_ty]),
+                            },
+                            ast::FieldDecl {
+                                name: "truncated".into(),
+                                ty: ast::Ty::Named("Bool".into()),
+                            },
+                        ]),
+                    ))
+                }
+            })
+            .collect(),
+    }
 }
 
 /// Derive the available scalar binding names for an operator's input schema.
@@ -1539,7 +1584,7 @@ fn lower_derived_query(
     rel_name: &str,
     all_relations: &BTreeMap<String, RelationSource>,
     program: &LinkedProgram,
-    dag: &mut RelationDag,
+    dag: &mut Lowering<'_>,
 ) -> Result<OperatorId, RelationalLowerError> {
     if query.from.is_empty() {
         return Err(RelationalLowerError::UnsupportedExpression(
@@ -1554,8 +1599,7 @@ fn lower_derived_query(
             all_relations,
         )?;
         let input = dag.relation_outputs[&edges];
-        let schemas = decision_field_schemas(dag, program);
-        let schema = &schemas[input.0];
+        let schema = &dag.types[input.0];
         let from = schema.get(&closure.from);
         let to = schema.get(&closure.to);
         if from != to
@@ -1591,7 +1635,6 @@ fn lower_derived_query(
                 let mut projection = projection.clone();
                 qualify_query_expr(&mut projection, owner, program)?;
                 let bindings = std::slice::from_ref(binding);
-                let schemas = decision_field_schemas(dag, program);
                 let types = query_binding_types(bindings, owner, all_relations, dag, program)?;
                 crate::world_type::validate_string_ops(&projection, &types, owner, program)
                     .map_err(RelationalLowerError::UnsupportedExpression)?;
@@ -1601,7 +1644,7 @@ fn lower_derived_query(
                     owner,
                     all_relations,
                     dag,
-                    &schemas,
+                    &dag.types,
                     program,
                 )?;
                 let Expr::AnonRecord(fields) = projection else {
@@ -1632,8 +1675,7 @@ fn lower_derived_query(
             }
             sources.push((src_name, src_op));
         }
-        let schemas = decision_field_schemas(dag, program);
-        validate_union_source_schemas(rel_name, &sources, &schemas)?;
+        validate_union_source_schemas(rel_name, &sources, &dag.types)?;
 
         if query.union_distinct {
             let mut unique_ops = Vec::with_capacity(sources.len());
@@ -1655,7 +1697,7 @@ fn lower_derived_query(
         }
         let first_op = sources[0].1;
         for key in keys {
-            if !schemas[first_op.0].contains_key(key) {
+            if !dag.types[first_op.0].contains_key(key) {
                 return Err(RelationalLowerError::UnsupportedExpression(format!(
                     "union '{rel_name}' key field '{key}' is missing"
                 )));
@@ -1719,7 +1761,6 @@ fn lower_derived_query(
     if let Some(having) = &mut query.having {
         qualify_query_expr(having, owner, program)?;
     }
-    let schemas = decision_field_schemas(dag, program);
     let query_types = query_binding_types(&query.from, owner, all_relations, dag, program)?;
     for expression in std::iter::once(&query.select)
         .chain(query.where_clause.iter())
@@ -1733,7 +1774,7 @@ fn lower_derived_query(
             owner,
             all_relations,
             dag,
-            &schemas,
+            &dag.types,
             program,
         )?;
     }
@@ -1749,7 +1790,7 @@ fn lower_derived_query(
             owner,
             all_relations,
             dag,
-            &schemas,
+            &dag.types,
             program,
         )?;
     }
@@ -1806,7 +1847,7 @@ fn lower_derived_query(
                     ));
                 }
                 validate_equijoin_key_pair(
-                    rel_name, &left_key, &right_key, &bindings, dag, &schemas, program,
+                    rel_name, &left_key, &right_key, &bindings, dag, &dag.types, program,
                 )?;
                 parent_child_key = Some((left_key, right_key));
             } else {
@@ -1819,7 +1860,7 @@ fn lower_derived_query(
                     owner,
                     all_relations,
                     dag,
-                    &schemas,
+                    &dag.types,
                     program,
                 )?;
                 child_filters.push(predicate);
@@ -1836,8 +1877,8 @@ fn lower_derived_query(
                 key_fields.as_slice() == [left_key.field.as_str()]
             }
             OperatorNode::Distinct { .. } | OperatorNode::UnionDistinct { .. } => {
-                schemas[left_input.0].len() == 1
-                    && schemas[left_input.0].contains_key(&left_key.field)
+                dag.types[left_input.0].len() == 1
+                    && dag.types[left_input.0].contains_key(&left_key.field)
             }
             _ => false,
         };
@@ -1970,7 +2011,7 @@ fn lower_derived_query(
                     &r_key,
                     &join_bindings,
                     dag,
-                    &schemas,
+                    &dag.types,
                     program,
                 )?;
                 left_keys.push(l_key);
@@ -2024,7 +2065,7 @@ fn lower_derived_query(
                     },
                 )?;
             validate_equijoin_key_pair(
-                rel_name, &left_key, &right_key, &bindings, dag, &schemas, program,
+                rel_name, &left_key, &right_key, &bindings, dag, &dag.types, program,
             )?;
             left_keys.push(left_key);
             right_keys.push(right_key);
@@ -2091,8 +2132,7 @@ fn lower_derived_query(
                     GroupProjection::Count
                 }
                 Expr::Call { func, args } if func == "count_if" && args.len() == 1 => {
-                    let schemas = decision_field_schemas(dag, program);
-                    let ty = expr_ty_for_aggregate(&args[0], &schemas[current_op.0], program);
+                    let ty = expr_ty_for_aggregate(&args[0], &dag.types[current_op.0], program);
                     if ty != Some(ast::Ty::Named("Bool".into())) {
                         return Err(RelationalLowerError::UnsupportedExpression(
                             "count_if() requires a Bool predicate".into(),
@@ -2101,8 +2141,7 @@ fn lower_derived_query(
                     GroupProjection::CountIf(args[0].clone())
                 }
                 Expr::Call { func, args } if func == "sum_if" && args.len() == 2 => {
-                    let schemas = decision_field_schemas(dag, program);
-                    let fields = &schemas[current_op.0];
+                    let fields = &dag.types[current_op.0];
                     let predicate = expr_ty_for_aggregate(&args[1], fields, program);
                     if predicate != Some(ast::Ty::Named("Bool".into())) {
                         return Err(RelationalLowerError::UnsupportedExpression(
@@ -2131,11 +2170,7 @@ fn lower_derived_query(
                     }
                 }
                 Expr::Call { func, args } if func == "sum" && args.len() == 1 => {
-                    let ty = expr_ty_for_aggregate(
-                        &args[0],
-                        &decision_field_schemas(dag, program)[current_op.0],
-                        program,
-                    );
+                    let ty = expr_ty_for_aggregate(&args[0], &dag.types[current_op.0], program);
                     match ty.as_ref().and_then(|t| match t {
                         ast::Ty::Named(n) => Some(n.as_str()),
                         _ => None,
@@ -2218,11 +2253,7 @@ fn lower_derived_query(
                         (Some(args[1].clone()), limit)
                     };
 
-                    let elem_ty = expr_ty_for_aggregate(
-                        &expr,
-                        &decision_field_schemas(dag, program)[current_op.0],
-                        program,
-                    );
+                    let elem_ty = expr_ty_for_aggregate(&expr, &dag.types[current_op.0], program);
                     match elem_ty.as_ref() {
                         Some(ast::Ty::Named(n))
                             if matches!(n.as_str(), "Str" | "Int" | "Decimal" | "Bool") => {}
@@ -2274,11 +2305,7 @@ fn lower_derived_query(
                         )));
                     }
 
-                    let elem_ty = expr_ty_for_aggregate(
-                        &expr,
-                        &decision_field_schemas(dag, program)[current_op.0],
-                        program,
-                    );
+                    let elem_ty = expr_ty_for_aggregate(&expr, &dag.types[current_op.0], program);
                     match elem_ty.as_ref() {
                         Some(ast::Ty::Named(n))
                             if matches!(n.as_str(), "Str" | "Int" | "Decimal" | "Bool") => {}
@@ -2332,7 +2359,7 @@ fn lower_derived_query(
 }
 
 fn lower_having(
-    dag: &mut RelationDag,
+    dag: &mut Lowering<'_>,
     program: &LinkedProgram,
     owner: &str,
     input: OperatorId,
@@ -2341,7 +2368,7 @@ fn lower_having(
     let Some(predicate) = predicate else {
         return Ok(input);
     };
-    let schema = &decision_field_schemas(dag, program)[input.0];
+    let schema = &dag.types[input.0];
     crate::world_type::validate_string_ops(&predicate, schema, owner, program)
         .map_err(RelationalLowerError::UnsupportedExpression)?;
     if crate::world_type::infer(&predicate, schema, owner, program)
@@ -2359,7 +2386,7 @@ fn lower_optional_query(
     rel_name: &str,
     all_relations: &BTreeMap<String, RelationSource>,
     program: &LinkedProgram,
-    dag: &mut RelationDag,
+    dag: &mut Lowering<'_>,
 ) -> Result<OperatorId, RelationalLowerError> {
     let (Some(optional), Some(otherwise)) = (&query.optional, &query.otherwise) else {
         return Err(RelationalLowerError::UnsupportedExpression(
@@ -2414,7 +2441,6 @@ fn lower_optional_query(
         crate::world_type::validate_string_ops(expr, &binding_types, owner, program)
             .map_err(RelationalLowerError::UnsupportedExpression)?;
     }
-    let schemas = decision_field_schemas(dag, program);
     // Projection fields are checked below by the strict expression checker,
     // which understands pattern-local records and lexical alias shadowing.
     // The ordinary row-binding walk treats every `p.field` as a source alias.
@@ -2424,7 +2450,7 @@ fn lower_optional_query(
         owner,
         all_relations,
         dag,
-        &schemas,
+        &dag.types,
         program,
     )?;
 
@@ -2456,7 +2482,7 @@ fn lower_optional_query(
             &right_key,
             &relation_bindings,
             dag,
-            &schemas,
+            &dag.types,
             program,
         )?;
         for key in [&left_key, &right_key] {
@@ -2470,7 +2496,8 @@ fn lower_optional_query(
                 .relation_outputs
                 .get(relation)
                 .ok_or_else(|| RelationalLowerError::UnknownRelation(relation.clone()))?;
-            let key_schema = schemas
+            let key_schema = dag
+                .types
                 .get(relation_operator.0)
                 .ok_or_else(|| RelationalLowerError::UnknownRelation(relation.clone()))?;
             let field_chain: Vec<_> = key.field.split('.').collect();
@@ -2731,7 +2758,7 @@ fn check_type_compatibility(
 fn validate_union_source_schemas(
     rel_name: &str,
     sources: &[(String, OperatorId)],
-    schemas: &[BTreeMap<String, ast::Ty>],
+    schemas: &[FieldTypes],
 ) -> Result<(), RelationalLowerError> {
     let (base_name, base_op) = &sources[0];
     let base_schema = &schemas[base_op.0];
@@ -2869,7 +2896,7 @@ fn query_binding_types(
     bindings: &[ast::RelBinding],
     owner: &str,
     relations: &BTreeMap<String, RelationSource>,
-    dag: &RelationDag,
+    dag: &Lowering<'_>,
     program: &LinkedProgram,
 ) -> Result<BTreeMap<String, ast::Ty>, RelationalLowerError> {
     let mut fields = BTreeMap::new();
@@ -2880,8 +2907,7 @@ fn query_binding_types(
             .relation_outputs
             .get(&relation)
             .ok_or_else(|| RelationalLowerError::UnknownRelation(relation.clone()))?;
-        let schemas = decision_field_schemas(dag, program);
-        let schema = &schemas[op.0];
+        let schema = &dag.types[op.0];
         let owner = owner_module(&relation);
         let mut record_fields = Vec::new();
         for (field, ty) in schema {
@@ -2911,8 +2937,8 @@ fn validate_binding_fields(
     bindings: &[ast::RelBinding],
     owner: &str,
     relations: &BTreeMap<String, RelationSource>,
-    dag: &RelationDag,
-    schemas: &[BTreeMap<String, ast::Ty>],
+    dag: &Lowering<'_>,
+    schemas: &[FieldTypes],
     program: &LinkedProgram,
 ) -> Result<(), RelationalLowerError> {
     if let Some((alias, chain)) = extract_binding_field_chain(expr) {
@@ -3023,8 +3049,8 @@ fn validate_equijoin_key_pair(
     l_key: &FieldRef,
     r_key: &FieldRef,
     var_to_rel: &BTreeMap<String, String>,
-    dag: &RelationDag,
-    schemas: &[BTreeMap<String, ast::Ty>],
+    dag: &Lowering<'_>,
+    schemas: &[FieldTypes],
     program: &LinkedProgram,
 ) -> Result<(), RelationalLowerError> {
     let l_rel = var_to_rel.get(&l_key.binding).ok_or_else(|| {
@@ -3131,11 +3157,12 @@ fn expr_contains_aggregate(expr: &Expr) -> bool {
 
 fn validate_extremum_type(
     expr: &Expr,
-    dag: &RelationDag,
+    dag: &Lowering<'_>,
     input: OperatorId,
     program: &LinkedProgram,
 ) -> Result<(), RelationalLowerError> {
-    let ty = decision_field_schemas(dag, program)
+    let ty = dag
+        .types
         .get(input.0)
         .and_then(|fields| expr_ty_for_aggregate(expr, fields, program));
     if matches!(ty, Some(ast::Ty::Named(ref n)) if ["Int", "Decimal", "Str"].contains(&n.as_str()))
