@@ -1,6 +1,6 @@
 # BrixMS 0.1.0-beta.1 candidate
 
-This branch is for qualification. No Beta 1 release has been approved.
+This candidate has passed qualification. It is not released until the owner approves that.
 
 ## Changes for operators
 
@@ -16,7 +16,7 @@ This branch is for qualification. No Beta 1 release has been approved.
 - Lowering a program now works out each operator's field types once. The time was quadratic in program size. A studio program with 3,436 operators lowers in about 18 ms instead of 3.3 s in a release build. The result is unchanged.
 - A world no longer slows down with its number of commits. Each commit still writes one pack, and the writer now merges 32 packs of similar size into one when that many have collected. Every node is kept, so history and old revisions read as before. `brix world gc` is still the way to remove what no revision needs. An existing world catches up by one merge for each commit. The pack format is unchanged.
 - Looking up a node in a world with many packs uses one table in memory instead of asking each pack.
-- Stop older programs before Beta 1 commits to a world they have open. An alpha.12 process does not notice that packs were merged and reports a missing file until it opens the world again. The same already applied to `brix world gc`.
+- Stop older programs before Beta 1 commits to a world they have open. An alpha.12 process does not notice that packs were merged and reports a missing file until it opens the world again. The same already applied to `brix world gc`. After that it can read and write the world as before.
 - On a Mac, a commit empties the drive's cache 3 times instead of 11. A one-row commit to a small world took 15 ms instead of 51 ms on the test machine. The guarantee is unchanged: an acknowledged commit survives a power cut, and an unfinished one leaves the previous revision intact. The scratch worlds that the planner deletes afterwards are no longer flushed at all.
 - Use native dates for chronological comparisons. Finite decisions still lack string ordering. The compiler rejects `<` on strings, and `<=`, `>` and `>=` can fault at runtime.
 - The Rust workspace uses `0.1.0-beta.1` and the Python package uses `0.1.0b1`. The current runtime retains support for alpha.12 execution profiles.
@@ -65,7 +65,17 @@ The oracle checks the profile and resolves fixed fields, subject fields, paths a
 
 ## Release decision
 
-Pending the full gate on this candidate. The four evidence gaps listed in the previous candidate are closed: retained migration intent, compound and quantified formulas, finite decision bundles, and fresh keys in later planned units.
+Go. The full gate passed on 2026-12-31 on commit `c7af67c`, and only this document has changed since. No blocker is known.
+
+- All 3,278 workspace tests, the doctests, formatting, lint and the inventory checks pass.
+- All 150 tests with the Lean trace checker pass, using Lean 4.19.0.
+- The Studio cutover, the world atlas and the packaged archive pass their end-to-end checks.
+- The 5,000-row scale test passes.
+- On copies of a Studio world with 8,122 packs, all 145 relations read the same before and after merging, and no node was lost. Alpha.12 and Beta 1 produced the same revision digests for the same nine commits, and took turns on one merged copy. A full audit of state and storage passed afterwards.
+
+This ran on an Apple silicon Mac. The code compiles and passes lint for Linux, but the tests have not run there yet. The release workflow has to pass before anything is published.
+
+The four evidence gaps listed in the previous candidate are closed: retained migration intent, compound and quantified formulas, finite decision bundles, and fresh keys in later planned units.
 
 These limits remain. Each one produces a refusal or a blocked plan, never an unchecked acceptance.
 
