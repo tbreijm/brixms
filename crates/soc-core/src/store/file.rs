@@ -1339,7 +1339,10 @@ impl FileNodeStore {
         let expected = fs::read(&tmp);
         let _ = fs::remove_file(&tmp);
         if expected? != fs::read(&idx)? {
-            return Err(invalid("idx does not match its pack"));
+            return Err(invalid(&format!(
+                "{} does not match its pack; delete it and it is made again from the pack",
+                idx.display()
+            )));
         }
         Ok(())
     }
@@ -1520,7 +1523,9 @@ impl FileNodeStore {
             .lock()
             .map_err(|_| invalid("poisoned pack index"))?;
         let packed = self.each_pack(&mut state, |pack| {
-            fs::metadata(&*pack.path).map(|_| pack.count as usize)
+            let mut file = File::open(&*pack.path)?;
+            let format = self.pack_format(&mut file)?;
+            Ok(self.read_footer(&mut file, format)?.1 as usize)
         })?;
         let pending = state.pending.as_ref().map_or(0, |p| p.entries.len());
         Ok(packed.iter().sum::<usize>() + pending + self.loose_count()?)

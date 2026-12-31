@@ -144,6 +144,7 @@ impl FileNodeStore {
             flag.store(shards.contains(&(i as u8)), Ordering::Relaxed);
         }
         state.set_packs(fresh);
+        state.unopened_packs.clear();
         state.merging_failed = false;
         state.pack_files.clear();
         state.known.clear();

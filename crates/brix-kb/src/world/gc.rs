@@ -32,7 +32,9 @@
 //! `01 20` followed by the digest); a candidate is a reference iff that digest is present in
 //! the store. This is **conservative**: a coincidental match only keeps an extra node, and
 //! because every codec in the crate writes digests with `write_bytes`, a real reference is
-//! never missed. [`GcOptions::verify_after`] re-checks the result.
+//! never missed. "Present" is what the pack indexes say, so every index is first compared with
+//! its pack, and every root has to resolve. If not, GC stops and removes nothing.
+//! [`GcOptions::verify_after`] re-checks the result.
 //!
 //! # Crash safety
 //!
@@ -236,6 +238,18 @@ struct Roots {
     head: u64,
 }
 
+impl Roots {
+    /// Every trie root of a retained revision can be read from `store`.
+    fn resolve(&self, store: &FileNodeStore) -> Result<(), WorldError> {
+        for d in &self.trie_roots {
+            TrieMap::<WorldKey, WorldTuple>::from_root_digest(*d, 0)
+                .get_with_store(&WorldKey::new(Vec::new()), store)
+                .map_err(storage)?;
+        }
+        Ok(())
+    }
+}
+
 fn collect_roots(root: &Path, paths: &WorldPaths, keep: Option<u64>) -> Result<Roots, WorldError> {
     let head_str = std::fs::read_to_string(paths.head())?;
     let head: u64 = head_str
@@ -248,6 +262,7 @@ fn collect_roots(root: &Path, paths: &WorldPaths, keep: Option<u64>) -> Result<R
         .and_then(|b| serde_json::from_slice::<Vec<u64>>(&b).ok())
         .map(|v| v.into_iter().collect())
         .unwrap_or_default();
+    let floor = read_gc_floor(paths);
     let mut digests = Vec::new();
     let mut trie_roots = Vec::new();
     let (mut total, mut retained) = (0, 0);
@@ -260,11 +275,9 @@ fn collect_roots(root: &Path, paths: &WorldPaths, keep: Option<u64>) -> Result<R
             continue; // compacted history
         }
         total += 1;
-        let keep_it = match keep {
-            None => true,
-            Some(k) => seq == 0 || seq == head || pinned.contains(&seq) || head - seq < k,
-        };
-        if !keep_it {
+        // What an earlier `keep_revisions` dropped does not come back.
+        let wanted = seq >= floor && keep.is_none_or(|k| head - seq < k);
+        if !(wanted || seq == 0 || seq == head || pinned.contains(&seq)) {
             continue;
         }
         let v: serde_json::Value = serde_json::from_slice(&std::fs::read(file)?)
@@ -329,6 +342,10 @@ pub fn gc_world(dir: impl AsRef<Path>, opts: &GcOptions) -> Result<GcReport, Wor
     if !opts.dry_run {
         report.files_swept = store.sweep_unpublished()? as u64 + sweep_checkpoint_tmp(root);
     }
+    // Marking takes "not in any index" for "not stored", so a damaged index or a lost pack has
+    // to be found now. After the old packs are gone it is too late to repair either.
+    store.verify_indexes().map_err(map_pack_error)?;
+    roots.resolve(&store)?;
     let old_packs = store.published_packs()?;
     report.packs_before = old_packs.len() as u64;
     report.bytes_before = store.total_bytes();
@@ -459,11 +476,7 @@ fn verify_reachability(
             )));
         }
     }
-    for d in &roots.trie_roots {
-        TrieMap::<WorldKey, WorldTuple>::from_root_digest(*d, 0)
-            .get_with_store(&WorldKey::new(Vec::new()), &reopened)
-            .map_err(storage)?;
-    }
+    roots.resolve(&reopened)?;
     drop(reopened);
     // Never writes: the lock is already ours and caches are not refreshed by a check.
     let session = WorldSession::open_with_policy(
