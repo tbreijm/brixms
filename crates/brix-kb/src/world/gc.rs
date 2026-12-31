@@ -32,9 +32,14 @@
 //! `01 20` followed by the digest); a candidate is a reference iff that digest is present in
 //! the store. This is **conservative**: a coincidental match only keeps an extra node, and
 //! because every codec in the crate writes digests with `write_bytes`, a real reference is
-//! never missed. "Present" is what the pack indexes say, so every index is first compared with
-//! its pack, and every root has to resolve. If not, GC stops and removes nothing.
-//! [`GcOptions::verify_after`] re-checks the result.
+//! never missed.
+//!
+//! That scan cannot notice a node that is *not* there, and everything only that node leads to
+//! would look like garbage. So GC also reads what each node needs by its type (`links`).
+//! If one of those nodes is missing or damaged, GC stops before any old pack is removed: what
+//! was lost may still come back from a backup. "Present" is what the pack indexes say, so every
+//! index is first compared with its pack. A missing revision record is an error too, unless
+//! `compact_history` dropped it. [`GcOptions::verify_after`] re-checks the result.
 //!
 //! # Crash safety
 //!
@@ -72,9 +77,9 @@
 // iteration order (nodes are content-addressed).
 #![allow(clippy::disallowed_types)]
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use brix_canon::Digest;
@@ -87,6 +92,9 @@ use super::revision::WorldRevision;
 use super::session::{OpenPolicy, WorldLockGuard, WorldSession};
 use super::state_cache::StateCache;
 use super::types::{WorldKey, WorldTuple};
+
+mod links;
+use links::{links, Kind};
 
 /// Bytes of node data after which GC publishes a pack and starts the next one.
 const PACK_TARGET_BYTES: u64 = 256 * 1024 * 1024;
@@ -112,7 +120,8 @@ pub struct GcOptions {
     pub dry_run: bool,
     /// `None`: keep every revision readable. `Some(k)`: see the module docs.
     pub keep_revisions: Option<u64>,
-    /// After a real run, reopen the store, audit every pack and check every live node resolves.
+    /// Read the new packs back before an old one is removed. Afterwards reopen the store and
+    /// the world, and check that every live node resolves.
     pub verify_after: bool,
     /// Override the pack size target (tests); `None` uses 256 MiB.
     pub pack_target_bytes: Option<u64>,
@@ -177,17 +186,36 @@ pub(crate) fn read_gc_epoch(paths: &WorldPaths) -> String {
     std::fs::read_to_string(paths.gc_epoch_file()).unwrap_or_default()
 }
 
-/// The history floor recorded by the last `keep_revisions` GC (0 = nothing was compacted).
-pub(crate) fn read_gc_floor(paths: &WorldPaths) -> u64 {
+fn read_marker(paths: &WorldPaths, name: &str) -> u64 {
     read_gc_epoch(paths)
         .lines()
-        .find_map(|l| l.strip_prefix("floor "))
+        .find_map(|l| l.strip_prefix(name))
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(0)
 }
 
-/// Atomically replace the marker with a fresh nonce and `floor`, durable before returning.
-fn write_gc_epoch(paths: &WorldPaths, floor: u64) -> Result<(), WorldError> {
+/// The history floor recorded by the last `keep_revisions` GC (0 = nothing was compacted).
+pub(crate) fn read_gc_floor(paths: &WorldPaths) -> u64 {
+    read_marker(paths, "floor ")
+}
+
+/// Up to which revision `compact_history` has dropped records (0 = none).
+fn read_dropped_records(paths: &WorldPaths) -> u64 {
+    read_marker(paths, "records ")
+}
+
+/// Note that the records of revisions up to `seq` are about to be dropped on purpose. The
+/// caller holds the writer lock.
+pub(crate) fn note_dropped_records(paths: &WorldPaths, seq: u64) -> Result<(), WorldError> {
+    if seq > read_dropped_records(paths) {
+        write_gc_epoch(paths, read_gc_floor(paths), seq)?;
+    }
+    Ok(())
+}
+
+/// Atomically replace the marker with a fresh nonce, `floor` and the `dropped` records,
+/// durable before returning.
+fn write_gc_epoch(paths: &WorldPaths, floor: u64, dropped: u64) -> Result<(), WorldError> {
     use std::io::Write;
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
@@ -195,7 +223,10 @@ fn write_gc_epoch(paths: &WorldPaths, floor: u64) -> Result<(), WorldError> {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let body = format!("epoch {}-{nanos}-{n}\nfloor {floor}\n", std::process::id());
+    let body = format!(
+        "epoch {}-{nanos}-{n}\nfloor {floor}\nrecords {dropped}\n",
+        std::process::id()
+    );
     let tmp = paths.gc_epoch_tmp();
     let mut f = std::fs::File::create(&tmp)?;
     f.write_all(body.as_bytes())?;
@@ -210,7 +241,7 @@ fn write_gc_epoch(paths: &WorldPaths, floor: u64) -> Result<(), WorldError> {
 fn references(
     bytes: &[u8],
     store: &FileNodeStore,
-    seen: &HashSet<Digest>,
+    seen: &HashMap<Digest, u8>,
     out: &mut Vec<Digest>,
 ) -> Result<(), WorldError> {
     let mut i = 0;
@@ -219,7 +250,7 @@ fn references(
             let mut raw = [0u8; 32];
             raw.copy_from_slice(&bytes[i + 2..i + 34]);
             let d = Digest::from_bytes(raw);
-            if !seen.contains(&d) && store.try_contains(&d)? {
+            if !seen.contains_key(&d) && store.try_contains(&d)? {
                 out.push(d);
             }
         }
@@ -229,7 +260,7 @@ fn references(
 }
 
 struct Roots {
-    digests: Vec<Digest>,
+    all: Vec<(Digest, Kind)>,
     /// Relation, secondary-index and decision roots of the retained revisions (trie roots
     /// that must decode), for `verify_after`.
     trie_roots: Vec<Digest>,
@@ -259,21 +290,23 @@ fn collect_roots(root: &Path, paths: &WorldPaths, keep: Option<u64>) -> Result<R
         .ok_or_else(|| WorldError::CorruptedHead("invalid HEAD".into()))?;
     let pinned = super::session::read_pins(paths)?;
     let floor = read_gc_floor(paths);
-    let mut digests = Vec::new();
+    let dropped = read_dropped_records(paths);
+    let mut all = Vec::new();
     let mut trie_roots = Vec::new();
     let (mut total, mut retained) = (0, 0);
     for seq in 0..=head {
         let file = paths.revision_file(seq);
-        if !file.exists() {
-            if seq == head || pinned.contains(&seq) {
-                return Err(WorldError::RevisionNotFound(seq));
-            }
-            continue; // compacted history
-        }
-        total += 1;
+        let always = seq == 0 || seq == head || pinned.contains(&seq);
         // What an earlier `keep_revisions` dropped does not come back.
         let wanted = seq >= floor && keep.is_none_or(|k| head - seq < k);
-        if !(wanted || seq == 0 || seq == head || pinned.contains(&seq)) {
+        if !file.exists() {
+            if always || (wanted && seq > dropped) {
+                return Err(WorldError::RevisionNotFound(seq));
+            }
+            continue;
+        }
+        total += 1;
+        if !(always || wanted) {
             continue;
         }
         let v: serde_json::Value = serde_json::from_slice(&std::fs::read(file)?)
@@ -286,32 +319,125 @@ fn collect_roots(root: &Path, paths: &WorldPaths, keep: Option<u64>) -> Result<R
             )));
         }
         retained += 1;
-        digests.extend(rev.relation_roots.values().copied());
-        digests.extend(rev.secondary_index_roots.values().copied());
-        digests.extend(rev.decision_root);
+        all.extend(rev.relation_roots.values().map(|d| (*d, Kind::Rows)));
+        all.extend(
+            rev.secondary_index_roots
+                .values()
+                .map(|d| (*d, Kind::KeySets)),
+        );
+        all.extend(rev.decision_root.map(|d| (d, Kind::Rows)));
         trie_roots.extend(rev.relation_roots.values().copied());
         trie_roots.extend(rev.secondary_index_roots.values().copied());
         trie_roots.extend(rev.decision_root);
         if seq == head {
-            digests.extend(rev.network_state_root);
+            all.extend(rev.network_state_root.map(|d| (d, Kind::State)));
         }
     }
     let _ = root;
     if let Some(c) = StateCache::read(&paths.state_cache_file()) {
-        digests.push(c.network_state_root);
+        all.push((c.network_state_root, Kind::State));
     }
     // The idempotency index is a best-effort cache named by a sibling sidecar; its trie
     // nodes must survive GC or every open falls back to the receipt scan.
     if let Some(sc) = IdempotencySidecar::read(&paths.idempotency_file()) {
-        digests.push(sc.root);
+        all.push((sc.root, Kind::Rows));
     }
+    let empty = super::state_store::SubRoot::empty().root;
+    all.retain(|(d, _)| *d != empty);
     Ok(Roots {
-        digests,
+        all,
         trie_roots,
         total,
         retained,
         head,
     })
+}
+
+/// Set for a node that was copied and counted, beside the [`Kind::bit`]s it was seen as.
+const DONE: u8 = 1 << 7;
+
+/// Find every node the roots lead to, writing each into a new pack as soon as it is read.
+/// Fails on the first node that is needed and cannot be read.
+fn copy_live(
+    store: &mut FileNodeStore,
+    roots: &Roots,
+    old: &[PathBuf],
+    opts: &GcOptions,
+    report: &mut GcReport,
+) -> Result<HashMap<Digest, u8>, WorldError> {
+    let target = opts.pack_target_bytes.unwrap_or(PACK_TARGET_BYTES);
+    let mut live: HashMap<Digest, u8> = HashMap::new();
+    let mut stack = Vec::new();
+    // A node is read once for each kind of thing it is, which is nearly always once.
+    let see = |live: &mut HashMap<Digest, u8>, stack: &mut Vec<_>, d: Digest, kind: Kind| {
+        let seen = live.entry(d).or_default();
+        let new = *seen & kind.bit() == 0;
+        *seen |= kind.bit();
+        if new {
+            stack.push((d, kind));
+        }
+    };
+    for (d, kind) in &roots.all {
+        see(&mut live, &mut stack, *d, *kind);
+    }
+    report.roots = live.len() as u64;
+    let mut new_packs = 0u32;
+    let mut found = Vec::new();
+    while let Some((d, kind)) = stack.pop() {
+        let bytes = store
+            .get_node(&d)
+            .and_then(|b| b.ok_or(soc_core::store::StorageError::MissingNode(d)))
+            .map_err(storage)?;
+        for (needed, kind) in links(kind, &d, &bytes).map_err(storage)? {
+            see(&mut live, &mut stack, needed, kind);
+        }
+        let state = live.entry(d).or_default();
+        if *state & DONE != 0 {
+            continue;
+        }
+        *state |= DONE;
+        report.live_bytes += bytes.len() as u64;
+        found.clear();
+        references(&bytes, store, &live, &mut found)?;
+        for r in found.drain(..) {
+            see(&mut live, &mut stack, r, Kind::Unknown);
+        }
+        if !opts.dry_run {
+            store.put_new_node(d, bytes);
+            if store.pending_bytes() >= target {
+                store.flush()?;
+                new_packs += 1;
+                if new_packs == 1 {
+                    inject(opts, GcCrashPoint::AfterFirstNewPack)?;
+                }
+            }
+        }
+    }
+    report.live_nodes = live.len() as u64;
+    if !opts.dry_run {
+        inject(opts, GcCrashPoint::BeforeFinalFlush)?;
+        store.flush()?;
+        if opts.verify_after {
+            let mut new = store.published_packs()?;
+            new.retain(|p| !old.contains(p));
+            if store.verify_packs(&new).map_err(map_pack_error)? != report.live_nodes {
+                return Err(WorldError::Io(io::Error::other(
+                    "gc: the new packs do not hold every live node",
+                )));
+            }
+        }
+    }
+    Ok(live)
+}
+
+/// Remove what a run wrote before it had to stop. All of it is still in the `old` packs.
+fn discard_copies(root: &Path, old: &[PathBuf]) -> io::Result<()> {
+    let store = FileNodeStore::new(root)?;
+    store.sweep_unpublished()?;
+    let mut copies = store.published_packs()?;
+    copies.retain(|p| !old.contains(p));
+    store.retire_packs(&copies, &mut |_| Ok(()))?;
+    Ok(())
 }
 
 /// Collect garbage in the node store of the world at `dir` (see the module docs).
@@ -338,52 +464,26 @@ pub fn gc_world(dir: impl AsRef<Path>, opts: &GcOptions) -> Result<GcReport, Wor
     if !opts.dry_run {
         report.files_swept = store.sweep_unpublished()? as u64 + sweep_checkpoint_tmp(root);
     }
-    // Marking takes "not in any index" for "not stored", so a damaged index or a lost pack has
-    // to be found now. After the old packs are gone it is too late to repair either.
+    // Marking takes "not in any index" for "not stored", so a damaged index has to be found
+    // now. After the old packs are gone it is too late to repair it.
     store.verify_indexes().map_err(map_pack_error)?;
-    roots.resolve(&store)?;
     let old_packs = store.published_packs()?;
     report.packs_before = old_packs.len() as u64;
     report.bytes_before = store.total_bytes();
     // Distinct digests: a node re-written by several commits sits in several packs.
     report.nodes_before = store.unique_node_count()?;
 
-    // Mark, copying each live node into the new pack as soon as it is read.
-    let target = opts.pack_target_bytes.unwrap_or(PACK_TARGET_BYTES);
-    let mut live: HashSet<Digest> = HashSet::new();
-    let mut stack: Vec<Digest> = Vec::new();
-    for d in &roots.digests {
-        if store.try_contains(d)? && live.insert(*d) {
-            stack.push(*d);
-            report.roots += 1;
-        }
-    }
-    let mut new_packs = 0u32;
-    let mut found = Vec::new();
-    while let Some(d) = stack.pop() {
-        let Some(bytes) = store.get_node(&d).map_err(storage)? else {
-            continue;
-        };
-        report.live_bytes += bytes.len() as u64;
-        found.clear();
-        references(&bytes, &store, &live, &mut found)?;
-        for r in found.drain(..) {
-            if live.insert(r) {
-                stack.push(r);
+    let live = match copy_live(&mut store, &roots, &old_packs, opts, &mut report) {
+        Ok(live) => live,
+        Err(e) => {
+            drop(store);
+            if !opts.dry_run && opts.crash.is_none() {
+                // Harmless if it fails: the next run removes the copies.
+                let _ = discard_copies(root, &old_packs);
             }
+            return Err(e);
         }
-        if !opts.dry_run {
-            store.put_new_node(d, bytes);
-            if store.pending_bytes() >= target {
-                store.flush()?;
-                new_packs += 1;
-                if new_packs == 1 {
-                    inject(opts, GcCrashPoint::AfterFirstNewPack)?;
-                }
-            }
-        }
-    }
-    report.live_nodes = live.len() as u64;
+    };
     report.dead_nodes = report.nodes_before.saturating_sub(report.live_nodes);
     if opts.dry_run {
         report.bytes_after = report.bytes_before;
@@ -392,11 +492,10 @@ pub fn gc_world(dir: impl AsRef<Path>, opts: &GcOptions) -> Result<GcReport, Wor
         return Ok(report);
     }
 
-    inject(opts, GcCrashPoint::BeforeFinalFlush)?;
-    store.flush()?;
     inject(opts, GcCrashPoint::AfterCopyBeforeRetire)?;
     // Generation marker, durable BEFORE anything is retired: a session open across this GC
     // must notice even if we crash half way through the retirement.
+    let dropped = read_dropped_records(&paths);
     let floor = match opts.keep_revisions {
         None => read_gc_floor(&paths),
         Some(k) => read_gc_floor(&paths).max(if k == 0 {
@@ -405,7 +504,7 @@ pub fn gc_world(dir: impl AsRef<Path>, opts: &GcOptions) -> Result<GcReport, Wor
             roots.head.saturating_sub(k - 1)
         }),
     };
-    write_gc_epoch(&paths, floor)?;
+    write_gc_epoch(&paths, floor, dropped)?;
     let mut crash_mid = |i: usize| -> io::Result<()> {
         if i == 0 && opts.crash == Some(GcCrashPoint::MidRetire) {
             return Err(io::Error::other("injected gc crash: MidRetire"));
@@ -417,7 +516,7 @@ pub fn gc_world(dir: impl AsRef<Path>, opts: &GcOptions) -> Result<GcReport, Wor
     if store.has_legacy_objects() {
         store.retire_legacy_objects()?;
     }
-    write_gc_epoch(&paths, floor)?;
+    write_gc_epoch(&paths, floor, dropped)?;
     report.packs_after = store.published_packs()?.len() as u64;
     report.bytes_after = store.total_bytes();
     drop(store);
@@ -454,18 +553,17 @@ fn sweep_checkpoint_tmp(root: &Path) -> u64 {
     removed
 }
 
-/// After a real run: reopen the store (every pack, every live node present), then reopen the
+/// After a real run: reopen the store (every live node present), then reopen the
 /// world and prove what a reader needs is reachable: the restored network equals a replay
 /// (`verify_state`), the idempotency trie reads end to end, and every retained revision's
 /// relation, secondary-index and decision roots resolve through the store.
 fn verify_reachability(
     root: &Path,
     roots: &Roots,
-    live: &HashSet<Digest>,
+    live: &HashMap<Digest, u8>,
 ) -> Result<(), WorldError> {
     let reopened = FileNodeStore::new(root)?;
-    reopened.verify_store().map_err(map_pack_error)?;
-    for d in live {
+    for d in live.keys() {
         if !reopened.try_contains(d)? {
             return Err(WorldError::State(super::state_store::StateError::Storage(
                 soc_core::store::StorageError::MissingNode(*d),

@@ -301,6 +301,14 @@ impl FileNodeStore {
         Ok(report)
     }
 
+    /// Audit `packs` as [`Self::verify_store`] does. Returns how many nodes they hold.
+    pub fn verify_packs(&self, packs: &[PathBuf]) -> io::Result<u64> {
+        packs.iter().try_fold(0, |nodes, path| {
+            let (count, _) = self.audit_pack(path)?;
+            Ok(nodes + count)
+        })
+    }
+
     /// Check one pack's framing, chain, idx and bodies. Its nodes and their bytes.
     fn audit_pack(&self, path: &Path) -> io::Result<(u64, u64)> {
         self.verify_index(path)?;

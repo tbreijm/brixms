@@ -217,3 +217,65 @@ fn gc_from_a_second_process_during_a_merge() {
     gc_world(root, &GcOptions::default()).unwrap();
     assert_eq!(read_first(root).unwrap(), 1);
 }
+
+#[test]
+fn gc_preserves_children_of_a_missing_internal_node() {
+    let dir = world_of("subtree", 12);
+    let root = &dir.0;
+    let read = || -> Result<usize, WorldError> {
+        let w = WorldSession::open_read_only(root)?;
+        let snap = w.pin_revision(12)?;
+        Ok(snap.query_page("root::rows", None, 100)?.entries.len())
+    };
+    gc_world(
+        root,
+        &GcOptions {
+            keep_revisions: Some(1),
+            pack_target_bytes: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(read().unwrap(), 12);
+    let all = packs(root);
+    let mut missing = 0;
+    let mut missed = 0;
+    for lost in &all {
+        let aside = lost.with_extension("aside");
+        fs::rename(lost, &aside).unwrap();
+        if read().is_ok() {
+            fs::rename(&aside, lost).unwrap();
+            continue;
+        }
+        missing += 1;
+        let dry = gc_world(
+            root,
+            &GcOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        );
+        fs::rename(&aside, lost).unwrap();
+        assert_eq!(read().unwrap(), 12, "before collection a restore must work");
+        let Ok(report) = dry else { continue };
+        missed += 1;
+        // A missing internal node can make live descendants look unreachable.
+        if report.dead_nodes == 0 {
+            continue;
+        }
+        fs::rename(lost, &aside).unwrap();
+        let result = gc_world(root, &GcOptions::default());
+        fs::rename(&aside, lost).unwrap();
+        // Rebuild every index from disk so the result only depends on the packs.
+        clear_derived(root);
+        let recovered = read();
+        assert!(
+            matches!(recovered, Ok(12)),
+            "GC returned {result:?}, after restoring the pack {recovered:?}"
+        );
+        assert!(result.is_err());
+        assert_eq!(packs(root), all);
+    }
+    assert!(missing > 0);
+    assert_eq!(missed, 0, "dry run accepted a world with missing rows");
+}

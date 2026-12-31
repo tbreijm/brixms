@@ -3501,6 +3501,8 @@ impl WorldSession {
         self.pins.checkpoint_pins = read_pins(&self.paths)?;
         let mut report = CompactionReport::default();
         let limit = up_to_seq.min(self.current_revision);
+        // First, so that GC never takes what is dropped here for a loss.
+        super::gc::note_dropped_records(&self.paths, limit)?;
 
         for seq in 1..=limit {
             if self.is_revision_pinned(seq) {

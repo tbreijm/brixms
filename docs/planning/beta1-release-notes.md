@@ -19,7 +19,8 @@ This candidate has passed qualification. It is not released until the owner appr
 - A goal that needs no change is still judged by the policy's finish gates. If one of them cannot be decided, the answer is now unfinished instead of blocked, and the same holds when a completed migration is checked. The independent verifier used to skip these gates in that case and called the goal satisfied.
 - Lowering a program now works out each operator's field types once. The time was quadratic in program size. A studio program with 3,436 operators lowers in about 18 ms instead of 3.3 s in a release build. The result is unchanged.
 - A world no longer slows down with its number of commits. Each commit still writes one pack, and the writer now merges 32 packs of similar size into one when that many have collected. Every node is kept, so history and old revisions read as before. `brix world gc` is still the way to remove what no revision needs. An existing world catches up by one merge for each commit. The pack format is unchanged.
-- `brix world gc` compares every pack index with its pack and looks up the root of every kept revision before it removes anything. It used to take a node that a damaged index or a missing pack hid for garbage, and could remove history that was still intact. It now stops and names the damaged index, which is made again from the pack once it is deleted. The fault is older than Beta 1.
+- `brix world gc` removes nothing until it has read every node that the kept revisions, the current state and the index of commit keys need, and has read the new packs back. It used to take whatever a damaged index or a missing pack hid for garbage, and could remove history that was still intact. It now stops, removes the copies it made and leaves every old pack in place. A damaged index is named in the message and is made again from its pack once it is deleted. A missing pack has to come back from a backup. The fault is older than Beta 1.
+- `brix world gc` also stops when the record of a revision is missing (`revisions/N.json`). It used to take that for history dropped on purpose. The Rust function `compact_history` now notes which records it dropped. After an older version used it, call it again with the same revision, or give up that history with `--keep-revisions`.
 - `brix world gc` works again on a world whose older history was dropped with `--keep-revisions`. It used to report a missing node there.
 - Checkpoint pins, which are set from Rust, now protect a revision in every case. Two open sessions no longer overwrite each other's pins. `gc` and `compact_history` read the list from disk and stop if it cannot be read, or if the record of a pinned revision is missing. A revision whose history was already dropped can no longer be pinned. These faults are older than Beta 1 too.
 - The Rust functions that count nodes and list packs take into account that another process may have merged the packs. `FileNodeStore::node_count` now returns a `Result`, because a pack that cannot be read used to be left out of the count without a word.
@@ -85,9 +86,11 @@ An independent review of commit `ae85e27` then found three faults: the skipped f
 
 Two of those gaps have since been tested by the author of the fixes, which does not replace the review. The verifier refuses two published records and a plan when any single field is changed or left out. The one exception is the caller's own name for a request in a record without gate reports. Alpha.12 and Beta 1 produced the same digests for 45 commits to an example world, apart and taking turns, and verified each other's audits.
 
-A new go needs an answer to the review, all required checks to pass on Linux and the full gate to pass on the final commit.
+A later review of commit `f5ef11b` confirmed the fixes for the first three faults and found that `gc` could still destroy data. The new check only read the top of each tree, so a missing pack with a node further down went unnoticed until after the removal. `gc` now follows every reference that has to resolve before it removes anything. In tests, every single node of two worlds is lost in turn, and `gc` refuses each time and changes nothing.
 
-These checks ran on commit `c7af67c` and were not repeated. Later commits change the node store only in how nodes are counted and packs are listed.
+A new go needs a review of that fix, all required checks to pass on Linux and the full gate to pass on the final commit.
+
+These checks ran on commit `c7af67c` and were not repeated. Later commits change the node store only in how nodes are counted, how packs are listed and what `gc` checks.
 
 - On copies of a Studio world with 8,122 packs, all 145 relations read the same before and after merging, and no node was lost. Alpha.12 and Beta 1 produced the same revision digests for the same nine commits, and took turns on one merged copy. A full audit of state and storage passed afterwards.
 
@@ -100,5 +103,7 @@ These limits remain. Each one produces a refusal or a blocked plan, never an unc
 - The planner blocks a removal when the same migration updates one of the rows it depends on.
 - The verifier needs the Schema2 document that a world was initialized with. It cannot verify records from a proof policy built without one.
 - A migration may have at most 64 steps. Replacing a motif takes two steps for each use, one for the motif and one for its directive, so 31 uses is the maximum. A larger migration is blocked with a named reason. With more than 10 steps, the planner stops as unfinished if 5,000 simulated units have not settled the answer.
+
+One more limit concerns damaged worlds. No command rebuilds a world whose pack is lost for good. `gc` refuses it and a backup is the only remedy.
 
 The GPU changes and integration-test reorganization on the main checkout are outside this candidate.
