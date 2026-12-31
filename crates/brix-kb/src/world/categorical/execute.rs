@@ -1340,7 +1340,27 @@ fn reject_bindings(binds: &[Bind]) -> Result<(), ExecError> {
 struct SimNode {
     root: PathBuf,
     base: Base,
+    /// The rows here, when no world holds them: an undecided unit led to them,
+    /// and such a unit is not published even in a scratch copy. `base` then
+    /// only names them.
+    rows: Option<Rc<Rows>>,
     _keep: Option<Rc<Scratch>>,
+}
+
+impl SimNode {
+    /// The node after a unit that ends at `rows` and is not published.
+    fn unpublished(&self, rows: Rows) -> Self {
+        Self {
+            root: self.root.clone(),
+            base: Base {
+                revision_seq: self.base.revision_seq + 1,
+                revision_digest: rows_digest(&rows),
+                ..self.base
+            },
+            rows: Some(Rc::new(rows)),
+            _keep: self._keep.clone(),
+        }
+    }
 }
 
 struct WorldSim {
@@ -1426,6 +1446,7 @@ impl Simulator for WorldSim {
         SimNode {
             root: self.root.clone(),
             base: self.base,
+            rows: None,
             _keep: None,
         }
     }
@@ -1440,20 +1461,20 @@ impl Simulator for WorldSim {
         // conflict, nor turn a feasible plan into infeasibility (Astra r2 B17).
         let key = {
             let world = crate::world::WorldSession::open_transition_for_views(&parent.root)
-                .map_err(|e| SimError::Fatal(e.to_string()))?;
+                .map_err(|e| SimError::Failed(e.to_string()))?;
             loop {
                 self.counter += 1;
                 let key = format!("sim/{}", self.counter);
                 match world.transition_lookup(&key) {
                     Ok(None) => break key,
                     Ok(Some(_)) => continue,
-                    Err(e) => return Err(SimError::Fatal(e.to_string())),
+                    Err(e) => return Err(SimError::Failed(e.to_string())),
                 }
             }
         };
-        let request = match v2::preview_trial(
+        let (request, after) = match v2::preview_trial(
             &parent.root,
-            parent.base,
+            (parent.base, parent.rows.as_deref()),
             unit.to_vec(),
             &key,
             if last {
@@ -1466,42 +1487,54 @@ impl Simulator for WorldSim {
             },
             self.budget,
         ) {
-            Ok(r) => r,
-            Err((PreviewError::BudgetExceeded, _)) => return Err(SimError::Limit(Limit::Work)),
-            Err((PreviewError::GateInconclusive { .. }, _)) => {
-                return Err(SimError::Limit(Limit::Profile))
+            Ok(checked) => checked,
+            Err(v2::TrialError {
+                undecided: Some(rows),
+                ..
+            }) => {
+                let child = (!last).then(|| parent.unpublished(rows));
+                return Ok(Trial::Undecided(child));
             }
-            Err((
-                e @ (PreviewError::PolicyDenied { .. }
-                | PreviewError::ProofViolated { .. }
-                | PreviewError::Blocked(_)
-                | PreviewError::KeyOccupied(_)
-                | PreviewError::MatchMismatch(_)
-                | PreviewError::InvalidFragment(_)
-                | PreviewError::InvalidInterface(_)
-                | PreviewError::ResultMismatch
-                | PreviewError::FinishViolated { .. }),
-                reach,
-            )) => {
-                return Ok(Trial::Reject {
-                    reason: format!("{e:?}"),
-                    reach,
-                })
+            Err(v2::TrialError { error, reach, .. }) => {
+                return match *error {
+                    PreviewError::BudgetExceeded => Err(SimError::Limit(Limit::Work)),
+                    PreviewError::PolicyDenied { .. }
+                    | PreviewError::ProofViolated { .. }
+                    | PreviewError::Blocked(_)
+                    | PreviewError::KeyOccupied(_)
+                    | PreviewError::MatchMismatch(_)
+                    | PreviewError::InvalidFragment(_)
+                    | PreviewError::InvalidInterface(_)
+                    | PreviewError::ResultMismatch
+                    | PreviewError::FinishViolated { .. } => Ok(Trial::Reject {
+                        reason: format!("{error:?}"),
+                        reach,
+                    }),
+                    PreviewError::World(e) => Err(SimError::Failed(e.to_string())),
+                    e => Err(SimError::Fatal(format!("{e:?}"))),
+                }
             }
-            Err((e, _)) => return Err(SimError::Fatal(format!("{e:?}"))),
         };
         if last {
             return Ok(Trial::Accept(None));
         }
+        if parent.rows.is_some() {
+            return Ok(Trial::Accept(Some(parent.unpublished(after))));
+        }
         let dir = self.scratch_root.join(format!("n{}", self.counter));
-        let scratch = Scratch::create(dir).map_err(|e| SimError::Fatal(e.to_string()))?;
+        let scratch = Scratch::create(dir).map_err(|e| SimError::Failed(e.to_string()))?;
         let world = scratch.path().join("world");
-        copy_world(&parent.root, &world, &|_| false).map_err(|e| SimError::Fatal(e.to_string()))?;
-        let receipt = v2::apply_unit(&world, &request, self.budget)
-            .map_err(|e| SimError::Fatal(format!("scratch apply: {e:?}")))?;
+        copy_world(&parent.root, &world, &|_| false)
+            .map_err(|e| SimError::Failed(e.to_string()))?;
+        // Applying costs more than the preview did: it also replays the unit.
+        let receipt = v2::apply_unit(&world, &request, self.budget).map_err(|e| match e {
+            PreviewError::BudgetExceeded => SimError::Limit(Limit::Work),
+            e => SimError::Failed(format!("scratch apply: {e:?}")),
+        })?;
         Ok(Trial::Accept(Some(SimNode {
             root: world,
             base: receipt.child,
+            rows: None,
             _keep: Some(Rc::new(scratch)),
         })))
     }
@@ -1801,6 +1834,11 @@ fn plot_known(
         }
         Schedule::Interrupted { limit, .. } => {
             return Ok(Run::Unfinished(stop_at(limit, Phase::Plot, &ctx.goal_ref)))
+        }
+        Schedule::Failed(reason) => {
+            return Err(ExecError::Refused(format!(
+                "a planned unit could not be simulated: {reason}"
+            )))
         }
     };
     let chase = finished!(origin_chase(&ctx, goal, &inputs, None, meter)?);

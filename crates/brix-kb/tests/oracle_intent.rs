@@ -8,7 +8,9 @@ use brix_kb::world::categorical::migrate_chase::{birth_of, AdoptionDoc, MEvent};
 use brix_kb::world::categorical::plot::{Goal, MigrationSpec};
 use brix_kb::world::transition_contract::{self as tc, doc_ref, Bind, Pin, Ref, Row, Rule2, Run};
 use brix_kb::world::transition_policy as tp;
-use brix_kb::world::transition_preview::{proof_publication::v2 as proof, RowId, Rows, Rule};
+use brix_kb::world::transition_preview::{
+    proof_publication::v2 as proof, PreviewError, RowId, Rows, Rule,
+};
 use oracle_ops_support::record::{
     budget, history, inputs, journal, meter, published, rows_of, Input,
 };
@@ -104,8 +106,11 @@ impl World {
             tc::decode_doc_admit(&serde_json::to_vec(&document).unwrap(), &tc::WireLimits::V1)
                 .unwrap();
         let admitted = fin(tp::admit_schema2(&policy, |_| None, &mut meter()).unwrap());
-        let root =
-            std::env::temp_dir().join(format!("brix-oracle-intent-{name}-{}", std::process::id()));
+        // Tests may run as threads of one process, and may choose the same name.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nth = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let own = format!("brix-oracle-intent-{name}-{}-{nth}", std::process::id());
+        let root = std::env::temp_dir().join(own);
         let _ = std::fs::remove_dir_all(&root);
         proof::init(&root, name, admitted.policy()).unwrap();
         Self { root, policy }
@@ -116,6 +121,10 @@ impl World {
     }
 
     fn publish(&self, right: Rows, key: &str) -> Pin {
+        self.try_publish(right, key).unwrap()
+    }
+
+    fn try_publish(&self, right: Rows, key: &str) -> Result<Pin, PreviewError> {
         // A rule carries the rows its own rows refer to as context.
         let context: Rows = self
             .rows_at(self.head().revision_seq)
@@ -139,11 +148,8 @@ impl World {
             key,
             proof::Purpose::Direct,
             budget(),
-        )
-        .unwrap();
-        proof::apply_unit(&self.root, &request, budget())
-            .unwrap()
-            .child
+        )?;
+        proof::apply_unit(&self.root, &request, budget()).map(|receipt| receipt.child)
     }
 
     fn rows_at(&self, seq: u64) -> Rows {
@@ -900,6 +906,26 @@ fn studio_world(name: &str, uses: usize) -> (World, Goal) {
 }
 
 fn studio_with_extent(name: &str, uses: usize, extent: u64) -> (World, Goal) {
+    studio_with(name, uses, extent, |_| {})
+}
+
+/// `edit` may change the policy's gates.
+fn studio_with(
+    name: &str,
+    uses: usize,
+    extent: u64,
+    edit: impl FnOnce(&mut Value),
+) -> (World, Goal) {
+    try_studio_with(name, uses, extent, edit).unwrap()
+}
+
+/// An error means that the gates do not even permit the rows to start from.
+fn try_studio_with(
+    name: &str,
+    uses: usize,
+    extent: u64,
+    edit: impl FnOnce(&mut Value),
+) -> Result<(World, Goal), PreviewError> {
     const RETIRE: &str = "input status: Str\n\
         input uses: Int\n\
         propose allow() priority 1 when status == \"draft\" && uses == 0 = true\n\
@@ -931,6 +957,8 @@ fn studio_with_extent(name: &str, uses: usize, extent: u64) -> (World, Goal) {
         "directive_removal_guard":{"on":removal("cons"),"role":"authorization","requirement":unused(subject(json!(["from"])))},
         "successor_guard":{"on":{"kind":"finish_integrity"},"role":"integrity","requirement":unused(json!({"kind":"lit","value":{"kind":"str","value":"draft"}}))},
     });
+    let mut gates = gates;
+    edit(&mut gates);
     let w = World::managed(name, relations, gates);
     let keys: Vec<String> = (1..=uses).map(|n| format!("u{n}")).collect();
     let used = |key| ("use", key, &[("motif", "draft"), ("song", "s1")][..]);
@@ -942,8 +970,8 @@ fn studio_with_extent(name: &str, uses: usize, extent: u64) -> (World, Goal) {
         ("song", "s1", &[][..]),
     ];
     seed.extend(first.iter().map(|key| used(key.as_str())));
-    let origin = w.publish(rows(&seed), "seed");
-    let late = w.publish(rows(&[used(last)]), "late-use");
+    let origin = w.try_publish(rows(&seed), "seed")?;
+    let late = w.try_publish(rows(&[used(last)]), "late-use")?;
     let goal = goal_of(
         origin,
         vec![late],
@@ -952,7 +980,7 @@ fn studio_with_extent(name: &str, uses: usize, extent: u64) -> (World, Goal) {
             "retire":[{"relation":"cons","arrow":"from","victim":row("motif","draft")}],
         }),
     );
-    (w, goal)
+    Ok((w, goal))
 }
 
 /// A gate on the rows a step leaves may hold only after other steps of the same
@@ -1075,22 +1103,24 @@ fn visit(value: &Value, report: &mut impl FnMut(&Value)) {
     }
 }
 
-#[test]
-fn oracle_plot_observes_the_studio_extent_limit() {
-    let (w, goal) = studio_with_extent("tiny", 2, 1);
-    let intent = intent_of(&goal, vec![], vec![]);
-    let status = plot_with(
-        &w.root,
-        &goal,
-        w.head(),
-        &intent,
-        &[],
-        &mut meter(),
-        budget(),
-    )
-    .unwrap();
-    assert!(matches!(status, Run::Unfinished(stop) if stop.limit == tc::Limit::Profile));
+/// The steps of each unit and the rows it starts from and ends at.
+fn units_of(units: &Value) -> Value {
+    let unit = |u: &Value| json!([u["steps"], u["before"], u["after"]]);
+    units.as_array().unwrap().iter().map(unit).collect()
+}
+
+/// What production and the oracle each say about planning `goal` now.
+fn planned_by_both(w: &World, goal: &Goal) -> [Value; 2] {
+    let intent = intent_of(goal, vec![], vec![]);
     let head = w.head();
+    let plot = plot_with(&w.root, goal, head, &intent, &[], &mut meter(), budget());
+    let production = match plot.unwrap() {
+        Run::Finished(Plot::Ready(plan)) => json!({"ready":units_of(&json!(plan.units))}),
+        Run::Finished(Plot::Blocked { .. }) => json!("blocked"),
+        Run::Unfinished(stop) => json!({"unfinished":stop.limit}),
+        other => panic!("{other:?}"),
+    };
+    oracle_ops_support::note_root(&w.root);
     let rows = |seq| rows_json(&w.rows_at(seq))["rows"].clone();
     let sources: Vec<_> = std::iter::once(&goal.origin)
         .chain(&goal.enrolled)
@@ -1113,13 +1143,305 @@ fn oracle_plot_observes_the_studio_extent_limit() {
         ),
     ]);
     let (answer, _) = oracle("plot", &supplied);
-    if answer["status"] == "completed" {
-        panic!(
-            "production ran out of profile, oracle returned {}",
-            result_of(&answer)["outcome"]
+    let oracle = if answer["status"] == "completed" {
+        let plot = result_of(&answer);
+        match plot["outcome"].as_str().unwrap() {
+            "ready" => json!({"ready":units_of(&plot["units"])}),
+            other => json!(other),
+        }
+    } else {
+        json!({"unfinished":answer["stop"]["limit"]})
+    };
+    [production, oracle]
+}
+
+/// The gates' names decide the order they are asked in and nothing else: a gate
+/// that cannot be decided never hides one that refuses, and a unit it leaves
+/// open is not the end when the units after it are refused.
+#[test]
+fn the_order_of_the_gates_never_changes_the_plan() {
+    let limits = |extent: u64| json!({"nodes":4096,"extent_rows":extent,"bytes":65536,"steps":100000,"depth":64});
+    // Holds, but only where there are few enough uses to look at.
+    let counts_uses = move |on: Value, extent: u64| {
+        json!({"on":on,"role":"integrity","requirement":{"kind":"kernel_holds","limits":limits(extent),
+            "prop":{"kind":"for_all","var":"u","scope":{"kind":"all","relation":"use"},"body":{"kind":"true"}}}})
+    };
+    let never = json!({"on":{"kind":"row","relation":"motif","change":"remove"},"role":"authorization",
+        "requirement":{"kind":"kernel_holds","limits":limits(256),"prop":{"kind":"false"}}});
+    const DECISION: &str = "retire_only_unreferenced_drafts";
+    const FORMULA: &str = "retire_motif_empty_incoming";
+    type Edit<'a> = &'a (dyn Fn(&mut Value) + Sync);
+    let cases: [(&str, [&str; 3], Edit<'_>, &str); 4] = [
+        // Until the uses are moved the decision refuses to retire the motif,
+        // and there are too many of them for the formula.
+        (
+            "step",
+            [DECISION, FORMULA, "successor_guard"],
+            &|gates| {
+                let formula = &mut gates[FORMULA]["requirement"];
+                formula["limits"] = limits(1);
+                formula["prop"]["scope"] = json!({"kind":"incoming","relation":"use","arrow":"motif","target":{"kind":"subject"}});
+            },
+            "ready",
+        ),
+        // Moving only some uses leaves too many of them, but the motif cannot
+        // be retired after that anyway.
+        (
+            "dead-end",
+            [DECISION, "counts", "successor_guard"],
+            &|gates| gates["counts"] = counts_uses(json!({"kind":"every_unit"}), 2),
+            "ready",
+        ),
+        // The plan itself is one that cannot be decided.
+        (
+            "open",
+            [DECISION, "counts", "successor_guard"],
+            &|gates| {
+                gates["counts"] =
+                    counts_uses(json!({"kind":"row","relation":"cons","change":"remove"}), 1)
+            },
+            "unfinished",
+        ),
+        // Whatever cannot be decided, the motif can never be retired.
+        (
+            "blocked",
+            [DECISION, "counts", "never"],
+            &|gates| {
+                gates["counts"] =
+                    counts_uses(json!({"kind":"row","relation":"cons","change":"remove"}), 1);
+                gates["never"] = never.clone();
+            },
+            "blocked",
+        ),
+    ];
+    std::thread::scope(|threads| {
+        for (name, kept, edit, expected) in cases {
+            threads.spawn(move || {
+                for [a, b, c] in [
+                    [0, 1, 2],
+                    [0, 2, 1],
+                    [1, 0, 2],
+                    [1, 2, 0],
+                    [2, 0, 1],
+                    [2, 1, 0],
+                ] {
+                    let order = [kept[a], kept[b], kept[c]];
+                    // One use is enough where every way to divide the steps is tried.
+                    let uses = if expected == "blocked" { 1 } else { 2 };
+                    let (w, goal) = studio_with(name, uses, 256, |gates| {
+                        edit(gates);
+                        let named = order.iter().enumerate();
+                        *gates = named
+                            .map(|(i, gate)| (format!("{i}_{gate}"), gates[gate].take()))
+                            .collect();
+                    });
+                    let [production, oracle] = planned_by_both(&w, &goal);
+                    assert_eq!(production, oracle, "{name}: {order:?}");
+                    let kind = production.as_str().map(str::to_owned);
+                    let kind = kind.unwrap_or_else(|| {
+                        production
+                            .as_object()
+                            .unwrap()
+                            .keys()
+                            .next()
+                            .unwrap()
+                            .clone()
+                    });
+                    assert_eq!(kind, expected, "{name}: {order:?}");
+                    if expected == "ready" {
+                        let intent = intent_of(&goal, vec![], vec![]);
+                        let (_, last) = w.migrate(&goal, &intent, &[]);
+                        w.accept(last);
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// A repeatable source of choices.
+struct Draw(u64);
+
+impl Draw {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut x = self.0;
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((x ^ (x >> 31)) % n as u64) as usize
+    }
+    fn pick<T: Copy>(&mut self, from: &[T]) -> T {
+        from[self.below(from.len())]
+    }
+}
+
+/// A formula about the studio world. `on` is the relation of the changed row.
+fn any_formula(d: &mut Draw, on: Option<&str>, depth: usize, vars: &mut usize) -> Value {
+    if depth > 0 && d.below(3) == 0 {
+        let kind = d.pick(&["and", "or"]);
+        let a = any_formula(d, on, depth - 1, vars);
+        let b = any_formula(d, on, depth - 1, vars);
+        return json!({"kind":kind,"a":a,"b":b});
+    }
+    let lit = |v: &str| json!({"kind":"lit","value":{"kind":"str","value":v}});
+    let cmp = |op: &str, lhs: Value, rhs: Value| json!({"kind":"cmp","op":op,"lhs":lhs,"rhs":rhs});
+    let field = |var: Value, arrows: &[&str], field: &str| json!({"kind":"field","var":var,"arrows":arrows,"field":field});
+    let op = d.pick(&["eq", "ne"]);
+    let motif = lit(d.pick(&["draft", "final"]));
+    let status = lit(d.pick(&["draft", "canonical"]));
+    *vars += 1;
+    let name = format!("v{vars}");
+    let bound = json!({"kind":"bound","name":name});
+    let every = |relation: &str, body: Value| json!({"kind":"for_all","var":name,"scope":{"kind":"all","relation":relation},"body":body});
+    match (d.below(8), on) {
+        (0, _) => json!({"kind":"true"}),
+        (1, _) => json!({"kind":"false"}),
+        (2, _) => every("use", cmp(op, field(bound, &["motif"], "id"), motif)),
+        (3, _) => every("motif", cmp(op, field(bound, &[], "status"), status)),
+        (4, _) => {
+            // The motif may be gone, and then nothing can be said of it.
+            let row = json!({"relation":"motif","key":d.pick(&["draft", "final"])});
+            cmp(
+                op,
+                json!({"kind":"fixed","row":row,"field":"status"}),
+                status,
+            )
+        }
+        (5, Some("motif")) => {
+            let scope = json!({"kind":"incoming","relation":"use","arrow":"motif","target":{"kind":"subject"}});
+            json!({"kind":"for_all","var":name,"scope":scope,"body":{"kind":"false"}})
+        }
+        (6, Some("motif")) => cmp(op, field(json!({"kind":"subject"}), &[], "status"), status),
+        (5 | 6, Some("use")) => cmp(
+            op,
+            field(json!({"kind":"subject"}), &["motif"], "id"),
+            motif,
+        ),
+        (5 | 6, Some("cons")) => cmp(
+            op,
+            field(json!({"kind":"subject"}), &["from"], "status"),
+            status,
+        ),
+        _ => every("use", json!({"kind":"true"})),
+    }
+}
+
+/// One to four gates of any kind, on any change the migration makes.
+fn any_gates(d: &mut Draw) -> Value {
+    let profile = brix_kb::world::transition_preview::proof_gate::decision::profile_ref();
+    let mut gates = serde_json::Map::new();
+    for _ in 0..1 + d.below(4) {
+        let name = format!("{}{}", d.pick(&["a", "k", "z"]), d.below(100));
+        let removed = d.pick(&["motif", "motif", "cons", "use"]);
+        let row = |relation: &str, change: &str| json!({"kind":"row","relation":relation,"change":change});
+        let (trigger, on) = match d.below(8) {
+            0 => (json!({"kind":"every_unit"}), None),
+            1 => (json!({"kind":"finish_integrity"}), None),
+            2 => (row("use", "add"), Some("use")),
+            _ => (row(removed, "remove"), Some(removed)),
+        };
+        // Of a removed row only the parent still has the fields.
+        let parent = trigger["change"] == "remove" && d.below(4) > 0;
+        let requirement = if on == Some("motif") && parent && d.below(3) == 0 {
+            let (status, uses) = (d.pick(&["draft", "canonical"]), d.below(3));
+            let deny = d.pick(&["propose deny() priority 2 when true = false\n", ""]);
+            let from = if deny.is_empty() {
+                "allow"
+            } else {
+                "allow, deny"
+            };
+            let source = format!(
+                "input status: Str\ninput uses: Int\n\
+                 propose allow() priority 1 when status == \"{status}\" && uses == {uses} = true\n\
+                 {deny}commit c from ({from})\n"
+            );
+            json!({"kind":"decision_allows","source":source,"profile":profile,"inputs":{
+                "status":{"ty":"str","read":{"kind":"subject","field":"status"}},
+                "uses":{"ty":"int","read":{"kind":"incoming_count","relation":"use","arrow":"motif"}}}})
+        } else {
+            let limits = json!({"nodes":4096,"extent_rows":d.pick(&[1, 2, 3, 4, 256, 256, 256]),
+                "bytes":d.pick(&[300, 65536, 65536]),"steps":d.pick(&[30, 100_000, 100_000]),"depth":64});
+            json!({"kind":"kernel_holds","limits":limits,"prop":any_formula(d, on, 2, &mut 0)})
+        };
+        let role = if parent { "authorization" } else { "integrity" };
+        gates.insert(
+            name,
+            json!({"on":trigger,"role":role,"requirement":requirement}),
         );
     }
-    assert_eq!(answer["status"], "unfinished");
+    json!(gates)
+}
+
+/// Any policy gets the same answer from both, whatever its gates say, cannot
+/// decide or are called, and what is published by that plan verifies.
+#[test]
+fn any_gates_get_the_same_plan_from_both() {
+    const SEEDS: u64 = 64;
+    let next = std::sync::atomic::AtomicU64::new(0);
+    let answers = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get().min(8));
+    std::thread::scope(|threads| {
+        for _ in 0..workers {
+            threads.spawn(|| loop {
+                let seed = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if seed >= SEEDS {
+                    break;
+                }
+                let gates = any_gates(&mut Draw(seed));
+                let uses = 1 + usize::from(seed.is_multiple_of(8));
+                let world = try_studio_with("any", uses, 256, |own| *own = gates.clone());
+                let Ok((w, goal)) = world else { continue };
+                let [production, oracle] = planned_by_both(&w, &goal);
+                assert_eq!(production, oracle, "seed {seed}: {gates:#}");
+                let kind = match &production {
+                    Value::Object(answer) => answer.keys().next().unwrap().clone(),
+                    other => other.as_str().unwrap().to_owned(),
+                };
+                if kind == "ready" {
+                    let intent = intent_of(&goal, vec![], vec![]);
+                    let (first, last) = w.migrate(&goal, &intent, &[]);
+                    (first..=last).for_each(|seq| w.accept(seq));
+                }
+                *answers.lock().unwrap().entry(kind).or_insert(0) += 1;
+            });
+        }
+    });
+    // The comparison means little unless it covers every kind of answer.
+    let answers = answers.into_inner().unwrap();
+    assert!(
+        answers.len() == 3 && answers.values().all(|n| *n > 4),
+        "{answers:?}"
+    );
+}
+
+/// Too small a budget leaves the plan unfinished wherever it runs out, also
+/// while a unit is tried out in a copy of the world.
+#[test]
+fn a_short_budget_never_reads_as_a_blocked_goal() {
+    let (w, goal) = studio_world("budget", 2);
+    let intent = intent_of(&goal, vec![], vec![]);
+    let (mut steps, mut unfinished) = (64, 0);
+    loop {
+        let mut budget = budget();
+        budget.max_steps = steps;
+        let plot = plot_with(&w.root, &goal, w.head(), &intent, &[], &mut meter(), budget);
+        match plot.unwrap() {
+            Run::Finished(Plot::Ready(_)) => break,
+            Run::Unfinished(stop) => assert_eq!(stop.limit, tc::Limit::Work, "{steps} steps"),
+            other => panic!("{steps} steps: {other:?}"),
+        }
+        unfinished += 1;
+        steps += steps / 5;
+    }
+    assert!(unfinished > 3);
+}
+
+#[test]
+fn oracle_plot_observes_the_studio_extent_limit() {
+    let (w, goal) = studio_with_extent("tiny", 2, 1);
+    let [production, oracle] = planned_by_both(&w, &goal);
+    assert_eq!(production, json!({"unfinished":"profile"}));
+    assert_eq!(oracle, production);
 }
 
 #[test]

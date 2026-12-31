@@ -3005,3 +3005,113 @@ fn r3_pub_issue_prefix_is_reserved_outside_owner_and_replay() {
     let receipt = issue_credentials(&root, base, steps, "x", budget()).unwrap();
     verify(&root, &receipt, budget()).unwrap();
 }
+
+/// A unit that some check refuses is refused, even when a gate on it cannot be
+/// decided, wherever in the unit the two are and whichever is asked first.
+#[test]
+fn a_refusal_outweighs_an_undecided_gate_wherever_they_are() {
+    use crate::world::categorical::final_goal::{FinalGoal, FinalRow};
+    let sites = || {
+        let added = || GateOn::Row {
+            relation: "motif".into(),
+            change: Change::Add,
+        };
+        [
+            (added(), ProofGateRole::Authorization),
+            (added(), ProofGateRole::Integrity),
+            (GateOn::EveryUnit, ProofGateRole::Integrity),
+            (GateOn::FinishIntegrity, ProofGateRole::Integrity),
+        ]
+    };
+    // No proof is this small.
+    let undecided = |(on, role)| {
+        let small = ProofLimits {
+            bytes: 1,
+            ..limits()
+        };
+        GateV2::kernel(on, role, Formula::True, small)
+    };
+    // Adds a motif, then removes it if `removes`.
+    let judge = |gates: BTreeMap<String, GateV2>, removes: bool, goal: FinalGoal| {
+        let mut actions = actions(Grant::Deny, Grant::Deny);
+        // An authorization gate is what grants the change it is on.
+        if gates
+            .values()
+            .any(|g| g.role == ProofGateRole::Authorization)
+        {
+            actions.get_mut("motif").unwrap().add = Grant::RequireProof;
+        }
+        let policy = ProofPolicyV2::new(schema(), actions, gates, vec![]);
+        let dir = TestDir::new();
+        let root = dir.root();
+        let base = init(&root, "w", &policy).unwrap();
+        let new = [r("motif", "m1", &[("label", "a")])];
+        let mut steps = vec![add(&new)];
+        steps.extend(removes.then(|| del(&new)));
+        let purpose = Purpose::Finish {
+            spec: ReadOnlySpec {
+                target: vec![],
+                denials: vec![],
+                equalities: vec![],
+            },
+            goal,
+        };
+        let preview = preview_unit(&root, base, steps.clone(), "u", purpose.clone(), budget());
+        let request = unchecked_request(&root, base, steps, "u", purpose).unwrap();
+        let head = head_bytes(&dir);
+        let refusal = match apply2(&root, &request, budget()) {
+            Err(ApplyError::Refused(refusal)) => refusal,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(head_bytes(&dir), head, "nothing is published");
+        assert_eq!(classify(&preview.unwrap_err()), refusal.kind);
+        if let Some(evidence) = &refusal.evidence {
+            let site = refusal.site.as_ref().unwrap();
+            let found = verify_violation(&root, &request, site, evidence, budget()).unwrap();
+            assert_eq!(Some(found.gate()), refusal.gate.as_deref());
+        }
+        (refusal.kind, refusal.gate.clone())
+    };
+    for open in sites() {
+        let open = |name: &str| (name.to_owned(), undecided(open.clone()));
+        // With nothing to refuse the unit, the gate is what it is.
+        let alone = judge([open("a")].into(), false, FinalGoal::default());
+        assert_eq!(alone, (FailureKind::Inconclusive, Some("a".into())));
+        for name in ["a", "z"] {
+            for (on, role) in sites() {
+                let refuses = ("m".to_owned(), gate(on, role, Formula::False));
+                let both = judge([open(name), refuses].into(), false, FinalGoal::default());
+                assert_eq!(both, (FailureKind::ProofViolated, Some("m".into())));
+            }
+        }
+        // Checks that are no gates count as much.
+        let denied = judge([open("a")].into(), true, FinalGoal::default());
+        assert_eq!(denied, (FailureKind::PolicyDenied, None));
+        let unmet = FinalGoal {
+            revisions: vec![FinalRow {
+                relation: "motif".into(),
+                key: "m1".into(),
+                fields: Some(BTreeMap::from([("label".into(), "other".into())])),
+            }],
+            ..Default::default()
+        };
+        let unmet = judge([open("a")].into(), false, unmet);
+        assert_eq!(unmet, (FailureKind::Structural, None));
+    }
+    // The same holds when the finish gates alone are asked about a published pin.
+    for name in ["a", "z"] {
+        let [.., finish] = sites();
+        let refuses = gate(finish.0.clone(), finish.1, Formula::False);
+        let gates = [(name.to_owned(), undecided(finish)), ("m".into(), refuses)];
+        let policy = actions(Grant::Permit, Grant::Permit);
+        let policy = ProofPolicyV2::new(schema(), policy, gates.into(), vec![]);
+        let (dir, base) = seeded(&policy);
+        let intent = finish_intent(base);
+        match recheck_finish_gates(&dir.root(), &intent, None, &mut budget()).unwrap() {
+            FinishGates::Violated(found) => assert_eq!(found.gate, "m"),
+            other => panic!("{other:?}"),
+        }
+        let alone = recheck_finish_gates(&dir.root(), &intent, Some(name), &mut budget());
+        assert!(matches!(alone, Err(PreviewError::GateInconclusive { .. })));
+    }
+}

@@ -1324,13 +1324,11 @@ impl FileNodeStore {
     /// byte equality. Never called on the open or lookup paths.
     pub fn verify_indexes(&self) -> io::Result<()> {
         self.require_writable()?;
-        let state = self
+        let mut state = self
             .state
             .lock()
             .map_err(|_| invalid("poisoned pack index"))?;
-        for pack in state.live_packs() {
-            self.verify_index(&pack.path)?;
-        }
+        self.each_pack(&mut state, |pack| self.verify_index(&pack.path))?;
         Ok(())
     }
 
@@ -1514,29 +1512,33 @@ impl FileNodeStore {
         result
     }
 
-    /// Diagnostic traversal; never used by point reads, writes, or publication.
-    pub fn node_count(&self) -> usize {
-        let state = self.state.lock().expect("poisoned pack index");
-        let unopened = state
-            .unopened_packs
-            .iter()
-            .filter_map(|path| self.open_pack(path).ok())
-            .map(|pack| pack.count as usize)
-            .sum::<usize>();
-        let mut count = unopened
-            + state.live_packs().map(|p| p.count as usize).sum::<usize>()
-            + state.pending.as_ref().map_or(0, |p| p.entries.len());
-        if let Ok(dirs) = fs::read_dir(&self.objects_dir) {
-            for dir in dirs.flatten() {
-                if let Ok(files) = fs::read_dir(dir.path()) {
-                    count += files
-                        .flatten()
-                        .filter(|f| f.path().extension().and_then(|s| s.to_str()) == Some("bin"))
-                        .count();
+    /// Diagnostic traversal; never used by point reads, writes, or publication. A pack that
+    /// cannot be read is an error, so the count is never short without saying so.
+    pub fn node_count(&self) -> io::Result<usize> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| invalid("poisoned pack index"))?;
+        let packed = self.each_pack(&mut state, |pack| {
+            fs::metadata(&*pack.path).map(|_| pack.count as usize)
+        })?;
+        let pending = state.pending.as_ref().map_or(0, |p| p.entries.len());
+        Ok(packed.iter().sum::<usize>() + pending + self.loose_count()?)
+    }
+
+    /// Legacy loose objects.
+    fn loose_count(&self) -> io::Result<usize> {
+        let mut loose = 0;
+        for item in fs::read_dir(&self.objects_dir)? {
+            let path = item?.path();
+            if path.is_dir() {
+                for file in fs::read_dir(&path)? {
+                    let file = file?.path();
+                    loose += usize::from(file.extension().is_some_and(|e| e == "bin"));
                 }
             }
         }
-        count
+        Ok(loose)
     }
 
     /// `(nodes, bytes)` appended to the not-yet-published pack. Zero when none is open.

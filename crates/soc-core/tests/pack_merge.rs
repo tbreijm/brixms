@@ -331,3 +331,67 @@ fn two_writers_keep_the_packs_few_together() {
     store.verify_store().unwrap();
     let _ = fs::remove_dir_all(&root);
 }
+
+/// What a handle says about the packs has to be true of the packs on disk now, whichever of
+/// them it had opened before another process merged them.
+#[test]
+fn counts_survive_a_merge_by_another_handle() {
+    let count = |store: &FileNodeStore| {
+        let packs = store.published_packs().unwrap();
+        let unique = store.unique_node_count().unwrap();
+        (store.node_count().unwrap(), unique, packs)
+    };
+    for compact in [false, true] {
+        let root = dir(&format!("counts{compact}"));
+        let mut store = FileNodeStore::new(&root).unwrap();
+        if compact {
+            store.enable_compact_storage().unwrap();
+        }
+        let mut model = BTreeMap::new();
+        for n in 0..MERGE_PACKS as u32 {
+            commit(&mut store, &mut model, 2 * n);
+        }
+        let first = node(0);
+        let lazy = |read: bool| {
+            let lazy = FileNodeStore::open_read_only_lazy(&root).unwrap();
+            if read {
+                assert_eq!(lazy.get_node(&first.0).unwrap(), Some(first.1.clone()));
+            }
+            assert_eq!(lazy.opened_pack_indexes() > 0, read);
+            lazy
+        };
+        let before = count(&store);
+        assert_eq!(before.1, model.len() as u64);
+        assert!(before.0 > model.len(), "some nodes are in several packs");
+        // One handle for each question, so that none profits from what another noticed.
+        let handles: [Vec<FileNodeStore>; 4] = std::array::from_fn(|_| {
+            let writable = FileNodeStore::new(&root).unwrap();
+            vec![writable, lazy(false), lazy(true)]
+        });
+        for handle in handles.iter().flatten() {
+            assert_eq!(count(handle), before);
+        }
+
+        let merged = store.merge_small_packs(&mut quietly).unwrap().unwrap();
+        let now = count(&FileNodeStore::new(&root).unwrap());
+        assert_eq!(now.0 as u64, merged.nodes);
+        assert_eq!((now.1, now.2.len()), (before.1, 1));
+        let [counted, distinct, listed, audited] = &handles;
+        for i in 0..3 {
+            assert_eq!(counted[i].node_count().unwrap(), now.0, "handle {i}");
+            assert_eq!(distinct[i].unique_node_count().unwrap(), now.1);
+            assert_eq!(listed[i].published_packs().unwrap(), now.2);
+        }
+        audited[0].verify_indexes().unwrap();
+        for handle in handles.iter().flatten() {
+            check(handle, &model, "after the merge");
+            assert_eq!(count(handle), now);
+        }
+
+        // A pack that cannot be read is an error, never a smaller number.
+        fs::write(&now.2[0], b"").unwrap();
+        let _ = lazy(false).node_count().unwrap_err();
+        let _ = lazy(false).unique_node_count().unwrap_err();
+        let _ = fs::remove_dir_all(&root);
+    }
+}

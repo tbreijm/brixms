@@ -2536,7 +2536,7 @@ mod tests {
         let root_digest = m.root_digest();
         let written = m.persist_to_store(&mut store);
         assert!(written > 0);
-        assert_eq!(store.node_count(), written);
+        assert_eq!(store.node_count().unwrap(), written);
         assert!(store.total_bytes() > 0);
 
         // Deduplication: persisting again writes 0 new files

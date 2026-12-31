@@ -88,9 +88,17 @@ struct Rules {
     prefix: u64,
     rows: u64,
     order: u64,
+    /// How rarely a gate on a unit cannot be decided.
+    open: u64,
 }
 
 impl Rules {
+    fn undecided(&self, done: u64, unit: &[usize]) -> bool {
+        let mut parts = vec![6, done];
+        parts.extend(unit.iter().map(|i| *i as u64));
+        chance(self.seed, &parts, self.open)
+    }
+
     fn judge(&self, done: u64, unit: &[usize]) -> Verdict {
         let s = self.seed;
         let mut after = done;
@@ -124,6 +132,7 @@ type Verdict = Result<u64, (String, Option<Reach>)>;
 
 struct Sim<'a> {
     judge: &'a dyn Fn(u64, &[usize]) -> Verdict,
+    undecided: &'a dyn Fn(u64, &[usize]) -> bool,
     steps: Vec<Vec<StepDto>>,
     /// Withhold the reach, so nothing can be learned from a refusal.
     silent: bool,
@@ -140,6 +149,7 @@ impl Simulator for Sim<'_> {
         let at = |s: &StepDto| self.steps.iter().position(|k| k[0] == *s).unwrap();
         let unit: Vec<usize> = unit.iter().map(at).collect();
         Ok(match (self.judge)(*done, &unit) {
+            Ok(after) if (self.undecided)(*done, &unit) => Trial::Undecided(Some(after)),
             Ok(after) => Trial::Accept(Some(after)),
             Err((reason, reach)) => Trial::Reject {
                 reason,
@@ -155,9 +165,24 @@ fn run(
     silent: bool,
     work: u64,
 ) -> (Schedule, u64) {
+    run_undecided(g, (judge, &|_, _| false), silent, work)
+}
+
+type Judges<'a> = (
+    &'a dyn Fn(u64, &[usize]) -> Verdict,
+    &'a dyn Fn(u64, &[usize]) -> bool,
+);
+
+fn run_undecided(
+    g: &StepGraph,
+    (judge, undecided): Judges<'_>,
+    silent: bool,
+    work: u64,
+) -> (Schedule, u64) {
     let mut trials = 0;
     let mut sim = Sim {
         judge,
+        undecided,
         steps: g.steps.iter().map(lower2).collect(),
         silent,
         trials: &mut trials,
@@ -167,8 +192,9 @@ fn run(
 }
 
 /// The definition: try every ordered partition, fewest units first, then by
-/// step order, a shorter equal prefix first.
-fn enumerate(g: &StepGraph, rules: Rules) -> Option<Vec<Vec<usize>>> {
+/// step order, a shorter equal prefix first. The first that nothing refuses is
+/// the plan if every gate on it was decided.
+fn enumerate(g: &StepGraph, rules: Rules) -> Option<(Vec<Vec<usize>>, bool)> {
     let n = g.steps.len();
     let at = |id| g.steps.iter().position(|s| s.id == id).unwrap();
     let mut before = vec![0u64; n];
@@ -181,19 +207,25 @@ fn enumerate(g: &StepGraph, rules: Rules) -> Option<Vec<Vec<usize>>> {
         rules: Rules,
     }
     impl All<'_> {
-        fn units(&self, done: u64, left: usize, unit: &mut Vec<usize>) -> Option<Vec<Vec<usize>>> {
+        fn units(
+            &self,
+            done: u64,
+            left: usize,
+            unit: &mut Vec<usize>,
+        ) -> Option<(Vec<Vec<usize>>, bool)> {
             let after = unit.iter().fold(done, |m, i| m | 1 << i);
             let full = (1 << self.n) - 1;
             if !unit.is_empty()
                 && (left == 1) == (after == full)
                 && self.rules.judge(done, unit).is_ok()
             {
+                let decided = !self.rules.undecided(done, unit);
                 if left == 1 {
-                    return Some(vec![unit.clone()]);
+                    return Some((vec![unit.clone()], decided));
                 }
-                if let Some(mut rest) = self.units(after, left - 1, &mut Vec::new()) {
+                if let Some((mut rest, all)) = self.units(after, left - 1, &mut Vec::new()) {
                     rest.insert(0, unit.clone());
-                    return Some(rest);
+                    return Some((rest, all && decided));
                 }
             }
             for i in 0..self.n {
@@ -221,6 +253,7 @@ fn enumerate(g: &StepGraph, rules: Rules) -> Option<Vec<Vec<usize>>> {
 #[test]
 fn shortcuts_never_change_the_plan() {
     let (mut found, mut blocked, mut several, mut many) = (0, 0, 0, 0);
+    let (mut open, mut past) = (0, 0);
     let (mut told, mut withheld) = (0, 0);
     for seed in 0..1_500u64 {
         // One kind of rule at a time, then all of them together, then the two
@@ -244,22 +277,38 @@ fn shortcuts_never_change_the_plan() {
             prefix: odds(2, 3),
             rows: odds(3, 2),
             order: odds(4, 2),
+            open: if seed / 8 % 2 == 0 { 0 } else { 4 },
         };
         let g = graph(2 + (seed % 2) as usize, 2, (seed % 4) as usize);
         let expected = enumerate(&g, rules);
         for silent in [false, true] {
-            let (answer, trials) = run(&g, &|done, unit| rules.judge(done, unit), silent, u64::MAX);
+            let met = std::cell::Cell::new(false);
+            let undecided = |done, unit: &[usize]| {
+                let undecided = rules.undecided(done, unit);
+                met.set(met.get() || undecided);
+                undecided
+            };
+            let judge = |done, unit: &[usize]| rules.judge(done, unit);
+            let (answer, trials) = run_undecided(&g, (&judge, &undecided), silent, u64::MAX);
             *(if silent { &mut withheld } else { &mut told }) += trials;
             match (&expected, answer) {
-                (Some(units), Schedule::Found(got)) => assert_eq!(&got, units, "seed {seed}"),
+                (Some((units, true)), Schedule::Found(got)) => {
+                    assert_eq!(&got, units, "seed {seed}");
+                    past += u32::from(met.get());
+                }
                 (None, Schedule::Exhausted { witnesses }) => {
-                    assert!(!witnesses.is_empty(), "seed {seed}: a block must say why")
+                    assert!(!witnesses.is_empty(), "seed {seed}: a block must say why");
+                    past += u32::from(met.get());
+                }
+                (Some((_, false)), Schedule::Interrupted { limit, .. }) => {
+                    assert_eq!(limit, Limit::Profile, "seed {seed}");
                 }
                 (want, got) => panic!("seed {seed}: expected {want:?}, got {got:?}"),
             }
         }
         match expected {
-            Some(units) => {
+            Some((_, false)) => open += 1,
+            Some((units, true)) => {
                 found += 1;
                 several += u32::from(units.len() > 1);
                 many += u32::from(units.len() > 2);
@@ -268,7 +317,7 @@ fn shortcuts_never_change_the_plan() {
         }
     }
     // The comparison means little unless it covers every kind of answer.
-    let counts = [found, blocked, several, many];
+    let counts = [found, blocked, several, many, open, past];
     assert!(counts.iter().all(|n| *n > 100), "{counts:?}");
     assert!(told < withheld, "{told} {withheld}");
 }
@@ -363,4 +412,19 @@ fn a_large_search_that_gives_up_says_so() {
         matches!(&answer, Schedule::Unsupported(why) if why.contains("allows 64")),
         "{answer:?}"
     );
+}
+
+/// A simulation that breaks down is no answer, least of all that nothing works.
+#[test]
+fn a_simulation_that_breaks_down_is_not_a_blocked_goal() {
+    struct Broken;
+    impl Simulator for Broken {
+        type Node = ();
+        fn root(&mut self) {}
+        fn trial(&mut self, _: &(), _: &[StepDto], _: bool) -> Result<Trial<()>, SimError> {
+            Err(SimError::Failed("disk full".into()))
+        }
+    }
+    let answer = schedule(&graph(2, 2, 0), &mut Broken, &mut meter(u64::MAX));
+    assert_eq!(answer, Schedule::Failed("disk full".into()));
 }

@@ -158,6 +158,20 @@ impl FileNodeStore {
         attempt(state)
     }
 
+    /// What `of` says about every published pack, opening those that a lazy handle has not
+    /// needed yet. `of` has to touch the pack's files, which is how a missing one is noticed.
+    pub(super) fn each_pack<T>(
+        &self,
+        state: &mut State,
+        of: impl Fn(&PackRef) -> io::Result<T>,
+    ) -> io::Result<Vec<T>> {
+        self.relisting(state, |state| {
+            let unopened = state.unopened_packs.iter();
+            let unopened = unopened.map(|path| of(&self.open_pack(path)?));
+            unopened.chain(state.live_packs().map(&of)).collect()
+        })
+    }
+
     /// Bring the packs in view up to date with the directory, reopening none that is still there.
     /// Whether that changed anything.
     pub(super) fn relist(&self, state: &mut State) -> io::Result<bool> {

@@ -136,7 +136,7 @@ fn randomized_lookup_matches_model_across_packs_and_reopen() {
         assert!(!store.contains(&d));
         assert_eq!(store.get_node(&d).unwrap(), None);
     }
-    assert_eq!(store.node_count(), model.len());
+    assert_eq!(store.node_count().unwrap(), model.len());
 }
 
 #[test]

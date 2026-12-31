@@ -1492,6 +1492,29 @@ struct RefusalSlot {
     violation: std::cell::RefCell<Option<GateViolation>>,
     /// The reach of the check that is running; `None` when it is not known.
     reach: std::cell::Cell<Option<Reach>>,
+    /// The final rows of a unit that nothing refuses, when a gate on it could
+    /// not be decided.
+    undecided: std::cell::RefCell<Option<Rows>>,
+}
+
+/// The gates that could not be decided, of which the first is kept. A refusal
+/// anywhere in the unit outweighs them, so they are reported only when every
+/// other check is done. The answer then does not depend on the gates' names,
+/// which decide the order they are asked in.
+#[derive(Default)]
+struct Undecided(Option<PreviewError>);
+
+impl Undecided {
+    /// The report of a gate that was decided.
+    fn defer<T>(&mut self, judged: Result<T, PreviewError>) -> Result<Option<T>, PreviewError> {
+        match judged {
+            Err(e @ PreviewError::GateInconclusive { .. }) => {
+                self.0.get_or_insert(e);
+                Ok(None)
+            }
+            other => other.map(Some),
+        }
+    }
 }
 
 struct Ctx<'a> {
@@ -1743,6 +1766,7 @@ fn derive_with(
         budget,
     )?;
 
+    let mut undecided = Undecided::default();
     let mut sites = Vec::new();
     let mut before_rows = &ctx.parent;
     let mut before_digest = ctx.parent_digest;
@@ -1758,7 +1782,8 @@ fn derive_with(
                 ProofGateRole::Authorization => Reach::Parent(i),
                 ProofGateRole::Integrity => Reach::Prefix(i),
             }));
-            reports.push(ctx.judge(&site, before_digest, after_digest, rows, req, budget)?);
+            let judged = ctx.judge(&site, before_digest, after_digest, rows, req, budget);
+            reports.extend(undecided.defer(judged)?);
         }
         sites.push(SiteRecord {
             site,
@@ -1780,14 +1805,14 @@ fn derive_with(
     let reqs = requirements(policy, &net, true, false, budget)?;
     let mut reports = Vec::new();
     for req in &reqs {
-        reports.push(ctx.judge(
+        reports.extend(undecided.defer(ctx.judge(
             &Site::Net,
             ctx.parent_digest,
             final_digest,
             &final_rows,
             req,
             budget,
-        )?);
+        ))?);
     }
     sites.push(SiteRecord {
         site: Site::Net,
@@ -1810,14 +1835,14 @@ fn derive_with(
         let reqs = requirements(policy, &[], false, true, budget)?;
         let mut reports = Vec::new();
         for req in &reqs {
-            reports.push(ctx.judge(
+            reports.extend(undecided.defer(ctx.judge(
                 &Site::Finish,
                 final_digest,
                 final_digest,
                 &final_rows,
                 req,
                 budget,
-            )?);
+            ))?);
         }
         sites.push(SiteRecord {
             site: Site::Finish,
@@ -1825,6 +1850,10 @@ fn derive_with(
             after: final_digest,
             reports,
         });
+    }
+    if let Undecided(Some(error)) = undecided {
+        *refusal.undecided.borrow_mut() = Some(final_rows);
+        return Err(error);
     }
     Ok(Derived {
         results,
@@ -2173,7 +2202,7 @@ pub fn preview_steps_with_maps(
 ) -> Result<(UnitRequest, Vec<Rows>), PreviewError> {
     preview_refusable(
         root,
-        base,
+        (base, None),
         steps,
         (request_key, purpose, intent),
         budget,
@@ -2181,32 +2210,47 @@ pub fn preview_steps_with_maps(
     )
 }
 
-/// `preview_steps` for the planner: a refusal also says how far it reaches.
+/// Why the planner cannot use a unit.
+pub(crate) struct TrialError {
+    pub error: Box<PreviewError>,
+    /// How far a refusal reaches.
+    pub reach: Option<Reach>,
+    /// The final rows of a unit that nothing refuses, when a gate on it could
+    /// not be decided.
+    pub undecided: Option<Rows>,
+}
+
+/// `preview_steps` for the planner, with the unit's final rows. With `rows`,
+/// the unit starts from those instead of the rows that `base` holds.
 pub(crate) fn preview_trial(
     root: &Path,
-    base: Base,
+    (base, rows): (Base, Option<&Rows>),
     steps: Vec<StepDto>,
     request_key: &str,
     purpose: Purpose,
     budget: Budget,
-) -> Result<UnitRequest, (PreviewError, Option<Reach>)> {
+) -> Result<(UnitRequest, Rows), TrialError> {
     let refusal = RefusalSlot::default();
     let named = (request_key, purpose, None);
-    preview_refusable(root, base, steps, named, budget, &refusal)
-        .map(|(request, _)| request)
-        .map_err(|error| (error, refusal.reach.get()))
+    preview_refusable(root, (base, rows), steps, named, budget, &refusal)
+        .map(|(request, mut maps)| (request, maps.pop().unwrap_or_default()))
+        .map_err(|error| TrialError {
+            error: Box::new(error),
+            reach: refusal.reach.get(),
+            undecided: refusal.undecided.take(),
+        })
 }
 
 fn preview_refusable(
     root: &Path,
-    base: Base,
+    parent: (Base, Option<&Rows>),
     steps: Vec<StepDto>,
     (request_key, purpose, intent): (&str, Purpose, Option<Box<RetainedIntent>>),
     mut budget: Budget,
     refusal: &RefusalSlot,
 ) -> Result<(UnitRequest, Vec<Rows>), PreviewError> {
     let (request, policy, parent) =
-        plan_refusable(root, base, steps, (request_key, purpose, intent), refusal)?;
+        plan_refusable(root, parent, steps, (request_key, purpose, intent), refusal)?;
     check_intent(root, &request)?;
     let derived = derive_with(
         &policy,
@@ -2403,20 +2447,26 @@ fn plan_request(
     intent: Option<Box<RetainedIntent>>,
 ) -> Result<(UnitRequest, ProofPolicyV2, Rows), PreviewError> {
     let named = (request_key, purpose, intent);
-    plan_refusable(root, base, steps, named, &RefusalSlot::default())
+    plan_refusable(root, (base, None), steps, named, &RefusalSlot::default())
 }
 
 fn plan_refusable(
     root: &Path,
-    base: Base,
+    (base, rows): (Base, Option<&Rows>),
     steps: Vec<StepDto>,
     (request_key, purpose, intent): (&str, Purpose, Option<Box<RetainedIntent>>),
     refusal: &RefusalSlot,
 ) -> Result<(UnitRequest, ProofPolicyV2, Rows), PreviewError> {
     let world = WorldSession::open_transition_for_views(root)?;
     let policy = load_v2(&world)?;
-    let snap = pinned_snapshot_with_program(&world, base, &policy.schema, policy.digest()?)?;
-    let parent = scan(&snap, &policy.schema)?;
+    let parent = match rows {
+        Some(rows) => rows.clone(),
+        None => {
+            let program = policy.digest()?;
+            let snap = pinned_snapshot_with_program(&world, base, &policy.schema, program)?;
+            scan(&snap, &policy.schema)?
+        }
+    };
     policy
         .schema
         .validate_rows(&parent)
@@ -3120,13 +3170,15 @@ fn finish_run(
         unit_result: rows_digest,
         refusal: &slot,
     };
+    let mut undecided = Undecided::default();
     let mut out = Vec::new();
     for req in requirements(&policy, &[], false, true, budget)? {
         if only.is_some_and(|g| g != req.gate) {
             continue;
         }
-        match ctx.judge(&Site::Finish, rows_digest, rows_digest, &rows, &req, budget) {
-            Ok(report) => out.push(report),
+        let judged = ctx.judge(&Site::Finish, rows_digest, rows_digest, &rows, &req, budget);
+        match undecided.defer(judged) {
+            Ok(report) => out.extend(report),
             Err(PreviewError::ProofViolated { .. }) => {
                 let v = slot
                     .violation
@@ -3136,6 +3188,9 @@ fn finish_run(
             }
             Err(e) => return Err(e),
         }
+    }
+    if let Undecided(Some(error)) = undecided {
+        return Err(error);
     }
     Ok(FinishRun::Holds(out))
 }

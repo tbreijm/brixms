@@ -623,6 +623,9 @@ pub enum Trial<N> {
     /// The unit passed every check; the node is the simulated child (`None`
     /// for the final unit, which has no successor to explore).
     Accept(Option<N>),
+    /// Nothing refuses the unit, but a gate on it could not be decided. The
+    /// node only serves to see whether the units after it can succeed.
+    Undecided(Option<N>),
     /// The unit is refused. `reach` says which other units the same refusal
     /// rules out; positions index the simulated unit.
     Reject {
@@ -633,7 +636,10 @@ pub enum Trial<N> {
 
 pub enum SimError {
     Limit(Limit),
+    /// A unit that no order of the steps can make right.
     Fatal(String),
+    /// The simulation itself broke down, which says nothing about the unit.
+    Failed(String),
 }
 
 pub trait Simulator {
@@ -658,14 +664,18 @@ pub enum Schedule {
     Unsupported(String),
     /// Interrupted: the finite frontier at the stop.
     Interrupted { limit: Limit, k: usize, nodes: u64 },
+    /// The simulation broke down, so there is no answer.
+    Failed(String),
 }
 
 /// Search ordered partitions of the fixed finite diff: fewest units first,
 /// then lexicographically by the (kind rank, step id) sequence of each unit,
 /// a shorter equal prefix first. No empty unit; every trial is charged.
 ///
-/// The result is the first partition in that order that simulates. A partition
-/// is skipped without a trial only when an earlier refusal already decides it:
+/// The result is the first partition in that order that nothing refuses. If a
+/// gate on it could not be decided, that partition may or may not be the plan,
+/// so the search stops there as interrupted by the policy's own limits.
+/// A partition is skipped without a trial only when an earlier refusal already decides it:
 /// each step changes its own rows from fixed values to fixed values, so the
 /// rows at any point depend on which steps ran and not on their order.
 pub fn schedule<S: Simulator>(graph: &StepGraph, sim: &mut S, meter: &mut Meter) -> Schedule {
@@ -716,6 +726,7 @@ pub fn schedule<S: Simulator>(graph: &StepGraph, sim: &mut S, meter: &mut Meter)
         refused: BTreeSet::new(),
         explored: BTreeSet::new(),
         order_dependent: 0,
+        undecided: 0,
         never: false,
         witnesses: Vec::new(),
         nodes: 0,
@@ -723,7 +734,14 @@ pub fn schedule<S: Simulator>(graph: &StepGraph, sim: &mut S, meter: &mut Meter)
     for k in 1..=n {
         let mut acc = Vec::new();
         match search.solve(&root, 0, k, &mut acc) {
-            Ok(true) => return Schedule::Found(acc),
+            Ok(true) if search.undecided == 0 => return Schedule::Found(acc),
+            Ok(true) => {
+                return Schedule::Interrupted {
+                    limit: Limit::Profile,
+                    k,
+                    nodes: search.nodes,
+                }
+            }
             Ok(false) if search.never => break,
             Ok(false) => {}
             Err(SimError::Limit(limit)) => {
@@ -734,6 +752,7 @@ pub fn schedule<S: Simulator>(graph: &StepGraph, sim: &mut S, meter: &mut Meter)
                 }
             }
             Err(SimError::Fatal(reason)) => return Schedule::Unsupported(reason),
+            Err(SimError::Failed(reason)) => return Schedule::Failed(reason),
         }
     }
     Schedule::Exhausted {
@@ -773,6 +792,8 @@ struct Search<'a, S: Simulator> {
     explored: BTreeSet<(u64, usize, u64)>,
     /// How many refusals so far may depend on the order.
     order_dependent: u64,
+    /// Undecided units among those chosen so far.
+    undecided: usize,
     /// The policy never permits one of the steps, so nothing succeeds.
     never: bool,
     witnesses: Vec<String>,
@@ -895,30 +916,32 @@ impl<S: Simulator> Search<'_, S> {
             .iter()
             .flat_map(|i| lower2(&self.graph.steps[*i]))
             .collect();
-        match self.sim.trial(node, &rules, last)? {
+        let (child, undecided) = match self.sim.trial(node, &rules, last)? {
             Trial::Reject { reason, reach } => {
                 if self.witnesses.len() < 16 && !self.witnesses.contains(&reason) {
                     self.witnesses.push(reason);
                 }
-                Ok(self.learn(done, chosen, after, last, reach))
+                return Ok(self.learn(done, chosen, after, last, reach));
             }
-            Trial::Accept(child) => {
-                acc.push(chosen.to_vec());
-                if last {
-                    return Ok(Next::Found);
-                }
-                let child = child.ok_or_else(|| SimError::Fatal("missing child".into()))?;
-                let order_dependent = self.order_dependent;
-                if self.solve(&child, after, units_left - 1, acc)? {
-                    return Ok(Next::Found);
-                }
-                // Later units start from the rows of `after`, whatever order
-                // this unit took to reach them.
-                self.order_dependent = order_dependent;
-                acc.pop();
-                Ok(if self.never { Next::Cut(0) } else { Next::On })
-            }
+            Trial::Accept(child) => (child, 0),
+            Trial::Undecided(child) => (child, 1),
+        };
+        acc.push(chosen.to_vec());
+        self.undecided += undecided;
+        if last {
+            return Ok(Next::Found);
         }
+        let child = child.ok_or_else(|| SimError::Failed("missing child".into()))?;
+        let order_dependent = self.order_dependent;
+        if self.solve(&child, after, units_left - 1, acc)? {
+            return Ok(Next::Found);
+        }
+        // Later units start from the rows of `after`, whatever order this unit
+        // took to reach them.
+        self.order_dependent = order_dependent;
+        self.undecided -= undecided;
+        acc.pop();
+        Ok(if self.never { Next::Cut(0) } else { Next::On })
     }
 
     /// Record what a refusal rules out.
