@@ -1,9 +1,12 @@
 //! Production proof-record fixtures shared by the differential tests.
-use super::oracle;
-use brix_kb::world::transition_contract::{self as tc, Meter, MeterLimits};
+use super::{oracle, rows_json};
+use brix_kb::world::categorical::execute::rows_at;
+use brix_kb::world::transition_contract::{self as tc, Meter, MeterLimits, Pin, Run};
 use brix_kb::world::transition_policy as tp;
+use brix_kb::world::transition_preview::{current_base, Rows};
 use brix_kernel::Budget;
 use serde_json::{json, Value};
+use std::path::Path;
 
 pub fn budget() -> Budget {
     Budget::new(5_000_000, 64)
@@ -71,4 +74,45 @@ pub fn inputs(
             serde_json::to_value(tc::ReplayProfile::BETA1).unwrap(),
         ),
     ]
+}
+
+/// A named oracle input: name, format and body.
+pub type Input = (&'static str, &'static str, Value);
+
+/// A retained document of the world's journal.
+pub fn journal(root: &Path, name: &str) -> Value {
+    serde_json::from_slice(&std::fs::read(root.join("revisions").join(name)).unwrap()).unwrap()
+}
+
+pub fn rows_of(root: &Path, seq: u64) -> Rows {
+    let mut pin = json!(current_base(root).unwrap());
+    pin["revision_seq"] = json!(seq);
+    pin["revision_digest"] = journal(root, &format!("{seq}.json"))["revision_digest"].clone();
+    let pin: Pin = serde_json::from_value(pin).unwrap();
+    let Run::Finished(rows) = rows_at(root, pin, &mut meter()).unwrap() else {
+        panic!("rows exhausted")
+    };
+    rows
+}
+
+/// Every revision below `seq`, with its rows.
+pub fn history(root: &Path, seq: u64) -> Value {
+    json!({
+        "revisions": (0..seq).map(|n| journal(root, &format!("{n}.json"))).collect::<Vec<_>>(),
+        "snapshots": (0..seq)
+            .map(|n| json!({"seq":n,"rows":rows_json(&rows_of(root, n))["rows"]}))
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// Everything the oracle needs to verify the record that produced `seq`.
+pub fn published(root: &Path, policy: &tp::Schema2, seq: u64) -> Vec<Input> {
+    let record = journal(root, &format!("{seq}.transition"));
+    let base = record["request"]["base"].clone();
+    let mut supplied = inputs(record, policy, base, root);
+    supplied.iter_mut().find(|i| i.0 == "parent").unwrap().2 = rows_json(&rows_of(root, seq - 1));
+    let revision = journal(root, &format!("{}.json", seq - 1));
+    supplied.push(("revision", "brix.oracle.revision@1", revision));
+    supplied.push(("history", "brix.oracle.history@1", history(root, seq - 1)));
+    supplied
 }

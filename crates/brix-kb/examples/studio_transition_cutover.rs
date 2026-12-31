@@ -28,30 +28,30 @@ use brix_kb::world::projection::{
     build_projection_receipt, verify_projection, ProjectionMap, ProjectionTarget, RelationMap,
     WorldProgram,
 };
-use brix_kb::world::transition_contract::{doc_ref, Meter, MeterLimits, Pin, Run};
-use brix_kb::world::transition_preview::proof_gate::decision::{
-    profile_ref, DecisionInput, DecisionRequirement,
+use brix_kb::world::transition_contract::{
+    decode_doc_admit, doc_ref, Meter, MeterLimits, Pin, ReplayProfile, Run, WireLimits,
 };
-use brix_kb::world::transition_preview::proof_gate::prop::{
-    Formula, ProofLimits, PropOp, PropScalar, PropTerm, Scope, VarRef,
-};
+use brix_kb::world::transition_policy::{admit_schema2, Schema2};
+use brix_kb::world::transition_preview::proof_gate::decision::profile_ref;
 use brix_kb::world::transition_preview::proof_gate::wire::{GateEvidence, Side, Site};
-use brix_kb::world::transition_preview::proof_gate::ProofGateRole;
 use brix_kb::world::transition_preview::proof_publication::v2::{
-    self, apply2, verify_violation, ApplyError, Change, FailureKind, GateOn, GateV2, Grant,
-    ProofPolicyV2, Purpose, RecordV2, RelationActions,
+    self, apply2, verify_violation, ApplyError, FailureKind, Purpose, RecordV2,
 };
 use brix_kb::world::transition_preview::proof_publication::{
     self as proof, ProofPublicationReceipt,
 };
 use brix_kb::world::transition_preview::{
-    current_base, AttrType, GateSource, PreviewError, Relation, RowId, Rows, Rule, Schema,
+    current_base, AttrType, PreviewError, Relation, RowId, Rows, Rule, Schema,
 };
 use brix_kb::world::{TupleRecord, WorldBatch, WorldBatchOp, WorldKey, WorldSession};
 use brix_kernel::Budget;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+#[path = "../tests/oracle_ops_support/mod.rs"]
+mod oracle_ops_support;
+use oracle_ops_support::record::published;
 
 const MOTIFS: &str = "catalogue::motifs";
 const USES: &str = "catalogue::motif_uses";
@@ -136,122 +136,51 @@ fn schema() -> Schema {
     }
 }
 
-fn limits() -> ProofLimits {
-    ProofLimits {
-        nodes: 4096,
-        extent_rows: 256,
-        bytes: 65536,
-        steps: 100_000,
-        depth: 64,
-    }
-}
-fn term(var: VarRef, arrows: &[&str], field: &str) -> PropTerm {
-    PropTerm::Field {
-        var,
-        arrows: arrows.iter().map(|s| (*s).into()).collect(),
-        field: field.into(),
-    }
-}
-fn all_uses_differ(other: PropTerm) -> Formula {
-    Formula::ForAll {
-        var: "u".into(),
-        scope: Scope::All {
-            relation: USES.into(),
-        },
-        body: Box::new(Formula::Cmp {
-            op: PropOp::Ne,
-            lhs: term(VarRef::Bound { name: "u".into() }, &["motif"], "id"),
-            rhs: other,
-        }),
-    }
-}
-fn on_remove(relation: &str) -> GateOn {
-    GateOn::Row {
-        relation: relation.into(),
-        change: Change::Remove,
-    }
-}
-
-/// The Studio managed policy (@2): parent-authorizing decision gate, an
-/// equivalent `KernelHolds` empty-incoming check, the directive-removal guard
+/// The Studio managed policy: parent-authorizing decision gate, an equivalent
+/// `KernelHolds` empty-incoming check, the directive-removal guard
 /// (Authorization at the unit parent) and the independent successor guard
-/// (result Integrity at the finish site).
-fn policy() -> ProofPolicyV2 {
-    let acts = |remove| RelationActions {
-        add: Grant::Permit,
-        remove,
-        update: Grant::Permit,
+/// (result Integrity at the finish site). The world keeps this document, so
+/// its records can be verified by the independent oracle.
+fn policy() -> Schema2 {
+    let limits = json!({"nodes":4096,"extent_rows":256,"bytes":65536,"steps":100_000,"depth":64});
+    let id = |var: Value, arrows: &[&str]| json!({"kind":"field","var":var,"arrows":arrows,"field":"id"});
+    let subject = |arrows: &[&str]| id(json!({"kind":"subject"}), arrows);
+    // No use points at the motif that `other` names.
+    let unused = |other: Value| {
+        json!({"kind":"kernel_holds","limits":limits,"prop":{
+            "kind":"for_all","var":"u","scope":{"kind":"all","relation":USES},"body":{
+                "kind":"cmp","op":"ne","lhs":id(json!({"kind":"bound","name":"u"}), &["motif"]),"rhs":other}}})
     };
-    let decision = DecisionRequirement {
-        source: RETIRE_POLICY.into(),
-        inputs: BTreeMap::from([
-            (
-                "status".to_owned(),
-                DecisionInput {
-                    read: GateSource::Subject {
-                        field: "status".into(),
-                    },
-                    ty: AttrType::Str,
-                },
-            ),
-            (
-                "uses".to_owned(),
-                DecisionInput {
-                    read: GateSource::IncomingCount {
-                        relation: USES.into(),
-                        arrow: "motif".into(),
-                    },
-                    ty: AttrType::Int,
-                },
-            ),
-        ]),
-        profile: profile_ref(),
-    };
-    ProofPolicyV2::new(
-        schema(),
-        BTreeMap::from([
-            (MOTIFS.to_owned(), acts(Grant::RequireProof)),
-            (SONGS.to_owned(), acts(Grant::Permit)),
-            (USES.to_owned(), acts(Grant::Permit)),
-            (DIRECTIVES.to_owned(), acts(Grant::RequireProof)),
-        ]),
-        BTreeMap::from([
-            (
-                GATE.to_owned(),
-                GateV2::decision(on_remove(MOTIFS), ProofGateRole::Authorization, decision),
-            ),
-            (
-                "retire_motif_empty_incoming".to_owned(),
-                GateV2::kernel(
-                    on_remove(MOTIFS),
-                    ProofGateRole::Authorization,
-                    all_uses_differ(term(VarRef::Subject, &[], "id")),
-                    limits(),
-                ),
-            ),
-            (
-                "directive_removal_guard".to_owned(),
-                GateV2::kernel(
-                    on_remove(DIRECTIVES),
-                    ProofGateRole::Authorization,
-                    all_uses_differ(term(VarRef::Subject, &["from"], "id")),
-                    limits(),
-                ),
-            ),
-            (
-                "successor_guard".to_owned(),
-                GateV2::kernel(
-                    GateOn::FinishIntegrity,
-                    ProofGateRole::Integrity,
-                    all_uses_differ(PropTerm::Lit {
-                        value: PropScalar::Str { value: OLD.into() },
-                    }),
-                    limits(),
-                ),
-            ),
-        ]),
-        vec![],
-    )
+    let removal = |relation: &str| json!({"kind":"row","relation":relation,"change":"remove"});
+    let gates = json!({
+        GATE:{"on":removal(MOTIFS),"role":"authorization","requirement":{
+            "kind":"decision_allows","source":RETIRE_POLICY,"profile":profile_ref(),"inputs":{
+                "status":{"ty":"str","read":{"kind":"subject","field":"status"}},
+                "uses":{"ty":"int","read":{"kind":"incoming_count","relation":USES,"arrow":"motif"}}}}},
+        "retire_motif_empty_incoming":{"on":removal(MOTIFS),"role":"authorization","requirement":unused(subject(&[]))},
+        "directive_removal_guard":{"on":removal(DIRECTIVES),"role":"authorization","requirement":unused(subject(&["from"]))},
+        "successor_guard":{"on":{"kind":"finish_integrity"},"role":"integrity",
+            "requirement":unused(json!({"kind":"lit","value":{"kind":"str","value":OLD}}))},
+    });
+    let mut actions = Vec::new();
+    for relation in [MOTIFS, SONGS, USES, DIRECTIVES] {
+        for change in ["add", "remove", "update"] {
+            let required: &[&str] = match (relation, change) {
+                (MOTIFS, "remove") => &[GATE, "retire_motif_empty_incoming"],
+                (DIRECTIVES, "remove") => &["directive_removal_guard"],
+                _ => &[],
+            };
+            actions.push(json!({"on":{"relation":relation,"change":change},
+                "grant":{"kind":"schema_permit","name":"studio"},"authorization":required,
+                "integrity":[],"successors":[],"selection_guard":null}));
+        }
+    }
+    let document = json!({"format":"brix.world.transition-schema@2","body":{
+        "catalogue":{"relations":schema().relations,"equations":[]},
+        "policy":{"actions":actions,"immutable_fields":[],"denials":[],"gates":gates},
+        "profile":doc_ref(&ReplayProfile::BETA1).unwrap()}});
+    decode_doc_admit(&serde_json::to_vec(&document).unwrap(), &WireLimits::V1)
+        .expect("the Studio policy document")
 }
 
 fn seed_rows() -> Rows {
@@ -584,7 +513,10 @@ fn run(studio: &Path, scratch: &Path) {
     let seed = seed_rows();
 
     // -- Managed world: genesis and seed through the checked path.
-    let genesis = v2::init(&managed_root, "studio-curated-motifs", &policy()).expect("genesis");
+    let policy = policy();
+    let admitted = fin(admit_schema2(&policy, |_| None, &mut meter()).expect("admitted policy"));
+    let genesis =
+        v2::init(&managed_root, "studio-curated-motifs", admitted.policy()).expect("genesis");
     let seed_request = v2::preview_unit(
         &managed_root,
         genesis,
@@ -949,6 +881,21 @@ fn run(studio: &Path, scratch: &Path) {
         "Unit 1 (Finish) committed and verified: revision {} {}. The completion verifies against the original goal.",
         r1.child.revision_seq,
         r1.child.revision_digest.to_hex()
+    );
+
+    // Every published record, verified from its retained goal and history by
+    // the independent implementation.
+    for seq in 1..=r1.child.revision_seq {
+        let supplied = published(&managed_root, &policy, seq);
+        let (answer, _) = oracle_ops_support::oracle("record", &supplied);
+        let verification = oracle_ops_support::result_of(&answer)["verification"].clone();
+        assert_eq!(verification["verified"], true, "revision {seq}");
+        // The seed is a direct unit. Both migration units retain their goal.
+        assert_eq!(verification["intent_checked"], seq > origin.revision_seq);
+    }
+    println!(
+        "The independent oracle verified all {} published records.",
+        r1.child.revision_seq
     );
 
     // Fresh-process replay of both receipts and the completion.

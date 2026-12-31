@@ -1,14 +1,16 @@
 //! Production migrations whose retained goal is re-derived by the oracle.
 mod oracle_ops_support;
 use brix_kb::world::categorical::execute::{
-    drive_with, plot_with, rows_at, BoundIntent, DriveOutcome, Plan, Plot,
+    drive_with, plot_with, BoundIntent, DriveOutcome, Plan, Plot,
 };
 use brix_kb::world::categorical::migrate_chase::{birth_of, AdoptionDoc, MEvent};
 use brix_kb::world::categorical::plot::{Goal, MigrationSpec};
 use brix_kb::world::transition_contract::{self as tc, doc_ref, Bind, Pin, Ref, Row, Rule2, Run};
 use brix_kb::world::transition_policy as tp;
 use brix_kb::world::transition_preview::{proof_publication::v2 as proof, RowId, Rows, Rule};
-use oracle_ops_support::record::{budget, inputs, meter};
+use oracle_ops_support::record::{
+    budget, history, inputs, journal, meter, published, rows_of, Input,
+};
 use oracle_ops_support::{object, oracle, oracle_with_limits, result_of, rows_json};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -143,40 +145,13 @@ impl World {
             .child
     }
 
-    fn read(&self, name: String) -> Value {
-        serde_json::from_slice(&std::fs::read(self.root.join("revisions").join(name)).unwrap())
-            .unwrap()
-    }
-
     fn rows_at(&self, seq: u64) -> Rows {
-        let digest = &self.read(format!("{seq}.json"))["revision_digest"];
-        let mut pin = json!(self.head());
-        pin["revision_seq"] = json!(seq);
-        pin["revision_digest"] = digest.clone();
-        let pin: Pin = serde_json::from_value(pin).unwrap();
-        fin(rows_at(&self.root, pin, &mut meter()).unwrap())
+        rows_of(&self.root, seq)
     }
 
     /// The oracle fixture for the record that produced revision `seq`.
-    fn supplied(&self, seq: u64) -> Vec<(&'static str, &'static str, Value)> {
-        let record = self.read(format!("{seq}.transition"));
-        let base = record["request"]["base"].clone();
-        let mut supplied = inputs(record, &self.policy, base, &self.root);
-        supplied.iter_mut().find(|i| i.0 == "parent").unwrap().2 =
-            rows_json(&self.rows_at(seq - 1));
-        let revision = self.read(format!("{}.json", seq - 1));
-        supplied.push(("revision", "brix.oracle.revision@1", revision));
-        supplied.push(("history", "brix.oracle.history@1", self.history(seq - 1)));
-        supplied
-    }
-
-    /// Every revision below `seq`, with its rows.
-    fn history(&self, seq: u64) -> Value {
-        let past = 0..seq;
-        json!({
-            "revisions": past.clone().map(|n| self.read(format!("{n}.json"))).collect::<Vec<_>>(),
-            "snapshots": past.map(|n| json!({"seq":n,"rows":rows_json(&self.rows_at(n))["rows"]})).collect::<Vec<_>>(),
-        })
+    fn supplied(&self, seq: u64) -> Vec<Input> {
+        published(&self.root, &self.policy, seq)
     }
 
     fn plan(&self, goal: &Goal, intent: &BoundIntent, docs: &[AdoptionDoc]) -> Plan {
@@ -216,20 +191,15 @@ impl World {
     }
 
     /// The oracle fixture for a plan bound to the current head.
-    fn planned(
-        &self,
-        goal: &Goal,
-        intent: &BoundIntent,
-        plan: &Plan,
-    ) -> Vec<(&'static str, &'static str, Value)> {
+    fn planned(&self, goal: &Goal, intent: &BoundIntent, plan: &Plan) -> Vec<Input> {
         oracle_ops_support::note_root(&self.root);
         let head = self.head();
         let rows = |seq| rows_json(&self.rows_at(seq))["rows"].clone();
         let mut supplied = inputs(Value::Null, &self.policy, json!(head), &self.root);
         supplied.retain(|i| !["record", "parent", "base"].contains(&i.0));
         supplied.extend([
-            ("revision", "brix.oracle.revision@1", self.read(format!("{}.json", head.revision_seq))),
-            ("history", "brix.oracle.history@1", self.history(head.revision_seq)),
+            ("revision", "brix.oracle.revision@1", journal(&self.root, &format!("{}.json", head.revision_seq))),
+            ("history", "brix.oracle.history@1", history(&self.root, head.revision_seq)),
             ("goal", "brix.world.migration-goal@1", json!(goal)),
             ("intent", "brix.oracle.intent@1", json!({"bindings":intent.bindings,"adoption_refs":intent.adoptions,"adoptions":[],"target":head})),
             ("plan_inputs", "brix.oracle.plan@1", json!({
@@ -293,12 +263,7 @@ fn refusal(reason: &str) -> Value {
 }
 
 /// Every edit must be refused, for the stated reason when one is given.
-fn refuse(
-    good: &[(&'static str, &'static str, Value)],
-    input: &str,
-    edit: impl Fn(&mut Value),
-    reason: &str,
-) {
+fn refuse(good: &[Input], input: &str, edit: impl Fn(&mut Value), reason: &str) {
     let mut bad = good.to_vec();
     let body = &mut bad.iter_mut().find(|i| i.0 == input).unwrap().2;
     let before = body.clone();
@@ -744,7 +709,7 @@ fn a_plan_with_chained_adoptions_is_verified_against_its_history() {
     let intent = intent_of(&goal, vec![], refs_of(&docs));
     let plan = w.plan(&goal, &intent, &docs);
     let good = w.planned(&goal, &intent, &plan);
-    let verified = |inputs: &[(&'static str, &'static str, Value)]| {
+    let verified = |inputs: &[Input]| {
         let (answer, _) = oracle("verify_plan", inputs);
         assert_eq!(result_of(&answer)["verified"], true, "{answer}");
     };
@@ -758,7 +723,7 @@ fn a_plan_with_chained_adoptions_is_verified_against_its_history() {
         assert_ne!(*body, before, "the edit changed nothing");
         bad
     };
-    let refused = |inputs: &[(&'static str, &'static str, Value)], reason: &str| {
+    let refused = |inputs: &[Input], reason: &str| {
         let (answer, _) = oracle("verify_plan", inputs);
         assert_eq!(answer["status"], "refused", "{reason}: {answer}");
         let detailed = json!({"refusal":reason,"detail":null});
