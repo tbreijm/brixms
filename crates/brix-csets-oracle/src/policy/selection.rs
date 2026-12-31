@@ -106,11 +106,22 @@ pub(super) fn valid_template(
     true
 }
 
+/// What is known about the revision a unit is applied to.
+#[derive(Clone, Copy)]
+pub(crate) enum UnitParent<'a> {
+    /// The exact published revision.
+    Pinned(&'a Pin),
+    /// A published revision the caller did not name.
+    Unnamed,
+    /// The result of an earlier planned unit: its revision does not exist yet.
+    Simulated,
+}
+
 impl Admitted {
     pub(crate) fn check_ordered_unit(
         &self,
         staged: (&GRows, &[GRows], &[Rule2]),
-        base: Option<&Pin>,
+        base: UnitParent<'_>,
         issuing: bool,
         work: &mut Work,
     ) -> Result<bool, OErr> {
@@ -126,7 +137,7 @@ impl Admitted {
         parent: &GRows,
         results: &[GRows],
         steps: &[Rule2],
-        base: Option<&Pin>,
+        base: UnitParent<'_>,
         work: &mut Work,
     ) -> Result<bool, OErr> {
         let Some(last) = results.last() else {
@@ -262,10 +273,16 @@ impl Admitted {
             let mut fresh = BTreeMap::new();
             for row in t.add.values() {
                 if let KeyExpr::Fresh(slot) = &row.key {
-                    // Later simulated units have no independently reconstructed
-                    // revision digest. Never reuse the first parent's pin.
-                    let Some(base) = base else {
-                        return Err(invalid("fresh key requires the exact unit parent pin"));
+                    let base = match base {
+                        UnitParent::Pinned(pin) => pin,
+                        // A fresh key hashes the revision it is created at, so
+                        // no ground plan can contain one for a later unit
+                        // (AR-14). This schedule is out; another may do, and
+                        // the unit can be planned once its parent exists.
+                        UnitParent::Simulated => return Ok(false),
+                        UnitParent::Unnamed => {
+                            return Err(invalid("fresh key requires the exact unit parent pin"))
+                        }
                     };
                     fresh.insert(
                         slot.clone(),

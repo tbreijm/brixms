@@ -96,6 +96,13 @@ fn goal_bytes(goal: &J) -> Vec<u8> {
         }
         bytes.push(b']');
     }
+    if let Some(bound) = goal.get("intent").and_then(super::wire::bound) {
+        if bytes.len() > 1 {
+            bytes.push(b',');
+        }
+        bytes.extend_from_slice(br#""intent":"#);
+        bytes.extend(bound);
+    }
     bytes.push(b'}');
     bytes
 }
@@ -210,6 +217,7 @@ pub(super) fn check(
             "frame",
             "present",
             "absent",
+            "intent",
         ];
         let J::Obj(fields) = goal else {
             return refuse("finish_goal_invalid");
@@ -222,6 +230,10 @@ pub(super) fn check(
             Err(reason) => return refuse(&reason),
         }
         for (kind, items) in fields {
+            // Compared with the retained goal before the finish is checked.
+            if kind == "intent" {
+                continue;
+            }
             let J::Arr(items) = items else {
                 return refuse("finish_goal_invalid");
             };

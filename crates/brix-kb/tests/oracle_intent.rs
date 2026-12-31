@@ -1,0 +1,978 @@
+//! Production migrations whose retained goal is re-derived by the oracle.
+mod oracle_ops_support;
+use brix_kb::world::categorical::execute::{
+    drive_with, plot_with, rows_at, BoundIntent, DriveOutcome, Plan, Plot,
+};
+use brix_kb::world::categorical::migrate_chase::{birth_of, AdoptionDoc, MEvent};
+use brix_kb::world::categorical::plot::{Goal, MigrationSpec};
+use brix_kb::world::transition_contract::{self as tc, doc_ref, Bind, Pin, Ref, Row, Rule2, Run};
+use brix_kb::world::transition_policy as tp;
+use brix_kb::world::transition_preview::{proof_publication::v2 as proof, RowId, Rows, Rule};
+use oracle_ops_support::record::{budget, inputs, meter};
+use oracle_ops_support::{object, oracle, oracle_with_limits, result_of, rows_json};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+
+struct World {
+    root: PathBuf,
+    policy: tp::Schema2,
+}
+impl Drop for World {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn fin<T>(run: Run<T>) -> T {
+    match run {
+        Run::Finished(v) => v,
+        Run::Unfinished(stop) => panic!("unfinished: {stop:?}"),
+    }
+}
+
+fn id(relation: &str, key: &str) -> RowId {
+    RowId {
+        relation: relation.into(),
+        key: key.into(),
+    }
+}
+
+/// Relation, key and fields.
+type Item<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
+
+fn rows(items: &[Item<'_>]) -> Rows {
+    items
+        .iter()
+        .map(|(relation, key, fields)| {
+            let fields = fields
+                .iter()
+                .map(|(k, v)| ((*k).into(), (*v).into()))
+                .collect();
+            (id(relation, key), fields)
+        })
+        .collect()
+}
+
+impl World {
+    /// Removing a motif needs the owner to be open at the immutable parent, so
+    /// a goal that also opens the owner must publish two units.
+    fn new(name: &str) -> Self {
+        let relation = |attributes: Value, arrows: Value| json!({"key_field":"id","attributes":attributes,"arrows":arrows});
+        let relations = json!({
+            "owner": relation(json!({"status":"str"}), json!({})),
+            "motif": relation(json!({}), json!({})),
+            "song": relation(json!({}), json!({})),
+            "use": relation(json!({}), json!({"motif":"motif","song":"song"})),
+            "cons": relation(json!({}), json!({"from":"motif"})),
+            "track": relation(json!({}), json!({})),
+            "credit": relation(json!({"role":"str"}), json!({"track":"track"})),
+            "label": relation(json!({}), json!({"credit":"credit"})),
+        });
+        let limits = json!({"nodes":64,"extent_rows":100,"bytes":65536,"steps":100000,"depth":16});
+        let gates = json!({
+            "always":{"on":{"kind":"every_unit"},"role":"integrity","requirement":{"kind":"kernel_holds","prop":{"kind":"true"},"limits":limits}},
+            "owner_open":{"on":{"kind":"row","relation":"motif","change":"remove"},"role":"authorization","requirement":{"kind":"kernel_holds","limits":limits,
+                "prop":{"kind":"cmp","op":"eq","lhs":{"kind":"fixed","row":{"relation":"owner","key":"o"},"field":"status"},"rhs":{"kind":"lit","value":{"kind":"str","value":"open"}}}}}});
+        Self::managed(name, relations, gates)
+    }
+
+    /// Every change is permitted; an authorization gate on a row change is
+    /// required for that change.
+    fn managed(name: &str, relations: Value, gates: Value) -> Self {
+        let mut actions = Vec::new();
+        for relation in relations.as_object().unwrap().keys() {
+            for change in ["add", "remove", "update"] {
+                let on = json!({"kind":"row","relation":relation,"change":change});
+                let gated: Vec<_> = gates
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .filter(|(_, g)| g["on"] == on && g["role"] == "authorization")
+                    .map(|(name, _)| name)
+                    .collect();
+                actions.push(json!({"on":{"relation":relation,"change":change},"grant":{"kind":"schema_permit","name":"open"},"authorization":gated,"integrity":[],"successors":[],"selection_guard":null}));
+            }
+        }
+        let document = json!({"format":"brix.world.transition-schema@2","body":{
+            "catalogue":{"relations":relations,"equations":[]},
+            "policy":{"actions":actions,"immutable_fields":[],"denials":[],"gates":gates},
+            "profile":doc_ref(&tc::ReplayProfile::BETA1).unwrap()}});
+        let policy: tp::Schema2 =
+            tc::decode_doc_admit(&serde_json::to_vec(&document).unwrap(), &tc::WireLimits::V1)
+                .unwrap();
+        let admitted = fin(tp::admit_schema2(&policy, |_| None, &mut meter()).unwrap());
+        let root =
+            std::env::temp_dir().join(format!("brix-oracle-intent-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        proof::init(&root, name, admitted.policy()).unwrap();
+        Self { root, policy }
+    }
+
+    fn head(&self) -> Pin {
+        brix_kb::world::transition_preview::current_base(&self.root).unwrap()
+    }
+
+    fn publish(&self, right: Rows, key: &str) -> Pin {
+        // A rule carries the rows its own rows refer to as context.
+        let context: Rows = self
+            .rows_at(self.head().revision_seq)
+            .into_iter()
+            .filter(|(id, _)| right.values().any(|f| f.values().any(|v| *v == id.key)))
+            .collect();
+        let list = |rows: Rows| -> Vec<Row> {
+            rows.into_iter()
+                .map(|(id, fields)| Row { id, fields })
+                .collect()
+        };
+        let rule = Rule2 {
+            left: list(context.clone()),
+            interface: list(context.clone()),
+            right: list(context.into_iter().chain(right).collect()),
+        };
+        let request = proof::preview_steps(
+            &self.root,
+            self.head(),
+            vec![proof::StepDto::Rule2(rule)],
+            key,
+            proof::Purpose::Direct,
+            budget(),
+        )
+        .unwrap();
+        proof::apply_unit(&self.root, &request, budget())
+            .unwrap()
+            .child
+    }
+
+    fn read(&self, name: String) -> Value {
+        serde_json::from_slice(&std::fs::read(self.root.join("revisions").join(name)).unwrap())
+            .unwrap()
+    }
+
+    fn rows_at(&self, seq: u64) -> Rows {
+        let digest = &self.read(format!("{seq}.json"))["revision_digest"];
+        let mut pin = json!(self.head());
+        pin["revision_seq"] = json!(seq);
+        pin["revision_digest"] = digest.clone();
+        let pin: Pin = serde_json::from_value(pin).unwrap();
+        fin(rows_at(&self.root, pin, &mut meter()).unwrap())
+    }
+
+    /// The oracle fixture for the record that produced revision `seq`.
+    fn supplied(&self, seq: u64) -> Vec<(&'static str, &'static str, Value)> {
+        let record = self.read(format!("{seq}.transition"));
+        let base = record["request"]["base"].clone();
+        let mut supplied = inputs(record, &self.policy, base, &self.root);
+        supplied.iter_mut().find(|i| i.0 == "parent").unwrap().2 =
+            rows_json(&self.rows_at(seq - 1));
+        let revision = self.read(format!("{}.json", seq - 1));
+        supplied.push(("revision", "brix.oracle.revision@1", revision));
+        supplied.push(("history", "brix.oracle.history@1", self.history(seq - 1)));
+        supplied
+    }
+
+    /// Every revision below `seq`, with its rows.
+    fn history(&self, seq: u64) -> Value {
+        let past = 0..seq;
+        json!({
+            "revisions": past.clone().map(|n| self.read(format!("{n}.json"))).collect::<Vec<_>>(),
+            "snapshots": past.map(|n| json!({"seq":n,"rows":rows_json(&self.rows_at(n))["rows"]})).collect::<Vec<_>>(),
+        })
+    }
+
+    fn plan(&self, goal: &Goal, intent: &BoundIntent, docs: &[AdoptionDoc]) -> Plan {
+        let plot = plot_with(
+            &self.root,
+            goal,
+            self.head(),
+            intent,
+            docs,
+            &mut meter(),
+            budget(),
+        );
+        match fin(plot.unwrap()) {
+            Plot::Ready(plan) => plan,
+            other => panic!("expected a plan: {other:?}"),
+        }
+    }
+
+    /// Adopt `value` for the first class that fires at the current head.
+    fn adopt(&self, goal: &Goal, prior: &[AdoptionDoc], value: &str) -> AdoptionDoc {
+        let refs = refs_of(prior);
+        let plan = self.plan(goal, &intent_of(goal, vec![], refs.clone()), prior);
+        let log = plan.migration.unwrap().log;
+        let fired = log.events.iter().find_map(|e| match e {
+            MEvent::Fire { birth, .. } => Some(*birth),
+            _ => None,
+        });
+        AdoptionDoc {
+            goal: doc_ref(goal).unwrap(),
+            base: self.head(),
+            prior_bindings: vec![],
+            prior_adoptions: refs,
+            log: doc_ref(&log).unwrap(),
+            birth: fired.unwrap(),
+            requested_value: value.into(),
+        }
+    }
+
+    /// The oracle fixture for a plan bound to the current head.
+    fn planned(
+        &self,
+        goal: &Goal,
+        intent: &BoundIntent,
+        plan: &Plan,
+    ) -> Vec<(&'static str, &'static str, Value)> {
+        oracle_ops_support::note_root(&self.root);
+        let head = self.head();
+        let rows = |seq| rows_json(&self.rows_at(seq))["rows"].clone();
+        let mut supplied = inputs(Value::Null, &self.policy, json!(head), &self.root);
+        supplied.retain(|i| !["record", "parent", "base"].contains(&i.0));
+        supplied.extend([
+            ("revision", "brix.oracle.revision@1", self.read(format!("{}.json", head.revision_seq))),
+            ("history", "brix.oracle.history@1", self.history(head.revision_seq)),
+            ("goal", "brix.world.migration-goal@1", json!(goal)),
+            ("intent", "brix.oracle.intent@1", json!({"bindings":intent.bindings,"adoption_refs":intent.adoptions,"adoptions":[],"target":head})),
+            ("plan_inputs", "brix.oracle.plan@1", json!({
+                "sources":[{"seq":goal.origin.revision_seq,"rows":rows(goal.origin.revision_seq)}],
+                "frame":rows(goal.origin.revision_seq),"now":rows(head.revision_seq),"gates":[]})),
+            ("plan", "brix.world.migration-plan@1", json!(plan)),
+        ]);
+        supplied
+    }
+
+    fn accept(&self, seq: u64) {
+        let (answer, _) = oracle("record", &self.supplied(seq));
+        assert_eq!(answer["status"], "completed", "{}", why(&answer));
+        let result = result_of(&answer);
+        assert_eq!(result["verification"]["verified"], true);
+        assert_eq!(result["verification"]["intent_checked"], true);
+    }
+
+    /// Publish the whole goal and replay every edge with production's own
+    /// verifier, then return the first and last migration revisions.
+    fn migrate(&self, goal: &Goal, intent: &BoundIntent, docs: &[AdoptionDoc]) -> (u64, u64) {
+        let first = self.head().revision_seq + 1;
+        let report = drive_with(&self.root, goal, intent, docs, &mut meter(), budget(), 8).unwrap();
+        assert!(
+            matches!(report.outcome, DriveOutcome::Satisfied(_)),
+            "{:?}",
+            report.outcome
+        );
+        for receipt in &report.committed {
+            let edge = proof::Edge {
+                parent: receipt.parent,
+                child: receipt.child,
+                request: receipt.request_digest,
+                record: receipt.record_digest,
+                result: receipt.result_digest,
+            };
+            proof::verify_edge(&self.root, &edge, budget()).expect("the published edge replays");
+        }
+        (first, self.head().revision_seq)
+    }
+}
+
+/// Refusal witnesses are digests, so name the one a fixture produced.
+fn why(answer: &Value) -> String {
+    let known = [
+        "intent_goal_sets_not_canonical",
+        "intent_names_another_goal",
+        "finish_spec_differs_from_the_retained_goal",
+        "finish_goal_differs_from_the_retained_goal",
+        "finish_spec_violated",
+        "finish_check_mismatch",
+        "gate_request_binding_mismatch",
+        "history_does_not_reach_the_base",
+    ];
+    let name = known.iter().find(|k| refusal(k) == answer["witness"]);
+    format!("{answer} {name:?}")
+}
+
+fn refusal(reason: &str) -> Value {
+    object("brix.oracle.refusal@1", &json!({ "refusal": reason })).0
+}
+
+/// Every edit must be refused, for the stated reason when one is given.
+fn refuse(
+    good: &[(&'static str, &'static str, Value)],
+    input: &str,
+    edit: impl Fn(&mut Value),
+    reason: &str,
+) {
+    let mut bad = good.to_vec();
+    let body = &mut bad.iter_mut().find(|i| i.0 == input).unwrap().2;
+    let before = body.clone();
+    edit(body);
+    assert_ne!(*body, before, "{reason}: the edit changed nothing");
+    let (answer, _) = oracle("record", &bad);
+    assert_eq!(answer["status"], "refused", "{reason}: {answer}");
+    assert_eq!(
+        answer["witness"],
+        refusal(reason),
+        "{reason}: {}",
+        why(&answer)
+    );
+}
+
+fn goal_of(origin: Pin, enrolled: Vec<Pin>, spec: Value) -> Goal {
+    Goal {
+        origin,
+        dest_origin: origin,
+        enrolled,
+        spec_ref: None,
+        spec: serde_json::from_value::<MigrationSpec>(spec).unwrap(),
+    }
+}
+
+fn intent_of(goal: &Goal, bindings: Vec<Bind>, adoptions: Vec<Ref>) -> BoundIntent {
+    BoundIntent {
+        goal: doc_ref(goal).unwrap(),
+        bindings,
+        adoptions,
+    }
+}
+
+fn refs_of(docs: &[AdoptionDoc]) -> Vec<Ref> {
+    let mut refs: Vec<_> = docs.iter().map(|d| doc_ref(d).unwrap()).collect();
+    refs.sort_by_key(|r| r.digest);
+    refs
+}
+
+fn row(relation: &str, key: &str) -> Value {
+    json!({"relation":relation,"key":key})
+}
+
+/// Two replaceable motifs. Unit search is exhaustive, so each goal keeps only
+/// the steps its own case needs.
+fn motif_world(name: &str, extra: &[Item<'_>]) -> (World, Pin) {
+    let w = World::new(name);
+    let mut seed = rows(&[
+        ("owner", "o", &[("status", "closed")]),
+        ("motif", "draft-a", &[]),
+        ("motif", "draft-b", &[]),
+        ("motif", "final-a", &[]),
+        ("motif", "final-b", &[]),
+        ("song", "s1", &[]),
+    ]);
+    seed.extend(rows(extra));
+    let origin = w.publish(seed, "seed");
+    (w, origin)
+}
+
+fn rewire_spec(rewires: &[(&str, &str)]) -> Value {
+    json!({
+        "rewires": rewires.iter().map(|(v, i)| json!({"victim":row("motif", v),"into":row("motif", i)})).collect::<Vec<_>>(),
+        "revise": [{"row":row("owner","o"),"set":{"status":"open"}}],
+    })
+}
+
+#[test]
+fn continued_and_finished_units_are_rederived_from_the_retained_goal() {
+    let (w, origin) = motif_world("units", &[("cons", "c1", &[("from", "draft-a")])]);
+    // A use that arrives later enters the goal through an enrolled pin, and an
+    // unrelated revision separates that pin from the base.
+    let enrolled = w.publish(
+        rows(&[("use", "u2", &[("motif", "draft-a"), ("song", "s1")])]),
+        "late-use",
+    );
+    w.publish(rows(&[("song", "s3", &[])]), "foreign");
+    let mut spec = rewire_spec(&[("draft-a", "final-a")]);
+    spec["retire"] = json!([{"relation":"cons","arrow":"from","victim":row("motif","draft-a")}]);
+    let goal = goal_of(origin, vec![enrolled], spec);
+    let (first, last) = w.migrate(&goal, &intent_of(&goal, vec![], vec![]), &[]);
+    assert_eq!(last, first + 1, "the parent gate forces a Continue");
+    w.accept(first);
+    w.accept(last);
+
+    let unit = w.supplied(first);
+    let done = w.supplied(last);
+    assert_eq!(unit[0].2["request"]["purpose"]["kind"], "continue");
+    assert_eq!(done[0].2["request"]["purpose"]["kind"], "finish");
+    // The history must be the base's own, complete down to every source pin.
+    refuse(
+        &done,
+        "history",
+        |h| h["revisions"][1]["timestamp"] = json!("altered"),
+        "history_does_not_reach_the_base",
+    );
+    refuse(
+        &done,
+        "history",
+        |h| {
+            h["revisions"].as_array_mut().unwrap().remove(2);
+        },
+        "history_does_not_reach_the_base",
+    );
+    refuse(
+        &done,
+        "history",
+        |h| h["snapshots"][1]["rows"][0]["fields"] = json!({"status":"x"}),
+        "history_does_not_reach_the_base",
+    );
+    refuse(
+        &done,
+        "history",
+        |h| {
+            h["snapshots"].as_array_mut().unwrap().remove(2);
+        },
+        "intent_pin_rows_not_supplied",
+    );
+    refuse(
+        &done,
+        "history",
+        |h| *h = json!({"revisions":[],"snapshots":[]}),
+        "intent_pin_is_not_an_authenticated_ancestor",
+    );
+    // A valid finish must not be replayed as evidence for another goal, and a
+    // subset of the obligations is not the goal.
+    let request = |edit: fn(&mut Value)| move |r: &mut Value| edit(&mut r["request"]);
+    refuse(
+        &done,
+        "record",
+        request(|r| r["intent"]["goal"]["enrolled"] = json!([])),
+        "intent_names_another_goal",
+    );
+    refuse(
+        &unit,
+        "record",
+        request(|r| r["intent"]["goal"]["spec"]["revise"][0]["set"]["status"] = json!("ajar")),
+        "intent_names_another_goal",
+    );
+    refuse(
+        &done,
+        "record",
+        request(|r| {
+            r["purpose"]["spec"]["denials"]
+                .as_array_mut()
+                .unwrap()
+                .pop();
+        }),
+        "finish_spec_differs_from_the_retained_goal",
+    );
+    refuse(
+        &done,
+        "record",
+        request(|r| {
+            r["purpose"]["goal"]["frame"].as_array_mut().unwrap().pop();
+        }),
+        "finish_goal_differs_from_the_retained_goal",
+    );
+    refuse(
+        &done,
+        "record",
+        request(|r| {
+            r["purpose"]["goal"]
+                .as_object_mut()
+                .unwrap()
+                .remove("intent");
+        }),
+        "retained_goal_is_not_named",
+    );
+    refuse(
+        &done,
+        "record",
+        request(|r| {
+            r.as_object_mut().unwrap().remove("intent");
+        }),
+        "named_goal_is_not_retained",
+    );
+    refuse(
+        &unit,
+        "record",
+        request(|r| {
+            r.as_object_mut().unwrap().remove("intent");
+        }),
+        "named_goal_is_not_retained",
+    );
+    refuse(
+        &unit,
+        "record",
+        request(|r| r["purpose"] = json!({"kind":"direct"})),
+        "retained_goal_is_not_named",
+    );
+    // An exhausted budget is never a verdict, wherever it runs out.
+    let status = |work: u64| oracle_with_limits("record", &done, json!({ "work": work })).0;
+    let enough = (0..)
+        .step_by(7)
+        .find(|work| status(*work)["status"] != "unfinished")
+        .unwrap();
+    assert!(enough > 100, "the retained goal is charged for: {enough}");
+    assert_eq!(status(enough)["status"], "completed");
+}
+
+/// Spec lists are sets, so their declaration order cannot decide whether a
+/// published migration still replays from its stored goal.
+#[test]
+fn declaration_order_of_a_goal_does_not_change_its_replay() {
+    let (w, origin) = motif_world("order", &[]);
+    let goal = goal_of(
+        origin,
+        vec![],
+        rewire_spec(&[("draft-b", "final-b"), ("draft-a", "final-a")]),
+    );
+    let (first, last) = w.migrate(&goal, &intent_of(&goal, vec![], vec![]), &[]);
+    w.accept(first);
+    w.accept(last);
+}
+
+fn credit_spec(key: Value) -> Value {
+    let var = |n: &str| json!({"kind":"var","name":n});
+    let credit = json!([{"relation":"credit","key":var("c"),"fields":{"track":var("t")}}]);
+    json!({
+        "rewires": [],
+        "st": [{"name":"credit","source_relation":"track","head_relation":"credit","slot":"credit","key":key,
+            "fields":{"track":{"kind":"source_key"},"role":{"kind":"const","value":"mix"}}}],
+        "target_tgds": [{"name":"labelled","body":credit,"head":[{"relation":"label","key":var("l"),"fields":{"credit":var("c")}}],"exists":{"l":"label/"}}],
+        "egds": [{"name":"one-credit","body":[credit[0], {"relation":"credit","key":var("d"),"fields":{"track":var("t")}}],"a":var("c"),"b":var("d")}],
+        "denials": [{"name":"no-unmixed","body":[{"relation":"credit","key":var("c"),"fields":{"role":{"kind":"const","value":"unmixed"}}}]}],
+    })
+}
+
+#[test]
+fn generated_and_bound_classes_are_rederived_from_the_retained_goal() {
+    for bound in [false, true] {
+        let w = World::new(if bound { "bound" } else { "generated" });
+        let origin = w.publish(rows(&[("track", "t1", &[])]), "seed");
+        let key = if bound {
+            json!({"kind":"operator"})
+        } else {
+            json!({"kind":"skolem","prefix":"credit/"})
+        };
+        let goal = goal_of(origin, vec![], credit_spec(key));
+        let st = &goal.spec.st[0];
+        let birth = birth_of(st.id().unwrap(), &st.slot, &id("track", "t1")).unwrap();
+        let sort = json!({"kind":"key","relation":"credit"});
+        let bind: Bind = serde_json::from_value(
+            json!({"null":{"sort":sort,"birth":birth.to_hex()},"value":{"sort":sort,"text":"c-1"}}),
+        )
+        .unwrap();
+        let bindings = if bound { vec![bind] } else { vec![] };
+        let (first, last) = w.migrate(&goal, &intent_of(&goal, bindings, vec![]), &[]);
+        assert_eq!(first, last);
+        w.accept(last);
+        let done = w.supplied(last);
+        refuse(
+            &done,
+            "record",
+            |r| r["request"]["purpose"]["goal"]["st"][0]["item"] = json!("st:other"),
+            "finish_goal_differs_from_the_retained_goal",
+        );
+        if bound {
+            refuse(
+                &done,
+                "record",
+                |r| {
+                    r["request"]["purpose"]["goal"]["intent"]["bindings"][0]["value"]["text"] =
+                        json!("c-2")
+                },
+                "finish_spec_differs_from_the_retained_goal",
+            );
+        }
+    }
+}
+
+#[test]
+fn an_adoption_is_replayed_at_its_own_historical_base() {
+    let w = World::new("adopted");
+    let origin = w.publish(rows(&[("track", "t1", &[])]), "seed");
+    let goal = goal_of(
+        origin,
+        vec![],
+        credit_spec(json!({"kind":"skolem","prefix":"credit/"})),
+    );
+    let plain = intent_of(&goal, vec![], vec![]);
+    let observed = w.publish(rows(&[("track", "other", &[])]), "after-origin");
+    let Plot::Ready(plan) = fin(plot_with(
+        &w.root,
+        &goal,
+        observed,
+        &plain,
+        &[],
+        &mut meter(),
+        budget(),
+    )
+    .unwrap()) else {
+        panic!("the unbound goal is ready")
+    };
+    let log = &plan.migration.as_ref().unwrap().log;
+    let birth = log
+        .events
+        .iter()
+        .find_map(|e| match e {
+            MEvent::Fire { birth, .. } => Some(*birth),
+            _ => None,
+        })
+        .unwrap();
+    let doc = AdoptionDoc {
+        goal: plain.goal.clone(),
+        base: observed,
+        prior_bindings: vec![],
+        prior_adoptions: vec![],
+        log: doc_ref(log).unwrap(),
+        birth,
+        requested_value: "c-a".into(),
+    };
+    let intent = intent_of(&goal, vec![], vec![doc_ref(&doc).unwrap()]);
+    // HEAD moves on after the adoption was agreed.
+    w.publish(rows(&[("song", "s1", &[])]), "foreign");
+    let (_, last) = w.migrate(&goal, &intent, std::slice::from_ref(&doc));
+    w.accept(last);
+
+    let done = w.supplied(last);
+    refuse(
+        &done,
+        "history",
+        |h| {
+            h["snapshots"].as_array_mut().unwrap().remove(2);
+        },
+        "intent_pin_rows_not_supplied",
+    );
+    refuse(
+        &done,
+        "record",
+        |r| {
+            r["request"]["intent"]
+                .as_object_mut()
+                .unwrap()
+                .remove("adoption_docs");
+        },
+        "intent_adoption_document_missing",
+    );
+    refuse(
+        &done,
+        "record",
+        |r| {
+            let docs = r["request"]["intent"]["adoption_docs"]
+                .as_array_mut()
+                .unwrap();
+            let mut extra = docs[0].clone();
+            extra["requested_value"] = json!("c-b");
+            docs.push(extra);
+        },
+        "intent_adoption_document_unreferenced",
+    );
+    // A consistently re-addressed document must still replay.
+    for (field, value, reason) in [
+        (
+            "log",
+            json!({"format":"brix.world.chase-log@1","digest":"00".repeat(32)}),
+            "intent_adoption_log_does_not_replay",
+        ),
+        ("base", json!(origin), "intent_adoption_log_does_not_replay"),
+        (
+            "birth",
+            json!("00".repeat(32)),
+            "intent_adopted_class_did_not_fire",
+        ),
+        (
+            "goal",
+            json!({"format":"brix.world.migration-goal@1","digest":"00".repeat(32)}),
+            "intent_adoption_is_for_another_goal",
+        ),
+    ] {
+        refuse(
+            &done,
+            "record",
+            |r| {
+                let request = &mut r["request"];
+                let doc = &mut request["intent"]["adoption_docs"][0];
+                doc[field] = value.clone();
+                let address = object("brix.world.binding-adoption@1", doc).0;
+                request["purpose"]["goal"]["intent"]["adoptions"] = json!([address]);
+            },
+            reason,
+        );
+    }
+}
+
+/// A goal with no source rules has no classes, so nothing can reference a
+/// retained adoption document and none may be published with it.
+#[test]
+fn an_unreferenced_adoption_document_is_refused_without_source_rules() {
+    let (w, origin) = motif_world("stray", &[]);
+    let goal = goal_of(origin, vec![], rewire_spec(&[("draft-a", "final-a")]));
+    let intent = intent_of(&goal, vec![], vec![]);
+    let stray = AdoptionDoc {
+        goal: intent.goal.clone(),
+        base: origin,
+        prior_bindings: vec![],
+        prior_adoptions: vec![],
+        log: intent.goal.clone(),
+        birth: intent.goal.digest,
+        requested_value: "anything".into(),
+    };
+    let request = proof::preview_steps_with_intent(
+        &w.root,
+        origin,
+        vec![proof::StepDto::Rule(Rule {
+            left: Rows::new(),
+            interface: Rows::new(),
+            right: rows(&[("song", "s9", &[])]),
+        })],
+        "stray",
+        proof::Purpose::Continue {
+            goal: intent.goal.clone(),
+            bindings: vec![],
+            adoptions: vec![],
+        },
+        Some(Box::new(proof::RetainedIntent {
+            goal,
+            adoption_docs: vec![stray],
+        })),
+        budget(),
+    );
+    assert!(request.is_err(), "an unverified document was retained");
+}
+
+/// A plan's adoptions are replayed from the documents it retains, each at its
+/// own historical base and under the adoptions agreed before it.
+#[test]
+fn a_plan_with_chained_adoptions_is_verified_against_its_history() {
+    let w = World::new("planned");
+    let origin = w.publish(rows(&[("track", "t1", &[]), ("track", "t2", &[])]), "seed");
+    let goal = goal_of(
+        origin,
+        vec![],
+        credit_spec(json!({"kind":"skolem","prefix":"credit/"})),
+    );
+    w.publish(rows(&[("song", "s1", &[])]), "after-origin");
+    let first = w.adopt(&goal, &[], "c-a");
+    w.publish(rows(&[("song", "s2", &[])]), "between");
+    let second = w.adopt(&goal, std::slice::from_ref(&first), "c-b");
+    w.publish(rows(&[("song", "s3", &[])]), "foreign");
+    let docs = [first, second];
+    let intent = intent_of(&goal, vec![], refs_of(&docs));
+    let plan = w.plan(&goal, &intent, &docs);
+    let good = w.planned(&goal, &intent, &plan);
+    let verified = |inputs: &[(&'static str, &'static str, Value)]| {
+        let (answer, _) = oracle("verify_plan", inputs);
+        assert_eq!(result_of(&answer)["verified"], true, "{answer}");
+    };
+    verified(&good);
+
+    let edited = |input: &str, edit: &dyn Fn(&mut Value)| {
+        let mut bad = good.clone();
+        let body = &mut bad.iter_mut().find(|i| i.0 == input).unwrap().2;
+        let before = body.clone();
+        edit(body);
+        assert_ne!(*body, before, "the edit changed nothing");
+        bad
+    };
+    let refused = |inputs: &[(&'static str, &'static str, Value)], reason: &str| {
+        let (answer, _) = oracle("verify_plan", inputs);
+        assert_eq!(answer["status"], "refused", "{reason}: {answer}");
+        let detailed = json!({"refusal":reason,"detail":null});
+        let detailed = object("brix.oracle.refusal@1", &detailed).0;
+        assert!(
+            [refusal(reason), detailed].contains(&answer["witness"]),
+            "{reason}: {}",
+            why(&answer)
+        );
+    };
+    // The assignment may be spelled out, but only as documented.
+    let spelled = |value: &str| {
+        let of = |doc: &AdoptionDoc, value: &str| json!({"birth":doc.birth.to_hex(),"value":value,"adoption":doc_ref(doc).unwrap()});
+        json!([of(&docs[1], "c-b"), of(&docs[0], value)])
+    };
+    verified(&edited("intent", &|i| i["adoptions"] = spelled("c-a")));
+    refused(
+        &edited("intent", &|i| i["adoptions"] = spelled("c-z")),
+        "intent_adoptions_are_not_the_documented_ones",
+    );
+    // Without the world's history nothing can be replayed.
+    for missing in ["world", "history"] {
+        let mut bad = good.clone();
+        bad.retain(|i| i.0 != missing);
+        refused(&bad, "adoption_documents_cannot_be_checked");
+    }
+    refused(
+        &edited("history", &|h| {
+            h["snapshots"].as_array_mut().unwrap().remove(2);
+        }),
+        "intent_pin_rows_not_supplied",
+    );
+    refused(
+        &edited("history", &|h| {
+            h["revisions"][1]["timestamp"] = json!("altered")
+        }),
+        "history_does_not_reach_the_base",
+    );
+    // The plan must have been derived from the rows of the pins it names.
+    let extra = json!({"id":{"relation":"song","key":"never"},"fields":{}});
+    let push = |list: &mut Value| list.as_array_mut().unwrap().push(extra.clone());
+    refused(
+        &edited("plan_inputs", &|p| push(&mut p["now"])),
+        "parent_revision_mismatch",
+    );
+    for field in ["frame", "sources"] {
+        refused(
+            &edited("plan_inputs", &|p| match field {
+                "frame" => push(&mut p["frame"]),
+                _ => push(&mut p["sources"][0]["rows"]),
+            }),
+            "plan_rows_are_not_those_of_its_pins",
+        );
+    }
+    let retained = |edit: &dyn Fn(&mut Vec<Value>)| {
+        edited("plan", &|p| {
+            edit(p["migration"]["adoption_docs"].as_array_mut().unwrap())
+        })
+    };
+    refused(
+        &retained(&|docs| {
+            docs.pop();
+        }),
+        "intent_adoption_document_missing",
+    );
+    refused(
+        &retained(&|docs| docs.reverse()),
+        "intent_adoptions_not_canonical",
+    );
+    let address = |doc: &Value| object("brix.world.binding-adoption@1", doc).0;
+    let sorted = |docs: &mut Vec<Value>| {
+        docs.sort_by_key(|d| address(d)["digest"].as_str().unwrap().to_owned())
+    };
+    refused(
+        &retained(&|docs| {
+            let mut stray = docs[0].clone();
+            stray["requested_value"] = json!("c-stray");
+            docs.push(stray);
+            sorted(docs);
+        }),
+        "intent_adoption_document_unreferenced",
+    );
+    // A document readdressed everywhere it is named must still replay.
+    let last = json!(docs[1]);
+    for (field, value, reason) in [
+        (
+            "log",
+            json!({"format":"brix.world.chase-log@1","digest":"00".repeat(32)}),
+            "intent_adoption_log_does_not_replay",
+        ),
+        // Its predecessor would then have been agreed later than itself.
+        (
+            "base",
+            json!(origin),
+            "intent_adoption_base_outside_goal_history",
+        ),
+        (
+            "birth",
+            json!(docs[0].birth.to_hex()),
+            "intent_adopted_class_did_not_fire",
+        ),
+    ] {
+        let mut forged = last.clone();
+        forged[field] = value;
+        let mut all = vec![json!(docs[0]), forged];
+        sorted(&mut all);
+        let refs: Vec<_> = all.iter().map(address).collect();
+        let mut bad = edited("plan", &|p| {
+            p["migration"]["adoption_docs"] = json!(all);
+            p["adoptions"] = json!(refs);
+        });
+        let named = &mut bad.iter_mut().find(|i| i.0 == "intent").unwrap().2;
+        named["adoption_refs"] = json!(refs);
+        refused(&bad, reason);
+    }
+
+    // The same assignment, published and verified as a record.
+    let (_, done) = w.migrate(&goal, &intent, &docs);
+    w.accept(done);
+}
+
+/// The Studio motif replacement under its own policy: a finite decision and two
+/// quantified formulas authorize the removals, and a fourth gate guards the
+/// result. Every published record must be verified, one kind of evidence
+/// beside the other. Unit search is exhaustive, so two uses are enough.
+#[test]
+fn the_studio_motif_replacement_is_verified_record_by_record() {
+    const RETIRE: &str = "input status: Str\n\
+        input uses: Int\n\
+        propose allow() priority 1 when status == \"draft\" && uses == 0 = true\n\
+        propose deny() priority 2 when true = false\n\
+        commit c from (allow, deny)\n";
+    let relation = |attributes: Value, arrows: Value| json!({"key_field":"id","attributes":attributes,"arrows":arrows});
+    let relations = json!({
+        "motif": relation(json!({"status":"str"}), json!({})),
+        "song": relation(json!({}), json!({})),
+        "use": relation(json!({}), json!({"motif":"motif","song":"song"})),
+        "cons": relation(json!({}), json!({"from":"motif","into":"motif"})),
+    });
+    // No use still points at the motif that `other` names.
+    let unused = |other: Value| {
+        json!({"kind":"kernel_holds",
+            "limits":{"nodes":4096,"extent_rows":256,"bytes":65536,"steps":100000,"depth":64},
+            "prop":{"kind":"for_all","var":"u","scope":{"kind":"all","relation":"use"},"body":{"kind":"cmp","op":"ne",
+                "lhs":{"kind":"field","var":{"kind":"bound","name":"u"},"arrows":["motif"],"field":"id"},"rhs":other}}})
+    };
+    let subject = |arrows: Value| json!({"kind":"field","var":{"kind":"subject"},"arrows":arrows,"field":"id"});
+    let removal = |relation: &str| json!({"kind":"row","relation":relation,"change":"remove"});
+    let profile = brix_kb::world::transition_preview::proof_gate::decision::profile_ref();
+    let gates = json!({
+        "retire_only_unreferenced_drafts":{"on":removal("motif"),"role":"authorization","requirement":{
+            "kind":"decision_allows","source":RETIRE,"profile":profile,"inputs":{
+                "status":{"ty":"str","read":{"kind":"subject","field":"status"}},
+                "uses":{"ty":"int","read":{"kind":"incoming_count","relation":"use","arrow":"motif"}}}}},
+        "retire_motif_empty_incoming":{"on":removal("motif"),"role":"authorization","requirement":unused(subject(json!([])))},
+        "directive_removal_guard":{"on":removal("cons"),"role":"authorization","requirement":unused(subject(json!(["from"])))},
+        "successor_guard":{"on":{"kind":"finish_integrity"},"role":"integrity","requirement":unused(json!({"kind":"lit","value":{"kind":"str","value":"draft"}}))},
+    });
+    let w = World::managed("studio", relations, gates);
+    let origin = w.publish(
+        rows(&[
+            ("motif", "draft", &[("status", "draft")]),
+            ("motif", "final", &[("status", "canonical")]),
+            ("cons", "c1", &[("from", "draft"), ("into", "final")]),
+            ("song", "s1", &[]),
+            ("use", "u1", &[("motif", "draft"), ("song", "s1")]),
+        ]),
+        "seed",
+    );
+    // A use that arrives after the goal's origin joins through its own pin.
+    let late = w.publish(
+        rows(&[("use", "u2", &[("motif", "draft"), ("song", "s1")])]),
+        "late-use",
+    );
+    let goal = goal_of(
+        origin,
+        vec![late],
+        json!({
+            "rewires":[{"victim":row("motif","draft"),"into":row("motif","final")}],
+            "retire":[{"relation":"cons","arrow":"from","victim":row("motif","draft")}],
+        }),
+    );
+    let (first, last) = w.migrate(&goal, &intent_of(&goal, vec![], vec![]), &[]);
+    assert_eq!(last, first + 1, "the removals wait for the replaced uses");
+    w.accept(first);
+    w.accept(last);
+
+    let done = w.supplied(last);
+    let mut kinds = std::collections::BTreeMap::new();
+    let mut count = |value: &Value| {
+        let kind = value["evidence"]["kind"].as_str().unwrap().to_owned();
+        *kinds.entry(kind).or_insert(0) += 1;
+    };
+    visit(&done[0].2, &mut count);
+    assert_eq!(kinds.keys().collect::<Vec<_>>(), ["decision", "kernel"]);
+    // The first unit's parent still has uses of the draft, so its rows cannot
+    // support the decision to retire it.
+    refuse(
+        &done,
+        "parent",
+        |p| *p = rows_json(&w.rows_at(first - 1)),
+        "parent_revision_mismatch",
+    );
+}
+
+fn visit(value: &Value, report: &mut impl FnMut(&Value)) {
+    match value {
+        Value::Object(fields) => {
+            if fields.contains_key("evidence") {
+                report(value);
+            }
+            fields.values().for_each(|v| visit(v, report));
+        }
+        Value::Array(items) => items.iter().for_each(|v| visit(v, report)),
+        _ => {}
+    }
+}

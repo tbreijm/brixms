@@ -529,3 +529,248 @@ fn check_guarded_plans(
     let (answer, _) = call("plot", &goal, None, 5);
     assert_eq!(answer["status"], "unfinished", "{answer}");
 }
+
+/// A goal's fresh key names the revision it is created at. A plan can create
+/// one only in its first unit: the revision a later unit starts from does not
+/// exist yet, so no schedule may rely on it (AR-14).
+#[test]
+fn a_fresh_key_is_planned_only_at_the_published_parent() {
+    use brix_kb::world::categorical::execute::{plot, Plot};
+    use brix_kb::world::categorical::migrate_chase::birth_of;
+    use brix_kb::world::categorical::plot::Goal;
+    let key = |relation: &str, text: &str| json!({"kind":"const","value":{"sort":{"kind":"key","relation":relation},"text":text}});
+    let template: tc::Template = serde_json::from_value(json!({
+        "left":{"vars":{"k":{"kind":"key","relation":"A"}},"rows":{"r":{"relation":"A","key":{"kind":"var","value":"k"},"fields":{}}},"tests":[]},
+        "keep":["r"],"set_attrs":{},"add":{"new":{"relation":"B","key":{"kind":"fresh","slot":"new-key"},"fields":{"of":{"kind":"var","value":"k"}}}},"preserved_alias_groups":[]})).unwrap();
+    let binding: tc::Match = serde_json::from_value(
+        json!({"rows":{"r":{"relation":"A","key":key("A","a")}},"bindings":{"k":key("A","a")}}),
+    )
+    .unwrap();
+    let limits = json!({"nodes":64,"extent_rows":100,"bytes":65536,"steps":100000,"depth":16});
+    let mut actions = Vec::new();
+    for rel in ["A", "B", "C"] {
+        for change in ["add", "remove", "update"] {
+            let adds = (rel, change) == ("B", "add");
+            let guard = json!({"template":tc::doc_ref(&template).unwrap(),"query":{"mode":"monic","require":"unique","seed":{}},"selection":{"kind":"unique"}});
+            actions.push(json!({"on":{"relation":rel,"change":change},"grant":{"kind":"schema_permit","name":"open"},"authorization":if adds {json!(["opened"])} else {json!([])},"integrity":[],"successors":[],"selection_guard":if adds {guard} else {Value::Null}}));
+        }
+    }
+    let plain = json!({"key_field":"id","attributes":{},"arrows":{}});
+    let doc = json!({"format":"brix.world.transition-schema@2","body":{"catalogue":{"relations":{"A":{"key_field":"id","attributes":{"status":"str"},"arrows":{}},"B":{"key_field":"id","attributes":{},"arrows":{"of":"A"}},"C":plain},"equations":[]},
+        "policy":{"actions":actions,"immutable_fields":[],"denials":[],"gates":{"opened":{"on":{"kind":"row","relation":"B","change":"add"},"role":"authorization","requirement":{"kind":"kernel_holds","limits":limits,
+            "prop":{"kind":"cmp","op":"eq","lhs":{"kind":"fixed","row":{"relation":"A","key":"a"},"field":"status"},"rhs":{"kind":"lit","value":{"kind":"str","value":"open"}}}}}}},
+        "profile":tc::doc_ref(&tc::ReplayProfile::BETA1).unwrap()}});
+    let policy: tp::Schema2 =
+        tc::decode_doc_admit(&serde_json::to_vec(&doc).unwrap(), &tc::WireLimits::V1).unwrap();
+    let Run::Finished(admitted) =
+        tp::admit_schema2(&policy, |_| Some(template.clone()), &mut meter()).unwrap()
+    else {
+        panic!("admission exhausted")
+    };
+    let id = |relation: &str, key: &str| RowId {
+        relation: relation.into(),
+        key: key.into(),
+    };
+    let a = |status: &str| Rows::from([(id("A", "a"), [("status".into(), status.into())].into())]);
+
+    // Rows `now`, a goal over them and what the two planners make of it.
+    struct Case {
+        root: std::path::PathBuf,
+        base: tc::Pin,
+        now: Rows,
+    }
+    impl Drop for Case {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+    // Replace the published A row, if any, by `now`.
+    let publish = |case: &mut Case, name: &str, now: Rows| {
+        let shared: Rows = case
+            .now
+            .keys()
+            .map(|id| (id.clone(), Default::default()))
+            .collect();
+        let part = |rows: &Rows| rows_json(rows)["rows"].clone();
+        let step: proof::StepDto = serde_json::from_value(
+            json!({"form":"rule2","rule":{"left":part(&case.now),"interface":part(&shared),"right":part(&now)}}),
+        )
+        .unwrap();
+        let request = proof::preview_steps(
+            &case.root,
+            case.base,
+            vec![step],
+            name,
+            proof::Purpose::Direct,
+            budget(),
+        )
+        .unwrap();
+        case.base = proof::apply_unit(&case.root, &request, budget())
+            .unwrap()
+            .child;
+        case.now = now;
+    };
+    let seeded = |name: &str, status: &str| {
+        let root = std::env::temp_dir().join(format!("brix-oracle-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let base = proof::init(&root, name, admitted.policy()).unwrap();
+        let mut case = Case {
+            root,
+            base,
+            now: Rows::new(),
+        };
+        publish(&mut case, "seed", a(status));
+        case
+    };
+    // `also` names a further row of C; `revise` opens the A row.
+    let goal_for = |case: &Case, revise: bool, also: Option<&str>| {
+        let rule = |name: &str, head: &str, fields: Value| json!({"name":name,"source_relation":"A","head_relation":head,"slot":"s","key":{"kind":"operator"},"fields":fields});
+        let mut st = vec![rule("make-b", "B", json!({"of":{"kind":"source_key"}}))];
+        let fresh = tc::template_fresh_key(&tc::FreshKeyPreimage {
+            base: case.base,
+            binding: binding.clone(),
+            relation: "B".into(),
+            slot: "new-key".into(),
+            template: tc::doc_digest(&template).unwrap(),
+        })
+        .unwrap();
+        let mut keys = vec![("B", fresh)];
+        if let Some(c) = also {
+            st.push(rule("make-c", "C", json!({})));
+            keys.push(("C", c.to_owned()));
+        }
+        let mut spec = json!({"rewires":[],"st":st});
+        if revise {
+            spec["revise"] = json!([{"row":id("A","a"),"set":{"status":"open"}}]);
+        }
+        let goal = Goal {
+            origin: case.base,
+            dest_origin: case.base,
+            enrolled: vec![],
+            spec_ref: None,
+            spec: serde_json::from_value(spec).unwrap(),
+        };
+        let mut binds: Vec<tc::Bind> = goal.spec.st.iter().zip(&keys).map(|(st, (relation, text))| {
+            let sort = json!({"kind":"key","relation":relation});
+            let birth = birth_of(st.id().unwrap(), &st.slot, &id("A", "a")).unwrap();
+            serde_json::from_value(json!({"null":{"sort":sort,"birth":birth.to_hex()},"value":{"sort":sort,"text":text}})).unwrap()
+        }).collect();
+        binds.sort_by_key(|b| serde_json::to_string(b).unwrap());
+        (goal, binds)
+    };
+    let ask = |case: &Case, goal: &Goal, binds: &[tc::Bind], plan: Option<Value>| {
+        oracle_ops_support::note_root(&case.root);
+        let array = rows_json(&case.now)["rows"].clone();
+        let template_doc: Value =
+            serde_json::from_slice(&tc::encode_doc(&template).unwrap()).unwrap();
+        let mut inputs = vec![
+            ("goal", "brix.world.migration-goal@1", json!(goal)),
+            (
+                "intent",
+                "brix.oracle.intent@1",
+                json!({"bindings":binds,"adoption_refs":[],"adoptions":[],"target":case.base}),
+            ),
+            (
+                "schema",
+                "brix.oracle.schema@1",
+                doc["body"]["catalogue"].clone(),
+            ),
+            (
+                "plan_inputs",
+                "brix.oracle.plan@1",
+                json!({"sources":[{"seq":case.base.revision_seq,"rows":array}],"frame":array,"now":array,"gates":[]}),
+            ),
+            (
+                "policy",
+                "brix.world.transition-schema@2",
+                doc["body"].clone(),
+            ),
+            (
+                "template",
+                "brix.world.template@1",
+                template_doc["body"].clone(),
+            ),
+            (
+                "profile",
+                "brix.world.replay-profile@1",
+                json!(tc::ReplayProfile::BETA1),
+            ),
+        ];
+        let op = if let Some(plan) = plan {
+            inputs.push(("plan", "brix.world.migration-plan@1", plan));
+            "verify_plan"
+        } else {
+            "plot"
+        };
+        oracle_with_limits(op, &inputs, json!({"work":u64::MAX,"firings":1000})).0
+    };
+    let planned = |case: &Case, goal: &Goal, binds: &[tc::Bind]| match plot(
+        &case.root,
+        goal,
+        case.base,
+        binds,
+        &mut meter(),
+        budget(),
+    )
+    .unwrap()
+    {
+        Run::Finished(plot) => plot,
+        Run::Unfinished(stop) => panic!("production stopped: {stop:?}"),
+    };
+    let agreed = |case: &Case, goal: &Goal, binds: &[tc::Bind]| {
+        let plan = match planned(case, goal, binds) {
+            Plot::Ready(plan) => plan,
+            other => panic!("production has no plan: {other:?}"),
+        };
+        let plan = json!(plan);
+        let result = result_of(&ask(case, goal, binds, None));
+        assert_eq!(result["outcome"], "ready", "{result}");
+        for part in ["steps", "edges", "units"] {
+            assert_eq!(result[part], plan[part], "{part}");
+        }
+        let answer = ask(case, goal, binds, Some(plan.clone()));
+        assert_eq!(result_of(&answer)["verified"], true, "{answer}");
+        plan
+    };
+
+    // The gate reads the unit's parent, so the A row must open first, and the
+    // new row would then need the revision that publication will produce.
+    let mut case = seeded("future-parent", "closed");
+    let (goal, binds) = goal_for(&case, true, None);
+    let production = planned(&case, &goal, &binds);
+    assert!(matches!(production, Plot::Blocked { .. }), "{production:?}");
+    let answer = ask(&case, &goal, &binds, None);
+    assert_eq!(result_of(&answer)["outcome"], "blocked", "{answer}");
+
+    // Once that revision exists, the row can be planned with its real key.
+    publish(&mut case, "open", a("open"));
+    let (goal, binds) = goal_for(&case, false, None);
+    let plan = agreed(&case, &goal, &binds);
+    assert_eq!(plan["units"].as_array().unwrap().len(), 1);
+
+    // A schedule that creates the fresh row second is tried first when the
+    // other step sorts before it. Rejecting it must not end the search.
+    let case = seeded("fresh-first", "open");
+    let mut orders = std::collections::BTreeSet::new();
+    for n in 0..16 {
+        let (goal, binds) = goal_for(&case, false, Some(&format!("c{n}")));
+        let plan = agreed(&case, &goal, &binds);
+        let units = plan["units"].as_array().unwrap();
+        assert_eq!(units.len(), 2);
+        let first = plan["steps"].as_array().unwrap();
+        let fresh = first
+            .iter()
+            .position(|s| s["body"].to_string().contains(r#""relation":"B""#))
+            .unwrap();
+        assert_eq!(units[0]["steps"], json!([first[fresh]["id"]]));
+        orders.insert(fresh);
+        let mut swapped = plan.clone();
+        swapped["units"].as_array_mut().unwrap().reverse();
+        let answer = ask(&case, &goal, &binds, Some(swapped));
+        assert_eq!(answer["status"], "refused", "{answer}");
+        if orders.len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(orders.len(), 2, "both step orders must be exercised");
+}

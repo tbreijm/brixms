@@ -6,7 +6,7 @@ use super::{keys_exact, text, unhex};
 use crate::dpo::GRows;
 use crate::json::{OErr, J};
 use crate::matcher::Work;
-use crate::model::{digest, hex, Digest32, Pin};
+use crate::model::{digest, Digest32, Pin};
 use crate::policy::Schema2;
 use brix_canon::{CanonWriter, Digest, Domain};
 use std::collections::BTreeMap;
@@ -104,16 +104,20 @@ fn charge(work: &mut Work, units: usize) -> Result<(), OErr> {
         .ok_or_else(|| OErr::new(AT, "work"))
 }
 
+/// Check a revision against its pin. With `rows`, the relation roots and counts
+/// are rebuilt. Without them only the revision's own commitment is checked,
+/// which is enough to follow the chain to its predecessor.
 pub(super) fn check(
     pin: &Pin,
     revision: Option<&J>,
-    rows: &GRows,
+    rows: Option<&GRows>,
     schema: &Schema2,
     work: &mut Work,
 ) -> Result<bool, OErr> {
-    charge(work, 1 + rows.len())?;
+    charge(work, 1 + rows.map_or(0, GRows::len))?;
+    let empty = rows.is_none_or(GRows::is_empty);
     if pin.revision_seq == 0 && revision.is_none() {
-        return Ok(rows.is_empty() && genesis(pin));
+        return Ok(empty && genesis(pin));
     }
     let Some(rev) = revision else {
         return Ok(false);
@@ -173,7 +177,7 @@ pub(super) fn check(
         return Ok(false);
     };
     if seq == 0 {
-        return Ok(rows.is_empty()
+        return Ok(empty
             && genesis(pin)
             && timestamp == "genesis"
             && key == "genesis"
@@ -198,7 +202,7 @@ pub(super) fn check(
         w.write_bytes(&digest(get(field), AT)?);
     }
     let mut by_relation: BTreeMap<&str, Vec<Entry>> = BTreeMap::new();
-    for ((name, key), fields) in rows {
+    for ((name, key), fields) in rows.into_iter().flatten() {
         let Some(rel) = relations.get(name) else {
             return Ok(false);
         };
@@ -217,15 +221,23 @@ pub(super) fn check(
     for name in relations.keys() {
         let mut entries = by_relation.remove(name.as_str()).unwrap_or_default();
         entries.sort_unstable_by(|a, b| (&a.path, &a.key).cmp(&(&b.path, &b.key)));
-        let hash = root(&entries, 0);
-        if get("relation_roots").get(name) != Some(&J::s(&hex(hash.as_bytes())))
-            || get("relation_cardinalities").get(name) != Some(&J::Int(entries.len() as i128))
+        let (Some(claimed), Some(J::Int(count))) = (
+            get("relation_roots").get(name),
+            get("relation_cardinalities").get(name),
+        ) else {
+            return Ok(false);
+        };
+        let (claimed, Ok(count)) = (digest(claimed, AT)?, u64::try_from(*count)) else {
+            return Ok(false);
+        };
+        if rows.is_some()
+            && (&claimed != root(&entries, 0).as_bytes() || count != entries.len() as u64)
         {
             return Ok(false);
         }
         w.write_ident(name);
-        w.write_bytes(hash.as_bytes());
-        w.write_uint(entries.len() as u64);
+        w.write_bytes(&claimed);
+        w.write_uint(count);
     }
     w.write_uint(0); // no indexes
     w.write_uint(0); // no decision root

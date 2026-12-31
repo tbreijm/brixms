@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "selection.rs"]
 mod selection;
+pub(crate) use selection::UnitParent;
 
 pub struct Admitted {
     pub(crate) schema: Schema2,

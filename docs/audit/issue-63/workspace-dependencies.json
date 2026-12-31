@@ -27,7 +27,15 @@
     "brix-csets-oracle": [
       "blake3",
       "brix-canon",
+      "brix-elaborate",
+      "brix-kernel",
+      "brix-lower",
+      "brix-semantic",
+      "brix-syntax",
       "indexmap",
+      "libc",
+      "soc-core",
+      "soc-regimes",
       "unicode-normalization"
     ],
     "brix-elaborate": [
@@ -140,6 +148,14 @@
     {
       "from": "brix-csets-oracle",
       "to": "brix-canon"
+    },
+    {
+      "from": "brix-csets-oracle",
+      "to": "brix-lower"
+    },
+    {
+      "from": "brix-csets-oracle",
+      "to": "brix-syntax"
     },
     {
       "from": "brix-elaborate",

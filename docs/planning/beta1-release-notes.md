@@ -11,6 +11,9 @@ This branch is for qualification. No Beta 1 release has been approved.
 - Authorization formulas respect nested variable bindings when identifying credential relations. Reusing a variable name inside a quantifier no longer marks the outer relation as a credential.
 - Plans retain gate obligations for individual steps, the net change and the final integrity check. An empty gate list is omitted to preserve the existing encoding. Enrolled sources with obligations have their own replayable chase logs.
 - Impact analysis charges the caller's work budget for each gate, guard and denial registered, as well as for evaluating standing claims. The Rust function `resolve_projection_inventory` now takes a mutable meter and returns `Result<Run<(Inventory, Inventory)>, DepError>`. Exhaustion returns an unfinished run. A state-only authorization claim reports whether a pin meets a parent precondition. A finish claim reports whether the pin meets that integrity requirement. Neither conveys authority to publish. Row-triggered gates and template guards require an edge.
+- A migration goal that declares its replacements out of order now replays. Earlier candidates published such a goal, then refused their own record. Production derives the finish requirement in canonical order.
+- Production refuses an adoption document that no adoption names, including when the goal has no source rules.
+- Lowering a program now works out each operator's field types once. The time was quadratic in program size. A studio program with 3,436 operators lowers in about 18 ms instead of 3.3 s in a release build. The result is unchanged.
 - Use native dates for chronological comparisons. Finite decisions still lack string ordering. The compiler rejects `<` on strings, and `<=`, `>` and `>=` can fault at runtime.
 - The Rust workspace uses `0.1.0-beta.1` and the Python package uses `0.1.0b1`. The current runtime retains support for alpha.12 execution profiles.
 
@@ -21,18 +24,28 @@ For a proof transition record, the oracle's `record` operation requires the reco
 - The required `world` input uses `brix.oracle.world@1`. Its body contains `world_id` and `program_hex`, the lowercase hex of the exact retained `transition-proof-policy.json` bytes. The oracle compares the embedded Schema2 and reconstructs the manifest.
 - After genesis, supply `revision` as `brix.oracle.revision@1` with the body from `revisions/<base revision number>.json`. The oracle rebuilds relation roots and counts from the rows and checks the revision digest. At genesis it checks the empty state and genesis digest. If fixture roots are listed, they must include the base.
 
-A successful answer reports `manifest_checked` and `parent_checked`. The caller must establish trust in the base independently. Verification covers one transition and does not establish the entire history.
+A successful answer reports `manifest_checked` and `parent_checked`. The caller must establish trust in the base independently. Verification covers one transition. It does not judge how earlier revisions were published.
 
 The oracle replays direct steps and credential issuance. It reproduces guarded `Unique`, `Explicit` and `ForEach` expansions, including fresh keys, referenced rows and declared preserved aliases. It compares the ordered rules and intermediate results.
 
-- For direct and finish requests without retained intent, the verifier reconstructs row, every-unit and final integrity reports for literal true and supported scalar comparisons. The request digest binds the declared order of the finish constraints and final goal. It checks the request, subject, snapshot, read footprint, proof term and certificate. Integers, strings and native dates support all six comparisons. Booleans support equality and inequality. The verifier requires a proof budget of at least eight steps, one node and one level of depth.
+- The verifier reconstructs row, every-unit and final integrity reports. The request digest binds the declared order of the finish constraints and final goal. It checks the request, subject, snapshot, read footprint, evidence and certificate.
+- Formula gates may combine comparisons, conjunction, disjunction, implication and both quantifiers. The verifier evaluates the formula, builds the canonical proof term and applies the policy's own limits for nodes, extent rows, steps and depth. Integers, strings and native dates support all six comparisons. Booleans support equality and inequality.
+- For finite decision gates, the verifier runs the program itself, then passes the retained audit bundle to the public bundle checker. The bundle must settle the proposal that the verifier computed. A genuine bundle for another proposal is refused.
 - Finish checks cover dependencies, denials and equalities in both the read-only specification and the final goal. Each final goal constraint body or head must have 1 to 32 atoms. The verifier infers variable types from the catalogue and rejects a variable used as both a key and a string. It also checks revisions, frames, presence, absence and keyed or existential source-to-target witnesses.
+
+### Migration history and retained intent
+
+A migration record retains its goal and any adoption documents. Supply `history` as `brix.oracle.history@1` to verify them. Its `revisions` list holds the body of every ancestor needed, contiguous and ending just below the base. Its `snapshots` list holds `{seq, rows}` for each pin the goal or an adoption reads. The oracle follows the digest chain back from the base and rebuilds the relation roots of each snapshot. A successful answer reports `intent_checked`.
+
+The oracle derives the finish requirement and final obligations from the retained goal. It refuses a request that omits or changes any of them. It replays each adoption at its own base under the adoptions agreed before it, and the adopted class must have fired there.
+
+`verify_plan` accepts plans that rely on adoptions when given `policy`, `world`, `revision` and `history`. The `now`, `frame` and source rows must be those of the pins that the plan names. `plot` still requires every document an adoption refers to as an object in the fixture.
 
 ### Selection guards in plans
 
 With Schema2, both `plot` and `verify_plan` expand each triggered `Unique`, `Explicit` or `ForEach` guard on the unit parent. Each unit must match the complete ordered expansion, including unchanged fields and referenced rows. A guard may apply to an intermediate step even when its effect disappears from the net change.
 
-Fresh keys depend on the exact revision digest. The planner uses the supplied intent target for the first unit. If a later guard requires a fresh key, verification stops because the simulated parent has no independently reconstructed revision digest.
+A fresh key names the exact revision it is created at. The planner uses the supplied intent target for the first unit. The revision that a later unit starts from does not exist yet, so a schedule that creates a fresh key there is rejected and the search continues. If no other schedule works, the plan is blocked. Publish the earlier units, then plan again from the new revision. Production follows the same rule.
 
 ### Decision gates in plans
 
@@ -40,13 +53,18 @@ The independent planner uses the finite decision source and input bindings for `
 
 Supported programs have one commit pool containing all proposals, distinct priorities and Boolean results. Guards can use Boolean inputs, literals, equality or inequality against string, nonnegative integer or Boolean literals, and conjunctions. The verifier accepts up to 2,048 tokens per program, 64 proposals and 32 tests per guard. It rejects comments and string escapes.
 
-The oracle checks the profile and resolves fixed fields, subject fields, paths and incoming counts against the appropriate snapshot. Unsupported programs are refused.
+The oracle checks the profile and resolves fixed fields, subject fields, paths and incoming counts against the appropriate snapshot. Unsupported programs are refused. The same limits apply to decision evidence in records, where native date inputs are also refused.
 
 ## Release decision
 
-**No-go.** Keep Beta 1 on `beta1/release-closure` pending independent verification of the remaining evidence.
+Pending the full gate on this candidate. The four evidence gaps listed in the previous candidate are closed: retained migration intent, compound and quantified formulas, finite decision bundles, and fresh keys in later planned units.
 
-- The record verifier still refuses retained migration intent, compound or quantified formula evidence and finite decision audit bundles. Migration verification needs to establish the source history and any adoptions.
-- The independent planner cannot derive fresh keys for later simulated units. Its decision evaluation establishes schedule feasibility only. Publication requires independent verification of the settlement receipt and audit bundle.
+These limits remain. Each one produces a refusal or a blocked plan, never an unchecked acceptance.
+
+- Decision programs outside the supported subset cannot be verified independently.
+- A goal that names the trace refutation profile cannot be verified independently.
+- The planner blocks a removal when the same migration updates one of the rows it depends on.
+- The verifier needs the Schema2 document that a world was initialized with. It cannot verify records from a proof policy built without one.
+- The planner tries every ordering of a migration's steps and accepts at most 10. Replacing a motif takes two steps for each use, one for the motif and one for its directive, so four uses is the maximum. Planning time rises steeply as the count approaches the limit. A larger migration is blocked with a named reason.
 
 The GPU changes and integration-test reorganization on the main checkout are outside this candidate.

@@ -829,15 +829,17 @@ fn read_inputs(
     }
     let mut resolved = Vec::new();
     let mut migration = None;
+    // Checked for every goal: a document nothing references is never verified,
+    // so it must not be retained beside one that has no source rules either.
+    if reachable_docs(assign.adoptions, assign.docs) != assign.docs.len() {
+        return refused("unreferenced adoption document");
+    }
     if goal.spec.st.is_empty() {
         reject_bindings(assign.bindings)?;
         if !assign.adoptions.is_empty() {
             return refused("adoption names a null class this goal does not have");
         }
     } else {
-        if reachable_docs(assign.adoptions, assign.docs) != assign.docs.len() {
-            return refused("unreferenced adoption document");
-        }
         resolved = finished!(resolve_adoptions(
             ctx,
             goal,
@@ -948,6 +950,11 @@ fn build_finish_spec(ctx: &Ctx, goal: &Goal, inputs: &Inputs) -> Result<ReadOnly
     let cat = ctx.store.catalogue();
     let mut target = Vec::new();
     let mut denials = Vec::new();
+    // Spec lists are sets, and the retained goal stores them sorted. Deriving
+    // in declaration order would give the publisher a spec that its own
+    // replay, which decodes the stored goal, could not reproduce.
+    let rewires: BTreeSet<_> = goal.spec.rewires.iter().collect();
+    let revise: BTreeSet<_> = goal.spec.revise.iter().collect();
     for ob in &inputs.obligations {
         for into in &ob.intos {
             let Some(into_fields) = inputs.now.get(into) else {
@@ -963,7 +970,7 @@ fn build_finish_spec(ctx: &Ctx, goal: &Goal, inputs: &Inputs) -> Result<ReadOnly
             });
         }
     }
-    for rewire in &goal.spec.rewires {
+    for rewire in rewires {
         denials.push(one_row(
             "victim",
             const_atom(cat, &rewire.victim, &Default::default())?,
@@ -1003,7 +1010,7 @@ fn build_finish_spec(ctx: &Ctx, goal: &Goal, inputs: &Inputs) -> Result<ReadOnly
             const_atom(cat, &row, &Default::default())?,
         ));
     }
-    for rev in &goal.spec.revise {
+    for rev in &revise {
         // A revised row, wherever it stands, holds every revised attribute: the
         // finish spec itself carries the revision, so a request that reaches a
         // different value fails the read-only check even when its caller omits
@@ -1014,7 +1021,7 @@ fn build_finish_spec(ctx: &Ctx, goal: &Goal, inputs: &Inputs) -> Result<ReadOnly
             exists: Default::default(),
         });
     }
-    for rev in &goal.spec.revise {
+    for rev in &revise {
         // The old value of every revised attribute must be gone from the row.
         let Some(original) = inputs.frame.get(&rev.row) else {
             return Err(ExecError::Refused("revised row is absent".into()));

@@ -1,17 +1,23 @@
 //! Independently replay steps, selection guards and supported finish and
-//! formula-gate checks. The fixture binds policy and parent rows to the base.
+//! formula-gate checks. The fixture binds policy, parent rows and ancestors to
+//! the base, and a retained migration intent is re-derived from them.
 //! Unsupported gate formulae and decision evidence are refused.
 
+mod decision;
 mod finish;
 mod gates;
+mod ground;
+mod intent;
+mod wire;
+
+pub(crate) use intent::{planned_adoptions, Meters, Past};
 
 use brix_canon::{CanonWriter, Domain};
 
 use crate::dpo::{apply, GRows};
 use crate::json::{OErr, J};
-use crate::matcher::Work;
 use crate::model::{dec_rule2, Rule2};
-use crate::policy::{Admitted, Change, Schema2};
+use crate::policy::{Admitted, Change, Schema2, UnitParent};
 
 type Id = (String, String);
 
@@ -79,11 +85,12 @@ fn keys(j: &J, required: &[&str], optional: &[&str]) -> bool {
 
 /// `Ok(Ok(summary))` is a record the oracle independently accepts;
 /// `Ok(Err(why))` names the first semantic discrepancy.
-pub fn verify(
+pub(crate) fn verify(
     record: &J,
     admitted: &Admitted,
     parent: &GRows,
-    work: &mut Work,
+    past: &Past,
+    meters: &mut Meters,
     row_limit: u64,
     program_digest: crate::model::Digest32,
 ) -> Result<Result<J, String>, OErr> {
@@ -145,11 +152,36 @@ pub fn verify(
             false
         }
         Some("finish") if !issuing => true,
+        Some("continue")
+            if !issuing
+                && keys(purpose, &["kind", "goal", "bindings", "adoptions"], &[])
+                && matches!(finish_report, J::Null) =>
+        {
+            false
+        }
         _ => return refuse("record_purpose_unsupported_or_invalid"),
     };
-    if request.get("intent").is_some() {
-        return refuse("retained_intent_not_yet_supported");
+    // A Continue always retains its goal. A finish does exactly when it names
+    // one, and a direct unit never does.
+    let names_goal = match text(purpose.get("kind")) {
+        Some("continue") => true,
+        Some("finish") => purpose
+            .get("goal")
+            .is_some_and(|g| g.get("intent").is_some()),
+        _ => false,
+    };
+    let pin = crate::model::dec_pin(base, "$.record.base")?;
+    match (names_goal, request.get("intent")) {
+        (false, None) => {}
+        (true, Some(retained)) => {
+            if let Err(why) = intent::check(purpose, retained, policy, &pin, past, meters)? {
+                return Ok(Err(why));
+            }
+        }
+        (true, None) => return refuse("named_goal_is_not_retained"),
+        (false, Some(_)) => return refuse("retained_goal_is_not_named"),
     }
+    let work = &mut *meters.work;
 
     // Re-stage every step with the oracle's own checked application.
     let mut results: Vec<GRows> = Vec::new();
@@ -207,8 +239,12 @@ pub fn verify(
     }
     let last = results.last().expect("non-empty");
     let net = changes(parent, last);
-    let pin = crate::model::dec_pin(base, "$.record.base")?;
-    if !admitted.check_ordered_unit((parent, &results, &rules), Some(&pin), issuing, work)? {
+    if !admitted.check_ordered_unit(
+        (parent, &results, &rules),
+        UnitParent::Pinned(&pin),
+        issuing,
+        work,
+    )? {
         return refuse("unit_policy_denied");
     }
     let Some(parent_digest) = logical_digest(parent, policy) else {
@@ -331,6 +367,7 @@ pub fn verify(
         ("scope", J::s("relative_to_supplied_base")),
         ("steps", J::Int(steps.len() as i128)),
         ("sites", J::Int(sites.len() as i128)),
+        ("intent_checked", J::Bool(names_goal)),
     ])))
 }
 
@@ -338,6 +375,7 @@ pub fn verify(
 mod tests {
     use super::*;
     use crate::json::{parse, Limits};
+    use crate::matcher::Work;
     use crate::model::{doc_digest, hex};
 
     fn j(s: &str) -> J {
@@ -363,17 +401,29 @@ mod tests {
         let record = j(&format!(
             r#"{{"format":"brix.world.proof-transition-record@2","request":{{"base":{{"manifest_digest":"{before_digest}","revision_seq":0,"revision_digest":"{before_digest}"}},"request_key":"request","expected_result_digest":"{after_digest}","purpose":{{"kind":"direct"}},"steps":[{{"form":"rule2","rule":{{"left":[],"interface":[],"right":[{{"id":{{"relation":"A","key":"a"}},"fields":{{}}}}]}}}}]}},"sites":[{{"site":{{"kind":"step","index":0}},"before":"{before_digest}","after":"{after_digest}","reports":[]}},{{"site":{{"kind":"net"}},"before":"{before_digest}","after":"{after_digest}","reports":[]}}],"finish":null}}"#
         ));
-        let check = |r: &J| {
+        let base = crate::model::Pin {
+            manifest_digest: [0; 32],
+            revision_seq: 0,
+            revision_digest: [0; 32],
+        };
+        let past = Past::new(&base, parent.clone());
+        let run = |record: &J, mut work: Work, row_limit: u64| {
+            let mut meters = Meters {
+                work: &mut work,
+                firings: &mut Work::unbounded(),
+                unions: &mut Work::unbounded(),
+            };
             verify(
-                r,
+                record,
                 &admitted,
                 &parent,
-                &mut Work::unbounded(),
-                u64::MAX,
+                &past,
+                &mut meters,
+                row_limit,
                 [0; 32],
             )
-            .unwrap()
         };
+        let check = |r: &J| run(r, Work::unbounded(), u64::MAX).unwrap();
         assert!(check(&record).is_ok());
         for key in [String::new(), "a".repeat(257)] {
             let mut invalid = record.clone();
@@ -404,29 +454,11 @@ mod tests {
             "legacy_interface_must_match_complete_rows"
         );
         assert_eq!(
-            verify(
-                &record,
-                &admitted,
-                &parent,
-                &mut Work::unbounded(),
-                0,
-                [0; 32]
-            )
-            .unwrap_err()
-            .reason,
+            run(&record, Work::unbounded(), 0).unwrap_err().reason,
             "rows"
         );
         assert_eq!(
-            verify(
-                &record,
-                &admitted,
-                &parent,
-                &mut Work::new(0),
-                u64::MAX,
-                [0; 32]
-            )
-            .unwrap_err()
-            .reason,
+            run(&record, Work::new(0), u64::MAX).unwrap_err().reason,
             "work"
         );
         let mut tampered = record.clone();

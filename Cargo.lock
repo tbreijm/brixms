@@ -109,6 +109,8 @@ name = "brix-csets-oracle"
 version = "0.1.0-beta.1"
 dependencies = [
  "brix-canon",
+ "brix-lower",
+ "brix-syntax",
 ]
 
 [[package]]

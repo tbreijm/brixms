@@ -847,10 +847,21 @@ fn generated_key(prefix: &str, birth: &D) -> String {
 }
 
 /// An adopted class: its birth, physical key and adoption reference.
+#[derive(PartialEq)]
 pub struct Adoption {
     pub birth: D,
     pub value: String,
     pub adoption: J,
+}
+
+/// One source trigger of the goal, whatever became of it in the chase.
+pub(crate) struct StTrigger {
+    pub(crate) name: String,
+    pub(crate) relation: String,
+    pub(crate) source: RowId,
+    pub(crate) head: Fields,
+    pub(crate) birth: D,
+    pub(crate) key: Option<String>,
 }
 
 /// A verified claim about one run.
@@ -2295,6 +2306,21 @@ impl<'a> Chase<'a> {
             }
             KeyPolicy::Source(_) => bad("ground-keyed rules return above"),
         }
+    }
+
+    /// Every source trigger in canonical rule and source order.
+    pub(crate) fn st_triggers(&self) -> Vec<StTrigger> {
+        self.trigs
+            .iter()
+            .map(|t| StTrigger {
+                name: self.st[t.tgd].name.clone(),
+                relation: self.st[t.tgd].head_relation.clone(),
+                source: t.source.clone(),
+                head: t.head.clone(),
+                birth: t.birth,
+                key: t.key.clone(),
+            })
+            .collect()
     }
 
     /// The replay's end state.

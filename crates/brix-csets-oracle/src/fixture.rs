@@ -43,6 +43,7 @@
 //! Exit codes: 0 answered (completed, refused, contradicted, unfinished),
 //! 2 malformed fixture.
 
+mod history;
 mod parent;
 
 use std::collections::BTreeMap;
@@ -220,23 +221,19 @@ fn close_over(
     // The artifacts under verification carry references as claims: a log's or
     // plan's goal, adoption, spec, dependency and origin-chase references are
     // compared with the independently supplied expectations (and the plan's
-    // are rebuilt), never followed on the artifact's own word.
+    // are rebuilt), never followed on the artifact's own word. A record's
+    // goal, adoptions and historical logs are re-derived from its retained
+    // intent, and its site evidence commits to reconstructed contexts.
     if matches!(
         at.0.as_str(),
-        "brix.world.chase-log@1" | "brix.world.migration-plan@1"
+        "brix.world.chase-log@1"
+            | "brix.world.migration-plan@1"
+            | "brix.world.proof-transition-record@2"
     ) {
         return Ok(());
     }
     let mut refs = Vec::new();
-    // Site evidence contains commitments to reconstructed binary contexts
-    // and audit blobs. Only the request can supply document dependencies.
-    if at.0 == "brix.world.proof-transition-record@2" {
-        if let Some(request) = body.get("request") {
-            collect_refs(request, ".request", &mut refs);
-        }
-    } else {
-        collect_refs(body, "", &mut refs);
-    }
+    collect_refs(body, "", &mut refs);
     for (rel, key) in refs {
         if matches!(
             at.0.as_str(),
@@ -346,6 +343,11 @@ fn decode_fixture(bytes: &[u8]) -> Result<Fixture, OErr> {
     if stop.is_none() {
         let mut visited = std::collections::BTreeSet::new();
         for (name, r) in &inputs {
+            // `verify_plan` resolves every adoption reference from the plan's
+            // own retained documents, whose logs are replayed, not supplied.
+            if operation == "verify_plan" && r.format == "brix.oracle.intent@1" {
+                continue;
+            }
             close_over(
                 &objects,
                 &mut visited,
@@ -365,6 +367,10 @@ fn decode_fixture(bytes: &[u8]) -> Result<Fixture, OErr> {
 }
 
 impl Fixture {
+    fn has(&self, name: &str) -> bool {
+        self.inputs.iter().any(|(k, _)| k == name)
+    }
+
     fn admitted_policy(&self) -> Result<Option<crate::policy::Admitted>, OErr> {
         use crate::policy::{dec_schema, Admitted, SCHEMA_FORMAT};
         if !self.inputs.iter().any(|(name, _)| name == "policy") {
@@ -844,12 +850,6 @@ struct Intent {
     adoptions: Vec<crate::migrate::Adoption>,
 }
 
-impl Intent {
-    fn refs_is_empty(&self) -> bool {
-        matches!(&self.refs, J::Arr(a) if a.is_empty())
-    }
-}
-
 fn decode_intent(intent: &J) -> Result<Intent, OErr> {
     use crate::migrate::Adoption;
     let get = |k: &str| {
@@ -1079,7 +1079,7 @@ fn plan_op(fx: &Fixture, verify: bool) -> Result<Answer, OErr> {
     use crate::plan::{decode_gates, diagnose_at, plot_at, MigOut, PlanIn, PlotOut};
     let goal = fx.input("goal", "brix.world.migration-goal@1")?;
     let spec = expected_migration_spec(goal)?;
-    let it = decode_intent(fx.input("intent", "brix.oracle.intent@1")?)?;
+    let mut it = decode_intent(fx.input("intent", "brix.oracle.intent@1")?)?;
     let schema = crate::gate::GSchema::decode(fx.input("schema", "brix.oracle.schema@1")?)?;
     let pi = fx.input("plan_inputs", "brix.oracle.plan@1")?;
     let supplied = if verify {
@@ -1188,6 +1188,53 @@ fn plan_op(fx: &Fixture, verify: bool) -> Result<Answer, OErr> {
         }
         if st_empty != record.is_none() {
             return refuse("migration_record_does_not_match_the_goal", J::Null);
+        }
+        let none = J::Arr(vec![]);
+        let docs = record.and_then(|m| m.get("adoption_docs")).unwrap_or(&none);
+        let (J::Arr(refs), J::Arr(docs)) = (&it.refs, docs) else {
+            return refuse("migration_record_is_malformed", J::Null);
+        };
+        if !refs.is_empty() || !docs.is_empty() {
+            let (Some(policy), true) = (&admitted, fx.has("world") && fx.has("history")) else {
+                return refuse("adoption_documents_cannot_be_checked", J::Null);
+            };
+            let world = fx.input("world", "brix.oracle.world@1")?;
+            if authenticated_program(world, &it.target, policy)?.is_none() {
+                return refuse("policy_manifest_mismatch", J::Null);
+            }
+            let past = match trusted_past(fx, &base, &now, &policy.schema, &mut work)? {
+                Ok(past) => past,
+                Err(answer) => return Ok(answer),
+            };
+            let mut meters = crate::record::Meters {
+                work: &mut work,
+                firings: &mut firings,
+                unions: &mut unions,
+            };
+            let resolved = match crate::record::planned_adoptions(
+                goal,
+                (refs, docs),
+                (&sources, &frame, &now),
+                &policy.schema,
+                &base,
+                &past,
+                &mut meters,
+            ) {
+                Err(e) if matches!(e.reason.as_str(), "work" | "firings" | "unions") => {
+                    return Ok(Answer::Unfinished(e.reason))
+                }
+                Err(e) => return Ok(Answer::Invalid(e)),
+                Ok(Err(why)) => return refuse(&why, J::Null),
+                Ok(Ok(adoptions)) => adoptions,
+            };
+            // Resolved values may be omitted, never contradicted.
+            it.adoptions.sort_by_key(|a| a.birth);
+            if !it.adoptions.is_empty() && it.adoptions != resolved {
+                return refuse("intent_adoptions_are_not_the_documented_ones", J::Null);
+            }
+            it.adoptions = resolved;
+        } else if !it.adoptions.is_empty() {
+            return refuse("intent_adoptions_are_not_the_documented_ones", J::Null);
         }
         if let Some(rec) = record {
             let log = rec
@@ -1315,24 +1362,22 @@ fn plan_op(fx: &Fixture, verify: bool) -> Result<Answer, OErr> {
                     return Ok(Answer::Invalid(OErr::new("$", why)))
                 }
                 Ok(Some((why, detail))) => return refuse(why, detail),
-                Ok(None) => match crate::plan::identity_refusal(
-                    plan,
-                    &inp,
-                    pi.get("ids"),
-                    !it.refs_is_empty(),
-                    &mut work,
-                ) {
-                    Err(crate::plan::Stop::Limit(l)) => return Ok(Answer::Unfinished(l.into())),
-                    Err(crate::plan::Stop::Invalid(why)) => {
-                        return Ok(Answer::Invalid(OErr::new("$", why)))
+                Ok(None) => {
+                    match crate::plan::identity_refusal(plan, &inp, pi.get("ids"), &mut work) {
+                        Err(crate::plan::Stop::Limit(l)) => {
+                            return Ok(Answer::Unfinished(l.into()))
+                        }
+                        Err(crate::plan::Stop::Invalid(why)) => {
+                            return Ok(Answer::Invalid(OErr::new("$", why)))
+                        }
+                        Ok(Some((why, detail))) => return refuse(why, detail),
+                        Ok(None) => Answer::Done(J::obj(vec![
+                            ("verified", J::Bool(true)),
+                            ("steps", J::Int(p.step_ids().len() as i128)),
+                            ("units", J::Int(p.units.len() as i128)),
+                        ])),
                     }
-                    Ok(Some((why, detail))) => return refuse(why, detail),
-                    Ok(None) => Answer::Done(J::obj(vec![
-                        ("verified", J::Bool(true)),
-                        ("steps", J::Int(p.step_ids().len() as i128)),
-                        ("units", J::Int(p.units.len() as i128)),
-                    ])),
-                },
+                }
             }
         }
         (_, Some(_)) => return refuse("no_plan_is_derivable_at_the_expected_target", J::Null),
@@ -1413,6 +1458,48 @@ fn authenticated_program(
     Ok((base.get("manifest_digest") == Some(&expected)).then_some(digest))
 }
 
+/// `rows` and every supplied ancestor, each checked against the pin or the
+/// revision after it. `Err` is the answer to give instead.
+fn trusted_past(
+    fx: &Fixture,
+    pin: &Pin,
+    rows: &GRows,
+    schema: &crate::policy::Schema2,
+    work: &mut Work,
+) -> Result<Result<crate::record::Past, Answer>, OErr> {
+    let refused = |why: &str| Ok(Err(Answer::Refused(J::obj(vec![("refusal", J::s(why))]))));
+    let optional =
+        |name: &str, format: &str| fx.has(name).then(|| fx.input(name, format)).transpose();
+    if rows.len() as u64 > fx.lim.rows {
+        return Ok(Err(Answer::Unfinished("rows".into())));
+    }
+    let revision = optional("revision", "brix.oracle.revision@1")?;
+    if pin.revision_seq != 0 && revision.is_none() {
+        return refused("missing_parent_revision");
+    }
+    match parent::check(pin, revision, Some(rows), schema, work) {
+        Err(e) if e.reason == "work" => return Ok(Err(Answer::Unfinished("work".into()))),
+        Err(e) => return Err(e),
+        Ok(false) => return refused("parent_revision_mismatch"),
+        Ok(true) => {}
+    }
+    let history = optional("history", "brix.oracle.history@1")?;
+    match history::authenticate(
+        (pin, revision, rows.clone()),
+        history,
+        schema,
+        work,
+        fx.lim.rows,
+    ) {
+        Err(e) if matches!(e.reason.as_str(), "work" | "rows") => {
+            Ok(Err(Answer::Unfinished(e.reason)))
+        }
+        Err(e) => Err(e),
+        Ok(None) => refused("history_does_not_reach_the_base"),
+        Ok(Some(past)) => Ok(Ok(past)),
+    }
+}
+
 /// Proof records require a separately supplied base, schema, policy and
 /// parent, plus brix.oracle.world@1 for the managed program. Non-genesis
 /// bases require the parent revision. Other formats receive a canonical digest.
@@ -1475,11 +1562,6 @@ fn record(fx: &Fixture) -> Result<Answer, OErr> {
         if parent.len() as u64 > fx.lim.rows {
             return Ok(Answer::Unfinished("rows".into()));
         }
-        let revision = if fx.inputs.iter().any(|(k, _)| k == "revision") {
-            Some(fx.input("revision", "brix.oracle.revision@1")?)
-        } else {
-            None
-        };
         let pin = dec_pin(base, "$.base")?;
         if !fx.roots.is_empty() && !fx.roots.contains(&pin) {
             return Ok(Answer::Refused(J::obj(vec![(
@@ -1487,27 +1569,28 @@ fn record(fx: &Fixture) -> Result<Answer, OErr> {
                 J::s("base_outside_supplied_roots"),
             )])));
         }
-        if pin.revision_seq != 0 && revision.is_none() {
-            return Ok(Answer::Refused(J::obj(vec![(
-                "refusal",
-                J::s("missing_parent_revision"),
-            )])));
-        }
-        match parent::check(&pin, revision, &parent, policy_schema, &mut work) {
-            Err(e) if e.reason == "work" => return Ok(Answer::Unfinished("work".into())),
-            Err(e) => return Err(e),
-            Ok(false) => {
-                return Ok(Answer::Refused(J::obj(vec![(
-                    "refusal",
-                    J::s("parent_revision_mismatch"),
-                )])))
-            }
-            Ok(true) => {}
-        }
+        let past = match trusted_past(fx, &pin, &parent, policy_schema, &mut work)? {
+            Ok(past) => past,
+            Err(answer) => return Ok(answer),
+        };
+        let mut meters = crate::record::Meters {
+            work: &mut work,
+            firings: &mut Work::new(fx.lim.firings),
+            unions: &mut Work::new(fx.lim.unions),
+        };
         return Ok(
-            match crate::record::verify(body, policy, &parent, &mut work, fx.lim.rows, program) {
-                Err(e) if e.reason == "work" => Answer::Unfinished("work".into()),
-                Err(e) if e.reason == "rows" => Answer::Unfinished("rows".into()),
+            match crate::record::verify(
+                body,
+                policy,
+                &parent,
+                &past,
+                &mut meters,
+                fx.lim.rows,
+                program,
+            ) {
+                Err(e) if matches!(e.reason.as_str(), "work" | "rows" | "firings" | "unions") => {
+                    Answer::Unfinished(e.reason)
+                }
                 Err(e) => Answer::Invalid(e),
                 Ok(Ok(summary)) => Answer::Done(J::obj(vec![
                     ("format", J::s(&r.format)),

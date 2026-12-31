@@ -22,6 +22,8 @@ digraph brixms_workspace {
   "brix-cli" -> "soc-core";
   "brix-cli" -> "soc-regimes";
   "brix-csets-oracle" -> "brix-canon";
+  "brix-csets-oracle" -> "brix-lower";
+  "brix-csets-oracle" -> "brix-syntax";
   "brix-elaborate" -> "brix-kernel";
   "brix-elaborate" -> "brix-semantic";
   "brix-kb" -> "brix-canon";

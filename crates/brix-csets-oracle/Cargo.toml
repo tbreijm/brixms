@@ -1,6 +1,6 @@
 [package]
 name = "brix-csets-oracle"
-description = "Independent reference implementation (oracle) for the Beta 1 categorical-sets contract: its own canonical JSON codec, Cartesian matcher and set-theoretic DPO. Depends only on brix-canon (digest primitive); never on brix-kb."
+description = "Independent reference implementation (oracle) for the Beta 1 categorical-sets contract: its own canonical JSON codec, Cartesian matcher and set-theoretic DPO. Never depends on brix-kb; brix-lower is used only for its public finite-decision bundle checker."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,6 +12,10 @@ path = "src/bin/brix-csets-oracle.rs"
 
 [dependencies]
 brix-canon = { workspace = true }
+# Only the authoritative finite-decision bundle checker is used (contract F8);
+# this crate's own evaluator is compared with it.
+brix-lower = { path = "../brix-lower" }
+brix-syntax = { path = "../brix-syntax" }
 
 [lints]
 workspace = true

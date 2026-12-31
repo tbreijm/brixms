@@ -29,6 +29,7 @@ use crate::gate::{evaluate, GSchema, GateOutcome};
 use crate::json::{canon, sort_set_by_canon, OErr, J};
 use crate::matcher::Work;
 use crate::model::{dec_pin, doc_digest, hex, Digest32, Pin, Row, Rule2};
+use crate::policy::UnitParent;
 
 pub type Id = (String, String);
 type Fields = BTreeMap<String, String>;
@@ -222,16 +223,16 @@ pub fn decode_gates(j: &J) -> Result<Vec<Gate>, OErr> {
 // The goal's rewire structure
 // ---------------------------------------------------------------------------
 
-struct Spec {
+pub(crate) struct Spec {
     manifest: Digest32,
     /// (victim, into)
-    rewires: Vec<(Id, Id)>,
-    revise: Vec<(Id, Fields)>,
+    pub(crate) rewires: Vec<(Id, Id)>,
+    pub(crate) revise: Vec<(Id, Fields)>,
     /// (relation, arrow, victim)
-    retire: Vec<(String, String, Id)>,
+    pub(crate) retire: Vec<(String, String, Id)>,
 }
 
-fn decode_spec(goal: &J) -> Result<Spec, Stop> {
+pub(crate) fn decode_spec(goal: &J) -> Result<Spec, Stop> {
     let origin = goal
         .get("origin")
         .ok_or_else(|| Stop::Invalid("goal.origin: missing".into()))?;
@@ -269,11 +270,13 @@ fn decode_spec(goal: &J) -> Result<Spec, Stop> {
     })
 }
 
-struct Obligation {
-    source: Id,
+pub(crate) struct Obligation {
+    pub(crate) source: Id,
     source_fields: Fields,
-    successor: Id,
-    successor_fields: Fields,
+    pub(crate) successor: Id,
+    pub(crate) successor_fields: Fields,
+    /// The replacement row of each rewired arrow, in arrow order.
+    pub(crate) intos: Vec<Id>,
 }
 
 fn successor_id(manifest: &Digest32, source: &Id, replaced: &[(String, Id, Id)]) -> Id {
@@ -295,7 +298,7 @@ fn successor_id(manifest: &Digest32, source: &Id, replaced: &[(String, Id, Id)])
     )
 }
 
-fn retires(spec: &Spec, schema: &GSchema, id: &Id, fields: &Fields) -> bool {
+pub(crate) fn retires(spec: &Spec, schema: &GSchema, id: &Id, fields: &Fields) -> bool {
     spec.retire.iter().any(|(rel, arrow, victim)| {
         id.0 == *rel
             && fields.get(arrow) == Some(&victim.1)
@@ -303,7 +306,7 @@ fn retires(spec: &Spec, schema: &GSchema, id: &Id, fields: &Fields) -> bool {
     })
 }
 
-fn obligations(
+pub(crate) fn obligations(
     spec: &Spec,
     schema: &GSchema,
     sources: &[(u64, GRows)],
@@ -379,6 +382,7 @@ fn obligations_at(
                     source_fields: fields.clone(),
                     successor,
                     successor_fields,
+                    intos: replaced.into_iter().map(|(_, _, into)| into).collect(),
                 },
             ));
         }
@@ -1213,7 +1217,11 @@ impl Sim<'_> {
                     .collect::<Result<Vec<_>, _>>()?;
                 policy.check_ordered_unit(
                     (parent, &results, &rules),
-                    if first { self.base } else { None },
+                    match self.base {
+                        _ if !first => UnitParent::Simulated,
+                        Some(pin) => UnitParent::Pinned(pin),
+                        None => UnitParent::Unnamed,
+                    },
                     false,
                     self.work,
                 )
@@ -1920,7 +1928,7 @@ fn const_of(sort: crate::model::Sort, text: &str) -> crate::model::Const {
     }
 }
 
-fn const_atom(schema: &GSchema, id: &Id, fields: &Fields) -> crate::model::Atom {
+pub(crate) fn const_atom(schema: &GSchema, id: &Id, fields: &Fields) -> crate::model::Atom {
     use crate::model::{Atom, Sort, Term};
     Atom {
         relation: id.0.clone(),
@@ -1937,7 +1945,7 @@ fn const_atom(schema: &GSchema, id: &Id, fields: &Fields) -> crate::model::Atom 
     }
 }
 
-fn one_row(label: &str, atom: crate::model::Atom) -> crate::model::Pattern {
+pub(crate) fn one_row(label: &str, atom: crate::model::Atom) -> crate::model::Pattern {
     crate::model::Pattern {
         vars: Default::default(),
         rows: BTreeMap::from([(label.to_owned(), atom)]),
@@ -2087,12 +2095,13 @@ pub fn pin_chase(
 /// comparison (`diagnose`) does not reach: the origin chase with its header,
 /// the dependency list, the migration record and the field set itself.
 /// `Some((refusal, detail))` is a plan that is not the derived one, including
-/// a plan whose required inputs cannot be checked (never accepted).
-pub fn identity_refusal(
+/// a plan whose required inputs cannot be checked (never accepted). The caller
+/// has already resolved the retained adoption documents, which need the
+/// world's history.
+pub(crate) fn identity_refusal(
     supplied: &J,
     inp: &PlanIn,
     ids: Option<&J>,
-    have_adoptions: bool,
     work: &mut Work,
 ) -> Result<Option<(&'static str, J)>, Stop> {
     const FIELDS: [&str; 12] = [
@@ -2153,14 +2162,9 @@ pub fn identity_refusal(
         if m_pairs.len() != 2 {
             return Ok(Some(("migration_record_has_an_unchecked_field", J::Null)));
         }
-        let (Some(log), Some(J::Arr(docs))) = (m.get("log"), m.get("adoption_docs")) else {
+        let (Some(log), Some(J::Arr(_))) = (m.get("log"), m.get("adoption_docs")) else {
             return Ok(Some(("migration_record_is_malformed", J::Null)));
         };
-        // Adoption documents chain through the store's history; the oracle
-        // has no store, so a plan that retains any cannot be verified here.
-        if !docs.is_empty() || have_adoptions {
-            return Ok(Some(("adoption_documents_cannot_be_checked", J::Null)));
-        }
         deps.push(digest_ref("brix.world.chase-log@1", log));
     }
     // Every further enrolled pin with source obligations carries its own

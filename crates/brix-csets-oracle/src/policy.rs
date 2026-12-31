@@ -1107,4 +1107,5 @@ pub fn read_permits(bytes: &[u8]) -> Result<Vec<Permit>, OErr> {
 
 mod admission;
 pub use admission::Admitted;
+pub(crate) use admission::UnitParent;
 pub(crate) use admission::{term_sort, validate_gate, validate_pattern};
