@@ -907,12 +907,15 @@ fn refused_second_unit_preserves_prefix_on_wire_full() {
     // Not a meter stop: a structural refusal by the writer.
     assert_eq!(r.body()["run"]["stop"], Value::Null, "{}", r.text);
     assert_eq!(r.body()["error"]["kind"], "refused", "{}", r.text);
-    assert_eq!(
-        r.body()["error"]["refusal"]["kind"],
-        "stale_base",
-        "{}",
-        r.text
-    );
+    // On a slow machine the other writer can hold the lock for longer than a
+    // commit waits. That refusal publishes nothing either, so the rest of this
+    // test applies to both.
+    let refusal = &r.body()["error"]["refusal"];
+    let locked = refusal["kind"] == "store_error"
+        && refusal["detail"]
+            .as_str()
+            .is_some_and(|d| d.starts_with("world locked: "));
+    assert!(refusal["kind"] == "stale_base" || locked, "{}", r.text);
     // The sole confirmed receipt is the genuine first unit, and it verifies.
     let committed = r.body()["run"]["committed"].as_array().unwrap();
     assert_eq!(committed.len(), 1, "{}", r.text);

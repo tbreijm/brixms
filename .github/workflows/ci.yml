@@ -103,7 +103,8 @@ jobs:
       - name: Fetch dependencies (for offline nested builds)
         run: cargo fetch
       - name: Test
-        run: cargo nextest run --archive-file nextest-archive.tar.zst
+        # Run everything even after a failure, so one run reports every failure.
+        run: cargo nextest run --archive-file nextest-archive.tar.zst --no-fail-fast
 
   determinism:
     name: determinism

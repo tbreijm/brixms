@@ -3,7 +3,17 @@
 use brix_csets_oracle::json::{canon, parse, Limits, J};
 use brix_csets_oracle::model::{doc_bytes, doc_digest, hex};
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
+
+/// CI builds the tests on one machine and runs them on another, so the path is
+/// looked up at run time first.
+fn oracle_bin() -> PathBuf {
+    std::env::var_os("CARGO_BIN_EXE_brix-csets-oracle")
+        .or_else(|| std::env::var_os("NEXTEST_BIN_EXE_brix-csets-oracle"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_brix-csets-oracle")))
+}
 
 fn j(text: &str) -> J {
     parse(text.as_bytes(), &Limits::BETA1).unwrap()
@@ -43,7 +53,7 @@ fn fixture(operation: &str, inputs: Vec<(&str, J)>, objects: Vec<J>) -> Vec<u8> 
 }
 
 fn run(stdin: &[u8]) -> (J, i32, Vec<u8>) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_brix-csets-oracle"))
+    let mut child = Command::new(oracle_bin())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -338,7 +348,7 @@ fn review2_oracle_same_key() {
         },"tests":[]}, "exists":{}}]}"#),
     );
     let (ir, io) = a_instance();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_brix-csets-oracle"))
+    let mut child = Command::new(oracle_bin())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
