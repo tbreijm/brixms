@@ -16,8 +16,11 @@ This candidate has passed qualification. It is not released until the owner appr
 - A gate that refuses a change now outweighs one that cannot be decided, whatever the two are called. The writer and the planner used to stop at the first gate they could not decide, in the order of the gates' names. A plan could then stay unfinished although one exists, and a refused change could be reported as undecided. Nothing was accepted that should have been refused.
 - The planner also continues past a unit it cannot decide, to see whether the units after it can succeed at all. If they cannot, it tries the next schedule instead of giving up.
 - The planner no longer calls a goal blocked because it ran out of budget or disk space while trying out a unit. The first is now an unfinished plan and the second an error.
+- A goal that needs no change is still judged by the policy's finish gates. If one of them cannot be decided, the answer is now unfinished instead of blocked, and the same holds when a completed migration is checked. The independent verifier used to skip these gates in that case and called the goal satisfied.
 - Lowering a program now works out each operator's field types once. The time was quadratic in program size. A studio program with 3,436 operators lowers in about 18 ms instead of 3.3 s in a release build. The result is unchanged.
 - A world no longer slows down with its number of commits. Each commit still writes one pack, and the writer now merges 32 packs of similar size into one when that many have collected. Every node is kept, so history and old revisions read as before. `brix world gc` is still the way to remove what no revision needs. An existing world catches up by one merge for each commit. The pack format is unchanged.
+- `brix world gc` compares every pack index with its pack and looks up the root of every kept revision before it removes anything. It used to take a node that a damaged index or a missing pack hid for garbage, and could remove history that was still intact. It now stops and names the damaged index, which is made again from the pack once it is deleted. The fault is older than Beta 1.
+- `brix world gc` works again on a world whose older history was dropped with `--keep-revisions`. It used to report a missing node there.
 - The Rust functions that count nodes and list packs take into account that another process may have merged the packs. `FileNodeStore::node_count` now returns a `Result`, because a pack that cannot be read used to be left out of the count without a word.
 - Looking up a node in a world with many packs uses one table in memory instead of asking each pack.
 - Stop older programs before Beta 1 commits to a world they have open. An alpha.12 process does not notice that packs were merged and reports a missing file until it opens the world again. The same already applied to `brix world gc`. After that it can read and write the world as before.
@@ -75,7 +78,9 @@ On hold. The go given on 2026-12-31 for commit `d1e1234` was withdrawn when the 
 - Three tests of the independent verifier failed because they looked for the program where it was built. They now look it up when they run.
 - One test with two competing writers accepted only one of the two valid refusals. A commit that waits too long for the lock is refused and publishes nothing.
 
-A new go needs all required checks to pass on Linux and the full gate to pass on the final commit.
+An independent review of commit `ae85e27` then found three faults: the skipped finish gates, the undecided finish gate reported as blocked, and the loss of history in `brix world gc`. All three are fixed, and each has a test that fails without its fix. The review did not finish. It has yet to cover the planner's shortcuts, tampered records, the lowering change, the latest fixes and the branch as a whole.
+
+A new go needs the rest of that review, all required checks to pass on Linux and the full gate to pass on the final commit.
 
 These checks ran on commit `c7af67c` and were not repeated. Later commits change the node store only in how nodes are counted and packs are listed.
 
