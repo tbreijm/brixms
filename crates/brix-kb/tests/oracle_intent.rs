@@ -3,6 +3,7 @@ mod oracle_ops_support;
 use brix_kb::world::categorical::execute::{
     drive_with, plot_with, BoundIntent, DriveOutcome, Plan, Plot,
 };
+use brix_kb::world::categorical::final_goal::FinalGoal;
 use brix_kb::world::categorical::migrate_chase::{birth_of, AdoptionDoc, MEvent};
 use brix_kb::world::categorical::plot::{Goal, MigrationSpec};
 use brix_kb::world::transition_contract::{self as tc, doc_ref, Bind, Pin, Ref, Row, Rule2, Run};
@@ -251,7 +252,7 @@ fn why(answer: &Value) -> String {
         "finish_goal_differs_from_the_retained_goal",
         "finish_spec_violated",
         "finish_check_mismatch",
-        "gate_request_binding_mismatch",
+        "gate_report_mismatch",
         "history_does_not_reach_the_base",
     ];
     let name = known.iter().find(|k| refusal(k) == answer["witness"]);
@@ -277,6 +278,15 @@ fn refuse(good: &[Input], input: &str, edit: impl Fn(&mut Value), reason: &str) 
         "{reason}: {}",
         why(&answer)
     );
+}
+
+/// The digest a finish report carries for its final-goal obligations.
+fn final_goal_digest(goal: &Value) -> String {
+    let goal: FinalGoal = serde_json::from_value(goal.clone()).unwrap();
+    let mut writer = brix_canon::CanonWriter::new();
+    writer.write_tag("brix.world.finish-goal@1");
+    writer.write_bytes(&serde_json::to_vec(&goal).unwrap());
+    writer.digest(brix_canon::Domain::Value).to_hex()
 }
 
 fn goal_of(origin: Pin, enrolled: Vec<Pin>, spec: Value) -> Goal {
@@ -353,6 +363,38 @@ fn continued_and_finished_units_are_rederived_from_the_retained_goal() {
     let done = w.supplied(last);
     assert_eq!(unit[0].2["request"]["purpose"]["kind"], "continue");
     assert_eq!(done[0].2["request"]["purpose"]["kind"], "finish");
+    let published_goal = &done[0].2["request"]["purpose"]["goal"];
+    assert_eq!(
+        done[0].2["finish"]["goal"],
+        json!(final_goal_digest(published_goal))
+    );
+    // A gated finish cannot shed the goal it was published for, even when the
+    // finish report's own digest of the goal is restated to match.
+    let shed = |r: &mut Value| {
+        let request = r["request"].as_object_mut().unwrap();
+        request.remove("intent").unwrap();
+        let goal = request["purpose"]["goal"].as_object_mut().unwrap();
+        goal.remove("intent").unwrap();
+        final_goal_digest(&json!(goal))
+    };
+    refuse(
+        &done,
+        "record",
+        |r| {
+            shed(r);
+        },
+        "finish_check_mismatch",
+    );
+    refuse(
+        &done,
+        "record",
+        |r| {
+            let digest = shed(r);
+            assert_ne!(r["finish"]["goal"], json!(digest));
+            r["finish"]["goal"] = json!(digest);
+        },
+        "gate_report_mismatch",
+    );
     // The history must be the base's own, complete down to every source pin.
     refuse(
         &done,

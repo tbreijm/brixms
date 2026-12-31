@@ -93,6 +93,13 @@ fn production_finish_integrity_gate_without_intent_is_verified() {
     assert_eq!(code, 0, "{answer}");
     assert_eq!(answer["status"], "completed", "{answer}");
     assert_eq!(result_of(&answer)["verification"]["verified"], true);
+    // Verified as a finish, but not against any migration goal, and it says so.
+    assert_eq!(result_of(&answer)["verification"]["intent_checked"], false);
+    let head = brix_kb::world::transition_preview::current_base(&root).unwrap();
+    assert_eq!(
+        proof::finish_binding(&root, head).unwrap(),
+        proof::FinishBinding::Unbound
+    );
     assert_eq!(record["request"]["intent"], Value::Null);
     std::fs::remove_dir_all(root).unwrap();
 }
