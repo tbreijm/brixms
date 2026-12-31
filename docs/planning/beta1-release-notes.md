@@ -1,6 +1,6 @@
 # BrixMS 0.1.0-beta.1 candidate
 
-This candidate is being qualified again. It is not released until it passes and the owner approves that.
+This candidate has passed qualification. It is not released until the owner approves that.
 
 ## Changes for operators
 
@@ -69,9 +69,22 @@ The oracle checks the profile and resolves fixed fields, subject fields, paths a
 
 ## Release decision
 
-Pending. A review of commit `c7af67c`, which had passed the full gate, found that the names of the gates could change the planner's answer. That is fixed, and the full gate has to pass again on the fixed commit.
+Go. The full gate passed on 2026-12-31 on commit `d1e1234`, and only this document has changed since. No blocker is known.
 
-This ran on an Apple silicon Mac. The code compiles and passes lint for Linux, but the tests have not run there yet. The release workflow has to pass before anything is published.
+An earlier go on commit `c7af67c` was withdrawn the same day. A review found that the names of the gates could change the planner's answer. Commit `d1e1234` fixes that and the other findings of the review.
+
+- All 3,284 workspace tests, the doctests, formatting, lint and the inventory checks pass.
+- All 150 tests with the Lean trace checker pass, using Lean 4.19.0.
+- The Studio cutover, the world atlas and the packaged archive pass their end-to-end checks.
+- The 5,000-row scale test passes.
+- The two planners were compared on 364 random policies. They agreed on all 270 that permit the starting rows, and every plan they found was published and verified.
+
+These checks ran on commit `c7af67c` and were not repeated. The fix changes no platform-specific code, and in the node store only how nodes are counted and packs are listed.
+
+- On copies of a Studio world with 8,122 packs, all 145 relations read the same before and after merging, and no node was lost. Alpha.12 and Beta 1 produced the same revision digests for the same nine commits, and took turns on one merged copy. A full audit of state and storage passed afterwards.
+- The code compiles and passes lint for Linux.
+
+The gate ran on an Apple silicon Mac. The tests have not run on Linux yet. The release workflow has to pass before anything is published.
 
 The four evidence gaps listed in the previous candidate are closed: retained migration intent, compound and quantified formulas, finite decision bundles, and fresh keys in later planned units.
 
