@@ -9,7 +9,8 @@ use brix_lower::finite_decision::{FiniteDecisionRuntime, FINITE_DECISION_PROFILE
 use brix_lower::{
     check_finite_decision_audit_input_bundle_from_source_with_inputs_v1,
     decode_audit_input_bundle_v1, finite_decision_program_id, lower_finite_decision_plan,
-    AuditDecodeLimits, InputSnapshot, InputValue, PlanLimitsV1,
+    produce_finite_decision_audit_input_bundle_with_limits_v1, AuditDecodeLimits, InputSnapshot,
+    InputValue, PlanLimitsV1,
 };
 use brix_semantic::{Evidence, JudgementId, Outcome, Realizes};
 use oracle_ops_support::record::{budget, inputs, meter, schema};
@@ -376,4 +377,198 @@ fn an_exhausted_budget_is_not_a_decision() {
         .unwrap();
     assert!(enough > 500, "bundle checking is charged for: {enough}");
     assert_eq!(status(enough)["status"], "completed");
+}
+
+/// A genuine settlement of `source` at `inputs`, as the authoritative checker
+/// accepts it there, in the form a gate report retains.
+struct Genuine {
+    candidate: String,
+    program: String,
+    context: String,
+    bundle: String,
+    receipt: String,
+    bundle_hex: String,
+    inputs_hex: String,
+}
+
+fn hexed(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn genuine(source: &str, uses: i64, state: &str, flag: bool) -> Genuine {
+    let module = brix_syntax::parse_bounded(source, brix_syntax::ParseLimits::strict()).unwrap();
+    let plan = lower_finite_decision_plan(&module, FINITE_DECISION_PROFILE).unwrap();
+    let snapshot = InputSnapshot::from_values(BTreeMap::from([
+        ("uses".to_owned(), InputValue::Int(uses)),
+        ("state".to_owned(), InputValue::Str(state.into())),
+        ("flag".to_owned(), InputValue::Bool(flag)),
+    ]));
+    let runtime = FiniteDecisionRuntime::build_with_inputs(&plan, &snapshot).unwrap();
+    let run = runtime.run();
+    let limits = AuditDecodeLimits::strict();
+    let bundle =
+        produce_finite_decision_audit_input_bundle_with_limits_v1(&runtime, &run, &limits).unwrap();
+    let program = finite_decision_program_id(&plan);
+    let checked = check_finite_decision_audit_input_bundle_from_source_with_inputs_v1(
+        source.as_bytes(),
+        program,
+        brix_syntax::ParseLimits::strict(),
+        &PlanLimitsV1::generous(),
+        &bundle,
+        &limits,
+        &snapshot,
+    )
+    .expect("genuine where it was made");
+    let shard = json!({"flag":format!("Bool:{flag}"),"state":format!("Str:{state}"),"uses":format!("Int:{uses}")});
+    Genuine {
+        candidate: run.decision.unwrap().candidate.to_string(),
+        program: program.digest().to_hex(),
+        context: checked.context.digest().to_hex(),
+        bundle: checked.bundle_id.digest().to_hex(),
+        receipt: checked.receipt_ids[0].digest().to_hex(),
+        bundle_hex: hexed(&bundle.encode(&limits).unwrap()),
+        inputs_hex: hexed(shard.to_string().as_bytes()),
+    }
+}
+
+impl Genuine {
+    /// Everything this settlement commits to. The report's own binding and the
+    /// inputs it claims are left as they are.
+    fn graft(&self, report: &mut Value) {
+        report["blobs"]["bundle_hex"] = json!(self.bundle_hex);
+        let proof = &mut report["evidence"]["proof"];
+        proof["expected_program"] = json!(self.program);
+        proof["bundle"]["digest"] = json!(self.bundle);
+        proof["decision_context"] = json!(self.context);
+        proof["candidate"] = json!(self.candidate);
+        proof["receipt"] = json!(self.receipt);
+    }
+
+    fn graft_inputs(&self, report: &mut Value) {
+        report["blobs"]["inputs_hex"] = json!(self.inputs_hex);
+        let shard: Vec<u8> = (0..self.inputs_hex.len() / 2)
+            .map(|i| u8::from_str_radix(&self.inputs_hex[2 * i..2 * i + 2], 16).unwrap())
+            .collect();
+        let digest = brix_canon::Digest::of(brix_canon::Domain::Value, &shard);
+        report["evidence"]["proof"]["inputs"]["digest"] = json!(digest.to_hex());
+    }
+}
+
+/// The verifier relies on the shared checker for the program, the inputs and
+/// the settlement itself, so evidence that is genuine somewhere else must not
+/// be accepted here, even when the same proposal wins in both places.
+#[test]
+fn genuine_evidence_from_elsewhere_is_refused() {
+    let w = World::new("elsewhere", &["a"], "open", "true");
+    let honest = w.accept(1).remove(0);
+
+    // The helper reproduces the published evidence exactly, so what follows
+    // differs from an honest report only where it says so.
+    let here = genuine(SOURCE, 0, "open", true);
+    let mut rebuilt = honest.clone();
+    here.graft(&mut rebuilt);
+    here.graft_inputs(&mut rebuilt);
+    assert_eq!(rebuilt, honest);
+
+    // `first` does not read the flag, so it wins at the other input as well.
+    let other_inputs = genuine(SOURCE, 0, "open", false);
+    // The same names, inputs and winner, in a program with a laxer rule.
+    let laxer = SOURCE.replace(" && flag", "");
+    assert_ne!(laxer, SOURCE);
+    let other_program = genuine(&laxer, 0, "open", true);
+    for elsewhere in [&other_inputs, &other_program] {
+        assert_eq!(elsewhere.candidate, "first");
+        assert_ne!(elsewhere.receipt, here.receipt);
+        for claim_inputs in [false, true] {
+            refused(&w, 1, Some("gate_decision_bundle_not_verified"), |record| {
+                let report = record.pointer_mut(REPORT).unwrap();
+                elsewhere.graft(report);
+                if claim_inputs {
+                    elsewhere.graft_inputs(report);
+                }
+            });
+        }
+        // Keeping the policy's own program identity does not help either.
+        refused(&w, 1, Some("gate_decision_bundle_not_verified"), |record| {
+            let report = record.pointer_mut(REPORT).unwrap();
+            elsewhere.graft(report);
+            report["evidence"]["proof"]["expected_program"] = json!(here.program);
+        });
+    }
+}
+
+/// Two rows judged on equal inputs share a settlement but not a report: each
+/// names the row and the place it was judged for.
+#[test]
+fn a_report_cannot_answer_for_another_row_or_place() {
+    let w = World::new("place", &["a", "b"], "open", "true");
+    let reports = w.accept(1);
+    let distinct: std::collections::BTreeSet<_> = reports
+        .iter()
+        .map(|r| r["evidence"]["proof"]["binding"].to_string())
+        .collect();
+    assert_eq!(distinct.len(), 4, "two rows, each at the step and the net");
+    let settled: std::collections::BTreeSet<_> = reports
+        .iter()
+        .map(|r| r["evidence"]["proof"]["receipt"].to_string())
+        .collect();
+    assert_eq!(settled.len(), 1, "equal inputs settle alike");
+    for (other, evidence) in [(1, "the other row"), (2, "the net change")] {
+        for whole in [false, true] {
+            let from = reports[other].clone();
+            assert_ne!(from, reports[0], "{evidence}");
+            refused(&w, 1, Some("gate_report_mismatch"), |record| {
+                let report = record.pointer_mut(REPORT).unwrap();
+                if whole {
+                    *report = from.clone();
+                } else {
+                    report["evidence"] = from["evidence"].clone();
+                }
+            });
+        }
+    }
+}
+
+/// A bundle carries one settlement. A second step beside the winner's, though
+/// the shared checker accepts both, is not the decision that was made.
+#[test]
+fn a_bundle_with_a_second_settlement_is_refused() {
+    let w = World::new("padded", &["a"], "open", "true");
+    w.accept(1);
+    let module = brix_syntax::parse_bounded(SOURCE, brix_syntax::ParseLimits::strict()).unwrap();
+    let plan = lower_finite_decision_plan(&module, FINITE_DECISION_PROFILE).unwrap();
+    let inputs = InputSnapshot::from_values(BTreeMap::from([
+        ("uses".to_owned(), InputValue::Int(0)),
+        ("state".to_owned(), InputValue::Str("open".into())),
+        ("flag".to_owned(), InputValue::Bool(true)),
+    ]));
+    let runtime = FiniteDecisionRuntime::build_with_inputs(&plan, &inputs).unwrap();
+    let (context, registry, semantics) = runtime.audit_environment();
+    let mut journal = soc_core::Journal::new();
+    let step = runtime.run().journal.steps()[0].clone();
+    journal.append(step.clone());
+    journal.append(step);
+    let limits = AuditDecodeLimits::strict();
+    let padded =
+        soc_core::produce_audit_input_bundle_v1(&journal, context, &registry, &semantics).unwrap();
+    let accepted = check_finite_decision_audit_input_bundle_from_source_with_inputs_v1(
+        SOURCE.as_bytes(),
+        finite_decision_program_id(&plan),
+        brix_syntax::ParseLimits::strict(),
+        &PlanLimitsV1::generous(),
+        &padded,
+        &limits,
+        &inputs,
+    )
+    .expect("the shared checker takes any number of steps");
+    assert_eq!(accepted.receipt_ids.len(), 2);
+    for receipt in &accepted.receipt_ids {
+        refused(&w, 1, Some("gate_decision_bundle_not_verified"), |record| {
+            let report = record.pointer_mut(REPORT).unwrap();
+            report["blobs"]["bundle_hex"] = json!(hexed(&padded.encode(&limits).unwrap()));
+            let proof = &mut report["evidence"]["proof"];
+            proof["bundle"]["digest"] = json!(accepted.bundle_id.digest().to_hex());
+            proof["receipt"] = json!(receipt.digest().to_hex());
+        });
+    }
 }
