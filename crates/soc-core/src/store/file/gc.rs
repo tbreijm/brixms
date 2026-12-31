@@ -91,10 +91,14 @@ impl FileNodeStore {
                 .lock()
                 .map_err(|_| invalid("poisoned pack index"))?;
             self.check()?;
-            state.packs.retain(|p| !packs.contains(&*p.path));
-            state.pack_files.retain(|(p, _)| !packs.contains(&**p));
-            // Idx handles are keyed by position in `packs`, which just shifted.
-            state.idx_files.clear();
+            // Pack numbers shift: the shared index and the idx handles start again.
+            let gone: std::collections::BTreeSet<&PathBuf> = packs.iter().collect();
+            let kept = std::mem::take(&mut state.packs)
+                .into_iter()
+                .filter(|p| !gone.contains(&*p.path))
+                .collect();
+            state.set_packs(kept);
+            state.pack_files.retain(|(p, _)| !gone.contains(&**p));
             state.known.clear();
             state.node_cache.clear();
             state.cache_lru.clear();
@@ -153,8 +157,7 @@ impl FileNodeStore {
             let present = self.objects_dir.join(format!("{i:02x}")).is_dir();
             flag.store(present, Ordering::Relaxed);
         }
-        state.packs = fresh;
-        state.idx_files.clear();
+        state.set_packs(fresh);
         state.pack_files.clear();
         state.known.clear();
         state.node_cache.clear();
