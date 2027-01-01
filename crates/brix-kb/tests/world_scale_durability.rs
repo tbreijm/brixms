@@ -197,7 +197,7 @@ fn test_one_key_durable_edit_writes_only_changed_path_nodes() {
         .expect("seed batch");
 
     let before_bytes = session.node_store.total_bytes();
-    let before_count = session.node_store.node_count();
+    let before_count = session.node_store.node_count().unwrap();
     assert!(
         before_bytes > 4 * 1024 * 1024,
         "seed must exceed 4 MiB, got {before_bytes} bytes"
@@ -221,7 +221,7 @@ fn test_one_key_durable_edit_writes_only_changed_path_nodes() {
     assert_eq!(receipt.changed_keys_count, 1);
 
     let after_bytes = session.node_store.total_bytes();
-    let after_count = session.node_store.node_count();
+    let after_count = session.node_store.node_count().unwrap();
 
     let new_objects = after_count - before_count;
     let new_bytes = after_bytes - before_bytes;

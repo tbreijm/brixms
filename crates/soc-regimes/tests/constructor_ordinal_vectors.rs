@@ -90,6 +90,9 @@ fn ty_constructor(t: &Ty) -> (&'static str, u64) {
         Ty::RecVar(_) => ("Ty::RecVar", 6),
         Ty::Param(_) => ("Ty::Param", 7),
         Ty::Prod(_, _) => ("Ty::Prod", 8),
+        // Append-only ordinal 9 (AR-8). The v1 manifest and its exemplar set
+        // below deliberately do NOT include it; the additive v2 manifest does.
+        Ty::NativeDate => ("Ty::NativeDate", 9),
     }
 }
 
@@ -135,6 +138,13 @@ fn ty_exemplars() -> Vec<Ty> {
     ]
 }
 
+/// The v1 exemplars plus the native Date constructor: the additive v2 set.
+fn ty_exemplars_v2() -> Vec<Ty> {
+    let mut all = ty_exemplars();
+    all.push(Ty::NativeDate);
+    all
+}
+
 fn sum_ty() -> Ty {
     Ty::Sum(
         "Opt".into(),
@@ -152,10 +162,26 @@ fn digest_of(v: &impl Canonical) -> String {
 }
 
 fn build_manifest() -> String {
+    build_manifest_for(1, ty_exemplars())
+}
+
+/// The additive v2 manifest: the union of every v1 row and ordinal 9.
+fn build_manifest_v2() -> String {
+    build_manifest_for(2, ty_exemplars_v2())
+}
+
+fn manifest_path_v2() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("vectors")
+        .join("constructor_ordinals_v2.json")
+}
+
+fn build_manifest_for(version: u64, ty_rows: Vec<Ty>) -> String {
     let mut out = String::new();
     out.push_str("{\n");
     out.push_str("  \"format\": \"brix.regime.constructor-ordinals\",\n");
-    out.push_str("  \"version\": 1,\n");
+    out.push_str(&format!("  \"version\": {version},\n"));
     out.push_str("  \"contract\": \"Type_Realization_Contract.md #1.3\",\n");
     out.push_str(
         "  \"note\": \"Canonical ordinals for every Expr and Ty constructor. These are \
@@ -177,7 +203,7 @@ fn build_manifest() -> String {
         ),
         (
             "ty",
-            ty_exemplars()
+            ty_rows
                 .iter()
                 .map(|t| {
                     let (name, ord) = ty_constructor(t);
@@ -614,4 +640,91 @@ fn each_constructor_is_exercised_exactly_once() {
     digests.sort();
     digests.dedup();
     assert_eq!(digests.len(), total, "two exemplars share a digest");
+}
+
+/// The additive v2 manifest (AR-8): the v1 constructor set plus
+/// `Ty::NativeDate` at ordinal 9. Consumer 1 for v2; the v1 manifest and its
+/// tests are untouched, and are rerun, never blessed, alongside this one.
+#[test]
+fn constructor_vectors_v2_are_frozen() {
+    let path = manifest_path_v2();
+    let generated = build_manifest_v2();
+    let committed = std::fs::read_to_string(&path).unwrap_or_default();
+    if generated == committed {
+        return;
+    }
+    if std::env::var_os("BLESS_VECTORS").is_some() {
+        std::fs::write(&path, &generated).expect("vector manifest is writable");
+        return;
+    }
+    panic!(
+        "additive constructor manifest drifted from {}.\n\ngenerated:\n{generated}",
+        path.display()
+    );
+}
+
+/// Consumer 2 for ordinal 9 and for the union: the native Date digest is
+/// rebuilt from a **declared** ordinal with primitive writes; every v1 row is
+/// byte-identical in the v2 file; ordinals are contiguous 0..=9; and the raw
+/// `Con("Date")` keeps ordinal 0 with a different digest.
+#[test]
+fn additive_v2_manifest_adds_only_native_date_and_keeps_v1_bytes() {
+    fn hash(f: impl FnOnce(&mut CanonWriter)) -> String {
+        let mut w = CanonWriter::new();
+        f(&mut w);
+        brix_canon::Digest::of(brix_canon::Domain::Value, &w.finish()).to_hex()
+    }
+    // Independent encoder: tag 9, empty payload. No call into Ty::canon_write.
+    let native = hash(|w| w.write_enum(9, |_| {}));
+    assert_eq!(digest_of(&Ty::NativeDate), native);
+    // The raw constant keeps ordinal 0 and its own bytes.
+    let raw = hash(|w| w.write_enum(0, |w| w.write_str("Date")));
+    assert_eq!(digest_of(&Ty::Con("Date")), raw);
+    assert_ne!(raw, native);
+    // A nominal config named Date is a Sum, distinct again.
+    let nominal = Ty::Sum("Date".into(), vec![("D".into(), vec![])]);
+    assert_ne!(digest_of(&nominal), native);
+    assert_ne!(digest_of(&nominal), raw);
+
+    // Contiguous, distinct ordinals over the union.
+    let mut ords: Vec<u64> = ty_exemplars_v2()
+        .iter()
+        .map(|t| ty_constructor(t).1)
+        .collect();
+    ords.sort_unstable();
+    assert_eq!(ords, (0..10).collect::<Vec<_>>());
+
+    // Every v1 row survives byte-identically; the v2 file adds exactly one.
+    let v1 = std::fs::read_to_string(manifest_path()).expect("v1 manifest present");
+    let v2 = std::fs::read_to_string(manifest_path_v2()).expect("v2 manifest present");
+    assert!(v1.contains("\"version\": 1"));
+    assert!(!v1.contains("NativeDate"), "v1 must never gain ordinal 9");
+    let rows = |text: &str| -> Vec<String> {
+        text.split("    {\n")
+            .skip(1)
+            .map(|chunk| chunk.split("    }").next().unwrap_or("").to_string())
+            .collect()
+    };
+    let (r1, r2) = (rows(&v1), rows(&v2));
+    assert_eq!(r2.len(), r1.len() + 1);
+    for row in &r1 {
+        assert!(r2.contains(row), "v1 row missing from v2: {row}");
+    }
+    assert!(r2
+        .iter()
+        .any(|r| r.contains("Ty::NativeDate") && r.contains(&native)));
+}
+
+/// Exhaustive dispatch over the union: every `Ty` constructor, old and new,
+/// maps to the ordinal the encoder writes first.
+#[test]
+fn dispatch_ordinal_matches_the_first_encoded_tag_for_every_constructor() {
+    for ty in ty_exemplars_v2() {
+        let (name, ordinal) = ty_constructor(&ty);
+        let mut w = CanonWriter::new();
+        ty.canon_write(&mut w);
+        let bytes = w.finish();
+        let mut reader = brix_canon::CanonReader::new(&bytes);
+        assert_eq!(reader.read_uint().expect("tag"), ordinal, "{name}");
+    }
 }

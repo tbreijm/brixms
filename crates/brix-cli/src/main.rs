@@ -107,12 +107,14 @@ where
             package_paths,
             input_paths,
             deny_pruned_inputs,
+            cmp1,
         }) => commands::check::execute_check(
             &file,
             json,
             &package_paths,
             &input_paths,
             deny_pruned_inputs,
+            cmp1,
         ),
         Ok(cli::Command::Run {
             file,

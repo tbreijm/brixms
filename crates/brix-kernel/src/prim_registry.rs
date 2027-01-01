@@ -205,12 +205,17 @@ impl PrimitiveRelation {
                 && matches!(pair.as_ref(), ObjectTerm::Tensor(lhs, rhs)
                     if matches!(lhs.as_ref(), ObjectTerm::Const(_))
                     && matches!(rhs.as_ref(), ObjectTerm::Const(_))))
+        } else if self.source_schema == cmp_source_schema_id() {
+            matches!(src, ObjectTerm::Tensor(lhs, rhs)
+                if matches!(lhs.as_ref(), ObjectTerm::Const(_))
+                && matches!(rhs.as_ref(), ObjectTerm::Const(_)))
         } else {
             false
         };
         let destination_known = self.destination_schema == arith_typing_input_schema_id()
             || self.destination_schema == numeric_result_type_schema_id()
-            || self.destination_schema == pinned_numeric_schema_id();
+            || self.destination_schema == pinned_numeric_schema_id()
+            || self.destination_schema == cmp_result_schema_id();
         source_ok && destination_known && matches!(dst, ObjectTerm::Const(_))
     }
 }
@@ -219,6 +224,23 @@ fn arithmetic_operand_schema_id() -> SchemaId {
     SchemaId(Digest::of(
         Domain::Value,
         b"brix.kernel.arith-input-source-v1",
+    ))
+}
+
+/// Source schema of `TypingCmpV1`: the whole typed source endpoint
+/// `Tensor(Const(T), Const(T))`.
+fn cmp_source_schema_id() -> SchemaId {
+    SchemaId(Digest::of(
+        Domain::Value,
+        b"brix.kernel.typing-cmp-source@1",
+    ))
+}
+
+/// Destination schema of `TypingCmpV1`: the one Bool-sum constant.
+fn cmp_result_schema_id() -> SchemaId {
+    SchemaId(Digest::of(
+        Domain::Value,
+        b"brix.kernel.typing-cmp-result@1",
     ))
 }
 
@@ -705,6 +727,108 @@ fn build_typing_arith_input_v1() -> PrimitiveRelation {
         destination_schema: arith_typing_input_schema_id(),
         rows,
     }
+}
+
+/// The typing verification profile (contract F5). `Legacy` is every
+/// verification that existed before `brix.typing.cmp@1`; only `CmpV1` can name
+/// or resolve [`typing_cmp_v1`].
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum TypingProfile {
+    /// The historical dispatch: arithmetic relations only.
+    Legacy,
+    /// `brix.typing.cmp@1`: the legacy relations plus `TypingCmpV1`.
+    CmpV1,
+}
+
+/// The name of the comparison typing profile. Also the verifier and the
+/// certificate domain of every proof accepted under it.
+pub const TYPING_CMP_PROFILE_V1: &str = "brix.typing.cmp@1";
+
+/// The generator `TypingCmpV1` speaks about (`g_cmp`), spelled by the kernel.
+fn cmp_generator() -> GeneratorId {
+    GeneratorId::named("type.rule.cmp@1")
+}
+
+/// `TypingCmpV1`: exactly `Tensor(Const(T), Const(T)) -> Const(bool_sum)` for
+/// every `T` in the uniform comparison domain (owner D-CMP-1, C-13). The row
+/// set is finite and exact; no global "g_cmp tight" bit exists.
+fn build_typing_cmp_v1() -> PrimitiveRelation {
+    let dst = crate::prim_pinned::pinned_bool_sum();
+    let rows = crate::prim_pinned::PinnedCmpSort::ALL
+        .iter()
+        .map(|sort| {
+            let id = sort.proposition_id();
+            let pair = ObjectTerm::Tensor(
+                Box::new(ObjectTerm::Const(id)),
+                Box::new(ObjectTerm::Const(id)),
+            );
+            (PropositionId::of(&pair), dst)
+        })
+        .collect();
+    PrimitiveRelation {
+        judgment_kind: JudgmentKind::Typing,
+        generator: cmp_generator(),
+        source_schema: cmp_source_schema_id(),
+        destination_schema: cmp_result_schema_id(),
+        rows,
+    }
+}
+
+/// The comparison relations, visible to [`TypingProfile::CmpV1`] only.
+fn cmp_registry() -> &'static BTreeMap<PrimitiveRelationId, PrimitiveRelation> {
+    static REGISTRY: OnceLock<BTreeMap<PrimitiveRelationId, PrimitiveRelation>> = OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        let relation = build_typing_cmp_v1();
+        BTreeMap::from([(relation.id(), relation)])
+    })
+}
+
+/// The identity of `TypingCmpV1`. Resolves under [`TypingProfile::CmpV1`] only;
+/// legacy dispatch treats it as an unknown relation.
+pub fn typing_cmp_v1() -> PrimitiveRelationId {
+    static ID: OnceLock<PrimitiveRelationId> = OnceLock::new();
+    *ID.get_or_init(|| build_typing_cmp_v1().id())
+}
+
+/// Resolve a relation id under a verification profile. `Legacy` is exactly
+/// [`resolve`]; `CmpV1` additionally resolves `TypingCmpV1`.
+pub fn resolve_in_profile(
+    profile: TypingProfile,
+    id: &PrimitiveRelationId,
+) -> Option<&'static PrimitiveRelation> {
+    match profile {
+        TypingProfile::Legacy => resolve(id),
+        TypingProfile::CmpV1 => resolve(id).or_else(|| cmp_registry().get(id)),
+    }
+}
+
+/// The comparison closure selection rule (contract F5): the relation that
+/// closes a `g_cmp` leaf `src -> dst` under `profile`, or `None`.
+///
+/// `Legacy` never closes. Under `CmpV1` the generator must be `g_cmp`, the
+/// source must be the whole typed endpoint `Tensor(Const(T), Const(T))`, the
+/// destination one `Const`, and the pair an exact row. The kernel still decides
+/// acceptance; this only selects what to submit.
+pub fn close_cmp(
+    profile: TypingProfile,
+    generator: &GeneratorId,
+    src: &ObjectTerm,
+    dst: &ObjectTerm,
+) -> Option<PrimitiveRelationId> {
+    if profile != TypingProfile::CmpV1 || *generator != cmp_generator() {
+        return None;
+    }
+    let id = typing_cmp_v1();
+    let relation = resolve_in_profile(profile, &id)?;
+    if !relation.accepts_endpoint_shapes(src, dst) {
+        return None;
+    }
+    let (ObjectTerm::Tensor(..), ObjectTerm::Const(dst_id)) = (src, dst) else {
+        return None;
+    };
+    relation
+        .admits(&PropositionId::of(src), dst_id)
+        .then_some(id)
 }
 
 /// The compiled-in registry, built once.

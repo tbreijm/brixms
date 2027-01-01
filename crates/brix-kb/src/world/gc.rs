@@ -16,8 +16,9 @@
 //!   derivations). Older revisions' network-state tries are **not** roots: open restores from
 //!   HEAD only and a replay rebuilds any other revision's state, so they are the bulk of the
 //!   garbage.
-//! * The state-cache sidecar's `network_state_root` (when it parses) is a root too.
-//! * Default policy keeps **every** revision whose record is on disk readable
+//! * The roots that `state-cache.json` and `idempotency.json` name are roots too, if everything
+//!   they need is there. Both are caches that can be built again.
+//! * Default policy keeps **every** revision that can still be read in full
 //!   ([`GcOptions::keep_revisions`] `= None`), so `world verify`, audit bundles and historical
 //!   reads behave exactly as before. With `Some(k)` only the newest `k` revisions plus the
 //!   genesis, HEAD and checkpoint-pinned revisions are roots; the older revisions' records
@@ -32,7 +33,24 @@
 //! `01 20` followed by the digest); a candidate is a reference iff that digest is present in
 //! the store. This is **conservative**: a coincidental match only keeps an extra node, and
 //! because every codec in the crate writes digests with `write_bytes`, a real reference is
-//! never missed. [`GcOptions::verify_after`] re-checks the result.
+//! never missed.
+//!
+//! That scan cannot notice a node that is *not* there, and everything only that node leads to
+//! would look like garbage. So GC also reads what each node needs by its type (`links`).
+//! If one of those nodes is missing or damaged, GC stops before any old pack is removed: what
+//! was lost may still come back from a backup. "Present" is what the pack indexes say, so every
+//! index is first compared with its pack. A missing revision record is an error too, unless
+//! `compact_history` dropped it or `keep_revisions` does not ask for it.
+//! [`GcOptions::verify_after`] re-checks the result.
+//!
+//! All of this starts from a few small files: HEAD, the pins, the revision records and the
+//! marker below. One of them may be damaged, or come from a copy of the world that went on
+//! differently, and then it must not make GC remove more. So GC and `compact_history` check
+//! them first (`history`): HEAD has to name the digest of its record, no record may be more
+//! than one revision ahead of it, and each record has to match its receipt and name the digest
+//! of the one before it. What was given up on purpose and the pins are written twice, with a
+//! checksum, and the former names a revision of the history it is about. And whatever they say,
+//! only `keep_revisions` gives up a revision that can still be read in full.
 //!
 //! # Crash safety
 //!
@@ -51,14 +69,19 @@
 //! marker `objects/GC_EPOCH` (atomically, a fresh nonce plus the history floor) **before** it
 //! retires anything and again after; every session write path (`apply_batch`,
 //! `refresh_state_cache`, `persist_idempotency_index`) re-reads it under the writer lock and,
-//! when it changed, reloads the pack set and clears every cache first. A stale session thus
+//! when it changed or a pack is gone, reloads the pack set and clears every cache first. State
+//! that no file names, because the session itself rebuilt it, is rebuilt then. A stale session thus
 //! keeps working transparently instead of committing a HEAD whose nodes are gone. Read-only
 //! use of a stale session can still see pre-GC cached nodes (harmless: they were valid) and
 //! should reopen for a fresh view.
 //!
 //! # Compacted history
 //!
-//! `keep_revisions` leaves a `floor` in the marker: revisions below it other than genesis and
+//! The marker also says what was given up on purpose: a `floor`, and exactly the `records` that
+//! are gone. Both only tell a loss from what is missing on purpose. `given-up.copy` says the same,
+//! also after an older version wrote a marker of its own, which has no records.
+//!
+//! `keep_revisions` leaves the `floor`: revisions below it other than genesis and
 //! checkpoint pins no longer have their tries, and `pin_revision` reports them as
 //! [`WorldError::RevisionCompacted`] (status `revision-compacted`), distinct from damage
 //! (`corrupt-state`) and from absent state (`missing-state`). In-memory reader pins
@@ -70,9 +93,9 @@
 // iteration order (nodes are content-addressed).
 #![allow(clippy::disallowed_types)]
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use brix_canon::Digest;
@@ -82,9 +105,15 @@ use super::error::WorldError;
 use super::idempotency::IdempotencySidecar;
 use super::paths::WorldPaths;
 use super::revision::WorldRevision;
-use super::session::{OpenPolicy, WorldLockGuard, WorldSession};
+use super::session::{WorldLockGuard, WorldSession};
 use super::state_cache::StateCache;
 use super::types::{WorldKey, WorldTuple};
+
+mod history;
+mod links;
+use history::{damaged, read_record};
+pub(crate) use history::{read_gc_epoch, read_gc_floor, read_pins, write_pins, GivenUp, History};
+use links::{links, Kind};
 
 /// Bytes of node data after which GC publishes a pack and starts the next one.
 const PACK_TARGET_BYTES: u64 = 256 * 1024 * 1024;
@@ -96,6 +125,8 @@ pub enum GcCrashPoint {
     AfterFirstNewPack,
     /// All live nodes copied, the last pack not yet published (a `.tmp` pack is left).
     BeforeFinalFlush,
+    /// Not a crash: the drive has damaged the last new pack by the time it is read back.
+    DamagedCopy,
     /// New packs published, no old pack removed yet.
     AfterCopyBeforeRetire,
     /// The first old pack removed, the rest still present.
@@ -110,7 +141,8 @@ pub struct GcOptions {
     pub dry_run: bool,
     /// `None`: keep every revision readable. `Some(k)`: see the module docs.
     pub keep_revisions: Option<u64>,
-    /// After a real run, reopen the store, audit every pack and check every live node resolves.
+    /// Read the new packs back before an old one is removed. Afterwards reopen the store and
+    /// the world, and check that every live node resolves.
     pub verify_after: bool,
     /// Override the pack size target (tests); `None` uses 256 MiB.
     pub pack_target_bytes: Option<u64>,
@@ -169,46 +201,11 @@ fn storage(e: soc_core::store::StorageError) -> WorldError {
     }
 }
 
-/// The GC generation marker: the whole content of `objects/GC_EPOCH` (empty when no GC ever
-/// ran). Compared for equality by sessions; see the module docs.
-pub(crate) fn read_gc_epoch(paths: &WorldPaths) -> String {
-    std::fs::read_to_string(paths.gc_epoch_file()).unwrap_or_default()
-}
-
-/// The history floor recorded by the last `keep_revisions` GC (0 = nothing was compacted).
-pub(crate) fn read_gc_floor(paths: &WorldPaths) -> u64 {
-    read_gc_epoch(paths)
-        .lines()
-        .find_map(|l| l.strip_prefix("floor "))
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(0)
-}
-
-/// Atomically replace the marker with a fresh nonce and `floor`, durable before returning.
-fn write_gc_epoch(paths: &WorldPaths, floor: u64) -> Result<(), WorldError> {
-    use std::io::Write;
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let body = format!("epoch {}-{nanos}-{n}\nfloor {floor}\n", std::process::id());
-    let tmp = paths.gc_epoch_tmp();
-    let mut f = std::fs::File::create(&tmp)?;
-    f.write_all(body.as_bytes())?;
-    f.sync_all()?;
-    drop(f);
-    std::fs::rename(&tmp, paths.gc_epoch_file())?;
-    std::fs::File::open(paths.objects_dir())?.sync_all()?;
-    Ok(())
-}
-
 /// Every digest-shaped reference in `bytes` that names a node present in `store`.
 fn references(
     bytes: &[u8],
     store: &FileNodeStore,
-    seen: &HashSet<Digest>,
+    seen: &HashMap<Digest, u8>,
     out: &mut Vec<Digest>,
 ) -> Result<(), WorldError> {
     let mut i = 0;
@@ -217,7 +214,7 @@ fn references(
             let mut raw = [0u8; 32];
             raw.copy_from_slice(&bytes[i + 2..i + 34]);
             let d = Digest::from_bytes(raw);
-            if !seen.contains(&d) && store.try_contains(&d)? {
+            if !seen.contains_key(&d) && store.try_contains(&d)? {
                 out.push(d);
             }
         }
@@ -227,7 +224,7 @@ fn references(
 }
 
 struct Roots {
-    digests: Vec<Digest>,
+    all: Vec<(Digest, Kind)>,
     /// Relation, secondary-index and decision roots of the retained revisions (trie roots
     /// that must decode), for `verify_after`.
     trie_roots: Vec<Digest>,
@@ -236,68 +233,166 @@ struct Roots {
     head: u64,
 }
 
-fn collect_roots(root: &Path, paths: &WorldPaths, keep: Option<u64>) -> Result<Roots, WorldError> {
-    let head_str = std::fs::read_to_string(paths.head())?;
-    let head: u64 = head_str
-        .split_whitespace()
-        .next()
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| WorldError::CorruptedHead("invalid HEAD".into()))?;
-    let pinned: std::collections::BTreeSet<u64> = std::fs::read(paths.pins_file())
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Vec<u64>>(&b).ok())
-        .map(|v| v.into_iter().collect())
-        .unwrap_or_default();
-    let mut digests = Vec::new();
+impl Roots {
+    /// Every trie root of a retained revision can be read from `store`.
+    fn resolve(&self, store: &FileNodeStore) -> Result<(), WorldError> {
+        for d in &self.trie_roots {
+            TrieMap::<WorldKey, WorldTuple>::from_root_digest(*d, 0)
+                .get_with_store(&WorldKey::new(Vec::new()), store)
+                .map_err(storage)?;
+        }
+        Ok(())
+    }
+}
+
+/// The tries that reading revision `rev` needs.
+fn roots_of(rev: &WorldRevision) -> impl Iterator<Item = (Digest, Kind)> + '_ {
+    let rows = rev.relation_roots.values().map(|d| (*d, Kind::Rows));
+    let indexes = rev.secondary_index_roots.values();
+    rows.chain(indexes.map(|d| (*d, Kind::KeySets)))
+        .chain(rev.decision_root.map(|d| (d, Kind::Rows)))
+}
+
+/// Which revisions can still be read in full. Neighbours share most of their nodes, so a part
+/// that was found whole once is not read again, also if the rest of that revision was not.
+struct Whole<'a> {
+    store: &'a FileNodeStore,
+    known: HashMap<Digest, u8>,
+}
+
+impl Whole<'_> {
+    /// Whether everything is there that reading `rev` needs, and with `state` everything that
+    /// HEAD needs.
+    fn has(&mut self, rev: &WorldRevision, state: bool) -> Result<bool, WorldError> {
+        let state = rev.network_state_root.filter(|_| state);
+        self.below(roots_of(rev).chain(state.map(|d| (d, Kind::State))))
+    }
+
+    /// Whether everything that `roots` lead to is there.
+    fn below(
+        &mut self,
+        roots: impl IntoIterator<Item = (Digest, Kind)>,
+    ) -> Result<bool, WorldError> {
+        let empty = super::state_store::SubRoot::empty().root;
+        let roots = roots.into_iter();
+        let mut stack: Vec<_> = roots.map(|(d, kind)| (d, kind, false)).collect();
+        while let Some((d, kind, below_done)) = stack.pop() {
+            if below_done {
+                *self.known.entry(d).or_default() |= kind.bit();
+                continue;
+            }
+            if d == empty || self.known.get(&d).is_some_and(|k| k & kind.bit() != 0) {
+                continue;
+            }
+            let Some(bytes) = self.store.get_node(&d).map_err(storage)? else {
+                return Ok(false);
+            };
+            stack.push((d, kind, true));
+            let below = links(kind, &d, &bytes).map_err(storage)?;
+            stack.extend(below.into_iter().map(|(d, kind)| (d, kind, false)));
+        }
+        Ok(true)
+    }
+}
+
+fn collect_roots(
+    paths: &WorldPaths,
+    store: &FileNodeStore,
+    keep: Option<u64>,
+    history: &History,
+    given_up: &mut GivenUp,
+) -> Result<Roots, WorldError> {
+    let head = history.head.seq;
+    let mut whole = Whole {
+        store,
+        known: HashMap::new(),
+    };
+    // The floor only says where something missing is no loss. If it is too high, the revisions
+    // just below it are whole.
+    for seq in (1..given_up.floor.min(head + 1)).rev() {
+        match read_record(paths, seq) {
+            Ok(rev) if whole.has(&rev, false)? => given_up.floor = seq,
+            Err(WorldError::RevisionNotFound(_)) if given_up.records.contains(&seq) => {}
+            Ok(_) | Err(WorldError::RevisionNotFound(_)) => break,
+            Err(e) => return Err(e),
+        }
+    }
+    let mut all = Vec::new();
     let mut trie_roots = Vec::new();
     let (mut total, mut retained) = (0, 0);
+    let mut before: Option<WorldRevision> = None;
     for seq in 0..=head {
-        let file = paths.revision_file(seq);
-        if !file.exists() {
-            if seq == head {
+        let always = seq == 0 || seq == head || history.pins.contains(&seq);
+        let wanted = keep.is_none_or(|k| head - seq < k);
+        // What an earlier `keep_revisions` dropped does not come back.
+        let below = !always && seq < given_up.floor;
+        if !paths.revision_file(seq).try_exists()? {
+            if always || (wanted && !given_up.records.contains(&seq)) {
                 return Err(WorldError::RevisionNotFound(seq));
             }
-            continue; // compacted history
-        }
-        total += 1;
-        let keep_it = match keep {
-            None => true,
-            Some(k) => seq == 0 || seq == head || pinned.contains(&seq) || head - seq < k,
-        };
-        if !keep_it {
+            given_up.records.insert(seq);
             continue;
         }
-        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(file)?)
-            .map_err(|e| WorldError::Json(e.to_string()))?;
-        let rev = WorldRevision::from_json(&v)?;
-        if rev.seq != seq {
-            return Err(WorldError::InvalidSchema(format!(
-                "revision file {seq} contains revision {}",
-                rev.seq
-            )));
+        total += 1;
+        if !(always || wanted) {
+            continue;
+        }
+        let rev = read_record(paths, seq)?;
+        // One below the floor that is whole all the same was pinned until now, or shares its
+        // rows with a newer one. Only `keep` gives up what can still be read.
+        if below && !whole.has(&rev, false)? {
+            continue;
+        }
+        if let Some(before) = before {
+            // The next one also tells when it is not kept itself.
+            let next = match before.seq + 1 {
+                n if n == seq => rev.previous_revision_digest,
+                n => read_record(paths, n)
+                    .ok()
+                    .and_then(|next| next.previous_revision_digest),
+            };
+            let gap = before.seq + 1 != seq && next.is_none();
+            if !gap && next != Some(before.revision_digest) {
+                return Err(damaged(format!(
+                    "the record of revision {} does not follow the one before it",
+                    before.seq + 1
+                )));
+            }
         }
         retained += 1;
-        digests.extend(rev.relation_roots.values().copied());
-        digests.extend(rev.secondary_index_roots.values().copied());
-        digests.extend(rev.decision_root);
-        trie_roots.extend(rev.relation_roots.values().copied());
-        trie_roots.extend(rev.secondary_index_roots.values().copied());
-        trie_roots.extend(rev.decision_root);
-        if seq == head {
-            digests.extend(rev.network_state_root);
+        all.extend(roots_of(&rev));
+        trie_roots.extend(roots_of(&rev).map(|(d, _)| d));
+        before = Some(rev);
+    }
+    all.extend(history.head.network_state_root.map(|d| (d, Kind::State)));
+    // A commit that was cut off just before it moved HEAD looks the same as a HEAD that is one
+    // revision behind. So what such a record needs stays, if it is there.
+    match read_record(paths, head + 1) {
+        Ok(next)
+            if next.previous_revision_digest == Some(history.head.revision_digest)
+                && whole.has(&next, true)? =>
+        {
+            all.extend(roots_of(&next));
+            all.extend(next.network_state_root.map(|d| (d, Kind::State)));
+        }
+        Err(e @ WorldError::Io(_)) => return Err(e),
+        _ => {}
+    }
+    // Two caches have their nodes in the store: the state of an older world's HEAD, and the
+    // idempotency index, without which every open reads all receipts. They can be built again,
+    // so one that names something that is not there is no reason to stop.
+    let state = StateCache::read(&paths.state_cache_file());
+    let state = state.map(|c| (c.network_state_root, Kind::State));
+    let index = IdempotencySidecar::read(&paths.idempotency_file()).map(|c| (c.root, Kind::Rows));
+    for root in [state, index].into_iter().flatten() {
+        if all.contains(&root) || whole.below([root])? {
+            all.push(root);
         }
     }
-    let _ = root;
-    if let Some(c) = StateCache::read(&paths.state_cache_file()) {
-        digests.push(c.network_state_root);
-    }
-    // The idempotency index is a best-effort cache named by a sibling sidecar; its trie
-    // nodes must survive GC or every open falls back to the receipt scan.
-    if let Some(sc) = IdempotencySidecar::read(&paths.idempotency_file()) {
-        digests.push(sc.root);
-    }
+    let empty = super::state_store::SubRoot::empty().root;
+    all.retain(|(d, _)| *d != empty);
     Ok(Roots {
-        digests,
+        all,
         trie_roots,
         total,
         retained,
@@ -305,57 +400,54 @@ fn collect_roots(root: &Path, paths: &WorldPaths, keep: Option<u64>) -> Result<R
     })
 }
 
-/// Collect garbage in the node store of the world at `dir` (see the module docs).
-pub fn gc_world(dir: impl AsRef<Path>, opts: &GcOptions) -> Result<GcReport, WorldError> {
-    let started = Instant::now();
-    let root = dir.as_ref();
-    let paths = WorldPaths::new(root);
-    if !paths.world_json().exists() {
-        return Err(WorldError::ManifestNotFound);
-    }
-    let _lock = WorldLockGuard::acquire(root)?;
-    let roots = collect_roots(root, &paths, opts.keep_revisions)?;
+/// Set for a node that was copied and counted, beside the [`Kind::bit`]s it was seen as.
+const DONE: u8 = 1 << 7;
 
-    let mut store = FileNodeStore::new(root)?;
-    let mut report = GcReport {
-        dry_run: opts.dry_run,
-        head_revision: roots.head,
-        revisions_total: roots.total,
-        revisions_retained: roots.retained,
-        ..Default::default()
-    };
-    if !opts.dry_run {
-        report.files_swept = store.sweep_unpublished()? as u64 + sweep_checkpoint_tmp(root);
-    }
-    let old_packs = store.published_packs()?;
-    report.packs_before = old_packs.len() as u64;
-    report.bytes_before = store.total_bytes();
-    // Distinct digests: a node re-written by several commits sits in several packs.
-    report.nodes_before = store.unique_node_count()?;
-
-    // Mark, copying each live node into the new pack as soon as it is read.
+/// Find every node the roots lead to, writing each into a new pack as soon as it is read.
+/// Fails on the first node that is needed and cannot be read.
+fn copy_live(
+    store: &mut FileNodeStore,
+    roots: &Roots,
+    old: &[PathBuf],
+    opts: &GcOptions,
+    report: &mut GcReport,
+) -> Result<HashMap<Digest, u8>, WorldError> {
     let target = opts.pack_target_bytes.unwrap_or(PACK_TARGET_BYTES);
-    let mut live: HashSet<Digest> = HashSet::new();
-    let mut stack: Vec<Digest> = Vec::new();
-    for d in &roots.digests {
-        if store.try_contains(d)? && live.insert(*d) {
-            stack.push(*d);
-            report.roots += 1;
+    let mut live: HashMap<Digest, u8> = HashMap::new();
+    let mut stack = Vec::new();
+    // A node is read once for each kind of thing it is, which is nearly always once.
+    let see = |live: &mut HashMap<Digest, u8>, stack: &mut Vec<_>, d: Digest, kind: Kind| {
+        let seen = live.entry(d).or_default();
+        let new = *seen & kind.bit() == 0;
+        *seen |= kind.bit();
+        if new {
+            stack.push((d, kind));
         }
+    };
+    for (d, kind) in &roots.all {
+        see(&mut live, &mut stack, *d, *kind);
     }
+    report.roots = live.len() as u64;
     let mut new_packs = 0u32;
     let mut found = Vec::new();
-    while let Some(d) = stack.pop() {
-        let Some(bytes) = store.get_node(&d).map_err(storage)? else {
+    while let Some((d, kind)) = stack.pop() {
+        let bytes = store
+            .get_node(&d)
+            .and_then(|b| b.ok_or(soc_core::store::StorageError::MissingNode(d)))
+            .map_err(storage)?;
+        for (needed, kind) in links(kind, &d, &bytes).map_err(storage)? {
+            see(&mut live, &mut stack, needed, kind);
+        }
+        let state = live.entry(d).or_default();
+        if *state & DONE != 0 {
             continue;
-        };
+        }
+        *state |= DONE;
         report.live_bytes += bytes.len() as u64;
         found.clear();
-        references(&bytes, &store, &live, &mut found)?;
+        references(&bytes, store, &live, &mut found)?;
         for r in found.drain(..) {
-            if live.insert(r) {
-                stack.push(r);
-            }
+            see(&mut live, &mut stack, r, Kind::Unknown);
         }
         if !opts.dry_run {
             store.put_new_node(d, bytes);
@@ -369,6 +461,89 @@ pub fn gc_world(dir: impl AsRef<Path>, opts: &GcOptions) -> Result<GcReport, Wor
         }
     }
     report.live_nodes = live.len() as u64;
+    if !opts.dry_run {
+        inject(opts, GcCrashPoint::BeforeFinalFlush)?;
+        store.flush()?;
+        if opts.verify_after {
+            let mut new = store.published_packs()?;
+            new.retain(|p| !old.contains(p));
+            if let (Some(GcCrashPoint::DamagedCopy), Some(last)) = (opts.crash, new.last()) {
+                let mut bytes = std::fs::read(last)?;
+                let middle = bytes.len() / 2;
+                bytes[middle] ^= 1;
+                std::fs::write(last, bytes)?;
+            }
+            if store.verify_packs(&new).map_err(map_pack_error)? != report.live_nodes {
+                return Err(WorldError::Io(io::Error::other(
+                    "gc: the new packs do not hold every live node",
+                )));
+            }
+        }
+    }
+    Ok(live)
+}
+
+/// Remove what a run wrote before it had to stop. All of it is still in the `old` packs.
+fn discard_copies(root: &Path, old: &[PathBuf]) -> io::Result<()> {
+    let store = FileNodeStore::new(root)?;
+    store.sweep_unpublished()?;
+    let mut copies = store.published_packs()?;
+    copies.retain(|p| !old.contains(p));
+    store.retire_packs(&copies, &mut |_| Ok(()))?;
+    Ok(())
+}
+
+/// Collect garbage in the node store of the world at `dir` (see the module docs).
+pub fn gc_world(dir: impl AsRef<Path>, opts: &GcOptions) -> Result<GcReport, WorldError> {
+    let started = Instant::now();
+    let root = dir.as_ref();
+    let paths = WorldPaths::new(root);
+    if !paths.world_json().exists() {
+        return Err(WorldError::ManifestNotFound);
+    }
+    super::manifest::require_legacy_manifest(&paths.world_json())?;
+    let _lock = WorldLockGuard::acquire(root)?;
+    super::manifest::require_legacy_manifest(&paths.world_json())?;
+    let history = History::read(&paths)?;
+    let mut given_up = match GivenUp::read(&paths, &history.head) {
+        // The caller says how much to keep, so nothing has to rely on what the marker said.
+        Err(WorldError::CorruptState(_)) if opts.keep_revisions.is_some() => GivenUp::default(),
+        given_up => given_up?,
+    };
+
+    let mut store = FileNodeStore::new(root)?;
+    let mut report = GcReport {
+        dry_run: opts.dry_run,
+        ..Default::default()
+    };
+    if !opts.dry_run {
+        report.files_swept = store.sweep_unpublished()? as u64 + sweep_checkpoint_tmp(root);
+    }
+    // Marking takes "not in any index" for "not stored", so a damaged index has to be found
+    // now. After the old packs are gone it is too late to repair it.
+    store.verify_indexes().map_err(map_pack_error)?;
+    let roots = collect_roots(&paths, &store, opts.keep_revisions, &history, &mut given_up)?;
+    report.head_revision = roots.head;
+    report.revisions_total = roots.total;
+    report.revisions_retained = roots.retained;
+    let old_packs = store.published_packs()?;
+    report.packs_before = old_packs.len() as u64;
+    report.bytes_before = store.total_bytes();
+    // Distinct digests: a node re-written by several commits sits in several packs.
+    report.nodes_before = store.unique_node_count()?;
+
+    let live = match copy_live(&mut store, &roots, &old_packs, opts, &mut report) {
+        Ok(live) => live,
+        Err(e) => {
+            drop(store);
+            let goes_on = matches!(opts.crash, None | Some(GcCrashPoint::DamagedCopy));
+            if !opts.dry_run && goes_on {
+                // Harmless if it fails: the next run removes the copies.
+                let _ = discard_copies(root, &old_packs);
+            }
+            return Err(e);
+        }
+    };
     report.dead_nodes = report.nodes_before.saturating_sub(report.live_nodes);
     if opts.dry_run {
         report.bytes_after = report.bytes_before;
@@ -377,20 +552,22 @@ pub fn gc_world(dir: impl AsRef<Path>, opts: &GcOptions) -> Result<GcReport, Wor
         return Ok(report);
     }
 
-    inject(opts, GcCrashPoint::BeforeFinalFlush)?;
-    store.flush()?;
     inject(opts, GcCrashPoint::AfterCopyBeforeRetire)?;
     // Generation marker, durable BEFORE anything is retired: a session open across this GC
     // must notice even if we crash half way through the retirement.
-    let floor = match opts.keep_revisions {
-        None => read_gc_floor(&paths),
-        Some(k) => read_gc_floor(&paths).max(if k == 0 {
+    given_up.floor = match opts.keep_revisions {
+        None => given_up.floor,
+        Some(k) => given_up.floor.max(if k == 0 {
             roots.head
         } else {
             roots.head.saturating_sub(k - 1)
         }),
     };
-    write_gc_epoch(&paths, floor)?;
+    // One that is back, from a backup say, counts as any other from now on.
+    given_up
+        .records
+        .retain(|seq| !paths.revision_file(*seq).exists());
+    given_up.write(&paths, &history.head)?;
     let mut crash_mid = |i: usize| -> io::Result<()> {
         if i == 0 && opts.crash == Some(GcCrashPoint::MidRetire) {
             return Err(io::Error::other("injected gc crash: MidRetire"));
@@ -402,7 +579,7 @@ pub fn gc_world(dir: impl AsRef<Path>, opts: &GcOptions) -> Result<GcReport, Wor
     if store.has_legacy_objects() {
         store.retire_legacy_objects()?;
     }
-    write_gc_epoch(&paths, floor)?;
+    given_up.write(&paths, &history.head)?;
     report.packs_after = store.published_packs()?.len() as u64;
     report.bytes_after = store.total_bytes();
     drop(store);
@@ -439,38 +616,27 @@ fn sweep_checkpoint_tmp(root: &Path) -> u64 {
     removed
 }
 
-/// After a real run: reopen the store (every pack, every live node present), then reopen the
+/// After a real run: reopen the store (every live node present), then reopen the
 /// world and prove what a reader needs is reachable: the restored network equals a replay
 /// (`verify_state`), the idempotency trie reads end to end, and every retained revision's
 /// relation, secondary-index and decision roots resolve through the store.
 fn verify_reachability(
     root: &Path,
     roots: &Roots,
-    live: &HashSet<Digest>,
+    live: &HashMap<Digest, u8>,
 ) -> Result<(), WorldError> {
     let reopened = FileNodeStore::new(root)?;
-    reopened.verify_store().map_err(map_pack_error)?;
-    for d in live {
+    for d in live.keys() {
         if !reopened.try_contains(d)? {
             return Err(WorldError::State(super::state_store::StateError::Storage(
                 soc_core::store::StorageError::MissingNode(*d),
             )));
         }
     }
-    for d in &roots.trie_roots {
-        TrieMap::<WorldKey, WorldTuple>::from_root_digest(*d, 0)
-            .get_with_store(&WorldKey::new(Vec::new()), &reopened)
-            .map_err(storage)?;
-    }
+    roots.resolve(&reopened)?;
     drop(reopened);
     // Never writes: the lock is already ours and caches are not refreshed by a check.
-    let session = WorldSession::open_with_policy(
-        root,
-        OpenPolicy {
-            force_replay: false,
-            refresh_after_replay: false,
-        },
-    )?;
+    let session = WorldSession::open_for_inspection(root)?;
     session.verify_state()?;
     session.idempotency.walk(&session.node_store)?;
     Ok(())

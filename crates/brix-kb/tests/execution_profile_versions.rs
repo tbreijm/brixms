@@ -41,10 +41,10 @@ fn copy_tree(source: &Path, target: &Path) {
 }
 
 #[test]
-fn alpha12_profiles_are_current_and_previous_profiles_remain_supported() {
+fn beta1_profiles_are_current_and_previous_profiles_remain_supported() {
     let current_audit = audit::ExecProfileV1::default();
     assert_eq!(current_audit.crate_version, env!("CARGO_PKG_VERSION"));
-    assert_eq!(current_audit.crate_version, "0.1.0-alpha.12");
+    assert_eq!(current_audit.crate_version, "0.1.0-beta.1");
     assert!(current_audit.is_supported());
     assert!(current_audit.is_supported_for_decision_evidence());
 
@@ -53,6 +53,7 @@ fn alpha12_profiles_are_current_and_previous_profiles_remain_supported() {
         "0.1.0-alpha.9",
         "0.1.0-alpha.10",
         "0.1.0-alpha.11",
+        "0.1.0-alpha.12",
     ] {
         let mut previous = current_audit.clone();
         previous.crate_version = version.into();

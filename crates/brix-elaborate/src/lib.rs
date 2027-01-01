@@ -17,7 +17,8 @@
 mod tree_proof;
 
 pub use tree_proof::{
-    verify_tree_proof, AcceptedTreeProof, LeafOccurrence, LeafStatus, TreeProofError,
+    verify_tree_proof, verify_tree_proof_in_profile, AcceptedTreeProof, LeafOccurrence, LeafStatus,
+    TreeProofError,
 };
 
 use brix_kernel::{ExplicitTerm, ObjectTerm, Prop, TermKind, Var};
@@ -312,6 +313,28 @@ pub fn elaborate_tree_certified(
     derivation: &TreeDerivation,
     budget: brix_kernel::Budget,
 ) -> TreeElaboration {
+    elaborate_tree_certified_in_profile(
+        brix_kernel::TypingProfile::Legacy,
+        source,
+        derivation,
+        budget,
+    )
+}
+
+/// [`elaborate_tree_certified`] under an explicit typing profile.
+///
+/// Under [`brix_kernel::TypingProfile::CmpV1`] (`brix.typing.cmp@1`) a
+/// comparison leaf whose endpoints are a uniform sort of owner D-CMP-1 is
+/// closed by `TypingCmpV1`, removing that one conditional antecedent. The
+/// result is a *new* proof proposition, term, certificate and grade; the
+/// legacy proof of the same derivation is untouched. Only `HasType` is
+/// certified — never the truth of the comparison.
+pub fn elaborate_tree_certified_in_profile(
+    profile: brix_kernel::TypingProfile,
+    source: &Judgement,
+    derivation: &TreeDerivation,
+    budget: brix_kernel::Budget,
+) -> TreeElaboration {
     let source = match AuditedSource::verify(source, Support::Tree(derivation)) {
         Ok(verified) => verified,
         Err(err) => return TreeElaboration::Refused(err),
@@ -330,20 +353,26 @@ pub fn elaborate_tree_certified(
     }
 
     let context = source.judgement().context;
-    let Some(candidate) = tree_proof::candidate(tree, context) else {
+    let Some(candidate) = tree_proof::candidate(profile, tree, context) else {
         return TreeElaboration::NotElaborated(brix_kernel::Verdict::Rejected(
             brix_kernel::RejectionReason::Custom("non-leaf in leaves enumeration".into()),
         ));
     };
 
-    let verdict =
-        brix_kernel::acceptance(&context, &candidate.proposition, &candidate.term, budget);
+    let verdict = brix_kernel::acceptance_in_profile(
+        profile,
+        &context,
+        &candidate.proposition,
+        &candidate.term,
+        budget,
+    );
     match verdict {
         brix_kernel::Verdict::Accepted(certificate) => {
             let proposition = candidate.proposition.clone();
             match publish_accepted(source.judgement(), &proposition, &certificate) {
                 ElaborationResult::Proven { judgement, edge } => {
-                    let proof = tree_proof::accepted(derivation, context, candidate, certificate);
+                    let proof =
+                        tree_proof::accepted(profile, derivation, context, candidate, certificate);
                     TreeElaboration::Proven {
                         judgement,
                         edge,

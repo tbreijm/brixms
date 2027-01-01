@@ -121,7 +121,10 @@ pub use world_expr::{
     CompiledProgramEnv, CompiledWorldExpr,
 };
 
-use brix_elaborate::{elaborate_tree_certified, AcceptedTreeProof, RealizesTree, TreeElaboration};
+use brix_elaborate::{
+    elaborate_tree_certified_in_profile, AcceptedTreeProof, RealizesTree, TreeElaboration,
+};
+use brix_kernel::TypingProfile;
 use brix_kernel::{Budget, Verdict};
 use brix_semantic::{Dependency, EvidenceId, PropositionId, TreeDerivation};
 use brix_syntax::ast::{self, Item};
@@ -148,6 +151,10 @@ pub struct LowerCtx<'a> {
     /// itself inlines forever. This is the guard that turns that into a
     /// diagnostic instead of a stack overflow.
     pub inlining: &'a RefCell<Vec<String>>,
+    /// The typing profile. `Legacy` is the historical resolver: `Date` is only
+    /// ever a user-declared `config`. `CmpV1` (`brix.typing.cmp@1`) resolves an
+    /// otherwise-unbound type name `Date` to the native `Ty::NativeDate`.
+    pub profile: TypingProfile,
 }
 
 /// Errors surfaced while lowering a surface construct not yet supported by the
@@ -462,8 +469,9 @@ fn resolve_config_ty(
     t: &ast::Ty,
     configs: &BTreeMap<String, &ast::ConfigDecl>,
     stack: &mut Vec<String>,
+    profile: TypingProfile,
 ) -> Result<TrTy, ConfigTyError> {
-    resolve_config_ty_in(t, configs, stack, &BTreeMap::new())
+    resolve_config_ty_in(t, configs, stack, &BTreeMap::new(), profile)
 }
 
 /// [`resolve_config_ty`] under a binding environment for the enclosing
@@ -478,12 +486,13 @@ fn resolve_config_ty_in(
     configs: &BTreeMap<String, &ast::ConfigDecl>,
     stack: &mut Vec<String>,
     bindings: &BTreeMap<String, TrTy>,
+    profile: TypingProfile,
 ) -> Result<TrTy, ConfigTyError> {
     match t {
         ast::Ty::App(name, args) => {
             let mut resolved_args = Vec::new();
             for a in args {
-                resolved_args.push(resolve_config_ty_in(a, configs, stack, bindings)?);
+                resolved_args.push(resolve_config_ty_in(a, configs, stack, bindings, profile)?);
             }
             let Some(decl) = configs.get(name) else {
                 return Err(ConfigTyError::Unknown(name.clone()));
@@ -509,14 +518,14 @@ fn resolve_config_ty_in(
             let inner: BTreeMap<String, TrTy> =
                 decl.params.iter().cloned().zip(resolved_args).collect();
             stack.push(name.clone());
-            let resolved = resolve_body(decl, configs, stack, &inner)?;
+            let resolved = resolve_body(decl, configs, stack, &inner, profile)?;
             stack.pop();
             if mentions_rec_var(&resolved, name) {
                 return Ok(TrTy::Rec(name.clone(), Box::new(resolved)));
             }
             Ok(resolved)
         }
-        ast::Ty::Graded(inner, _) => resolve_config_ty_in(inner, configs, stack, bindings),
+        ast::Ty::Graded(inner, _) => resolve_config_ty_in(inner, configs, stack, bindings, profile),
         // Anonymous, so there is no name to cycle through; its fields are
         // resolved under the same stack so a record reaching back into an
         // enclosing config is still caught.
@@ -525,7 +534,7 @@ fn resolve_config_ty_in(
             for d in decls {
                 out.push((
                     d.name.clone(),
-                    resolve_config_ty_in(&d.ty, configs, stack, bindings)?,
+                    resolve_config_ty_in(&d.ty, configs, stack, bindings, profile)?,
                 ));
             }
             Ok(TrTy::Record(out))
@@ -546,6 +555,12 @@ fn resolve_config_ty_in(
                 // it could not declare.
                 "Bool" => return Ok(soc_regimes::type_realization::bool_ty()),
                 _ => {}
+            }
+            // Native Date (contract F5, AR-8): only after a bound type
+            // parameter and any in-scope `config Date`, and only in the native
+            // profile. A user-declared nominal `Date` always wins.
+            if n == "Date" && profile == TypingProfile::CmpV1 && !configs.contains_key(n) {
+                return Ok(TrTy::NativeDate);
             }
             let Some(decl) = configs.get(n) else {
                 return Err(ConfigTyError::Unknown(n.clone()));
@@ -579,7 +594,7 @@ fn resolve_config_ty_in(
                 return Err(ConfigTyError::Mutual(cycle));
             }
             stack.push(n.clone());
-            let resolved = resolve_body(decl, configs, stack, &BTreeMap::new())?;
+            let resolved = resolve_body(decl, configs, stack, &BTreeMap::new(), profile)?;
             stack.pop();
             // Only bind a `Rec` when the body actually refers back — otherwise
             // every config would acquire a vacuous binder and two structurally
@@ -601,6 +616,7 @@ fn resolve_body(
     configs: &BTreeMap<String, &ast::ConfigDecl>,
     stack: &mut Vec<String>,
     bindings: &BTreeMap<String, TrTy>,
+    profile: TypingProfile,
 ) -> Result<TrTy, ConfigTyError> {
     Ok(match &decl.body {
         ast::ConfigBody::Sum(variants) => {
@@ -608,7 +624,7 @@ fn resolve_body(
             for v in variants {
                 let mut tys = Vec::new();
                 for p in &v.params {
-                    tys.push(resolve_config_ty_in(p, configs, stack, bindings)?);
+                    tys.push(resolve_config_ty_in(p, configs, stack, bindings, profile)?);
                 }
                 out.push((v.name.clone(), tys));
             }
@@ -619,7 +635,7 @@ fn resolve_body(
             for d in decls {
                 out.push((
                     d.name.clone(),
-                    resolve_config_ty_in(&d.ty, configs, stack, bindings)?,
+                    resolve_config_ty_in(&d.ty, configs, stack, bindings, profile)?,
                 ));
             }
             TrTy::Record(out)
@@ -632,7 +648,7 @@ fn resolve_body(
 fn mentions_rec_var(ty: &TrTy, var: &str) -> bool {
     match ty {
         TrTy::RecVar(v) => v == var,
-        TrTy::Con(_) | TrTy::Var(_) | TrTy::Param(_) => false,
+        TrTy::Con(_) | TrTy::Var(_) | TrTy::Param(_) | TrTy::NativeDate => false,
         TrTy::Fn(a, b) | TrTy::Prod(a, b) => mentions_rec_var(a, var) || mentions_rec_var(b, var),
         TrTy::Record(fields) => fields.iter().any(|(_, t)| mentions_rec_var(t, var)),
         TrTy::Sum(_, variants) => variants
@@ -813,7 +829,8 @@ pub fn lower_expr(e: &ast::Expr, ctx: LowerCtx) -> Result<TrExpr, LowerError> {
                         // from the value instead.
                         for decl in decls {
                             let mut stack = vec![config.clone()];
-                            match resolve_config_ty(&decl.ty, ctx.configs, &mut stack) {
+                            match resolve_config_ty(&decl.ty, ctx.configs, &mut stack, ctx.profile)
+                            {
                                 Ok(_) => {}
                                 Err(ConfigTyError::Unknown(name)) => {
                                     return Err(LowerError::UnknownDeclaredType(name));
@@ -1026,8 +1043,8 @@ pub fn lower_fn(c: &ast::Callable, ctx: LowerCtx) -> Result<TrExpr, LowerError> 
                 return Ok(TrExpr::Lam(param.name.clone(), Box::new(acc)));
             };
             let mut stack = Vec::new();
-            let declared_ty =
-                resolve_config_ty(declared, ctx.configs, &mut stack).map_err(config_ty_error)?;
+            let declared_ty = resolve_config_ty(declared, ctx.configs, &mut stack, ctx.profile)
+                .map_err(config_ty_error)?;
             Ok(TrExpr::LamAnn(
                 param.name.clone(),
                 declared_ty,
@@ -1045,7 +1062,7 @@ pub fn lower_fn(c: &ast::Callable, ctx: LowerCtx) -> Result<TrExpr, LowerError> 
     let mut fn_ty = match &c.ret {
         Some(ret) => {
             let mut stack = Vec::new();
-            resolve_config_ty(ret, ctx.configs, &mut stack).map_err(config_ty_error)?
+            resolve_config_ty(ret, ctx.configs, &mut stack, ctx.profile).map_err(config_ty_error)?
         }
         None => {
             return Err(LowerError::RecursiveFunctionNeedsAnnotation {
@@ -1062,8 +1079,8 @@ pub fn lower_fn(c: &ast::Callable, ctx: LowerCtx) -> Result<TrExpr, LowerError> 
             });
         };
         let mut stack = Vec::new();
-        let param_ty =
-            resolve_config_ty(declared, ctx.configs, &mut stack).map_err(config_ty_error)?;
+        let param_ty = resolve_config_ty(declared, ctx.configs, &mut stack, ctx.profile)
+            .map_err(config_ty_error)?;
         fn_ty = TrTy::Fn(Box::new(param_ty), Box::new(fn_ty));
     }
     Ok(TrExpr::Fix(c.name.clone(), fn_ty, Box::new(lam)))
@@ -1264,6 +1281,7 @@ pub fn render_ty(t: &TrTy) -> String {
 fn render_ty_at(t: &TrTy, unfold_rec: bool) -> String {
     match t {
         TrTy::Con(c) => (*c).to_string(),
+        TrTy::NativeDate => "Date".to_string(),
         TrTy::Var(v) => format!("?{v}"),
         TrTy::Param(name) => name.clone(),
         TrTy::Fn(a, b) => format!("{} -> {}", render_ty_at(a, false), render_ty_at(b, false)),
@@ -1333,7 +1351,7 @@ fn check_declared_field_types(
                 let mut out = Vec::new();
                 for d in decls {
                     let mut stack = vec![config.clone()];
-                    match resolve_config_ty(&d.ty, ctx.configs, &mut stack) {
+                    match resolve_config_ty(&d.ty, ctx.configs, &mut stack, ctx.profile) {
                         Ok(ty) => out.push((d.name.clone(), ty)),
                         // Unresolvable declarations are reported by the paths
                         // that own them; nothing to compare against here.
@@ -1388,7 +1406,7 @@ fn check_declared_field_types(
             for (param, arg) in callable.params.iter().zip(args.iter()) {
                 let Some(declared) = &param.ty else { continue };
                 let mut stack = Vec::new();
-                let declared_ty = resolve_config_ty(declared, ctx.configs, &mut stack)
+                let declared_ty = resolve_config_ty(declared, ctx.configs, &mut stack, ctx.profile)
                     .map_err(config_ty_error)?;
                 let tr = lower_expr(arg, ctx)?;
                 let (ty, _tree, st) = infer_tree(&tr, ty_ctx, Infer::new())?;
@@ -1405,7 +1423,7 @@ fn check_declared_field_types(
 
             if let Some(declared) = &callable.ret {
                 let mut stack = Vec::new();
-                let declared_ty = resolve_config_ty(declared, ctx.configs, &mut stack)
+                let declared_ty = resolve_config_ty(declared, ctx.configs, &mut stack, ctx.profile)
                     .map_err(config_ty_error)?;
                 let tr = lower_expr(e, ctx)?;
                 let (ty, _tree, st) = infer_tree(&tr, ty_ctx, Infer::new())?;
@@ -1505,6 +1523,25 @@ fn outcome_grade_name(o: Outcome) -> &'static str {
 }
 
 pub fn check_module(m: &ast::Module) -> Vec<Result<CheckResult, (String, LowerError)>> {
+    check_module_in(m, TypingProfile::Legacy, TyCtx::new())
+}
+
+/// [`check_module`] under an explicit typing profile and an initial typing
+/// context.
+///
+/// `TypingProfile::Legacy` with `TyCtx::new()` is exactly [`check_module`].
+/// Under `TypingProfile::CmpV1` (`brix.typing.cmp@1`) an otherwise unbound
+/// type name `Date` denotes the native `Ty::NativeDate` (after bound type
+/// parameters and in-scope `config`s), and a comparison occurrence over a
+/// uniform sort (numeric, `Str`, native Date) is closed by the kernel relation
+/// `TypingCmpV1`. That certifies `HasType` only — never that the comparison
+/// holds. `ty_ctx` carries typed inputs, for example native Date variables
+/// from a materialized context.
+pub fn check_module_in(
+    m: &ast::Module,
+    profile: TypingProfile,
+    ty_ctx: TyCtx,
+) -> Vec<Result<CheckResult, (String, LowerError)>> {
     let mut fns = BTreeMap::new();
     let mut configs = BTreeMap::new();
     for item in &m.items {
@@ -1541,7 +1578,7 @@ pub fn check_module(m: &ast::Module) -> Vec<Result<CheckResult, (String, LowerEr
                     .map(|p| (p.clone(), TrTy::Param(p.clone())))
                     .collect();
                 let mut stack = vec![c.name.clone()];
-                let fault = match resolve_body(c, &configs, &mut stack, &bindings) {
+                let fault = match resolve_body(c, &configs, &mut stack, &bindings, profile) {
                     Ok(body) => {
                         // Bind the recursion at the declaration. A variant
                         // param resolved to `RecVar(name)`; without this
@@ -1638,9 +1675,10 @@ pub fn check_module(m: &ast::Module) -> Vec<Result<CheckResult, (String, LowerEr
         ctors: &ctors,
         ctor_faults: &ctor_faults,
         inlining: &inlining,
+        profile,
     };
 
-    let mut ty_ctx = TyCtx::new();
+    let mut ty_ctx = ty_ctx;
     let mut results = Vec::new();
 
     for item in &m.items {
@@ -1673,7 +1711,7 @@ pub fn check_module(m: &ast::Module) -> Vec<Result<CheckResult, (String, LowerEr
                 // rendered, and never checked.
                 if let Some(declared) = &let_decl.ty {
                     let mut stack = Vec::new();
-                    match resolve_config_ty(declared, ctx.configs, &mut stack) {
+                    match resolve_config_ty(declared, ctx.configs, &mut stack, ctx.profile) {
                         Ok(declared_ty) => {
                             if !types_agree(&declared_ty, &inferred_ty) {
                                 return Err(LowerError::TypeAnnotationMismatch {
@@ -1716,7 +1754,8 @@ pub fn check_module(m: &ast::Module) -> Vec<Result<CheckResult, (String, LowerEr
                 // (ADR-0017), not a bare tree — `elaborate_tree` binds the
                 // source to it at the boundary.
                 let (audited_judgement, derivation) = audited_type_check_tree(&tr_expr, &ty_ctx)?;
-                match elaborate_tree_certified(
+                match elaborate_tree_certified_in_profile(
+                    profile,
                     &audited_judgement,
                     &derivation,
                     Budget::new(2000, 2000),

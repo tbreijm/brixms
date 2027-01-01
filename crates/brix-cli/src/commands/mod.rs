@@ -14,6 +14,8 @@ mod world_chunked;
 pub mod world_program;
 pub(crate) mod world_query_many;
 mod world_sync;
+mod world_transition;
+pub(crate) mod world_transition_f8;
 mod world_upgrade;
 
 use std::path::PathBuf;
@@ -709,6 +711,7 @@ pub fn fmt_value_human(v: &L3ValueV2) -> String {
     match v {
         L3ValueV2::F64(n) => n.to_string(),
         L3ValueV2::Decimal(n) => brix_canon::decimal_format(*n),
+        L3ValueV2::Date(d) => d.as_iso(),
         L3ValueV2::Int(n) => n.to_string(),
         L3ValueV2::Bool(b) => b.to_string(),
         L3ValueV2::Str(s) => escape_str_human(s),

@@ -251,7 +251,7 @@ fn import_kb_inner(
     let mut records = Vec::with_capacity(head.seq as usize);
     let mut expected_parent: Option<Digest> = None;
     for seq in 1..=head.seq {
-        let record = ops::read_revision(kb_dir, seq).map_err(|e| {
+        let record = ops::read_committed_revision(kb_dir, seq, &head).map_err(|e| {
             unsupported(format!(
                 "broken KB chain at revision {seq}: {}",
                 e.diagnostic()

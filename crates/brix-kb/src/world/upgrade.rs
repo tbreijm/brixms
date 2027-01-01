@@ -126,7 +126,9 @@ fn compatible_type(
             .iter()
             .all(|field| compatible_type(&field.ty, old, new));
     }
-    let Ok(ty) = brix_lower::world_expr::contract(ty) else {
+    let Ok(ty) =
+        brix_lower::world_expr::contract_with(ty, &|n| old.contains_key(n) || new.contains_key(n))
+    else {
         return false;
     };
     let mut pending = vec![ty];

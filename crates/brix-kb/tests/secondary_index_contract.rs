@@ -247,7 +247,7 @@ fn test_large_uneven_customer_groups_do_not_copy_entire_group() {
         .apply_batch(WorldBatch::new(0, "seed-whale", seed_ops))
         .expect("seed whale");
 
-    let count_before = session.node_store.node_count();
+    let count_before = session.node_store.node_count().unwrap();
 
     // Add 1 more order for the whale customer
     let edit_batch = WorldBatch::new(
@@ -262,7 +262,7 @@ fn test_large_uneven_customer_groups_do_not_copy_entire_group() {
     let receipt = session
         .apply_batch(edit_batch)
         .expect("apply edit to whale");
-    let count_after = session.node_store.node_count();
+    let count_after = session.node_store.node_count().unwrap();
     let new_objects = count_after - count_before;
 
     // For a group of 500 keys, the inner persistent trie traverses depth <= 4.
@@ -319,7 +319,7 @@ fn test_indexed_workload_costs_zero_one_and_several_indexes() {
         .expect("seed");
 
     // Case 1: Zero indexes (inventory) - 1 key update
-    let b1 = session.node_store.node_count();
+    let b1 = session.node_store.node_count().unwrap();
     let rc1 = session
         .apply_batch(WorldBatch::new(
             1,
@@ -331,7 +331,7 @@ fn test_indexed_workload_costs_zero_one_and_several_indexes() {
             }],
         ))
         .expect("inv update");
-    let n1 = session.node_store.node_count() - b1;
+    let n1 = session.node_store.node_count().unwrap() - b1;
     // Primary-only bound: D_prim <= 5
     assert!(
         n1 <= 6,
@@ -340,7 +340,7 @@ fn test_indexed_workload_costs_zero_one_and_several_indexes() {
     );
 
     // Case 2: One index (orders) - Non-indexed field change (total/status)
-    let b2 = session.node_store.node_count();
+    let b2 = session.node_store.node_count().unwrap();
     let rc2 = session
         .apply_batch(WorldBatch::new(
             2,
@@ -352,7 +352,7 @@ fn test_indexed_workload_costs_zero_one_and_several_indexes() {
             }],
         ))
         .expect("order non-idx update");
-    let n2 = session.node_store.node_count() - b2;
+    let n2 = session.node_store.node_count().unwrap() - b2;
     // Secondary index is skipped; only primary path is written: <= 6
     assert!(
         n2 <= 6,
@@ -361,7 +361,7 @@ fn test_indexed_workload_costs_zero_one_and_several_indexes() {
     );
 
     // Case 3: One index (orders) - Indexed-field change (customer change)
-    let b3 = session.node_store.node_count();
+    let b3 = session.node_store.node_count().unwrap();
     let rc3 = session
         .apply_batch(WorldBatch::new(
             3,
@@ -373,7 +373,7 @@ fn test_indexed_workload_costs_zero_one_and_several_indexes() {
             }],
         ))
         .expect("order idx change");
-    let n3 = session.node_store.node_count() - b3;
+    let n3 = session.node_store.node_count().unwrap() - b3;
     // D_prim (<=5) + 2 * (D_sec_inner (<=4) + D_sec_outer (<=4)) <= 5 + 16 = 21
     assert!(
         n3 <= 21,
@@ -382,7 +382,7 @@ fn test_indexed_workload_costs_zero_one_and_several_indexes() {
     );
 
     // Case 4: One index (orders) - Delete 1 record
-    let b4 = session.node_store.node_count();
+    let b4 = session.node_store.node_count().unwrap();
     let rc4 = session
         .apply_batch(WorldBatch::new(
             4,
@@ -393,7 +393,7 @@ fn test_indexed_workload_costs_zero_one_and_several_indexes() {
             }],
         ))
         .expect("order delete");
-    let n4 = session.node_store.node_count() - b4;
+    let n4 = session.node_store.node_count().unwrap() - b4;
     // D_prim (<=5) + D_sec_inner (<=4) + D_sec_outer (<=4) <= 13
     assert!(
         n4 <= 13,
@@ -402,7 +402,7 @@ fn test_indexed_workload_costs_zero_one_and_several_indexes() {
     );
 
     // Case 5: Several indexes (shipments with 2 indexes: customer_id, carrier) - Insert
-    let b5 = session.node_store.node_count();
+    let b5 = session.node_store.node_count().unwrap();
     let rc5 = session
         .apply_batch(WorldBatch::new(
             5,
@@ -414,7 +414,7 @@ fn test_indexed_workload_costs_zero_one_and_several_indexes() {
             }],
         ))
         .expect("shipment insert");
-    let n5 = session.node_store.node_count() - b5;
+    let n5 = session.node_store.node_count().unwrap() - b5;
     // D_prim (<=5) + 2 * (D_sec_inner (<=4) + D_sec_outer (<=4)) <= 5 + 16 = 21
     assert!(
         n5 <= 21,

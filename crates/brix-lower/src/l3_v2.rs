@@ -195,6 +195,9 @@ pub enum L3ExprV2 {
         target_type: String,
         arg: Box<L3ExprV2>,
     },
+    /// A native Date literal (Beta 1; expression tag 29). Only produced when
+    /// no declared callable named `date` is in scope.
+    Date(brix_canon::Date),
 }
 
 /// Numeric operations pinned independently of user-defined helper names.
@@ -475,6 +478,8 @@ pub enum L3ValueType {
     List,
     F64,
     Decimal,
+    /// Native validated calendar date (Beta 1, owner D-CMP-1).
+    Date,
 }
 
 /// A recursively checked schema type used by structured inputs and helper
@@ -489,6 +494,8 @@ pub enum L3SchemaType {
     F64,
     Decimal,
     List(Box<L3SchemaType>),
+    /// Native validated calendar date (Beta 1). L3 schema type code 7.
+    Date,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -513,6 +520,7 @@ impl L3SchemaType {
             Self::F64 => "F64".to_string(),
             Self::Decimal => "Decimal".to_string(),
             Self::List(element) => format!("List<{}>", element.display_name()),
+            Self::Date => "Date".to_string(),
         }
     }
 }
@@ -656,12 +664,22 @@ pub fn validate_l3_value(
         | (L3ValueV2::Bool(_), L3SchemaType::Bool)
         | (L3ValueV2::Str(_), L3SchemaType::Str)
         | (L3ValueV2::F64(_), L3SchemaType::F64)
-        | (L3ValueV2::Decimal(_), L3SchemaType::Decimal) => Ok(()),
+        | (L3ValueV2::Decimal(_), L3SchemaType::Decimal)
+        | (L3ValueV2::Date(_), L3SchemaType::Date) => Ok(()),
+        // An ascription or contract written as the bare name `Date` stays
+        // nominal at lowering (frozen identity); with no user type of that
+        // name it denotes the native Date.
+        (L3ValueV2::Date(_), L3SchemaType::Named(name))
+            if name == "Date" && !schemas.contains_key("Date") =>
+        {
+            Ok(())
+        }
         (L3ValueV2::Int(_), _)
         | (L3ValueV2::Bool(_), _)
         | (L3ValueV2::Str(_), _)
         | (L3ValueV2::F64(_), _)
-        | (L3ValueV2::Decimal(_), _) => Err(format!(
+        | (L3ValueV2::Decimal(_), _)
+        | (L3ValueV2::Date(_), _) => Err(format!(
             "{path}: expected {}, found primitive",
             expected.display_name()
         )),
@@ -779,6 +797,7 @@ impl fmt::Display for L3ValueType {
             Self::List => write!(f, "List"),
             Self::F64 => write!(f, "F64"),
             Self::Decimal => write!(f, "Decimal"),
+            Self::Date => write!(f, "Date"),
         }
     }
 }
@@ -794,6 +813,7 @@ pub fn type_of_value(v: &L3ValueV2) -> L3ValueType {
         L3ValueV2::List(_) => L3ValueType::List,
         L3ValueV2::F64(_) => L3ValueType::F64,
         L3ValueV2::Decimal(_) => L3ValueType::Decimal,
+        L3ValueV2::Date(_) => L3ValueType::Date,
     }
 }
 
@@ -1672,6 +1692,24 @@ fn lower_expr_v2_impl(
             })
         }
         ast::Expr::Call { func, args } => {
+            // Native Date literal (Beta 1). The lowest-priority resolution of
+            // the name `date`: any declared callable or constructor named
+            // `date` keeps its meaning and its frozen identity.
+            if func == "date"
+                && !functions.contains_key(func)
+                && !variants_of.contains_key(func)
+                && args.len() == 1
+            {
+                if let ast::Expr::Str(text) = &args[0] {
+                    return brix_canon::Date::parse_iso(text)
+                        .map(L3ExprV2::Date)
+                        .map_err(|e| {
+                            L3V2LowerError::Unsupported(format!(
+                                "invalid native Date literal {text:?}: {e}"
+                            ))
+                        });
+                }
+            }
             if let Some(op) = NumericBuiltinV2::from_name(func) {
                 if args.len() != op.arity() {
                     return Err(L3V2LowerError::FunctionArityMismatch {
@@ -2343,6 +2381,8 @@ pub enum L3ValueV2 {
     List(Arc<[L3ValueV2]>),
     F64(brix_canon::FiniteF64),
     Decimal(brix_canon::Decimal),
+    /// A validated native calendar date (Beta 1).
+    Date(brix_canon::Date),
 }
 
 /// Why an evaluation could not produce a value.
@@ -3176,7 +3216,8 @@ impl EvalBudget {
                 L3ValueV2::Int(_)
                 | L3ValueV2::Bool(_)
                 | L3ValueV2::F64(_)
-                | L3ValueV2::Decimal(_) => {
+                | L3ValueV2::Decimal(_)
+                | L3ValueV2::Date(_) => {
                     bytes += 8;
                 }
                 L3ValueV2::Str(s) => {
@@ -3347,6 +3388,7 @@ fn expr_has_list_form(e: &L3ExprV2) -> bool {
         L3ExprV2::Int(_)
         | L3ExprV2::Str(_)
         | L3ExprV2::Bool(_)
+        | L3ExprV2::Date(_)
         | L3ExprV2::LetRef(_)
         | L3ExprV2::RuleFact(_)
         | L3ExprV2::NullaryVariant { .. } => false,
@@ -3422,6 +3464,8 @@ fn numeric_order(x: &L3ValueV2, y: &L3ValueV2) -> Result<std::cmp::Ordering, Eva
         (L3ValueV2::Int(x), L3ValueV2::Int(y)) => Ok(x.cmp(y)),
         (L3ValueV2::F64(x), L3ValueV2::F64(y)) => Ok(x.cmp(y)),
         (L3ValueV2::Decimal(x), L3ValueV2::Decimal(y)) => Ok(x.cmp(y)),
+        // Native Date: validated ISO order is chronological (owner D-CMP-1).
+        (L3ValueV2::Date(x), L3ValueV2::Date(y)) => Ok(x.cmp(y)),
         _ => Err(EvalFault::OperandShape(
             "ordering requires operands of the same numeric type",
         )),
@@ -3516,6 +3560,7 @@ fn eval_internal_body(
             Ok(L3ValueV2::Str(s.clone()))
         }
         L3ExprV2::Bool(b) => Ok(L3ValueV2::Bool(*b)),
+        L3ExprV2::Date(d) => Ok(L3ValueV2::Date(*d)),
         L3ExprV2::LetRef(name) => {
             let val = env
                 .locals
@@ -3683,9 +3728,13 @@ fn eval_internal_body(
             );
             // Numeric domains never coerce, including equality. Existing
             // nonnumeric structural equality retains its historical behavior.
-            if (matches!(x, L3ValueV2::F64(_) | L3ValueV2::Decimal(_))
-                || matches!(y, L3ValueV2::F64(_) | L3ValueV2::Decimal(_)))
-                && type_of_value(&x) != type_of_value(&y)
+            if (matches!(
+                x,
+                L3ValueV2::F64(_) | L3ValueV2::Decimal(_) | L3ValueV2::Date(_)
+            ) || matches!(
+                y,
+                L3ValueV2::F64(_) | L3ValueV2::Decimal(_) | L3ValueV2::Date(_)
+            )) && type_of_value(&x) != type_of_value(&y)
             {
                 return Err(EvalFault::OperandShape(
                     "comparison requires operands of the same numeric type",
@@ -5209,6 +5258,7 @@ pub(crate) fn check_exhaustive_expr(
         L3ExprV2::Int(_)
         | L3ExprV2::Str(_)
         | L3ExprV2::Bool(_)
+        | L3ExprV2::Date(_)
         | L3ExprV2::LetRef(_)
         | L3ExprV2::RuleFact(_)
         | L3ExprV2::NullaryVariant { .. } => Ok(()),

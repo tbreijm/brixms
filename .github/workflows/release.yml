@@ -24,6 +24,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Verify the tagged commit is on main
+        run: git merge-base --is-ancestor "${GITHUB_SHA}" origin/main
       - name: Toolchain (pinned via rust-toolchain.toml)
         run: rustup show
       - uses: Swatinem/rust-cache@v2
@@ -51,7 +55,7 @@ jobs:
       - name: Clippy (warnings are errors)
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
   build-assets:
     name: build-assets (${{ matrix.target }})
@@ -79,7 +83,7 @@ jobs:
           cargo test -p brix-canon
           cargo test -p brix-lower --test numeric_arithmetic --test numeric_input --test numeric_plan
       - name: Build brix-cli binary
-        run: cargo build --release -p brix-cli --target ${{ matrix.target }}
+        run: cargo build --locked --release -p brix-cli --target ${{ matrix.target }}
       - name: Package tar.gz asset and SHA256 file
         run: |
           set -euo pipefail
@@ -161,6 +165,9 @@ jobs:
           set -euo pipefail
           pre_flag=""
           if [[ "$PRE" == "true" ]]; then pre_flag="--prerelease"; fi
+          # What a user has to know before upgrading goes above the generated list of changes.
+          notes=(--generate-notes)
+          if [[ -f "docs/releases/${TAG}.md" ]]; then notes+=(--notes-file "docs/releases/${TAG}.md"); fi
           ASSETS=(brix-${TAG}-*.tar.gz brix-${TAG}-*.tar.gz.sha256)
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "Release $TAG already exists — uploading assets."
@@ -169,7 +176,7 @@ jobs:
             gh release create "$TAG" \
               "${ASSETS[@]}" \
               --title "$TAG" \
-              --generate-notes \
+              "${notes[@]}" \
               --verify-tag \
               $pre_flag
           fi

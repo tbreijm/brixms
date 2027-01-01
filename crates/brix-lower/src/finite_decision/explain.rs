@@ -259,6 +259,7 @@ fn render(e: &L3ExprV2) -> String {
         L3ExprV2::Int(n) => n.to_string(),
         L3ExprV2::Str(s) => render_str_literal(s),
         L3ExprV2::Bool(b) => b.to_string(),
+        L3ExprV2::Date(d) => format!("date(\"{}\")", d.as_iso()),
         L3ExprV2::LetRef(name) | L3ExprV2::RuleFact(name) => name.clone(),
         L3ExprV2::NullaryVariant { variant, .. } => variant.clone(),
         L3ExprV2::Ctor { variant, args, .. } => {
@@ -403,6 +404,7 @@ fn render_value(v: &L3ValueV2) -> String {
         L3ValueV2::F64(n) => format!("f64(\"{n}\")"),
         L3ValueV2::Decimal(n) => format!("decimal(\"{}\")", brix_canon::decimal_format(*n)),
         L3ValueV2::Bool(b) => b.to_string(),
+        L3ValueV2::Date(d) => format!("date(\"{}\")", d.as_iso()),
         L3ValueV2::Str(s) => render_str_literal(s),
         L3ValueV2::Ctor { variant, args, .. } => {
             if args.is_empty() {
@@ -594,6 +596,7 @@ impl TraceBuilder {
             L3ExprV2::Int(_)
             | L3ExprV2::Str(_)
             | L3ExprV2::Bool(_)
+            | L3ExprV2::Date(_)
             | L3ExprV2::NullaryVariant { .. } => self.leaf(e, env, None),
             L3ExprV2::RuleFact(name) => {
                 self.note_rule(name);

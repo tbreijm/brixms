@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 
-use brix_canon::{decimal_parse, CanonWriter, Canonical, Decimal, Digest, Domain, FiniteF64};
+use brix_canon::{decimal_parse, CanonWriter, Canonical, Date, Decimal, Digest, Domain, FiniteF64};
 use brix_semantic::{ConfigId, ContextId};
 
 use crate::finite_decision::plan::{FiniteDecisionPlan, FiniteDecisionProgramId};
@@ -38,6 +38,9 @@ pub const INPUT_SCHEMA_V4: &str = "brix.input@4";
 /// `brix.input@5` (R8): admits nested list values inside sum variants and records,
 /// bounded by container width, node limits, and nesting depth budgets.
 pub const INPUT_SCHEMA_V5: &str = "brix.input@5";
+/// `brix.input@6` (Beta 1, owner D-CMP-1): everything `@5` admits, plus the
+/// native validated Date value `{ "type": "date", "value": "YYYY-MM-DD" }`.
+pub const INPUT_SCHEMA_V6: &str = "brix.input@6";
 
 /// The canonical domain tag for input snapshot identity (ADR-0031 ⟨D-IDENTITY⟩).
 pub const INPUT_SNAPSHOT_TAG: &str = "brix.input.snapshot@1";
@@ -143,6 +146,8 @@ pub enum InputValue {
     List(Vec<InputValue>),
     F64(FiniteF64),
     Decimal(Decimal),
+    /// A native validated calendar date (Beta 1; `brix.input@6`).
+    Date(Date),
 }
 
 /// Backward-compatible name for the scalar transport value type. `brix.input@1`
@@ -156,6 +161,7 @@ impl InputScalarValue {
         match self {
             Self::F64(_) => L3ValueType::F64,
             Self::Decimal(_) => L3ValueType::Decimal,
+            Self::Date(_) => L3ValueType::Date,
             Self::Int(_) => L3ValueType::Int,
             Self::Bool(_) => L3ValueType::Bool,
             Self::Str(_) => L3ValueType::Str,
@@ -170,6 +176,7 @@ impl InputScalarValue {
         match self {
             Self::F64(n) => L3ValueV2::F64(*n),
             Self::Decimal(n) => L3ValueV2::Decimal(*n),
+            Self::Date(d) => L3ValueV2::Date(*d),
             Self::Int(n) => L3ValueV2::Int(*n),
             Self::Bool(b) => L3ValueV2::Bool(*b),
             Self::Str(s) => L3ValueV2::Str(s.clone()),
@@ -198,6 +205,7 @@ impl InputScalarValue {
         match val {
             L3ValueV2::F64(n) => Some(Self::F64(*n)),
             L3ValueV2::Decimal(n) => Some(Self::Decimal(*n)),
+            L3ValueV2::Date(d) => Some(Self::Date(*d)),
             L3ValueV2::Int(n) => Some(Self::Int(*n)),
             L3ValueV2::Bool(b) => Some(Self::Bool(*b)),
             L3ValueV2::Str(s) => Some(Self::Str(s.clone())),
@@ -238,6 +246,8 @@ impl Canonical for InputValue {
         match self {
             Self::F64(n) => w.write_enum(6, |w| n.canon_write(w)),
             Self::Decimal(n) => w.write_enum(7, |w| n.canon_write(w)),
+            // Append-only ordinal 8 (Beta 1): one canonical ISO string.
+            Self::Date(d) => w.write_enum(8, |w| w.write_str(&d.as_iso())),
             Self::Int(n) => w.write_enum(0, |w| w.write_int(*n)),
             Self::Bool(b) => w.write_enum(1, |w| w.write_bool(*b)),
             Self::Str(s) => w.write_enum(2, |w| w.write_str(s)),
@@ -872,7 +882,23 @@ fn value_has_numeric(value: &InputValue) -> bool {
         InputValue::F64(_) | InputValue::Decimal(_) => true,
         InputValue::Sum { args, .. } | InputValue::List(args) => args.iter().any(value_has_numeric),
         InputValue::Record { fields, .. } => fields.values().any(value_has_numeric),
-        InputValue::Int(_) | InputValue::Bool(_) | InputValue::Str(_) => false,
+        InputValue::Int(_) | InputValue::Bool(_) | InputValue::Str(_) | InputValue::Date(_) => {
+            false
+        }
+    }
+}
+
+/// Whether `value`, or anything nested within it, is a native Date.
+fn value_has_date(value: &InputValue) -> bool {
+    match value {
+        InputValue::Date(_) => true,
+        InputValue::Sum { args, .. } | InputValue::List(args) => args.iter().any(value_has_date),
+        InputValue::Record { fields, .. } => fields.values().any(value_has_date),
+        InputValue::Int(_)
+        | InputValue::Bool(_)
+        | InputValue::Str(_)
+        | InputValue::F64(_)
+        | InputValue::Decimal(_) => false,
     }
 }
 
@@ -886,7 +912,8 @@ fn value_has_list(value: &InputValue) -> bool {
         | InputValue::Bool(_)
         | InputValue::Str(_)
         | InputValue::F64(_)
-        | InputValue::Decimal(_) => false,
+        | InputValue::Decimal(_)
+        | InputValue::Date(_) => false,
     }
 }
 
@@ -902,7 +929,8 @@ fn value_has_nested_list(value: &InputValue) -> bool {
         | InputValue::Bool(_)
         | InputValue::Str(_)
         | InputValue::F64(_)
-        | InputValue::Decimal(_) => false,
+        | InputValue::Decimal(_)
+        | InputValue::Date(_) => false,
     }
 }
 
@@ -1683,6 +1711,7 @@ impl<'a> StrictJsonParser<'a> {
                         && schema_val != INPUT_SCHEMA_V3
                         && schema_val != INPUT_SCHEMA_V4
                         && schema_val != INPUT_SCHEMA_V5
+                        && schema_val != INPUT_SCHEMA_V6
                     {
                         return Err(InputDecodeError::InvalidSchema {
                             expected: INPUT_SCHEMA_V1,
@@ -1733,11 +1762,19 @@ impl<'a> StrictJsonParser<'a> {
 
         if schema != INPUT_SCHEMA_V4
             && schema != INPUT_SCHEMA_V5
+            && schema != INPUT_SCHEMA_V6
             && values.values().any(value_has_numeric)
         {
             return Err(InputDecodeError::InvalidType {
                 expected: "f64 and decimal values require brix.input@4 or later",
                 found: "numeric value in an older schema".to_string(),
+                offset: 0,
+            });
+        }
+        if schema != INPUT_SCHEMA_V6 && values.values().any(value_has_date) {
+            return Err(InputDecodeError::InvalidType {
+                expected: "date values require brix.input@6",
+                found: "date value in an older schema".to_string(),
                 offset: 0,
             });
         }
@@ -1939,7 +1976,7 @@ impl<'a> StrictJsonParser<'a> {
         self.leave_depth();
         let (type_name, type_offset) = raw_type.ok_or(InputDecodeError::MissingField("type"))?;
         let allowed: &[&str] = match type_name.as_str() {
-            "int" | "bool" | "string" | "f64" | "decimal" => &["type", "value"],
+            "int" | "bool" | "string" | "f64" | "decimal" | "date" => &["type", "value"],
             "sum" => &["type", "nominal", "variant", "args"],
             "record" => &["type", "nominal", "fields"],
             "list" => &["type", "items"],
@@ -1975,6 +2012,19 @@ impl<'a> StrictJsonParser<'a> {
                 }
                 value => Err(InputDecodeError::InvalidType {
                     expected: "string payload for f64 or decimal value",
+                    found: value.type_name().to_string(),
+                    offset: type_offset,
+                }),
+            },
+            "date" => match raw_value.ok_or(InputDecodeError::MissingField("value"))? {
+                RawValue::String(s) => Date::parse_iso(&s).map(InputValue::Date).map_err(|e| {
+                    InputDecodeError::SyntaxError {
+                        message: format!("invalid date value: {e}"),
+                        offset: type_offset,
+                    }
+                }),
+                value => Err(InputDecodeError::InvalidType {
+                    expected: "string payload for date value",
                     found: value.type_name().to_string(),
                     offset: type_offset,
                 }),
@@ -2023,7 +2073,7 @@ impl<'a> StrictJsonParser<'a> {
             )),
             other => Err(InputDecodeError::InvalidType {
                 expected:
-                    "one of ['int', 'bool', 'string', 'sum', 'record', 'list', 'f64', 'decimal']",
+                    "one of ['int', 'bool', 'string', 'sum', 'record', 'list', 'f64', 'decimal', 'date']",
                 found: other.to_string(),
                 offset: type_offset,
             }),

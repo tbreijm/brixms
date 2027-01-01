@@ -62,9 +62,10 @@ pub mod tree_audit;
 pub mod type_realization;
 
 pub use context_validation::{
-    audited_type_check_tree_in_context_v2, decode_closed_ty, encode_closed_ty,
-    infer_tree_in_context_v2, ty_context_from_checked_v2, ty_context_from_model_v2,
-    typed_assumption, ClosedTyAssumptionValidator, ContextTypeError, TyDecodeError, TyDecodeLimits,
+    audited_type_check_tree_in_context_v2, decode_closed_ty, decode_closed_ty_in_profile,
+    encode_closed_ty, infer_tree_in_context_v2, ty_context_from_checked_v2,
+    ty_context_from_model_v2, typed_assumption, typing_profile_of, ClosedTyAssumptionValidator,
+    ContextTypeError, ProfileTyAssumptionValidator, TyDecodeError, TyDecodeLimits,
     NO_AXIOM_PROFILE_V1, TYPE_ASSUMPTION_SCHEMA_V1, TYPE_REGIME_PROFILE_V1,
 };
 pub use finite_frontier::{

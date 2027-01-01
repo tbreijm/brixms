@@ -9,19 +9,21 @@ changing information. A Brix model declares facts, the views derived from
 them, and the rules that choose among candidates. The runtime keeps the
 evidence behind those choices so they can be explained, revised, and replayed.
 
-**Alpha.12 adds multi-view reads, in-place upgrades for compatible relational
-programs, and resumable chunked batches.** Compiler inspection exposes the
-linked program, its pruned inputs, and declared checks so tools can validate
-model edits before loading data.
+**Beta 1 adds managed worlds whose changes are checked against a policy,
+migration plans, impact analysis, and an independent verifier.** A
+managed world with a policy is created from Rust; `brix world transition` then
+plans, previews, applies and verifies its changes. Ordinary worlds work as
+before. Read the [release notes](https://github.com/tbreijm/brixms/blob/v0.1.0-beta.1/docs/planning/beta1-release-notes.md)
+before you open an alpha.12 world with it.
 
-## Install alpha.12
+## Install beta.1
 
-The [v0.1.0-alpha.12 prerelease](https://github.com/tbreijm/brixms/releases/tag/v0.1.0-alpha.12)
+The [v0.1.0-beta.1 prerelease](https://github.com/tbreijm/brixms/releases/tag/v0.1.0-beta.1)
 provides CLI archives and SHA-256 checksums for macOS Apple Silicon and Linux
 x86_64.
 
 ```sh
-VERSION=v0.1.0-alpha.12
+VERSION=v0.1.0-beta.1
 TARGET=aarch64-apple-darwin # use x86_64-unknown-linux-gnu on Linux x86_64
 ARCHIVE="brix-${VERSION}-${TARGET}.tar.gz"
 curl -fLO "https://github.com/tbreijm/brixms/releases/download/${VERSION}/${ARCHIVE}"
@@ -34,8 +36,8 @@ cd "brix-${VERSION}-${TARGET}"
 
 The archive includes the examples used below. To build from a source
 checkout, install the pinned toolchain with [rustup](https://rustup.rs/), run
-`cargo build --locked -p brix-cli`, and use `./target/debug/brix` in place of
-`./brix`.
+`cargo build --locked --release -p brix-cli`, and use `./target/release/brix`
+in place of `./brix`.
 
 ## Make the model required context for coding agents
 
@@ -214,9 +216,11 @@ show typed relations, multi-stage decisions, and persistent queries.
 
 ## Compatibility and performance
 
-Alpha.11 restores worlds with the recorded alpha.10 execution profile and
-reuses the verified operator network when opening a world from its source
-closure. On the recorded 300-song Studio fixture, median source-bound reopen
+Beta 1 and alpha.12 can take turns on a world that alpha.12 created. Alpha.12
+cannot open a world that Beta 1 created.
+
+Since alpha.11, BrixMS reuses the verified operator network when opening a
+world from its source closure. On the recorded 300-song Studio fixture, median source-bound reopen
 fell from 1,036 ms to 424 ms in the final paired series. Those measurements
 apply to that fixture and its recorded conditions. The
 [Studio performance report](./docs/performance/next-release-studio-latency.md#alpha11-implementation)

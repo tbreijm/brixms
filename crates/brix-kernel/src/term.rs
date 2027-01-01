@@ -3,6 +3,7 @@
 use brix_canon::{CanonWriter, Canonical};
 use brix_semantic::{compose, tensor, ContextId, PropositionId, WitnessId};
 
+use crate::gate_scalar::{Scalar, ScalarOp};
 use crate::prim_registry::PrimitiveRelationId;
 
 /// Object terms (ADR-0003 §5).
@@ -216,6 +217,13 @@ pub enum TermKind {
     // ADR-0025 §10.1 addition (append-only ordinal AFTER PrimRealizes=17)
     /// Structural identity realization arrow id_A : A -> A.
     RealizesId(ObjectTerm),
+
+    /// Closed scalar comparison, available only in the gate checker profile.
+    PrimScalarCmp {
+        op: ScalarOp,
+        lhs: Scalar,
+        rhs: Scalar,
+    },
 }
 
 /// Fully explicit, canonical proof-term artifact carrying its embedded context digest.
@@ -318,7 +326,7 @@ fn subst_prop(prop: &Prop, replacement: &ObjectTerm, depth: usize) -> Prop {
         ),
         Prop::Preserves(w, motive) => Prop::Preserves(
             subst_obj(w, replacement, depth),
-            Box::new(subst_prop(motive, replacement, depth)),
+            Box::new(subst_prop(motive, replacement, depth + 1)),
         ),
     }
 }
@@ -471,6 +479,11 @@ impl Canonical for TermKind {
                 dst.canon_write(w);
             }),
             TermKind::RealizesId(t) => w.write_enum(18, |w| t.canon_write(w)),
+            TermKind::PrimScalarCmp { op, lhs, rhs } => w.write_enum(19, |w| {
+                w.write_uint(op.ordinal());
+                lhs.write_preimage(w);
+                rhs.write_preimage(w);
+            }),
         }
     }
 }

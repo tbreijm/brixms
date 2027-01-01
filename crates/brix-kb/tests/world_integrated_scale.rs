@@ -34,7 +34,7 @@ rel derived fulfillment =
     select { id: o.id, qty: o.qty, available: s.available, carrier: r.carrier }
     from o in orders::rows, s in stock::rows, r in routes::rows
     where o.sku == s.sku and o.sku == r.sku
-decide dispatch for f in fulfillment {
+decide dispatch for f in fulfillment per id {
     propose ship priority 10 when f.qty <= f.available = f.carrier
     propose hold priority 20 when f.qty > f.available = "backorder"
 }

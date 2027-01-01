@@ -174,6 +174,27 @@ fn test_init_assert_retract_program_log_show_lifecycle() {
     assert_ran_selected(&shown_1.replay, "ship");
 }
 
+#[test]
+fn revision_reads_stop_at_head() {
+    let tmp = TempDir::new("revision_reads_stop_at_head");
+    let kb_root = init_single_revision(&tmp);
+    let published = ops::read_revision(&kb_root, 1).unwrap();
+    let mut pending = published.clone();
+    pending.seq = 2;
+    pending.parent = Some(published.digest());
+    std::fs::write(paths::revision_file(&kb_root, 2), pending.to_json_string()).unwrap();
+    let bundle = tmp.path.join("pending.json");
+    let code = "kb-revision-not-found";
+    assert!(matches!(ops::read_revision(&kb_root, 2), Err(e) if e.code == code));
+    assert!(matches!(ops::show(&kb_root, Some(2), &[]), Err(e) if e.code == code));
+    assert!(
+        matches!(ops::audit_revision(&kb_root, 2, &bundle, false, &[]), Err(e) if e.code == code)
+    );
+    assert!(matches!(crate::diff::diff(&kb_root, 1, 2, &[]), Err(e) if e.code == code));
+    assert!(!bundle.exists());
+    assert_eq!(ops::read_revision(&kb_root, 1).unwrap(), published);
+}
+
 // ---------------------------------------------------------------------------
 // non-erasure: old revisions stay readable and verifiable after later changes
 // ---------------------------------------------------------------------------

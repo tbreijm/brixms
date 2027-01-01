@@ -23,9 +23,13 @@ use super::chunk_policy::{
 use super::codec::{encode_secondary_key, extract_indexed_field, TupleRecord};
 use super::cost_profile::CommitCostProfileV1;
 use super::decision_codec::compute_decision_root;
+use super::durable;
 use super::error::{CrashPoint, WorldError};
 use super::idempotency::{IdempotencyIndex, IdempotencySource};
-use super::manifest::{RelationDecl, WorldManifest, WORLD_PROFILE};
+use super::manifest::{
+    require_legacy_manifest, RelationDecl, WorldManifest, TRANSITION_WORLD_SCHEMA, WORLD_PROFILE,
+    WORLD_SCHEMA,
+};
 use super::network::{
     DecisionExplanation, NetworkLimits, SettledDecision, UpstreamSettlementLink, Value,
     WorldNetwork,
@@ -47,6 +51,13 @@ use super::staging::StagingManager;
 use super::state_cache::StateCache;
 use super::types::{
     QueryCursor, QueryCursorKind, QueryCursorPosition, WorldCursor, WorldKey, WorldTuple,
+};
+
+#[path = "session/managed.rs"]
+mod managed;
+pub(super) use managed::transition_record_digest;
+use managed::{
+    check_managed_metadata_size, read_managed_json, read_revision_file, require_transition_record,
 };
 
 fn parse_digest(hex: &str, field: &str) -> Result<Digest, WorldError> {
@@ -216,6 +227,18 @@ enum SessionAccess {
     Inspect,
     Views,
     Scoped,
+    TransitionViews,
+    TransitionWriter,
+}
+
+impl SessionAccess {
+    fn is_transition(self) -> bool {
+        matches!(self, Self::TransitionViews | Self::TransitionWriter)
+    }
+
+    fn reads_views(self) -> bool {
+        matches!(self, Self::Views | Self::TransitionViews)
+    }
 }
 
 struct ScopedProgram {
@@ -494,7 +517,7 @@ fn apply_ops_chunked(
             decision = policy.chunk_plan(&input);
             if decision.flush_pack {
                 let started = Instant::now();
-                sn.state_store().flush()?;
+                sn.state_store().flush_soon()?;
                 run.persist_ms += ms_since(started);
                 if crash == Some(CrashPoint::AfterIntermediatePackFlush) {
                     return Err(WorldError::InjectedCrash(
@@ -669,10 +692,11 @@ pub(super) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), WorldError> 
         .open(&temp)?;
     use std::io::Write;
     file.write_all(bytes)?;
-    file.sync_all()?;
+    drop(file);
+    durable::full(&temp)?;
     fs::rename(&temp, path)?;
     if let Some(parent) = path.parent() {
-        fs::File::open(parent)?.sync_all()?;
+        durable::full(parent)?;
     }
     Ok(())
 }
@@ -885,8 +909,9 @@ pub struct CommittedBatchInfo {
 }
 
 /// How long a commit waits for the writer lock before reporting `WorldLocked` (readers hold
-/// it only for sub-millisecond publish steps; see [`WorldLockGuard::acquire_wait`]).
-const COMMIT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+/// it only for sub-millisecond publish steps; see [`WorldLockGuard::acquire_wait`]). A process
+/// that another thread is just starting also holds a copy of the lock for a moment.
+pub(crate) const COMMIT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// RAII guard representing exclusive writer ownership over a world directory.
 pub struct WorldLockGuard {
@@ -997,6 +1022,44 @@ impl PinRegistry {
         self.reader_pins
             .retain(|_, &mut (_, created)| now.duration_since(created) <= max_age);
     }
+}
+
+/// The first line of HEAD, and the revision it names.
+pub(crate) fn read_head_line(paths: &WorldPaths) -> Result<(u64, String), WorldError> {
+    if !paths.head().exists() {
+        return Err(WorldError::CorruptedHead("HEAD file missing".to_string()));
+    }
+    let head = fs::read_to_string(paths.head())?;
+    let line = head.lines().next().unwrap_or("").trim();
+    let seq = line
+        .split_whitespace()
+        .next()
+        .ok_or_else(|| WorldError::CorruptedHead("empty HEAD".to_string()))?
+        .parse()
+        .map_err(|_| WorldError::CorruptedHead("invalid integer in HEAD".to_string()))?;
+    Ok((seq, line.to_string()))
+}
+
+/// Whether the first line of HEAD names `revision`. Only a genesis may lack the digest.
+pub(crate) fn check_head(
+    line: &str,
+    revision: &WorldRevision,
+    managed: bool,
+) -> Result<(), WorldError> {
+    let fields: Vec<_> = line.split_whitespace().collect();
+    let named = match fields[..] {
+        [seq] => seq.parse() == Ok(revision.seq) && revision.seq == 0 && !managed,
+        [seq, digest] => {
+            seq.parse() == Ok(revision.seq) && digest == revision.revision_digest.to_hex()
+        }
+        _ => false,
+    };
+    if !named {
+        return Err(WorldError::CorruptedHead(
+            "HEAD revision digest mismatch".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Outcome of a history compaction run.
@@ -1243,6 +1306,7 @@ impl ExecProfileV1 {
                 | "0.1.0-alpha.9"
                 | "0.1.0-alpha.10"
                 | "0.1.0-alpha.11"
+                | "0.1.0-alpha.12"
         ) || version == env!("CARGO_PKG_VERSION")
     }
 
@@ -1419,13 +1483,15 @@ pub struct WorldSession {
     deferred_idempotency: bool,
     /// The GC generation marker (`objects/GC_EPOCH`) this session's store handle and caches
     /// were built under; compared under the writer lock before anything is written (see
-    /// [`Self::sync_gc_epoch`]).
-    gc_epoch: String,
+    /// [`Self::sync_gc_epoch`]). `None` while they are being brought up to date.
+    gc_epoch: Option<String>,
     /// Whether `all_settlements` may leave a settlement checkpoint behind (best effort);
     /// off for `open_replay`.
     pub checkpoint_autowrite: bool,
     /// A read-only open never publishes cache/checkpoint artifacts or batches.
     read_only: bool,
+    /// Owns the exclusive lock for an internal transition publisher handle.
+    transition_writer_lock: Option<(PathBuf, WorldLockGuard)>,
     /// The validated source closure of a scoped read-only session.
     scoped_program: Option<ScopedProgram>,
     pub crash_injector: Option<CrashPoint>,
@@ -1472,8 +1538,52 @@ pub struct WorldSession {
 impl WorldSession {
     /// Create a new world directory from a manifest.
     pub fn create(root: impl AsRef<Path>, manifest: WorldManifest) -> Result<Self, WorldError> {
+        if manifest.schema != WORLD_SCHEMA {
+            return Err(WorldError::InvalidSchema(format!(
+                "ordinary world creation requires {WORLD_SCHEMA}"
+            )));
+        }
+        Self::create_inner(root.as_ref(), manifest, None)
+    }
+
+    pub(super) fn create_transition(
+        root: &Path,
+        manifest: WorldManifest,
+    ) -> Result<(), WorldError> {
+        Self::create_managed_transition(root, manifest, None)
+    }
+
+    pub(super) fn create_proof_transition(
+        root: &Path,
+        manifest: WorldManifest,
+        policy_bytes: &[u8],
+    ) -> Result<(), WorldError> {
+        check_managed_metadata_size(policy_bytes)?;
+        Self::create_managed_transition(root, manifest, Some(policy_bytes))
+    }
+
+    fn create_managed_transition(
+        root: &Path,
+        mut manifest: WorldManifest,
+        proof_policy: Option<&[u8]>,
+    ) -> Result<(), WorldError> {
+        if manifest.program_required {
+            return Err(WorldError::InvalidSchema(
+                "transition worlds require a storage-only catalogue".into(),
+            ));
+        }
+        manifest.schema = TRANSITION_WORLD_SCHEMA.into();
+        manifest.profile = TRANSITION_WORLD_SCHEMA.into();
+        Self::create_inner(root, manifest, proof_policy).map(|_| ())
+    }
+
+    fn create_inner(
+        root: &Path,
+        manifest: WorldManifest,
+        proof_policy: Option<&[u8]>,
+    ) -> Result<Self, WorldError> {
         manifest.validate()?;
-        let root = root.as_ref().to_path_buf();
+        let root = root.to_path_buf();
         if root.exists() && (root.join("world.json").exists() || root.join("HEAD").exists()) {
             return Err(WorldError::WorldAlreadyExists);
         }
@@ -1481,13 +1591,25 @@ impl WorldSession {
         let paths = WorldPaths::new(&root);
         paths.ensure_dirs()?;
 
-        // Write world.json manifest
+        let managed = manifest.schema == TRANSITION_WORLD_SCHEMA;
         let manifest_bytes = serde_json::to_vec_pretty(&manifest.to_json())
             .map_err(|e| WorldError::Json(e.to_string()))?;
-        fs::write(paths.world_json(), manifest_bytes)?;
-
-        // Write initial HEAD pointing to genesis (revision 0)
-        fs::write(paths.head(), "0\n")?;
+        let _init_lock = if managed {
+            check_managed_metadata_size(&manifest_bytes)?;
+            let lock = WorldLockGuard::acquire(&root)?;
+            if has_existing_world(&root) {
+                return Err(WorldError::WorldAlreadyExists);
+            }
+            if let Some(policy_bytes) = proof_policy {
+                atomic_write(&paths.transition_proof_policy_file(), policy_bytes)?;
+            }
+            atomic_write(&paths.world_json(), &manifest_bytes)?;
+            Some(lock)
+        } else {
+            fs::write(paths.world_json(), &manifest_bytes)?;
+            fs::write(paths.head(), "0\n")?;
+            None
+        };
 
         let gc_epoch = super::gc::read_gc_epoch(&paths);
         let node_store = FileNodeStore::new(&root)?;
@@ -1523,9 +1645,23 @@ impl WorldSession {
             SettlementStatus::Committed,
             None,
         );
+        let rev0 = if managed {
+            rev0.bind_transition(manifest.digest(), None)
+        } else {
+            rev0
+        };
         let rev0_bytes = serde_json::to_vec_pretty(&rev0.to_json())
             .map_err(|e| WorldError::Json(e.to_string()))?;
-        fs::write(paths.revision_file(0), rev0_bytes)?;
+        if managed {
+            check_managed_metadata_size(&rev0_bytes)?;
+            atomic_write(&paths.revision_file(0), &rev0_bytes)?;
+            atomic_write(
+                &paths.head(),
+                format!("0 {}\n", rev0.revision_digest.to_hex()).as_bytes(),
+            )?;
+        } else {
+            fs::write(paths.revision_file(0), rev0_bytes)?;
+        }
 
         Ok(Self {
             root,
@@ -1539,9 +1675,10 @@ impl WorldSession {
             secondary_indexes,
             idempotency: IdempotencyIndex::empty(),
             deferred_idempotency: false,
-            gc_epoch,
+            gc_epoch: Some(gc_epoch),
             checkpoint_autowrite: true,
-            read_only: false,
+            read_only: managed,
+            transition_writer_lock: None,
             scoped_program: None,
             crash_injector: None,
             network: None,
@@ -1647,29 +1784,22 @@ impl WorldSession {
             return Err(WorldError::ManifestNotFound);
         }
 
-        let manifest_bytes = fs::read(paths.world_json())?;
-        let manifest_val: serde_json::Value =
-            serde_json::from_slice(&manifest_bytes).map_err(|e| WorldError::Json(e.to_string()))?;
-        let mut manifest = WorldManifest::from_json(&manifest_val)?;
+        let mut manifest = if access.is_transition() {
+            WorldManifest::from_transition_json(&read_managed_json(&paths.world_json())?)?
+        } else {
+            let manifest_bytes = fs::read(paths.world_json())?;
+            let manifest_val = serde_json::from_slice(&manifest_bytes)
+                .map_err(|error| WorldError::Json(error.to_string()))?;
+            WorldManifest::from_json(&manifest_val)?
+        };
         let genesis_program_digest = manifest.program_digest;
 
-        if !paths.head().exists() {
-            return Err(WorldError::CorruptedHead("HEAD file missing".to_string()));
-        }
-
-        let head_str = fs::read_to_string(paths.head())?;
-        let head_line = head_str.lines().next().unwrap_or("").trim();
-        let current_revision: u64 = head_line
-            .split_whitespace()
-            .next()
-            .ok_or_else(|| WorldError::CorruptedHead("empty HEAD".to_string()))?
-            .parse()
-            .map_err(|_| WorldError::CorruptedHead("invalid integer in HEAD".to_string()))?;
+        let (current_revision, head_line) = read_head_line(&paths)?;
 
         // Read the GC marker before the store is built: a collection in between is then seen
         // (the marker differs) rather than silently baked into this session's caches.
         let gc_epoch = super::gc::read_gc_epoch(&paths);
-        let node_store = if access == SessionAccess::Views {
+        let node_store = if access.reads_views() {
             FileNodeStore::open_read_only_lazy(&root)?
         } else {
             if read_only {
@@ -1680,24 +1810,8 @@ impl WorldSession {
         configure_node_store_caches(&node_store, manifest_node_cache_budget(&manifest));
 
         // Read current revision record
-        let rev_file = paths.revision_file(current_revision);
-        if !rev_file.exists() {
-            return Err(WorldError::RevisionNotFound(current_revision));
-        }
-        let rev_bytes = fs::read(rev_file)?;
-        let rev_val: serde_json::Value =
-            serde_json::from_slice(&rev_bytes).map_err(|e| WorldError::Json(e.to_string()))?;
-        let current_rev = WorldRevision::from_json(&rev_val)?;
-        let head_fields: Vec<_> = head_line.split_whitespace().collect();
-        if current_rev.seq != current_revision
-            || head_fields.len() > 2
-            || (head_fields.len() == 1 && current_revision != 0)
-            || (head_fields.len() == 2 && head_fields[1] != current_rev.revision_digest.to_hex())
-        {
-            return Err(WorldError::CorruptedHead(
-                "HEAD revision digest mismatch".into(),
-            ));
-        }
+        let current_rev = read_revision_file(&paths, current_revision, &manifest)?;
+        check_head(&head_line, &current_rev, access.is_transition())?;
 
         if manifest.program_required && current_rev.program_digest != Some(genesis_program_digest) {
             let upgraded = current_rev
@@ -1746,7 +1860,7 @@ impl WorldSession {
         }
 
         // The idempotency index: the persisted trie (plus the receipts after it), else a scan.
-        let deferred_idempotency = access == SessionAccess::Views;
+        let deferred_idempotency = access.reads_views() || access.is_transition();
         let idempotency = if deferred_idempotency {
             IdempotencyIndex::empty()
         } else {
@@ -1758,17 +1872,12 @@ impl WorldSession {
             )
         };
 
-        // Restore persisted checkpoint pins
-        let mut pins = PinRegistry::default();
-        if paths.pins_file().exists() {
-            if let Ok(bytes) = fs::read(paths.pins_file()) {
-                if let Ok(list) = serde_json::from_slice::<Vec<u64>>(&bytes) {
-                    for seq in list {
-                        pins.pin_checkpoint(seq);
-                    }
-                }
-            }
-        }
+        // Restore persisted checkpoint pins. A world whose list is damaged can still be read;
+        // whatever changes pins or removes history reads the list again and stops.
+        let pins = PinRegistry {
+            checkpoint_pins: super::gc::read_pins(&paths).unwrap_or_default(),
+            ..Default::default()
+        };
 
         let mut session = Self {
             root,
@@ -1782,9 +1891,10 @@ impl WorldSession {
             secondary_indexes,
             idempotency,
             deferred_idempotency,
-            gc_epoch,
+            gc_epoch: Some(gc_epoch),
             checkpoint_autowrite: policy.refresh_after_replay,
             read_only,
+            transition_writer_lock: None,
             scoped_program: None,
             crash_injector: None,
             network: None,
@@ -1809,6 +1919,11 @@ impl WorldSession {
         let mut compiled_program = false;
         let mut program_cache_hit = false;
         let program_file = session.program_path_for(session.manifest.program_digest);
+        if access.is_transition() && program_file.exists() {
+            return Err(WorldError::InvalidSchema(
+                "managed worlds cannot attach an executable world program".into(),
+            ));
+        }
         if session.manifest.program_required && !program_file.exists() {
             return Err(WorldError::InvalidSchema(
                 "executable world is missing program.json source closure".into(),
@@ -1971,16 +2086,61 @@ impl WorldSession {
     /// writer lock before any write that persists trie nodes (a decoded-cache hit is taken as
     /// proof a node is stored), so a session that was open across a GC re-writes what GC
     /// deleted instead of committing a HEAD whose nodes are gone. Transparent to the caller.
+    ///
+    /// The marker can be lost, or replaced by the one this session knows. A collection replaces
+    /// every pack there was, so one that is gone tells the same.
     pub(super) fn sync_gc_epoch(&mut self) -> Result<(), WorldError> {
-        let now = super::gc::read_gc_epoch(&self.paths);
-        if now != self.gc_epoch {
-            self.node_store.reload_from_disk()?;
-            if let Some(n) = &self.network {
-                n.state_store().clear_cache();
-            }
-            self.gc_epoch = now;
+        if self.nothing_collected()? {
+            return Ok(());
         }
+        self.gc_epoch = None;
+        let now = super::gc::read_gc_epoch(&self.paths);
+        self.node_store.reload_from_disk()?;
+        if let Some(n) = &self.network {
+            n.state_store().clear_cache();
+        }
+        self.replace_unnamed_state()?;
+        self.gc_epoch = Some(now);
         Ok(())
+    }
+
+    /// Whether every node that this session saw or wrote is still there.
+    fn nothing_collected(&self) -> Result<bool, WorldError> {
+        let now = super::gc::read_gc_epoch(&self.paths);
+        Ok(self.gc_epoch == Some(now) && self.node_store.nothing_removed()?)
+    }
+
+    /// The network holds only the roots of its state. A collection keeps the state that HEAD
+    /// names, and that is the same one, unless it was rebuilt when this session was opened: for
+    /// a HEAD that names none, or one that another version wrote. Then it is rebuilt again.
+    fn replace_unnamed_state(&mut self) -> Result<(), WorldError> {
+        let Some(network) = &self.network else {
+            return Ok(());
+        };
+        let state = network.state_header(self.validity_key_for(network));
+        if self.network_state_root == Some(state.digest()) {
+            return Ok(());
+        }
+        let disk_head = self.read_disk_head()?;
+        if disk_head != self.current_revision {
+            return Err(WorldError::StaleBaseRevision {
+                expected: self.current_revision,
+                current: disk_head,
+            });
+        }
+        if !self
+            .program_path_for(self.manifest.program_digest)
+            .try_exists()?
+        {
+            return Err(WorldError::StaleSession(
+                "garbage collection removed the state it had rebuilt; open the world again".into(),
+            ));
+        }
+        let program = self.load_linked_program()?;
+        let ordering = self.selected_collect_ordering(&program)?;
+        self.set_network(WorldNetwork::from_program_with_collect_ordering(
+            &program, ordering,
+        )?)
     }
 
     /// Opt a new world into compressed physical packs and compact derived indexes.
@@ -1994,6 +2154,7 @@ impl WorldSession {
         if self.read_only {
             return Err(WorldError::ReadOnlySession);
         }
+        require_legacy_manifest(&self.paths.world_json())?;
         let _lock = WorldLockGuard::acquire_wait(&self.root, COMMIT_LOCK_WAIT)?;
         let disk_head = self.read_disk_head()?;
         if disk_head != self.current_revision {
@@ -2022,17 +2183,17 @@ impl WorldSession {
         if self.read_only {
             return Err(WorldError::ReadOnlySession);
         }
+        require_legacy_manifest(&self.paths.world_json())?;
         drop(WorldLockGuard::acquire(&self.root)?);
         let Some(digest) = self.current_revision_digest else {
             return Ok(false);
         };
         self.sync_gc_epoch()?;
-        let epoch = self.gc_epoch.clone();
         if !self.idempotency.persist_nodes(&mut self.node_store)? {
             return Ok(false);
         }
         let _lock = WorldLockGuard::acquire(&self.root)?;
-        if super::gc::read_gc_epoch(&self.paths) != epoch {
+        if !self.nothing_collected()? {
             return Err(WorldError::StaleSession(
                 "garbage collection ran while the idempotency index was written".into(),
             ));
@@ -2326,12 +2487,14 @@ impl WorldSession {
             if let Some(c) = StateCache::read(&self.paths.state_cache_file()) {
                 if c.revision_digest == rev.revision_digest && c.validity_key_digest == key_digest {
                     let root = c.network_state_root;
-                    if self
-                        .restore_from_header(&mut network, rev, root, "sidecar", lazy_roots)?
-                        .is_none()
-                    {
-                        self.network = Some(network);
-                        return Ok(());
+                    match self.restore_from_header(&mut network, rev, root, "sidecar", lazy_roots) {
+                        Ok(None) => {
+                            self.network = Some(network);
+                            return Ok(());
+                        }
+                        // The state it names is not there, so the file is not the right one.
+                        Ok(Some(_)) | Err(WorldError::MissingState(_)) => {}
+                        Err(e) => return Err(e),
                     }
                 }
             }
@@ -2366,6 +2529,7 @@ impl WorldSession {
         if self.read_only {
             return Err(WorldError::ReadOnlySession);
         }
+        require_legacy_manifest(&self.paths.world_json())?;
         self.refresh_state_cache_inner(true)
     }
 
@@ -2383,7 +2547,6 @@ impl WorldSession {
             None
         };
         self.sync_gc_epoch()?;
-        let epoch = self.gc_epoch.clone();
         let Some(net) = self.network.as_ref() else {
             return Err(WorldError::NetworkError("world has no network".into()));
         };
@@ -2393,12 +2556,12 @@ impl WorldSession {
         if self.crash_injector == Some(CrashPoint::SidecarBeforeFlush) {
             return Err(WorldError::InjectedCrash(CrashPoint::SidecarBeforeFlush));
         }
-        self.node_store.flush()?;
+        durable::flush(&self.node_store)?;
         let _relock = match held {
             Some(_) => None,
             None => Some(WorldLockGuard::acquire(&self.root)?),
         };
-        if super::gc::read_gc_epoch(&self.paths) != epoch {
+        if !self.nothing_collected()? {
             return Err(WorldError::StaleSession(
                 "garbage collection ran while the state cache was written".into(),
             ));
@@ -2428,7 +2591,7 @@ impl WorldSession {
             ));
         }
         fs::rename(self.paths.state_cache_tmp(), self.paths.state_cache_file())?;
-        fs::File::open(&self.root)?.sync_all()?;
+        durable::full(&self.root)?;
         if self.crash_injector == Some(CrashPoint::SidecarAfterRename) {
             return Err(WorldError::InjectedCrash(CrashPoint::SidecarAfterRename));
         }
@@ -2452,18 +2615,7 @@ impl WorldSession {
     }
 
     fn read_disk_head(&self) -> Result<u64, WorldError> {
-        if !self.paths.head().exists() {
-            return Err(WorldError::CorruptedHead("HEAD file missing".to_string()));
-        }
-        let head_str = fs::read_to_string(self.paths.head())?;
-        let head_line = head_str.lines().next().unwrap_or("").trim();
-        let current_revision: u64 = head_line
-            .split_whitespace()
-            .next()
-            .ok_or_else(|| WorldError::CorruptedHead("empty HEAD".to_string()))?
-            .parse()
-            .map_err(|_| WorldError::CorruptedHead("invalid integer in HEAD".to_string()))?;
-        Ok(current_revision)
+        read_head_line(&self.paths).map(|(seq, _)| seq)
     }
 
     /// Read a record by key from a relation.
@@ -2574,14 +2726,43 @@ impl WorldSession {
         }
         let _lock = WorldLockGuard::acquire_wait(&self.root, COMMIT_LOCK_WAIT)?;
         self.sync_gc_epoch()?;
-        self.apply_batch_locked(batch, limits)
+        self.apply_batch_locked(batch, limits, None)
     }
 
     fn apply_batch_locked(
         &mut self,
         mut batch: WorldBatch,
         limits: Option<&super::network::NetworkLimits>,
+        transition_digest: Option<Digest>,
     ) -> Result<RevisionReceipt, WorldError> {
+        // Check the actual publication path before writing artifacts. The
+        // public in-memory manifest cannot authorize an on-disk managed world.
+        let manifest_digest = match transition_digest {
+            Some(_) => {
+                if self.root != self.paths.root
+                    || self
+                        .transition_writer_lock
+                        .as_ref()
+                        .is_none_or(|(root, _)| root != &self.root)
+                {
+                    return Err(WorldError::TransitionWriteRequired);
+                }
+                let manifest = WorldManifest::from_transition_json(&read_managed_json(
+                    &self.paths.world_json(),
+                )?)?;
+                let digest = manifest.digest();
+                if self.manifest.digest() != digest || self.network.is_some() {
+                    return Err(WorldError::InvalidSchema(
+                        "managed writer parameters differ from its on-disk world".into(),
+                    ));
+                }
+                Some(digest)
+            }
+            None => {
+                require_legacy_manifest(&self.paths.world_json())?;
+                None
+            }
+        };
         let commit_started = Instant::now();
         let io_before = self
             .network
@@ -2605,10 +2786,41 @@ impl WorldSession {
             });
         }
 
+        if transition_digest.is_some() {
+            let digest = self
+                .current_revision_digest
+                .ok_or_else(|| WorldError::CorruptedHead("managed HEAD digest missing".into()))?;
+            let expected = format!("{disk_head} {}\n", digest.to_hex());
+            if fs::read(self.paths.head())? != expected.as_bytes() {
+                return Err(WorldError::CorruptedHead(
+                    "managed HEAD digest mismatch".into(),
+                ));
+            }
+        }
+
         // 1. Check idempotency key
         let batch_digest = batch.digest();
-        if let Some(info) = self.committed_info(&batch.idempotency_key)? {
-            if info.batch_digest == Some(batch_digest) {
+        let (committed, committed_transition) = if transition_digest.is_some() {
+            match self.transition_lookup(&batch.idempotency_key)? {
+                Some(record) => (
+                    Some(CommittedBatchInfo {
+                        seq: record.seq,
+                        revision_digest: record.revision_digest,
+                        batch_digest: record.batch_digest,
+                    }),
+                    record.transition_digest,
+                ),
+                None => (None, None),
+            }
+        } else {
+            (self.committed_info(&batch.idempotency_key)?, None)
+        };
+        if let Some(info) = committed {
+            if info.batch_digest == Some(batch_digest) && committed_transition == transition_digest
+            {
+                if let Some(digest) = transition_digest {
+                    require_transition_record(&self.paths, info.seq, digest)?;
+                }
                 return Ok(RevisionReceipt {
                     revision_seq: info.seq,
                     revision_digest: info.revision_digest,
@@ -2631,6 +2843,14 @@ impl WorldSession {
                 expected: batch.expected_base_revision,
                 current: self.current_revision,
             });
+        }
+
+        if let Some(digest) = transition_digest {
+            let successor = self
+                .current_revision
+                .checked_add(1)
+                .ok_or(WorldError::BudgetExhausted)?;
+            require_transition_record(&self.paths, successor, digest)?;
         }
 
         // 3. Normalize operations and reject conflicting duplicate operations
@@ -2960,21 +3180,27 @@ impl WorldSession {
             Some(root) => new_revision.with_network_state_root(root),
             None => new_revision,
         };
+        let new_revision = match manifest_digest {
+            Some(manifest) => new_revision.bind_transition(manifest, transition_digest),
+            None => new_revision,
+        };
 
         // The idempotency index with this commit's key, its nodes written into the same pack
         // and flushed with everything else. Staged on a copy: it replaces the session's only
         // once the commit is published. (The revision digest does not depend on the flush.)
         let mut next_idempotency = self.idempotency.clone();
-        next_idempotency.record(
-            &batch.idempotency_key,
-            CommittedBatchInfo {
-                seq: new_seq,
-                revision_digest: new_revision.revision_digest,
-                batch_digest: Some(batch_digest),
-            },
-            &self.node_store,
-        );
-        objects_written += next_idempotency.stage(&mut self.node_store);
+        if transition_digest.is_none() {
+            next_idempotency.record(
+                &batch.idempotency_key,
+                CommittedBatchInfo {
+                    seq: new_seq,
+                    revision_digest: new_revision.revision_digest,
+                    batch_digest: Some(batch_digest),
+                },
+                &self.node_store,
+            );
+            objects_written += next_idempotency.stage(&mut self.node_store);
+        }
 
         phase!("state_header");
         // Crash injection seam: every object written, none flushed.
@@ -2990,7 +3216,7 @@ impl WorldSession {
         }
 
         // Fsync newly written objects
-        self.node_store.flush()?;
+        durable::flush_soon(&self.node_store)?;
         phase!("flush");
 
         // Crash injection seam 2
@@ -3009,12 +3235,8 @@ impl WorldSession {
         if let Some(ref body) = decision_delta_body {
             let tmp_delta_file = self.paths.decision_delta_tmp_file(new_seq);
             fs::write(&tmp_delta_file, body)?;
-            {
-                let f = fs::File::open(&tmp_delta_file)?;
-                f.sync_all()?;
-            }
+            durable::soon(&tmp_delta_file)?;
             fs::rename(&tmp_delta_file, self.paths.decision_delta_file(new_seq))?;
-            fs::File::open(self.paths.revisions_dir())?.sync_all()?;
         }
 
         if self.crash_injector == Some(CrashPoint::AfterDecisionDeltaFsyncBeforeRevisionFsync) {
@@ -3024,15 +3246,15 @@ impl WorldSession {
         }
         let rev_json = serde_json::to_vec_pretty(&new_revision.to_json())
             .map_err(|e| WorldError::Json(e.to_string()))?;
+        if transition_digest.is_some() {
+            check_managed_metadata_size(&rev_json)?;
+        }
 
         let tmp_rev_file = self.paths.revision_tmp_file(new_seq);
         fs::write(&tmp_rev_file, rev_json)?;
-        {
-            let f = fs::File::open(&tmp_rev_file)?;
-            f.sync_all()?;
-        }
+        durable::soon(&tmp_rev_file)?;
         fs::rename(&tmp_rev_file, self.paths.revision_file(new_seq))?;
-        fs::File::open(self.paths.revisions_dir())?.sync_all()?;
+        durable::soon(&self.paths.revisions_dir())?;
 
         // Durable idempotency receipt (preserved independently across compaction)
         let receipt_info = serde_json::json!({
@@ -3045,12 +3267,9 @@ impl WorldSession {
             .map_err(|e| WorldError::Json(e.to_string()))?;
         let tmp_receipt_file = self.paths.receipt_tmp_file(new_seq);
         fs::write(&tmp_receipt_file, receipt_json)?;
-        {
-            let f = fs::File::open(&tmp_receipt_file)?;
-            f.sync_all()?;
-        }
+        durable::soon(&tmp_receipt_file)?;
         fs::rename(&tmp_receipt_file, self.paths.receipt_file(new_seq))?;
-        fs::File::open(self.paths.receipts_dir())?.sync_all()?;
+        durable::soon(&self.paths.receipts_dir())?;
 
         // Crash injection seam 3
         if self.crash_injector == Some(CrashPoint::AfterRevisionFsyncBeforeHeadRename) {
@@ -3062,10 +3281,8 @@ impl WorldSession {
         // 7. Atomically publish HEAD pointer
         let head_content = format!("{} {}\n", new_seq, new_revision.revision_digest.to_hex());
         fs::write(self.paths.head_tmp(), &head_content)?;
-        {
-            let f = fs::File::open(self.paths.head_tmp())?;
-            f.sync_all()?;
-        }
+        // Everything HEAD is about to name is on the drive by now, so this makes it durable too.
+        durable::full(&self.paths.head_tmp())?;
         fs::rename(self.paths.head_tmp(), self.paths.head())?;
 
         // Crash injection seam 4
@@ -3076,7 +3293,7 @@ impl WorldSession {
         }
 
         // Fsync parent directory
-        fs::File::open(&self.root)?.sync_all()?;
+        durable::full(&self.root)?;
 
         phase!("publish");
         // 8. Update in-memory session state
@@ -3103,11 +3320,21 @@ impl WorldSession {
         self.idempotency = next_idempotency;
         // Best effort, after the commit is durable (its nodes were flushed above): a failure
         // only leaves the sidecar behind HEAD, which the next open catches up from receipts.
-        let _ = self
-            .idempotency
-            .publish(&self.paths, new_seq, new_revision.revision_digest);
+        if transition_digest.is_none() {
+            let _ = self
+                .idempotency
+                .publish(&self.paths, new_seq, new_revision.revision_digest);
+        }
 
         phases.push(("dehydrate", ms_since(phase_started)));
+        // Also best effort: it copies nodes and forgets none, and every step of it leaves a
+        // store that reads the same. Without it the number of packs grows with every commit.
+        let merge_started = Instant::now();
+        if !durable::is_scratch(&self.root) {
+            if let Ok(Some(_)) = self.node_store.merge_small_packs(&mut |_| Ok(())) {
+                phases.push(("merge_packs", ms_since(merge_started)));
+            }
+        }
         let io_after = self
             .network
             .as_ref()
@@ -3154,16 +3381,10 @@ impl WorldSession {
             return Err(WorldError::RevisionNotFound(seq));
         }
         // History a `--keep-revisions` GC dropped is not damage: say so.
-        if seq != 0
-            && seq < super::gc::read_gc_floor(&self.paths)
-            && !self.pins.checkpoint_pins().contains(&seq)
-        {
+        if self.is_compacted(seq) {
             return Err(WorldError::RevisionCompacted(seq));
         }
-        let rev_bytes = fs::read(rev_file)?;
-        let rev_val: serde_json::Value =
-            serde_json::from_slice(&rev_bytes).map_err(|e| WorldError::Json(e.to_string()))?;
-        let rev = WorldRevision::from_json(&rev_val)?;
+        let rev = read_revision_file(&self.paths, seq, &self.manifest)?;
         if rev.seq != seq {
             return Err(WorldError::InvalidSchema(format!(
                 "revision file {seq} contains revision {}",
@@ -3209,6 +3430,18 @@ impl WorldSession {
         })
     }
 
+    /// Whether a `--keep-revisions` GC dropped what revision `seq` held. Another handle may have
+    /// pinned it since this one was opened.
+    fn is_compacted(&self, seq: u64) -> bool {
+        let floor = super::gc::read_gc_floor(&self.paths);
+        seq != 0
+            && seq < floor
+            // HEAD is always kept, so a floor above it is damaged.
+            && self.read_disk_head().is_ok_and(|head| floor <= head)
+            && !self.pins.checkpoint_pins().contains(&seq)
+            && !super::gc::read_pins(&self.paths).is_ok_and(|pins| pins.contains(&seq))
+    }
+
     /// Pin a revision for an active reader, returning an opaque pin handle ID.
     pub fn pin_reader(&mut self, seq: u64) -> Result<u64, WorldError> {
         if seq > self.current_revision || !self.paths.revision_file(seq).exists() {
@@ -3223,18 +3456,7 @@ impl WorldSession {
     }
 
     fn persist_pins(&self) -> Result<(), WorldError> {
-        let list: Vec<u64> = self.pins.checkpoint_pins().iter().copied().collect();
-        let bytes =
-            serde_json::to_vec_pretty(&list).map_err(|e| WorldError::Json(e.to_string()))?;
-        let tmp = self.paths.pins_tmp_file();
-        fs::write(&tmp, bytes)?;
-        {
-            let f = fs::File::open(&tmp)?;
-            f.sync_all()?;
-        }
-        fs::rename(&tmp, self.paths.pins_file())?;
-        fs::File::open(&self.root)?.sync_all()?;
-        Ok(())
+        super::gc::write_pins(&self.paths, self.pins.checkpoint_pins())
     }
 
     /// Pin a revision as an audit checkpoint or evidence anchor.
@@ -3242,24 +3464,46 @@ impl WorldSession {
         if self.read_only {
             return Err(WorldError::ReadOnlySession);
         }
+        require_legacy_manifest(&self.paths.world_json())?;
+        // Other handles pin too, and a GC may be running.
+        let _lock = WorldLockGuard::acquire_wait(&self.root, COMMIT_LOCK_WAIT)?;
+        self.pins.checkpoint_pins = super::gc::read_pins(&self.paths)?;
         if seq > self.current_revision || !self.paths.revision_file(seq).exists() {
             return Err(WorldError::RevisionNotFound(seq));
         }
-        self.pins.pin_checkpoint(seq);
-        self.persist_pins()?;
-        Ok(())
+        if self.is_compacted(seq) {
+            return Err(WorldError::RevisionCompacted(seq));
+        }
+        if !self.pins.checkpoint_pins.insert(seq) {
+            return Ok(());
+        }
+        let saved = self.persist_pins();
+        if saved.is_err() {
+            self.pins.checkpoint_pins.remove(&seq);
+        }
+        saved
     }
 
-    /// Release a checkpoint pin.
+    /// Release a checkpoint pin. False if there was none or it could not be released.
     pub fn unpin_checkpoint(&mut self, seq: u64) -> bool {
-        if self.read_only {
+        if self.read_only || require_legacy_manifest(&self.paths.world_json()).is_err() {
             return false;
         }
-        let removed = self.pins.unpin_checkpoint(seq);
-        if removed {
-            let _ = self.persist_pins();
+        let Ok(_lock) = WorldLockGuard::acquire_wait(&self.root, COMMIT_LOCK_WAIT) else {
+            return false;
+        };
+        let Ok(pins) = super::gc::read_pins(&self.paths) else {
+            return false;
+        };
+        self.pins.checkpoint_pins = pins;
+        if !self.pins.unpin_checkpoint(seq) {
+            return false;
         }
-        removed
+        let saved = self.persist_pins().is_ok();
+        if !saved {
+            self.pins.pin_checkpoint(seq);
+        }
+        saved
     }
 
     /// Check whether a revision is currently protected from compaction.
@@ -3283,46 +3527,71 @@ impl WorldSession {
     }
 
     /// Compact historical revision logs up to `up_to_seq` (inclusive), skipping pinned revisions.
+    ///
+    /// HEAD, the pins and the records they name are checked first. If this is cut off, `gc`
+    /// takes the records that are gone already for lost and stops, until this ran again.
     pub fn compact_history(&mut self, up_to_seq: u64) -> Result<CompactionReport, WorldError> {
         if self.read_only {
             return Err(WorldError::ReadOnlySession);
         }
+        require_legacy_manifest(&self.paths.world_json())?;
         let _lock = WorldLockGuard::acquire(&self.root)?;
+        let history = super::gc::History::read(&self.paths)?;
+        let mut given_up = super::gc::GivenUp::read(&self.paths, &history.head)?;
+        if history.head.seq < self.current_revision {
+            return Err(WorldError::CorruptedHead(format!(
+                "HEAD names revision {}, but this session has read revision {}",
+                history.head.seq, self.current_revision
+            )));
+        }
+        self.pins.checkpoint_pins = history.pins;
         let mut report = CompactionReport::default();
+        let mut gone = std::collections::BTreeSet::new();
         let limit = up_to_seq.min(self.current_revision);
+        let removed = self.remove_records(limit, &mut report, &mut gone);
+        // GC takes a record that is missing for a loss, unless it is noted here. So only what is
+        // gone for good is noted, also when a later one could not be removed.
+        let before = given_up.records.len();
+        given_up.records.extend(gone);
+        if given_up.records.len() > before {
+            durable::full(&self.paths.revisions_dir())?;
+            given_up.write(&self.paths, &history.head)?;
+        }
+        removed?;
+        Ok(report)
+    }
 
+    /// Remove the records up to `limit` that nothing protects, and add those that are gone
+    /// afterwards to `gone`.
+    fn remove_records(
+        &self,
+        limit: u64,
+        report: &mut CompactionReport,
+        gone: &mut std::collections::BTreeSet<u64>,
+    ) -> Result<(), WorldError> {
+        // How many bytes went, or `None` if there was no such file.
+        let remove = |path: PathBuf| match fs::metadata(&path) {
+            Ok(meta) => fs::remove_file(&path).map(|()| Some(meta.len())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        };
         for seq in 1..=limit {
             if self.is_revision_pinned(seq) {
                 report.pinned_revisions.insert(seq);
                 report.revisions_retained += 1;
                 continue;
             }
-
-            let mut reclaimed_any = false;
-            let rev_path = self.paths.revision_file(seq);
-            if rev_path.exists() {
-                if let Ok(meta) = fs::metadata(&rev_path) {
-                    report.bytes_reclaimed += meta.len();
-                }
-                let _ = fs::remove_file(&rev_path);
-                reclaimed_any = true;
-            }
-
-            let delta_path = self.paths.decision_delta_file(seq);
-            if delta_path.exists() {
-                if let Ok(meta) = fs::metadata(&delta_path) {
-                    report.bytes_reclaimed += meta.len();
-                }
-                let _ = fs::remove_file(&delta_path);
-                reclaimed_any = true;
-            }
-
-            if reclaimed_any {
+            let record = remove(self.paths.revision_file(seq))?;
+            gone.insert(seq);
+            report.bytes_reclaimed += record.unwrap_or(0);
+            let delta = remove(self.paths.decision_delta_file(seq));
+            report.bytes_reclaimed += delta.as_ref().map_or(0, |bytes| bytes.unwrap_or(0));
+            if record.is_some() || matches!(delta, Ok(Some(_))) {
                 report.revisions_reclaimed += 1;
             }
+            delta?;
         }
-
-        Ok(report)
+        Ok(())
     }
 
     /// Paginate records from a relation.
@@ -4150,6 +4419,7 @@ impl WorldSession {
         if self.read_only {
             return Err(WorldError::ReadOnlySession);
         }
+        require_legacy_manifest(&self.paths.world_json())?;
         let Some(net) = self.network.as_ref() else {
             return Err(WorldError::NetworkError("world has no network".into()));
         };
@@ -4191,7 +4461,10 @@ impl WorldSession {
         entity_key: &str,
     ) -> Result<Option<DecisionExplanation>, WorldError> {
         match self.network.as_ref() {
-            Some(n) => n.explain_decision(entity_key),
+            Some(n) => n.explain_decision_with_base(
+                entity_key,
+                Some(&|relation, key| self.get(relation, key)),
+            ),
             None => Ok(None),
         }
     }
@@ -4203,7 +4476,11 @@ impl WorldSession {
         entity_key: &str,
     ) -> Result<Option<DecisionExplanation>, WorldError> {
         match self.network.as_ref() {
-            Some(n) => n.explain_decision_for(decide_name, entity_key),
+            Some(n) => n.explain_decision_for_with_base(
+                decide_name,
+                entity_key,
+                Some(&|relation, key| self.get(relation, key)),
+            ),
             None => Ok(None),
         }
     }
@@ -4382,6 +4659,7 @@ impl WorldSession {
         if self.read_only {
             return Err(WorldError::ReadOnlySession);
         }
+        require_legacy_manifest(&self.paths.world_json())?;
         // A world's decisions and state are filed under the network that computed them;
         // swapping in a different program would let later commits attest foreign decisions.
         if let Some(existing) = &self.network {
@@ -4404,7 +4682,7 @@ impl WorldSession {
         // Replay built tries that were never persisted; write them once and drop the
         // in-memory copies so the first commit does not rewrite O(world).
         network.persist_state()?;
-        self.node_store.flush()?;
+        durable::flush(&self.node_store)?;
         self.network = Some(network.dehydrated()?);
         Ok(())
     }
@@ -4429,6 +4707,7 @@ impl WorldSession {
         if self.read_only {
             return Err(WorldError::ReadOnlySession);
         }
+        require_legacy_manifest(&self.paths.world_json())?;
         let (linked, closure, sources) = link_closure(root_module, sources)?;
         admit_linked_queries(&linked)?;
         let program = closure.transitive_manifest_digest;
@@ -4518,7 +4797,7 @@ impl WorldSession {
             let bytes = serde_json::to_vec_pretty(&artifact)
                 .map_err(|e| WorldError::Json(e.to_string()))?;
             atomic_write(&path, &bytes)?;
-            fs::File::open(&self.root)?.sync_all()?;
+            durable::full(&self.root)?;
         }
 
         self.manifest.program_digest = program;
@@ -4532,7 +4811,7 @@ impl WorldSession {
             ),
             Vec::new(),
         );
-        let result = self.apply_batch_locked(batch, None);
+        let result = self.apply_batch_locked(batch, None, None);
         if result.is_err() {
             self.manifest.program_digest = old_program;
             self.network = previous;
@@ -4549,6 +4828,7 @@ impl WorldSession {
         if self.read_only {
             return Err(WorldError::ReadOnlySession);
         }
+        require_legacy_manifest(&self.paths.world_json())?;
         let (linked, graph_manifest, closure_sources) = link_closure(root_module, sources)?;
         let closure_digest = graph_manifest.transitive_manifest_digest;
         brix_lower::relation_dag::admit_named_queries_v1(&linked).map_err(|error| {
@@ -5419,6 +5699,7 @@ impl WorldSession {
         if self.read_only {
             return Err(WorldError::ReadOnlySession);
         }
+        require_legacy_manifest(&self.paths.world_json())?;
         StagingManager::stage_chunk(
             self.paths.staging_dir().as_path(),
             upload_id,
@@ -5437,6 +5718,7 @@ impl WorldSession {
         if self.read_only {
             return Err(WorldError::ReadOnlySession);
         }
+        require_legacy_manifest(&self.paths.world_json())?;
         let consolidated_batch = StagingManager::consolidate(
             self.paths.staging_dir().as_path(),
             upload_id,
@@ -5451,7 +5733,7 @@ impl WorldSession {
 
     /// Close the session.
     pub fn close(self) -> Result<(), WorldError> {
-        self.node_store.flush()?;
+        durable::flush(&self.node_store)?;
         Ok(())
     }
 
@@ -5464,3 +5746,7 @@ impl WorldSession {
 fn iso_now() -> String {
     "2026-10-04T00:00:00Z".to_string()
 }
+
+#[cfg(test)]
+#[path = "session/managed_tests.rs"]
+mod managed_tests;

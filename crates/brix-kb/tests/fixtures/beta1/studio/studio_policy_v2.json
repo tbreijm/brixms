@@ -1,0 +1,240 @@
+{
+  "format": "brix.world.proof-world-policy@2",
+  "schema": {
+    "relations": {
+      "cons": {
+        "key_field": "id",
+        "attributes": {},
+        "arrows": {
+          "from": "motif",
+          "into": "motif"
+        }
+      },
+      "motif": {
+        "key_field": "id",
+        "attributes": {
+          "status": "str"
+        },
+        "arrows": {}
+      },
+      "song": {
+        "key_field": "id",
+        "attributes": {},
+        "arrows": {}
+      },
+      "use": {
+        "key_field": "id",
+        "attributes": {},
+        "arrows": {
+          "motif": "motif",
+          "song": "song"
+        }
+      }
+    },
+    "equations": [],
+    "gates": {}
+  },
+  "actions": {
+    "cons": {
+      "add": "permit",
+      "remove": "require_proof",
+      "update": "permit"
+    },
+    "motif": {
+      "add": "permit",
+      "remove": "require_proof",
+      "update": "permit"
+    },
+    "song": {
+      "add": "permit",
+      "remove": "permit",
+      "update": "permit"
+    },
+    "use": {
+      "add": "permit",
+      "remove": "permit",
+      "update": "permit"
+    }
+  },
+  "gates": {
+    "directive_removal_guard": {
+      "on": {
+        "kind": "row",
+        "relation": "cons",
+        "change": "remove"
+      },
+      "role": "authorization",
+      "requirement": {
+        "kind": "kernel_holds",
+        "prop": {
+          "kind": "for_all",
+          "var": "u",
+          "scope": {
+            "kind": "all",
+            "relation": "use"
+          },
+          "body": {
+            "kind": "cmp",
+            "op": "ne",
+            "lhs": {
+              "kind": "field",
+              "var": {
+                "kind": "bound",
+                "name": "u"
+              },
+              "arrows": [
+                "motif"
+              ],
+              "field": "id"
+            },
+            "rhs": {
+              "kind": "field",
+              "var": {
+                "kind": "subject"
+              },
+              "arrows": [
+                "from"
+              ],
+              "field": "id"
+            }
+          }
+        },
+        "limits": {
+          "nodes": 4096,
+          "extent_rows": 256,
+          "bytes": 65536,
+          "steps": 100000,
+          "depth": 64
+        }
+      }
+    },
+    "retire_motif_empty_incoming": {
+      "on": {
+        "kind": "row",
+        "relation": "motif",
+        "change": "remove"
+      },
+      "role": "authorization",
+      "requirement": {
+        "kind": "kernel_holds",
+        "prop": {
+          "kind": "for_all",
+          "var": "u",
+          "scope": {
+            "kind": "all",
+            "relation": "use"
+          },
+          "body": {
+            "kind": "cmp",
+            "op": "ne",
+            "lhs": {
+              "kind": "field",
+              "var": {
+                "kind": "bound",
+                "name": "u"
+              },
+              "arrows": [
+                "motif"
+              ],
+              "field": "id"
+            },
+            "rhs": {
+              "kind": "field",
+              "var": {
+                "kind": "subject"
+              },
+              "arrows": [],
+              "field": "id"
+            }
+          }
+        },
+        "limits": {
+          "nodes": 4096,
+          "extent_rows": 256,
+          "bytes": 65536,
+          "steps": 100000,
+          "depth": 64
+        }
+      }
+    },
+    "retire_only_unreferenced_drafts": {
+      "on": {
+        "kind": "row",
+        "relation": "motif",
+        "change": "remove"
+      },
+      "role": "authorization",
+      "requirement": {
+        "kind": "decision_allows",
+        "source": "input status: Str\ninput uses: Int\npropose allow() priority 1 when status == \"draft\" && uses == 0 = true\npropose deny() priority 2 when true = false\ncommit c from (allow, deny)\n",
+        "inputs": {
+          "status": {
+            "read": {
+              "kind": "subject",
+              "field": "status"
+            },
+            "ty": "str"
+          },
+          "uses": {
+            "read": {
+              "kind": "incoming_count",
+              "relation": "use",
+              "arrow": "motif"
+            },
+            "ty": "int"
+          }
+        },
+        "profile": {
+          "format": "brix.world.finite-decision-profile@1",
+          "digest": "d054abd9fbb0ff44748721325df84d02b3d26e4115ddd3bf5b8f4e5cad2d2ee8"
+        }
+      }
+    },
+    "successor_guard": {
+      "on": {
+        "kind": "finish_integrity"
+      },
+      "role": "integrity",
+      "requirement": {
+        "kind": "kernel_holds",
+        "prop": {
+          "kind": "for_all",
+          "var": "u",
+          "scope": {
+            "kind": "all",
+            "relation": "use"
+          },
+          "body": {
+            "kind": "cmp",
+            "op": "ne",
+            "lhs": {
+              "kind": "field",
+              "var": {
+                "kind": "bound",
+                "name": "u"
+              },
+              "arrows": [
+                "motif"
+              ],
+              "field": "id"
+            },
+            "rhs": {
+              "kind": "lit",
+              "value": {
+                "kind": "str",
+                "value": "draft-motif"
+              }
+            }
+          }
+        },
+        "limits": {
+          "nodes": 4096,
+          "extent_rows": 256,
+          "bytes": 65536,
+          "steps": 100000,
+          "depth": 64
+        }
+      }
+    }
+  }
+}

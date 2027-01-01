@@ -815,3 +815,46 @@ rel derived bad_join = select { item: i.id }
         }
     }
 }
+
+/// Lowering works out each node's field types once, as it adds the node, and
+/// uses them to publish every relation's schema. They must be the types the
+/// finished DAG gives when they are derived again from its nodes.
+#[test]
+fn published_schemas_match_the_types_rederived_from_the_finished_dag() {
+    let source = r#"
+rel input orders: { id: Str, sku: Str, quote: Int } key id
+rel input stock: { sku: Str, available: Int } key sku
+rel input events: { id: Str, sku: Str, note: Str } key id
+rel derived joined =
+    select { id: o.id, sku: o.sku, quote: o.quote, available: s.available }
+    from o in orders, s in stock
+    where o.sku == s.sku and s.available >= o.quote
+decide approve for j in joined per id { propose accept priority 1 when true = j.quote }
+rel derived approved = select { id: a.id, quote: a.value } from a in approve
+decide dispatch for a in approved per id { propose ship priority 2 when true = a.quote }
+rel derived shipped = select { id: d.id, quote: d.value } from d in dispatch
+rel derived either = union distinct approved, shipped
+rel derived counts =
+    select { sku: o.sku, orders: count() } from o in orders group by o.sku
+rel derived notes =
+    select { sku: e.sku, recent: collect(e.note, e.id).take(2) }
+    from e in events
+    group by e.sku
+"#;
+    let sources = BTreeMap::from([("root".to_string(), source.to_string())]);
+    let loader = |name: &str| sources.get(name).cloned();
+    let linked = ModuleGraph::load("root", &loader, ModuleLoaderLimits::default())
+        .expect("loads")
+        .link()
+        .expect("links");
+    let dag = lower_relations(&linked).expect("lowering");
+    let rederived = brix_lower::relation_dag::decision_field_schemas(&dag, &linked);
+
+    assert_eq!(rederived.len(), dag.nodes.len());
+    assert_eq!(dag.relation_outputs.len(), 11);
+    for (relation, output) in &dag.relation_outputs {
+        let published = &dag.relation_schemas[relation];
+        assert!(!published.is_empty(), "{relation} has no field types");
+        assert_eq!(published, &rederived[output.0], "{relation}");
+    }
+}

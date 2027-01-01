@@ -493,3 +493,87 @@ fn test_json_output_is_valid_json_for_init_and_log() {
     let v: serde_json::Value = serde_json::from_str(&stdout).expect("valid JSON");
     assert_eq!(v["revisions"].as_array().unwrap().len(), 1);
 }
+
+#[test]
+fn review6_kb_imported_program_stays_pinned() {
+    let tmp = TempDirGuard::new("imported");
+    let file = |name| tmp.path().join(name);
+    let lib = file("sample/src/sample.brix");
+    fs::create_dir_all(lib.parent().unwrap()).unwrap();
+    let original = "fn score(x: Int): Int = x + 1";
+    fs::write(&lib, original).unwrap();
+    fs::write(file("main.brix"), "use sample\ninput x: Int\npropose winner() priority 1 when true = score(x)\ncommit total from (winner)").unwrap();
+    fs::write(
+        file("input.json"),
+        r#"{"schema":"brix.input@1","values":{"x":{"type":"int","value":"1"}}}"#,
+    )
+    .unwrap();
+    let call = |args: &[&str]| {
+        let mut c = brix();
+        c.current_dir(tmp.path())
+            .args(args)
+            .args(["--package-path", ".", "--json"]);
+        let (code, out, err) = run_cmd(c);
+        let v: serde_json::Value =
+            serde_json::from_str(&out).unwrap_or_else(|_| panic!("{args:?}: {err} {out}"));
+        eprintln!(
+            "{args:?} code={code} program={} revision={} value={} diagnostics={}",
+            v.get("program").unwrap_or(&v["revision"]["program_id"]),
+            v["revision"]["seq"],
+            v.get("decision").unwrap_or(&v["result"]["decision"])["value"]["value"],
+            v["diagnostics"]
+        );
+        (code, v)
+    };
+    let run = ["run", "main.brix", "--input", "input.json"];
+    let show = ["kb", "show", "db"];
+    let verify = ["kb", "verify", "db"];
+    let (rc, a) = call(&run);
+    assert_eq!(rc, 0);
+    let (rc, init) = call(&["kb", "init", "db", "main.brix", "--input", "input.json"]);
+    assert_eq!(rc, 0);
+    assert_eq!(init["revision"]["program_id"], a["program"]);
+    assert_eq!(init["result"]["decision"]["value"]["value"], "2");
+    assert_eq!(call(&show).1["result"], init["result"]);
+    assert_eq!(call(&verify).0, 0);
+    // Control the same no-op assertion with a stable import.
+    assert_eq!(
+        call(&[
+            "kb",
+            "init",
+            "control",
+            "main.brix",
+            "--input",
+            "input.json"
+        ])
+        .0,
+        0
+    );
+    let unchanged = call(&["kb", "assert", "control", "--input", "input.json"]);
+    assert_eq!(unchanged.0, 0);
+    assert_eq!(unchanged.1["result"], init["result"]);
+    assert_eq!(call(&["kb", "verify", "control"]).0, 0);
+    // Upgrade the library at the same package root. The KB is untouched.
+    fs::write(&lib, "fn score(x: Int): Int = x + 2").unwrap();
+    let (rc, b) = call(&run);
+    assert_eq!(rc, 0);
+    assert_ne!(a["program"], b["program"]);
+    assert_eq!(b["decision"]["value"]["value"], "3");
+    let (show_rc, latest) = call(&show);
+    let (append_rc, appended) = call(&["kb", "assert", "db", "--input", "input.json"]);
+    let _verification_after_upgrade = call(&verify);
+    fs::write(&lib, original).unwrap();
+    let (verify_rc, _) = call(&verify);
+    assert_eq!(call(&["kb", "verify", "control"]).0, 0);
+    let faithful = |x: &serde_json::Value| {
+        x["revision"]["program_id"] == a["program"]
+            && x["revision"]["snapshot_id"] == a["input_snapshot"]
+            && x["result"] == init["result"]
+    };
+    let actual = (
+        show_rc != 0 || faithful(&latest),
+        append_rc != 0 || faithful(&appended),
+        verify_rc,
+    );
+    assert_eq!(actual,(true,true,0),"show and assert must use the recorded program or refuse. Original package must replay every committed revision");
+}

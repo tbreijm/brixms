@@ -24,11 +24,31 @@ pub struct StoreVerifyReport {
 impl FileNodeStore {
     /// Paths of the currently published packs (flushed, indexed), oldest name first.
     pub fn published_packs(&self) -> io::Result<Vec<PathBuf>> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| invalid("poisoned pack index"))?;
+        let mut packs = self.each_pack(&mut state, |pack| {
+            fs::metadata(&*pack.path).map(|_| pack.path.to_path_buf())
+        })?;
+        packs.sort();
+        Ok(packs)
+    }
+
+    /// Whether a new handle would still see every published pack, and every folder of legacy
+    /// loose objects, that this one saw since it was opened or last reloaded. If not, another
+    /// handle collected or merged them, or was cut off while it did.
+    pub fn nothing_removed(&self) -> io::Result<bool> {
+        let (packs, shards) = self.list_packs()?;
         let state = self
             .state
             .lock()
             .map_err(|_| invalid("poisoned pack index"))?;
-        Ok(state.packs.iter().map(|p| p.path.to_path_buf()).collect())
+        let mut known = (state.unopened_packs.iter()).chain(state.live_packs().map(|p| &*p.path));
+        let mut legacy = self.legacy_shards.iter().zip(0..=u8::MAX);
+        Ok(!state.packs_vanished
+            && known.all(|path| packs.binary_search(path).is_ok())
+            && legacy.all(|(had, n)| !had.load(Ordering::Relaxed) || shards.contains(&n)))
     }
 
     /// Bytes buffered or written to the pending (unpublished) pack.
@@ -85,16 +105,24 @@ impl FileNodeStore {
         packs: &[PathBuf],
         after_each: &mut dyn FnMut(usize) -> io::Result<()>,
     ) -> io::Result<u64> {
+        let left;
         {
             let mut state = self
                 .state
                 .lock()
                 .map_err(|_| invalid("poisoned pack index"))?;
             self.check()?;
-            state.packs.retain(|p| !packs.contains(&*p.path));
-            state.pack_files.retain(|(p, _)| !packs.contains(&**p));
-            // Idx handles are keyed by position in `packs`, which just shifted.
-            state.idx_files.clear();
+            let gone: std::collections::BTreeSet<&PathBuf> = packs.iter().collect();
+            let kept = std::mem::take(&mut state.packs)
+                .into_iter()
+                .filter(|p| !p.retired && !gone.contains(&*p.path))
+                .collect();
+            state.set_packs(kept);
+            left = state
+                .live_packs()
+                .map(|p| (*p.path).clone())
+                .collect::<Vec<_>>();
+            state.pack_files.retain(|(p, _)| !gone.contains(&**p));
             state.known.clear();
             state.node_cache.clear();
             state.cache_lru.clear();
@@ -104,21 +132,7 @@ impl FileNodeStore {
             // no longer holds for nodes that lived only in the retired packs.
             self.decoded.clear();
         }
-        let mut freed = 0;
-        for (i, pack) in packs.iter().enumerate() {
-            let idx = pack.with_extension("idx");
-            for path in [pack, &idx] {
-                match fs::metadata(path) {
-                    Ok(meta) => {
-                        freed += meta.len();
-                        fs::remove_file(path)?;
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e),
-                }
-            }
-            after_each(i)?;
-        }
+        let freed = self.unlink_packs(packs, &left, after_each)?;
         File::open(&self.objects_dir)?.sync_all()?;
         Ok(freed)
     }
@@ -137,24 +151,18 @@ impl FileNodeStore {
             .lock()
             .map_err(|_| invalid("poisoned pack index"))?;
         state.writer_format = read_writer_format(&self.objects_dir)?;
-        let mut packs = Vec::new();
-        for item in fs::read_dir(&self.objects_dir)? {
-            let path = item?.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("pack") {
-                packs.push(path);
-            }
-        }
-        packs.sort();
+        let (packs, shards) = self.list_packs()?;
         let mut fresh = Vec::with_capacity(packs.len());
         for path in packs {
             fresh.push(self.open_pack(&path)?);
         }
         for (i, flag) in self.legacy_shards.iter().enumerate() {
-            let present = self.objects_dir.join(format!("{i:02x}")).is_dir();
-            flag.store(present, Ordering::Relaxed);
+            flag.store(shards.contains(&(i as u8)), Ordering::Relaxed);
         }
-        state.packs = fresh;
-        state.idx_files.clear();
+        state.set_packs(fresh);
+        state.unopened_packs.clear();
+        state.packs_vanished = false;
+        state.merging_failed = false;
         state.pack_files.clear();
         state.known.clear();
         state.node_cache.clear();
@@ -183,16 +191,15 @@ impl FileNodeStore {
     pub fn unique_node_count(&self) -> io::Result<u64> {
         use std::cmp::Reverse;
         use std::collections::BinaryHeap;
-        let idx_paths: Vec<(PathBuf, u64, u64)> = {
-            let state = self
+        // Open files stay readable when another process removes their packs.
+        let idx_files = {
+            let mut state = self
                 .state
                 .lock()
                 .map_err(|_| invalid("poisoned pack index"))?;
-            state
-                .packs
-                .iter()
-                .map(|p| (p.idx_path.clone(), p.count, p.format.idx_record_len()))
-                .collect()
+            self.each_pack(&mut state, |p| {
+                Ok((File::open(&p.idx_path)?, p.count, p.format.idx_record_len()))
+            })?
         };
         struct Cursor {
             reader: BufReader<File>,
@@ -208,15 +215,14 @@ impl FileNodeStore {
             c.left -= 1;
             Ok(Some(digest_at(&rec, 0)))
         }
-        let mut cursors = Vec::with_capacity(idx_paths.len());
+        let mut cursors = Vec::with_capacity(idx_files.len());
         let mut heap = BinaryHeap::new();
-        for (i, (path, count, record_len)) in idx_paths.iter().enumerate() {
-            let mut file = File::open(path)?;
+        for (i, (mut file, count, record_len)) in idx_files.into_iter().enumerate() {
             file.seek(SeekFrom::Start(IDX_HEADER))?;
             let mut c = Cursor {
                 reader: BufReader::with_capacity(64 * 1024, file),
-                left: *count,
-                record_len: *record_len as usize,
+                left: count,
+                record_len: record_len as usize,
             };
             if let Some(d) = next(&mut c)? {
                 heap.push(Reverse((d, i)));
@@ -235,17 +241,7 @@ impl FileNodeStore {
             }
         }
         // Loose legacy objects: counted as stored (rare, and they may repeat packed nodes).
-        let mut loose = 0u64;
-        for item in fs::read_dir(&self.objects_dir)? {
-            let path = item?.path();
-            if path.is_dir() {
-                loose += fs::read_dir(&path)?
-                    .flatten()
-                    .filter(|f| f.path().extension().and_then(|s| s.to_str()) == Some("bin"))
-                    .count() as u64;
-            }
-        }
-        Ok(unique + loose)
+        Ok(unique + self.loose_count()? as u64)
     }
 
     /// Delete every legacy loose object (`objects/xx/*.bin`). Only for GC, after the live ones
@@ -279,21 +275,36 @@ impl FileNodeStore {
     /// (O(total bytes)). Damage is `InvalidData`. Does not decode nodes, so it cannot tell a
     /// wrongly addressed node from a right one; the Merkle digest is checked on trie reads.
     pub fn verify_store(&self) -> io::Result<StoreVerifyReport> {
-        self.verify_indexes()?;
-        let paths = self.published_packs()?;
+        self.require_writable()?;
+        // Another process may merge packs meanwhile. One that is gone was copied, body checks
+        // included, into one that the next listing shows.
+        let mut checked: BTreeMap<PathBuf, (u64, u64)> = BTreeMap::new();
+        let packs = loop {
+            let (packs, _) = self.list_packs()?;
+            let mut gone = false;
+            for path in &packs {
+                if checked.contains_key(path) {
+                    continue;
+                }
+                match self.audit_pack(path) {
+                    Ok(found) => {
+                        checked.insert(path.clone(), found);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound && !path.exists() => gone = true,
+                    Err(e) => return Err(e),
+                }
+            }
+            if !gone {
+                break packs;
+            }
+        };
         let mut report = StoreVerifyReport {
-            packs: paths.len(),
+            packs: packs.len(),
             ..Default::default()
         };
-        for path in paths {
-            let (entries, _, format, blocks) = self.scan_pack(&path)?;
-            let file = File::open(&path)?;
-            let mut audit_block = None;
-            for (_, entry) in &entries {
-                self.read_entry_for_audit(&file, &path, format, &blocks, entry, &mut audit_block)?;
-                report.nodes += 1;
-                report.body_bytes += entry.length;
-            }
+        for path in &packs {
+            report.nodes += checked[path].0;
+            report.body_bytes += checked[path].1;
         }
         for item in fs::read_dir(&self.objects_dir)? {
             let path = item?.path();
@@ -305,5 +316,26 @@ impl FileNodeStore {
             }
         }
         Ok(report)
+    }
+
+    /// Audit `packs` as [`Self::verify_store`] does. Returns how many nodes they hold.
+    pub fn verify_packs(&self, packs: &[PathBuf]) -> io::Result<u64> {
+        packs.iter().try_fold(0, |nodes, path| {
+            let (count, _) = self.audit_pack(path)?;
+            Ok(nodes + count)
+        })
+    }
+
+    /// Check one pack's framing, chain, idx and bodies. Its nodes and their bytes.
+    fn audit_pack(&self, path: &Path) -> io::Result<(u64, u64)> {
+        self.verify_index(path)?;
+        let (entries, _, format, blocks) = self.scan_pack(path)?;
+        let file = File::open(path)?;
+        let (mut block, mut bytes) = (None, 0);
+        for (_, entry) in &entries {
+            self.read_entry_for_audit(&file, path, format, &blocks, entry, &mut block)?;
+            bytes += entry.length;
+        }
+        Ok((entries.len() as u64, bytes))
     }
 }

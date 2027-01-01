@@ -313,10 +313,16 @@ fn a14_measure_real_p3_numbers() {
         .map(|i| up(i, &format!("order_{i}{pad}")))
         .collect();
     s.apply_batch(WorldBatch::new(0, "seed", ops)).unwrap();
-    let (b0, n0) = (s.node_store.total_bytes(), s.node_store.node_count());
+    let (b0, n0) = (
+        s.node_store.total_bytes(),
+        s.node_store.node_count().unwrap(),
+    );
     s.apply_batch(WorldBatch::new(1, "edit-warm", vec![up(4242, "warm-edit")]))
         .unwrap();
-    let (b1, n1) = (s.node_store.total_bytes(), s.node_store.node_count());
+    let (b1, n1) = (
+        s.node_store.total_bytes(),
+        s.node_store.node_count().unwrap(),
+    );
     let rev_len = fs::metadata(dir.join("revisions").join("2.json"))
         .unwrap()
         .len();
@@ -324,7 +330,10 @@ fn a14_measure_real_p3_numbers() {
     let mut cold = WorldSession::open(&dir).unwrap();
     cold.apply_batch(WorldBatch::new(2, "edit-cold", vec![up(1234, "cold-edit")]))
         .unwrap();
-    let (b2, n2) = (cold.node_store.total_bytes(), cold.node_store.node_count());
+    let (b2, n2) = (
+        cold.node_store.total_bytes(),
+        cold.node_store.node_count().unwrap(),
+    );
     println!("P3-MEASURED seed: objects={n0} bytes={b0}");
     println!(
         "P3-MEASURED warm 1-key edit: +{} objects, +{} bytes, revision record {} bytes",

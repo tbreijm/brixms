@@ -323,3 +323,88 @@ fn decision_chain_survives_persistence_restart_and_verification() {
         .all(|link| link.revision == 2));
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn review5_cascade_reports_only_final_winners() {
+    let mut net = network();
+    net.apply_ops(&[order(17), gate_for("o-1", 1)]).unwrap();
+    let report = net.apply_ops(&[order(0), gate_for("o-1", 2)]).unwrap();
+    assert_independent_reference_matches(&net);
+    for decide in ["root::review", "root::dispatch"] {
+        assert!(net.decision_absent(decide, "o-1").unwrap());
+        assert!(report.removed_settlements[decide].contains("o-1"));
+        assert!(
+            !report
+                .settlements
+                .get(decide)
+                .is_some_and(|s| s.contains_key("o-1")),
+            "reported a removed winner: {:?}",
+            report.settlements
+        );
+    }
+}
+
+fn review5_check_cascade_audit(label: &str, quote: i64) {
+    use brix_kb::world::audit::build_genesis_bundle_from_session;
+    let root = std::env::temp_dir().join(format!("brix-r5-{label}-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    let sources = BTreeMap::from([("root".into(), SOURCE.into())]);
+    let mut world = WorldSession::from_program_with_sources(&root, "root", &sources).unwrap();
+    let check = |w: &WorldSession| {
+        let program = ProgramClosureV1 {
+            root_module: "root".into(),
+            sources: sources.clone().into_iter().collect(),
+            program_manifest_digest: w.manifest().program_digest,
+        };
+        let bundle =
+            build_genesis_bundle_from_session(w, program, ExecProfileV1::default()).unwrap();
+        let verify = VerifyOptions {
+            expect_head: w.current_revision_digest().unwrap(),
+            expect_program: w.manifest().program_digest,
+            trust_checkpoint: None,
+            limits: Default::default(),
+            max_work: None,
+        };
+        verify_world_audit_bundle(&bundle, &verify)
+    };
+    world
+        .apply_batch(WorldBatch::new(
+            0,
+            "seed",
+            vec![order(17), gate_for("o-1", 1)],
+        ))
+        .unwrap();
+    check(&world).expect("pre-change bundle");
+    world
+        .apply_batch(WorldBatch::new(
+            1,
+            "both",
+            vec![order(quote), gate_for("o-1", 2)],
+        ))
+        .unwrap();
+    let delta = world.decision_delta(2).unwrap();
+    let current = world
+        .historical_settlement(2, Some("root::review"), "o-1")
+        .unwrap();
+    let audit = check(&world);
+    eprintln!("quote {quote}, delta {delta:?}, historical {current:?}, verified {audit:?}");
+    drop(world);
+    let reopened = WorldSession::open(&root);
+    eprintln!(
+        "reopen: {:?}",
+        reopened.as_ref().map(|w| w.current_revision())
+    );
+    drop(reopened);
+    fs::remove_dir_all(&root).unwrap();
+    audit.expect("a committed revision must replay from genesis");
+}
+
+#[test]
+fn review5_cascade_removed_winner_replays_from_genesis() {
+    review5_check_cascade_audit("removed", 0);
+}
+
+#[test]
+fn review5_cascade_unchanged_winner_replays_from_genesis() {
+    review5_check_cascade_audit("unchanged", 16);
+}

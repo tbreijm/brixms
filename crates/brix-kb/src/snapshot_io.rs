@@ -18,7 +18,7 @@
 //! list values outright. Numeric values anywhere in a snapshot require `@4`.
 
 use brix_lower::input::{
-    InputSnapshot, InputValue, INPUT_SCHEMA_V2, INPUT_SCHEMA_V3, INPUT_SCHEMA_V4,
+    InputSnapshot, InputValue, INPUT_SCHEMA_V2, INPUT_SCHEMA_V3, INPUT_SCHEMA_V4, INPUT_SCHEMA_V6,
 };
 use serde_json::{json, Map, Value as Json};
 
@@ -28,6 +28,7 @@ fn encode_value(v: &InputValue) -> Json {
         InputValue::Decimal(n) => {
             json!({"type": "decimal", "value": brix_canon::decimal_format(*n)})
         }
+        InputValue::Date(d) => json!({"type": "date", "value": d.as_iso()}),
         InputValue::Int(n) => json!({"type": "int", "value": n.to_string()}),
         InputValue::Bool(b) => json!({"type": "bool", "value": b}),
         InputValue::Str(s) => json!({"type": "string", "value": s}),
@@ -68,7 +69,8 @@ fn value_has_list(v: &InputValue) -> bool {
         | InputValue::Bool(_)
         | InputValue::Str(_)
         | InputValue::F64(_)
-        | InputValue::Decimal(_) => false,
+        | InputValue::Decimal(_)
+        | InputValue::Date(_) => false,
     }
 }
 
@@ -77,7 +79,22 @@ fn value_has_numeric(v: &InputValue) -> bool {
         InputValue::F64(_) | InputValue::Decimal(_) => true,
         InputValue::Sum { args, .. } | InputValue::List(args) => args.iter().any(value_has_numeric),
         InputValue::Record { fields, .. } => fields.values().any(value_has_numeric),
-        InputValue::Int(_) | InputValue::Bool(_) | InputValue::Str(_) => false,
+        InputValue::Int(_) | InputValue::Bool(_) | InputValue::Str(_) | InputValue::Date(_) => {
+            false
+        }
+    }
+}
+
+fn value_has_date(v: &InputValue) -> bool {
+    match v {
+        InputValue::Date(_) => true,
+        InputValue::Sum { args, .. } | InputValue::List(args) => args.iter().any(value_has_date),
+        InputValue::Record { fields, .. } => fields.values().any(value_has_date),
+        InputValue::Int(_)
+        | InputValue::Bool(_)
+        | InputValue::Str(_)
+        | InputValue::F64(_)
+        | InputValue::Decimal(_) => false,
     }
 }
 
@@ -89,12 +106,16 @@ pub fn encode_input_snapshot_v2(snapshot: &InputSnapshot) -> String {
     let mut values = Map::new();
     let mut needs_v3 = false;
     let mut needs_v4 = false;
+    let mut needs_v6 = false;
     for (name, value) in snapshot.values() {
         needs_v3 |= value_has_list(value);
         needs_v4 |= value_has_numeric(value);
+        needs_v6 |= value_has_date(value);
         values.insert(name.clone(), encode_value(value));
     }
-    let schema = if needs_v4 {
+    let schema = if needs_v6 {
+        INPUT_SCHEMA_V6
+    } else if needs_v4 {
         INPUT_SCHEMA_V4
     } else if needs_v3 {
         INPUT_SCHEMA_V3

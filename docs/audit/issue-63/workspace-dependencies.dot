@@ -3,6 +3,7 @@ digraph brixms_workspace {
   node [shape=box];
   "brix-canon";
   "brix-cli";
+  "brix-csets-oracle";
   "brix-elaborate";
   "brix-kb";
   "brix-kernel";
@@ -20,9 +21,13 @@ digraph brixms_workspace {
   "brix-cli" -> "brix-syntax";
   "brix-cli" -> "soc-core";
   "brix-cli" -> "soc-regimes";
+  "brix-csets-oracle" -> "brix-canon";
+  "brix-csets-oracle" -> "brix-lower";
+  "brix-csets-oracle" -> "brix-syntax";
   "brix-elaborate" -> "brix-kernel";
   "brix-elaborate" -> "brix-semantic";
   "brix-kb" -> "brix-canon";
+  "brix-kb" -> "brix-kernel";
   "brix-kb" -> "brix-lower";
   "brix-kb" -> "brix-semantic";
   "brix-kb" -> "brix-syntax";

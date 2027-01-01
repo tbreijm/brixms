@@ -1,0 +1,19 @@
+{
+  "format": "brix.kernel.primitive-relation.typing-cmp",
+  "version": 1,
+  "profile": "brix.typing.cmp@1",
+  "contract": "beta1 F5 / C-13 / D-CMP-1",
+  "note": "Resolves under brix.typing.cmp@1 only. Sources are the whole typed endpoint Tensor(Const(T), Const(T)); the destination is the Bool sum. Complex and Bool are absent.",
+  "relation_id": "0d6e740039ca0d31f27ab74cfec5fbe74511972335324bda0a01cabc49809df4",
+  "generator": "type.rule.cmp@1",
+  "bool_sum_id": "0ca37e4878defd2767cda09a40c82168ab06a336f4f151b34344d094978c1491",
+  "rows": [
+    { "sort": "Nat", "type_id": "7eee6973b1b330035c9ed76f7ac96bbe87bdb2f1ef81a15f2595555efe844af0", "src": "c1eb10c8ce248837760ecdfe846205db20a4f87f728a1a6796c6317cd82a1895" },
+    { "sort": "Int", "type_id": "389d44164f1d264cc524fa8f12e62fc6eda07e04e549c411926abe230bb61cb1", "src": "da59cad2155d0b80f3a317f4943c6d68a267389bdf7d6d697aaf7f186ad9be32" },
+    { "sort": "Rat", "type_id": "a6ba9805cbb4fb5434e6776c4bf2b932fd782bb500aac9ef7b7d41040d7ec0a2", "src": "227ba1175e04214d9f63cfbceb3b0f91cc8c5ca8276fa6174093ca041dfaa109" },
+    { "sort": "Real", "type_id": "3bf2a1beca7a3bd7a88899421fe99c3bc588505b0975045e0d5d8b4ee4c3ab19", "src": "7608c5613850cb3d7fdd57121efe2a136c724fd528d8cbd60c300e4bfe070ca4" },
+    { "sort": "Float", "type_id": "97edda5c8bcde1bdc8d1afdaea131de5bd66cd90b8df65cf7db6ccc9f757c5e7", "src": "e7cf55e166cc6e0295b9be6b43f2b4e2a4cc0a45de68af0e02dcf1a858d22e70" },
+    { "sort": "Str", "type_id": "521cac29faa76efb02d4d131274c52bb9283898ee3fdbe29e138278888bbd3ba", "src": "bd91aeb04b3d67635591e0c6117c89b9685587c69663a8470b98063b847bba3d" },
+    { "sort": "NativeDate", "type_id": "86ce69d33c0bfd37fe2b0b603a3ebcf4bd41d2f00a8a05ab908e990a56204fdb", "src": "8ee910d6109f4b11b1f63ed7704098f21cb6c225caf6a37eccf2880302b20de9" }
+  ]
+}

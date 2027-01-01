@@ -65,6 +65,9 @@ const BUCKET_READ: u64 = 256;
 const KNOWN_CAP: usize = 1 << 18;
 
 mod block_codec;
+mod merge;
+mod shared_index;
+pub use merge::{MergePoint, PackMerge, MERGE_PACKS};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PackFormat {
@@ -214,6 +217,8 @@ struct PackRef {
     /// read one small window of records instead of bisecting the idx with several reads.
     sparse: Option<Sparse>,
     probes: u32,
+    /// Merged into another pack: its number stays used, but it is never read again.
+    retired: bool,
 }
 
 /// Records between two samples of a [`Sparse`] table.
@@ -386,7 +391,14 @@ impl Pending {
 #[derive(Debug)]
 struct State {
     packs: Vec<PackRef>,
+    /// Which small packs may hold a digest; derived from their idx files.
+    shared: shared_index::SharedIndex,
     unopened_packs: Vec<PathBuf>,
+    /// A pack in view was gone when the directory was listed again. Whatever was remembered of
+    /// its nodes outside this state may be wrong until the next `reload_from_disk`.
+    packs_vanished: bool,
+    /// A merge failed on this handle, which then leaves the packs as they are.
+    merging_failed: bool,
     /// Bounded LRU of open idx files, most recent last: (pack number, file).
     idx_files: Vec<(usize, File)>,
     /// Bounded cache of open pack files (positional reads, no shared offset).
@@ -509,131 +521,126 @@ impl State {
         Ok(file)
     }
 
-    /// Locate a published node: fanout range, then binary search by positional
+    /// Locate a node in pack `n`: fanout range, then binary search by positional
     /// reads. Every hit is bounds-checked against the owning pack.
-    fn find(
-        &mut self,
-        digest: &Digest,
-        start_index: usize,
-    ) -> io::Result<Option<LocatedPackEntry>> {
+    fn find_in_pack(&mut self, n: usize, digest: &Digest) -> io::Result<Option<LocatedPackEntry>> {
         let first = digest.as_bytes()[0] as usize;
-        for n in (start_index..self.packs.len()).rev() {
-            let pack = &self.packs[n];
-            let lo = if first == 0 {
-                0
-            } else {
-                u64::from(pack.fanout[first - 1])
-            };
-            let hi = u64::from(pack.fanout[first]);
+        let pack = &self.packs[n];
+        if pack.retired {
+            return Ok(None);
+        }
+        let lo = if first == 0 {
+            0
+        } else {
+            u64::from(pack.fanout[first - 1])
+        };
+        let hi = u64::from(pack.fanout[first]);
+        if lo >= hi {
+            return Ok(None);
+        }
+        let (path, start, idx_path, format, blocks) = (
+            pack.path.clone(),
+            pack.start,
+            pack.idx_path.clone(),
+            pack.format,
+            pack.blocks.clone(),
+        );
+        let idx_record_len = format.idx_record_len();
+        if self.packs[n].filter.is_none() {
+            let pack = &mut self.packs[n];
+            pack.probes = pack.probes.saturating_add(1);
+            if pack.probes > FILTER_AFTER_PROBES {
+                let (filter, sparse) = build_filter(&pack.idx_path, pack.count, pack.format)?;
+                pack.filter = Some(filter);
+                pack.sparse = Some(sparse);
+            }
+        }
+        if let Some(filter) = &self.packs[n].filter {
+            if !filter.may_contain(digest) {
+                return Ok(None);
+            }
+        }
+        let slot = match self.idx_files.iter().position(|(id, _)| *id == n) {
+            Some(i) => i,
+            None => {
+                if self.idx_files.len() >= IDX_CACHE_FILES {
+                    self.idx_files.remove(0);
+                }
+                self.idx_files.push((n, File::open(&idx_path)?));
+                self.idx_files.len() - 1
+            }
+        };
+        let last = self.idx_files.len() - 1;
+        self.idx_files.swap(slot, last);
+        let file = &self.idx_files[last].1;
+        let (mut lo, mut hi) = (lo, hi);
+        if let Some(sparse) = &self.packs[n].sparse {
+            (lo, hi) = sparse.window(digest, self.packs[n].count, lo, hi);
             if lo >= hi {
-                continue;
+                return Ok(None);
             }
-            let (path, start, idx_path, format, blocks) = (
-                pack.path.clone(),
-                pack.start,
-                pack.idx_path.clone(),
-                pack.format,
-                pack.blocks.clone(),
-            );
-            let idx_record_len = format.idx_record_len();
-            if self.packs[n].filter.is_none() {
-                let pack = &mut self.packs[n];
-                pack.probes = pack.probes.saturating_add(1);
-                if pack.probes > FILTER_AFTER_PROBES {
-                    let (filter, sparse) = build_filter(&pack.idx_path, pack.count, pack.format)?;
-                    pack.filter = Some(filter);
-                    pack.sparse = Some(sparse);
+        }
+        // Narrow large buckets with single-record positional reads, then read
+        // the remaining (at most BUCKET_READ) records in one syscall.
+        while hi - lo > BUCKET_READ {
+            let mid = lo + (hi - lo) / 2;
+            let mut digest_bytes = [0u8; 32];
+            read_exact_at(file, &mut digest_bytes, IDX_HEADER + mid * idx_record_len)?;
+            match Digest::from_bytes(digest_bytes).cmp(digest) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => {
+                    lo = mid;
+                    hi = mid + 1;
                 }
             }
-            if let Some(filter) = &self.packs[n].filter {
-                if !filter.may_contain(digest) {
-                    continue;
-                }
-            }
-            let slot = match self.idx_files.iter().position(|(id, _)| *id == n) {
-                Some(i) => i,
-                None => {
-                    if self.idx_files.len() >= IDX_CACHE_FILES {
-                        self.idx_files.remove(0);
-                    }
-                    self.idx_files.push((n, File::open(&idx_path)?));
-                    self.idx_files.len() - 1
-                }
-            };
-            let last = self.idx_files.len() - 1;
-            self.idx_files.swap(slot, last);
-            let file = &self.idx_files[last].1;
-            let (mut lo, mut hi) = (lo, hi);
-            if let Some(sparse) = &self.packs[n].sparse {
-                (lo, hi) = sparse.window(digest, self.packs[n].count, lo, hi);
-                if lo >= hi {
-                    continue;
-                }
-            }
-            // Narrow large buckets with single-record positional reads, then read
-            // the remaining (at most BUCKET_READ) records in one syscall.
-            while hi - lo > BUCKET_READ {
-                let mid = lo + (hi - lo) / 2;
-                let mut digest_bytes = [0u8; 32];
-                read_exact_at(file, &mut digest_bytes, IDX_HEADER + mid * idx_record_len)?;
-                match Digest::from_bytes(digest_bytes).cmp(digest) {
-                    std::cmp::Ordering::Less => lo = mid + 1,
-                    std::cmp::Ordering::Greater => hi = mid,
-                    std::cmp::Ordering::Equal => {
-                        lo = mid;
-                        hi = mid + 1;
-                    }
-                }
-            }
-            let mut bucket = vec![0u8; ((hi - lo) * idx_record_len) as usize];
-            read_exact_at(file, &mut bucket, IDX_HEADER + lo * idx_record_len)?;
-            let base = lo;
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                let at = ((mid - base) * idx_record_len) as usize;
-                let record = &bucket[at..at + idx_record_len as usize];
-                let found = digest_at(record, 0);
-                match found.cmp(digest) {
-                    std::cmp::Ordering::Less => lo = mid + 1,
-                    std::cmp::Ordering::Greater => hi = mid,
-                    std::cmp::Ordering::Equal => {
-                        let entry = match format {
-                            PackFormat::V1 => Entry {
-                                offset: u64_at(record, 32),
-                                length: u64_at(record, 40),
-                                checksum: digest_at(record, 48),
-                            },
-                            PackFormat::V2 => {
-                                let ordinal = u64::from(u32::from_be_bytes(
-                                    record[32..36].try_into().expect("fixed framing"),
-                                ));
-                                if ordinal >= self.packs[n].count {
-                                    return Err(invalid("v2 idx slot out of bounds"));
-                                }
-                                let pack_file = self.pack_file(&path)?;
-                                let mut inline = [0u8; V2_PACK_RECORD as usize];
-                                read_exact_at(
-                                    &pack_file,
-                                    &mut inline,
-                                    start + ordinal * V2_PACK_RECORD,
-                                )?;
-                                if digest_at(&inline, 0) != *digest {
-                                    return Err(invalid(
-                                        "v2 idx digest does not match pack record",
-                                    ));
-                                }
-                                Entry {
-                                    offset: u64_at(&inline, 32),
-                                    length: u64::from(u32::from_be_bytes(
-                                        inline[40..44].try_into().expect("fixed framing"),
-                                    )),
-                                    checksum: digest_at(&inline, 44),
-                                }
+        }
+        let mut bucket = vec![0u8; ((hi - lo) * idx_record_len) as usize];
+        read_exact_at(file, &mut bucket, IDX_HEADER + lo * idx_record_len)?;
+        let base = lo;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let at = ((mid - base) * idx_record_len) as usize;
+            let record = &bucket[at..at + idx_record_len as usize];
+            let found = digest_at(record, 0);
+            match found.cmp(digest) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => {
+                    let entry = match format {
+                        PackFormat::V1 => Entry {
+                            offset: u64_at(record, 32),
+                            length: u64_at(record, 40),
+                            checksum: digest_at(record, 48),
+                        },
+                        PackFormat::V2 => {
+                            let ordinal = u64::from(u32::from_be_bytes(
+                                record[32..36].try_into().expect("fixed framing"),
+                            ));
+                            if ordinal >= self.packs[n].count {
+                                return Err(invalid("v2 idx slot out of bounds"));
                             }
-                        };
-                        validate_entry(format, &entry, start, &blocks)?;
-                        return Ok(Some((path, entry, format, blocks)));
-                    }
+                            let pack_file = self.pack_file(&path)?;
+                            let mut inline = [0u8; V2_PACK_RECORD as usize];
+                            read_exact_at(
+                                &pack_file,
+                                &mut inline,
+                                start + ordinal * V2_PACK_RECORD,
+                            )?;
+                            if digest_at(&inline, 0) != *digest {
+                                return Err(invalid("v2 idx digest does not match pack record"));
+                            }
+                            Entry {
+                                offset: u64_at(&inline, 32),
+                                length: u64::from(u32::from_be_bytes(
+                                    inline[40..44].try_into().expect("fixed framing"),
+                                )),
+                                checksum: digest_at(&inline, 44),
+                            }
+                        }
+                    };
+                    validate_entry(format, &entry, start, &blocks)?;
+                    return Ok(Some((path, entry, format, blocks)));
                 }
             }
         }
@@ -645,7 +652,10 @@ impl Default for State {
     fn default() -> Self {
         Self {
             packs: Vec::new(),
+            shared: Default::default(),
             unopened_packs: Vec::new(),
+            packs_vanished: false,
+            merging_failed: false,
             idx_files: Vec::new(),
             pack_files: Vec::new(),
             #[allow(clippy::disallowed_types)]
@@ -835,27 +845,23 @@ impl FileNodeStore {
             .state
             .lock()
             .map_err(|_| invalid("poisoned pack index"))?;
-        let mut packs = Vec::new();
-        for item in fs::read_dir(&store.objects_dir)? {
-            let path = item?.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("pack") {
-                packs.push(path);
-            } else if path.is_dir() {
-                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    if name.len() == 2 {
-                        if let Ok(byte) = u8::from_str_radix(name, 16) {
-                            store.legacy_shards[byte as usize].store(true, Ordering::Relaxed);
-                        }
-                    }
-                }
-            }
+        let (packs, shards) = store.list_packs()?;
+        for shard in shards {
+            store.legacy_shards[shard as usize].store(true, Ordering::Relaxed);
         }
-        packs.sort();
         if read_only {
             state.unopened_packs = packs;
         } else {
             for path in packs {
-                state.packs.push(store.open_pack(&path)?);
+                match store.open_pack(&path) {
+                    Ok(pack) => state.add_pack(pack),
+                    // Merged into another pack since it was listed.
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        store.relist(&mut state)?;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         }
         drop(state);
@@ -867,13 +873,43 @@ impl FileNodeStore {
         state: &mut State,
         digest: &Digest,
     ) -> io::Result<Option<LocatedPackEntry>> {
-        if let Some(entry) = state.find(digest, 0)? {
+        self.relisting(state, |state| self.search_packs(state, digest))
+    }
+
+    fn search_packs(
+        &self,
+        state: &mut State,
+        digest: &Digest,
+    ) -> io::Result<Option<LocatedPackEntry>> {
+        if let Some(entry) = state.find(digest, 0, &self.io)? {
             return Ok(Some(entry));
         }
-        while let Some(path) = state.unopened_packs.pop() {
+        while !state.unopened_packs.is_empty() {
             let index = state.packs.len();
-            state.packs.push(self.open_pack(&path)?);
-            if let Some(entry) = state.find(digest, index)? {
+            // One at a time while few are open, then as many again as are open already: a
+            // search this deep would otherwise extend the shared index over and over.
+            let more = if index < shared_index::LIST_AFTER_PACKS {
+                1
+            } else {
+                index
+            };
+            for opened in 0..more {
+                let Some(path) = state.unopened_packs.pop() else {
+                    break;
+                };
+                match self.open_pack(&path) {
+                    Ok(pack) => state.add_pack(pack),
+                    Err(error) => {
+                        state.unopened_packs.push(path);
+                        if opened == 0 {
+                            return Err(error);
+                        }
+                        // Damage in a pack the search may never need is reported once it does.
+                        break;
+                    }
+                }
+            }
+            if let Some(entry) = state.find(digest, index, &self.io)? {
                 return Ok(Some(entry));
             }
         }
@@ -1143,6 +1179,7 @@ impl FileNodeStore {
             Err(_) => {
                 let (mut entries, chain, _, _) = self.scan_pack(path)?;
                 let tmp = self.write_idx_tmp(&idx_path, &mut entries, &chain, format)?;
+                File::open(&tmp)?.sync_all()?;
                 fs::rename(&tmp, &idx_path)?;
                 self.read_idx_header(&idx_path, count, &chain, format)?
             }
@@ -1158,6 +1195,7 @@ impl FileNodeStore {
             filter: None,
             sparse: None,
             probes: 0,
+            retired: false,
         })
     }
 
@@ -1203,7 +1241,7 @@ impl FileNodeStore {
         Ok(fanout)
     }
 
-    /// Write a sorted idx to a unique temp file (fsynced); caller renames it.
+    /// Write a sorted idx to a unique temp file; the caller makes it durable and renames it.
     fn write_idx_tmp(
         &self,
         idx_path: &Path,
@@ -1283,7 +1321,6 @@ impl FileNodeStore {
         }
         writer.write_all(chain.as_bytes())?;
         writer.flush()?;
-        writer.get_ref().file.sync_all()?;
         Ok(tmp)
     }
 
@@ -1291,25 +1328,36 @@ impl FileNodeStore {
     /// byte equality. Never called on the open or lookup paths.
     pub fn verify_indexes(&self) -> io::Result<()> {
         self.require_writable()?;
-        let state = self
+        let mut state = self
             .state
             .lock()
             .map_err(|_| invalid("poisoned pack index"))?;
-        for pack in &state.packs {
-            let (mut entries, chain, format, _) = self.scan_pack(&pack.path)?;
-            let tmp = self.write_idx_tmp(&pack.idx_path, &mut entries, &chain, format)?;
-            let expected = fs::read(&tmp);
-            let _ = fs::remove_file(&tmp);
-            if expected? != fs::read(&pack.idx_path)? {
-                return Err(invalid("idx does not match its pack"));
-            }
+        self.each_pack(&mut state, |pack| self.verify_index(&pack.path))?;
+        Ok(())
+    }
+
+    fn verify_index(&self, pack: &Path) -> io::Result<()> {
+        let idx = pack.with_extension("idx");
+        let (mut entries, chain, format, _) = self.scan_pack(pack)?;
+        let tmp = self.write_idx_tmp(&idx, &mut entries, &chain, format)?;
+        let expected = fs::read(&tmp);
+        let _ = fs::remove_file(&tmp);
+        if expected? != fs::read(&idx)? {
+            return Err(invalid(&format!(
+                "{} does not match its pack; delete it and it is made again from the pack",
+                idx.display()
+            )));
         }
         Ok(())
     }
 
     /// Number of pack indexes opened by this handle and its clones.
     pub fn opened_pack_indexes(&self) -> usize {
-        self.state.lock().expect("poisoned pack index").packs.len()
+        self.state
+            .lock()
+            .expect("poisoned pack index")
+            .live_packs()
+            .count()
     }
 
     pub fn io_stats(&self) -> StoreIoStats {
@@ -1471,29 +1519,35 @@ impl FileNodeStore {
         result
     }
 
-    /// Diagnostic traversal; never used by point reads, writes, or publication.
-    pub fn node_count(&self) -> usize {
-        let state = self.state.lock().expect("poisoned pack index");
-        let unopened = state
-            .unopened_packs
-            .iter()
-            .filter_map(|path| self.open_pack(path).ok())
-            .map(|pack| pack.count as usize)
-            .sum::<usize>();
-        let mut count = unopened
-            + state.packs.iter().map(|p| p.count as usize).sum::<usize>()
-            + state.pending.as_ref().map_or(0, |p| p.entries.len());
-        if let Ok(dirs) = fs::read_dir(&self.objects_dir) {
-            for dir in dirs.flatten() {
-                if let Ok(files) = fs::read_dir(dir.path()) {
-                    count += files
-                        .flatten()
-                        .filter(|f| f.path().extension().and_then(|s| s.to_str()) == Some("bin"))
-                        .count();
+    /// Diagnostic traversal; never used by point reads, writes, or publication. A pack that
+    /// cannot be read is an error, so the count is never short without saying so.
+    pub fn node_count(&self) -> io::Result<usize> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| invalid("poisoned pack index"))?;
+        let packed = self.each_pack(&mut state, |pack| {
+            let mut file = File::open(&*pack.path)?;
+            let format = self.pack_format(&mut file)?;
+            Ok(self.read_footer(&mut file, format)?.1 as usize)
+        })?;
+        let pending = state.pending.as_ref().map_or(0, |p| p.entries.len());
+        Ok(packed.iter().sum::<usize>() + pending + self.loose_count()?)
+    }
+
+    /// Legacy loose objects.
+    fn loose_count(&self) -> io::Result<usize> {
+        let mut loose = 0;
+        for item in fs::read_dir(&self.objects_dir)? {
+            let path = item?.path();
+            if path.is_dir() {
+                for file in fs::read_dir(&path)? {
+                    let file = file?.path();
+                    loose += usize::from(file.extension().is_some_and(|e| e == "bin"));
                 }
             }
         }
-        count
+        Ok(loose)
     }
 
     /// `(nodes, bytes)` appended to the not-yet-published pack. Zero when none is open.
@@ -1528,7 +1582,22 @@ impl FileNodeStore {
         total
     }
 
+    /// Publish the pending nodes, durably.
     pub fn flush(&self) -> io::Result<()> {
+        let sync = |path: &Path| File::open(path)?.sync_all();
+        self.flush_with(sync, sync)
+    }
+
+    /// [`Self::flush`] with the caller's own calls for making a file or folder durable.
+    /// `sync_rest` may leave that to a later call of `sync_pack`, which must then make durable
+    /// everything that `sync_rest` was given before. So the pack and its idx, which nothing
+    /// may ever see torn, are whole before they get their names. The names themselves, and with
+    /// them the nodes, then depend on a flush that the caller still has to do.
+    pub fn flush_with(
+        &self,
+        sync_pack: impl Fn(&Path) -> io::Result<()>,
+        sync_rest: impl Fn(&Path) -> io::Result<()>,
+    ) -> io::Result<()> {
         self.require_writable()?;
         self.latch((|| {
             let mut state = self
@@ -1565,18 +1634,22 @@ impl FileNodeStore {
             pending.writer.write_all(chain.as_bytes())?;
             pending.writer.write_all(pending.format.end_magic())?;
             pending.writer.flush()?;
-            pending.writer.get_ref().file.sync_all()?;
-            self.io.files_synced.fetch_add(1, Ordering::Relaxed);
             let published = pending.path.with_extension("pack");
             let idx_path = published.with_extension("idx");
             let mut sorted = pending.entries.clone();
             let idx_tmp = self.write_idx_tmp(&idx_path, &mut sorted, &chain, pending.format)?;
-            fs::rename(&pending.path, &published)?;
+            sync_rest(&idx_tmp)?;
+            sync_pack(&pending.path)?;
+            self.io.files_synced.fetch_add(1, Ordering::Relaxed);
+            // Index first: readers discover packs by listing `.pack` files, so a
+            // pack must never be visible before the index they need to open it.
+            // An index without its pack is ignored.
             fs::rename(&idx_tmp, &idx_path)?;
-            File::open(&self.objects_dir)?.sync_all()?;
+            fs::rename(&pending.path, &published)?;
+            sync_rest(&self.objects_dir)?;
             self.io.directories_synced.fetch_add(1, Ordering::Relaxed);
             if !state.root_synced {
-                File::open(self.objects_dir.parent().expect("objects parent"))?.sync_all()?;
+                sync_rest(self.objects_dir.parent().expect("objects parent"))?;
                 self.io.directories_synced.fetch_add(1, Ordering::Relaxed);
                 state.root_synced = true;
             }
@@ -1600,7 +1673,7 @@ impl FileNodeStore {
                 total += *slot;
                 *slot = total;
             }
-            state.packs.push(PackRef {
+            state.add_pack(PackRef {
                 path: Arc::new(published),
                 idx_path,
                 start: pending.end,
@@ -1611,6 +1684,7 @@ impl FileNodeStore {
                 filter: Some(filter),
                 sparse: Some(sparse),
                 probes: 0,
+                retired: false,
             });
             Ok(())
         })())
@@ -1812,16 +1886,18 @@ impl FileNodeStore {
                         .lock()
                         .map_err(|_| invalid("poisoned pack index"))?;
                     self.check()?;
-                    if let Some((path, entry, format, blocks)) =
-                        self.find_published(&mut state, digest)?
-                    {
-                        Some((
-                            state.pack_file(&path)?,
-                            path.as_ref().clone(),
-                            format,
-                            blocks,
-                            entry,
-                        ))
+                    // The pack is opened here too: once open, it can be read after it is unlinked.
+                    let published = self.relisting(&mut state, |state| {
+                        let Some((path, entry, format, blocks)) =
+                            self.search_packs(state, digest)?
+                        else {
+                            return Ok(None);
+                        };
+                        let file = state.pack_file(&path)?;
+                        Ok(Some((file, path.as_ref().clone(), format, blocks, entry)))
+                    })?;
+                    if published.is_some() {
+                        published
                     } else if let Some(pending) = state.pending.as_mut() {
                         if let Some(&idx) = pending.lookup.get(digest) {
                             // Flush the buffer only when the node is not yet in the file.
@@ -1898,7 +1974,7 @@ impl FileNodeStore {
                 .map_err(|_| invalid("poisoned pack index"))?;
             self.check()?;
             if check_existing
-                && (state.find(&digest, 0)?.is_some()
+                && (self.find_published(&mut state, &digest)?.is_some()
                     || state
                         .pending
                         .as_ref()

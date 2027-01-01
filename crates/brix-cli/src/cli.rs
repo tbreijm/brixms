@@ -34,6 +34,8 @@ pub enum Command {
         input_paths: Vec<PathBuf>,
         json: bool,
         package_paths: Vec<PathBuf>,
+        /// `--typing-profile cmp1` selects `brix.typing.cmp@1` (Beta 1 lane T).
+        cmp1: bool,
     },
     Run {
         file: PathBuf,
@@ -103,6 +105,7 @@ pub enum Command {
 /// A `brix world` sub-operation and its arguments (ADR-0046 P5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorldOp {
+    Transition(TransitionOp),
     QueryMany {
         dir: PathBuf,
     },
@@ -240,6 +243,50 @@ pub enum WorldOp {
         expect_grants: Vec<String>,
         expect_release: Option<String>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransitionOp {
+    Init {
+        dir: PathBuf,
+        world_id: String,
+        schema: PathBuf,
+    },
+    Status {
+        dir: PathBuf,
+    },
+    Preview {
+        dir: PathBuf,
+        schema: PathBuf,
+        base: PathBuf,
+        rule: PathBuf,
+        request_key: String,
+    },
+    Apply {
+        dir: PathBuf,
+        schema: PathBuf,
+        proposal: PathBuf,
+    },
+    Verify {
+        dir: PathBuf,
+        schema: PathBuf,
+        revision: u64,
+        expect_digest: String,
+    },
+    /// Beta 1 contract F8 commands (see `commands::world_transition_f8`).
+    F8(F8Args),
+}
+
+/// Arguments of an F8 transition command: `--world DIR --input FILE`
+/// `[--artifact FILE] [--engine scan|indexed] [--limit NAME=N]...`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct F8Args {
+    pub command: String,
+    pub world: Option<PathBuf>,
+    pub input: Option<PathBuf>,
+    pub artifact: Option<PathBuf>,
+    pub engine: Option<String>,
+    pub limits: Vec<(String, u64)>,
 }
 
 /// A `brix kb` sub-operation and its arguments.
@@ -548,6 +595,7 @@ fn parse_check_args(args: &[String], json: bool) -> Result<Command, CliUsageErro
     let mut package_paths = Vec::new();
     let mut input_paths = Vec::new();
     let mut deny_pruned_inputs = false;
+    let mut cmp1 = false;
     let mut i = 0;
 
     while i < args.len() {
@@ -558,6 +606,25 @@ fn parse_check_args(args: &[String], json: bool) -> Result<Command, CliUsageErro
             // Handled
         } else if arg == "--deny-pruned-inputs" {
             deny_pruned_inputs = true;
+        } else if arg == "--typing-profile" || arg.starts_with("--typing-profile=") {
+            let value = match arg.strip_prefix("--typing-profile=") {
+                Some(value) => value.to_string(),
+                None => {
+                    i += 1;
+                    args.get(i).cloned().unwrap_or_default()
+                }
+            };
+            match value.as_str() {
+                "cmp1" => cmp1 = true,
+                "legacy" => cmp1 = false,
+                other => {
+                    return Err(CliUsageError::usage(
+                        format!("unknown typing profile '{other}' (expected 'legacy' or 'cmp1')"),
+                        json,
+                        Some("check".to_string()),
+                    ))
+                }
+            }
         } else if arg == "--package-path" {
             i += 1;
             if i >= args.len() {
@@ -603,6 +670,7 @@ fn parse_check_args(args: &[String], json: bool) -> Result<Command, CliUsageErro
         input_paths,
         json,
         package_paths,
+        cmp1,
     })
 }
 
@@ -1632,7 +1700,7 @@ fn parse_rev(raw: &str, cmd_name: &str, json: bool) -> Result<u64, CliUsageError
 pub fn parse_world_args(args: &[String], json: bool) -> Result<Command, CliUsageError> {
     if args.is_empty() {
         return Err(CliUsageError::usage(
-            "missing sub-command for 'brix world'\nUsage: brix world <init|batch|checks|check-batch|sync|upgrade|query|query-many|query-named|decide|show|explain|audit|verify|import-kb|open-check|gc> ...".to_string(),
+            "missing sub-command for 'brix world'\nUsage: brix world <init|batch|checks|check-batch|sync|upgrade|query|query-many|query-named|decide|show|explain|audit|verify|evidence|verify-evidence|import-kb|open-check|gc|transition> ...".to_string(),
             json,
             Some("world".to_string()),
         ));
@@ -1640,6 +1708,7 @@ pub fn parse_world_args(args: &[String], json: bool) -> Result<Command, CliUsage
     let sub = &args[0];
     let rest = &args[1..];
     let op = match sub.as_str() {
+        "transition" => WorldOp::Transition(parse_world_transition_args(rest, json)?),
         "init" => parse_world_init_args(rest, json)?,
         "upgrade" => parse_world_upgrade_args(rest, json)?,
         "batch" => parse_world_batch_args(rest, json)?,
@@ -1674,7 +1743,7 @@ pub fn parse_world_args(args: &[String], json: bool) -> Result<Command, CliUsage
         other => {
             return Err(CliUsageError::usage(
                 format!(
-                    "unknown 'brix world' sub-command: '{other}'\nUsage: brix world <init|batch|checks|check-batch|sync|upgrade|query|query-many|query-named|decide|show|explain|audit|verify|evidence|verify-evidence|import-kb|open-check|gc> ..."
+                    "unknown 'brix world' sub-command: '{other}'\nUsage: brix world <init|batch|checks|check-batch|sync|upgrade|query|query-many|query-named|decide|show|explain|audit|verify|evidence|verify-evidence|import-kb|open-check|gc|transition> ..."
                 ),
                 json,
                 Some("world".to_string()),
@@ -1682,6 +1751,109 @@ pub fn parse_world_args(args: &[String], json: bool) -> Result<Command, CliUsage
         }
     };
     Ok(Command::World { op, json })
+}
+
+fn parse_world_transition_args(args: &[String], json: bool) -> Result<TransitionOp, CliUsageError> {
+    let command = "world transition";
+    let invalid = || {
+        CliUsageError::usage(
+            "usage: brix world transition <init|status|preview|apply|verify> ... (alpha, positional)\n   or: brix world transition <match|instantiate|independence|preview|plot|execute-next|finish|verify-completion|verify|verify-plan|verify-log|verify-view|morphism-check|delta|sigma|pi|impact|recheck-claim|verify-projection> --world DIR --input FILE [--artifact FILE] [--engine scan|indexed] [--limit NAME=N]\nRun 'brix --help' for every command's request shape.",
+            json,
+            Some(command.into()),
+        )
+    };
+    let args: Vec<_> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|arg| *arg != "--json")
+        .collect();
+    if let Some(first) = args.first() {
+        let flagged = args.iter().any(|arg| arg.starts_with("--"));
+        let alpha_positional = matches!(*first, "init" | "status" | "apply")
+            || (matches!(*first, "preview" | "verify") && !flagged);
+        if !alpha_positional && crate::commands::world_transition_f8::F8_COMMANDS.contains(first) {
+            return parse_f8_args(first, &args[1..], json).map(TransitionOp::F8);
+        }
+    }
+    if args
+        .iter()
+        .any(|arg| arg.is_empty() || arg.starts_with('-'))
+    {
+        return Err(invalid());
+    }
+    let operation = match args.as_slice() {
+        ["init", dir, world_id, schema] => TransitionOp::Init {
+            dir: PathBuf::from(dir),
+            world_id: (*world_id).into(),
+            schema: PathBuf::from(schema),
+        },
+        ["status", dir] => TransitionOp::Status {
+            dir: PathBuf::from(dir),
+        },
+        ["preview", dir, schema, base, rule, request_key] => TransitionOp::Preview {
+            dir: PathBuf::from(dir),
+            schema: PathBuf::from(schema),
+            base: PathBuf::from(base),
+            rule: PathBuf::from(rule),
+            request_key: (*request_key).into(),
+        },
+        ["apply", dir, schema, proposal] => TransitionOp::Apply {
+            dir: PathBuf::from(dir),
+            schema: PathBuf::from(schema),
+            proposal: PathBuf::from(proposal),
+        },
+        ["verify", dir, schema, revision, digest] => {
+            if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(CliUsageError::usage(
+                    "expected a 64-digit hexadecimal commit digest",
+                    json,
+                    Some("world transition verify".into()),
+                ));
+            }
+            TransitionOp::Verify {
+                dir: PathBuf::from(dir),
+                schema: PathBuf::from(schema),
+                revision: parse_rev(revision, "world transition verify", json)?,
+                expect_digest: (*digest).into(),
+            }
+        }
+        _ => return Err(invalid()),
+    };
+    Ok(operation)
+}
+
+fn parse_f8_args(command: &str, args: &[&str], json: bool) -> Result<F8Args, CliUsageError> {
+    let scope = format!("world transition {command}");
+    let fail = |message: String| CliUsageError::usage(message, json, Some(scope.clone()));
+    let mut out = F8Args {
+        command: command.into(),
+        ..F8Args::default()
+    };
+    let mut it = args.iter();
+    while let Some(flag) = it.next() {
+        let mut value = |name: &str| -> Result<String, CliUsageError> {
+            it.next()
+                .filter(|v| !v.is_empty())
+                .map(|v| (*v).to_string())
+                .ok_or_else(|| fail(format!("missing value for '{name}'")))
+        };
+        match *flag {
+            "--world" => out.world = Some(PathBuf::from(value("--world")?)),
+            "--input" => out.input = Some(PathBuf::from(value("--input")?)),
+            "--artifact" => out.artifact = Some(PathBuf::from(value("--artifact")?)),
+            "--engine" => out.engine = Some(value("--engine")?),
+            "--limit" => {
+                let text = value("--limit")?;
+                let (name, n) = text
+                    .split_once('=')
+                    .and_then(|(k, v)| v.parse::<u64>().ok().map(|n| (k.to_string(), n)))
+                    .ok_or_else(|| fail(format!("expected --limit NAME=N, found '{text}'")))?;
+                out.limits.push((name, n));
+            }
+            other => return Err(fail(format!("unknown option '{other}'"))),
+        }
+    }
+    Ok(out)
 }
 
 fn parse_world_sync_args(args: &[String], json: bool) -> Result<WorldOp, CliUsageError> {
@@ -3269,7 +3441,7 @@ Commands:
       Verify the whole knowledge base: every revision's digest, parent chain,
       recomputed program/snapshot identities, and a fresh replay of its result.
 
-  world <init|batch|checks|check-batch|sync|upgrade|query|query-many|query-named|decide|show|explain|audit|verify|import-kb|open-check|gc> <dir> ... [--json]
+  world <init|batch|checks|check-batch|sync|upgrade|query|query-many|query-named|decide|show|explain|audit|verify|evidence|verify-evidence|import-kb|open-check|gc|transition> <dir> ... [--json]
       The persistent world runtime (ADR-0046): facts, operator state and decisions in a
       content-addressed store; opening restores state without replaying facts and a
       commit costs time proportional to the change. 'open-check' reports how a world
@@ -3305,6 +3477,52 @@ Commands:
       operator/view costs and whole-commit I/O observations for fresh commits.
       --chunk-operations commits up to N operations per revision. Earlier
       revisions endure after a failure. Retry with the same input and options.
+
+  world transition init <dir> <world-id> <schema.json>
+  world transition status <dir>
+  world transition preview <dir> <schema.json> <base.json> <rule.json> <idempotency-key>
+  world transition apply <dir> <schema.json> <proposal.json>
+  world transition verify <dir> <schema.json> <revision> <expected-commit-digest>
+      Checked transitions for managed worlds. Init and status emit base JSON.
+      A ready preview emits proposal JSON suitable for apply.
+
+  world transition <command> --world <dir> --input <request.json> [--artifact <file>]
+      [--engine scan|indexed] [--limit NAME=N]...   (Beta 1 contract F8)
+      Output: brix.cli.transition-result@2 / transition-error@2. Exit 0 success,
+      1 rejected/unfinished/unknown/stale/violated, 2 usage or I/O. --limit names:
+      work bytes firings unions rows nulls depth matches attempts kernel_steps kernel_depth.
+      <request.json> is an object (unknown fields refused); F0 documents are {{format, body}}.
+        match              {{pattern: Doc, query, pin}}
+        instantiate        {{template: Doc, query, selection, pin}}
+        independence       {{a: Doc<rule@2>, b: Doc<rule@2>, mode: parallel|sequential, pin}}
+        preview            {{base, request_key, steps, [purpose], [claims], [scope]}}
+        plot               {{goal: Doc, target, [bindings]}}
+        execute-next       {{goal: Doc, intent, target, plan: Doc, [continue_units], [claims], [scope]}}
+        finish             {{goal: Doc, target, [bindings]}}
+        verify-completion  {{goal: Doc, intent, target, completion: Doc}}
+        verify             {{edge}}
+        verify-plan        {{goal: Doc, intent, target, artifact: Ref}}   + --artifact plan file
+        verify-log         read-only log (read-only-log@2): {{goal: Doc, spec: Doc, artifact: Ref}}
+                           migration log (chase-log@1): {{goal: Doc, intent, target: Pin, [adoption_docs: [Doc]], artifact: Ref}}
+                           + --artifact log file; dispatched by the artifact's format
+        verify-view        {{kind: delta|sigma|pi, other_schema, morphism: Doc, pin, artifact: Ref}}
+                                                                        + --artifact view file
+        morphism-check     {{source_schema, target_schema, morphism: Doc}}
+        delta|sigma|pi     {{other_schema, morphism: Doc, pin}}  (world holds the target for delta,
+                                                                the source for sigma and pi)
+        impact             {{from, to | edge, scope, [claims]}}  (edge: every step and net; set fields reject duplicates)
+        recheck-claim      {{target: claim | applied_gate | proposed_gate | read_finish | retained_violation}}
+                           (proposed_gate also takes --artifact REQUEST_FILE, the unit request the
+                           target's reference names; read_finish also takes --artifact BOUND_INTENT_FILE and
+                           replays the named policy finish gate at the published target)
+        verify-projection  {{target: {{source: edge, program_before, program_after, mapping: Ref,
+                           required_scope}}, receipt: Doc<projection-receipt@1>, map: Doc<projection-map@1>,
+                           program_world: DIR, [claims]}}   (--world is the managed source world)
+                           Exit 0: verified, complete coverage. 1: refused, unfinished, or verified
+                           with coverage gaps (listed). Declared exclusions are not gaps. Coverage
+                           also needs the required_scope inventory to resolve complete at both
+                           program pins. The CLI has no claim-extractor registry, so a
+                           registered_world scope can only be partial here: use an explicit scope.
 
   serve --stdio [--trusted-host]
       Run a long-running JSON-lines protocol (schema 'brix.serve@1') over
@@ -3415,6 +3633,7 @@ mod tests {
                 json: false,
                 package_paths: vec![],
                 input_paths: vec![],
+                cmp1: false,
             }
         );
 
@@ -3428,6 +3647,7 @@ mod tests {
                 json: true,
                 package_paths: vec![],
                 input_paths: vec![],
+                cmp1: false,
             }
         );
 
@@ -3441,6 +3661,7 @@ mod tests {
                 json: true,
                 package_paths: vec![],
                 input_paths: vec![],
+                cmp1: false,
             }
         );
 
@@ -3461,6 +3682,7 @@ mod tests {
                 json: false,
                 package_paths: vec![PathBuf::from("/dir1"), PathBuf::from("/dir2")],
                 input_paths: vec![],
+                cmp1: false,
             }
         );
 
@@ -3481,6 +3703,7 @@ mod tests {
                 json: false,
                 package_paths: vec![],
                 input_paths: vec![PathBuf::from("shard1.json"), PathBuf::from("shard2.json")],
+                cmp1: false,
             }
         );
     }

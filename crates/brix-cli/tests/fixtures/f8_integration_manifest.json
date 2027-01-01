@@ -1,0 +1,204 @@
+{
+  "manifest": "brix.cli.f8-integration@1",
+  "note": "Each row names a production command, the lane that owns its production API, the entry point it must call, and one semantic mutation that the CLI scenario must reject (exit 1, expected reason, world tree byte-identical). No fixture-only pass.",
+  "commands": [
+    {
+      "command": "match",
+      "owner_lane": "M (lane M)",
+      "production_entrypoint": "categorical::find via check_pattern/scan_at",
+      "mutation": "a pattern naming an unknown relation",
+      "scenario": "unknown_relation_pattern",
+      "expect": {
+        "pointer": "/body/error/reason",
+        "equals": "invalid_input"
+      }
+    },
+    {
+      "command": "instantiate",
+      "owner_lane": "M (lane M)",
+      "production_entrypoint": "categorical::instantiate_detailed",
+      "mutation": "an explicit selector that names no member of the match set",
+      "scenario": "explicit_selector_names_no_member",
+      "expect": {
+        "pointer": "/body/error/reason",
+        "equals": "instantiate_refused"
+      }
+    },
+    {
+      "command": "independence",
+      "owner_lane": "M (lane M)",
+      "production_entrypoint": "categorical::independent",
+      "mutation": "two rules adding the same row id in parallel",
+      "scenario": "conflicting_rules",
+      "expect": {
+        "pointer": "/body/outcome/value/kind",
+        "equals": "conflict"
+      }
+    },
+    {
+      "command": "preview",
+      "owner_lane": "GP/GP3 (policy @2)",
+      "production_entrypoint": "proof_publication::v2::preview_steps",
+      "mutation": "a step of an unknown form",
+      "scenario": "unknown_step_form",
+      "expect": {
+        "pointer": "/body/error/reason",
+        "equals": "invalid_input"
+      }
+    },
+    {
+      "command": "plot",
+      "owner_lane": "E (plot)",
+      "production_entrypoint": "categorical::execute::plot",
+      "mutation": "a target pin with a flipped revision digest",
+      "scenario": "wrong_pin_digest",
+      "expect": {
+        "pointer": "/body/error/reason",
+        "equals": "invalid_input"
+      }
+    },
+    {
+      "command": "execute-next",
+      "owner_lane": "E (plot) over GP (policy @2)",
+      "production_entrypoint": "categorical::execute::execute_next",
+      "mutation": "a plan with every unit removed",
+      "scenario": "tampered_plan_units",
+      "expect": {
+        "pointer": "/body/error/reason",
+        "equals": "refused"
+      }
+    },
+    {
+      "command": "finish",
+      "owner_lane": "E (plot)",
+      "production_entrypoint": "categorical::execute::check_goal",
+      "mutation": "the goal checked before any unit was published",
+      "scenario": "unsatisfied_goal",
+      "expect": {
+        "pointer": "/body/error/reason",
+        "equals": "unfinished"
+      }
+    },
+    {
+      "command": "verify-completion",
+      "owner_lane": "E (plot)",
+      "production_entrypoint": "categorical::execute::verify_completion",
+      "mutation": "a completion whose check names another goal",
+      "scenario": "forged_completion",
+      "expect": {
+        "pointer": "/body/error/reason",
+        "equals": "refused"
+      }
+    },
+    {
+      "command": "verify",
+      "owner_lane": "GP (policy @2)",
+      "production_entrypoint": "proof_publication::v2::verify_edge",
+      "mutation": "an edge with a record digest that was never retained",
+      "scenario": "edge_with_wrong_record",
+      "expect": {
+        "pointer": "/body/error/kind",
+        "equals": "refused"
+      }
+    },
+    {
+      "command": "verify-plan",
+      "owner_lane": "E (plot)",
+      "production_entrypoint": "categorical::execute::verify_plan",
+      "mutation": "artifact bytes that are not the document at the expected Ref",
+      "scenario": "artifact_not_at_ref",
+      "expect": {
+        "pointer": "/body/error/reason",
+        "equals": "artifact_digest"
+      }
+    },
+    {
+      "command": "verify-log",
+      "owner_lane": "E (plot) over chase",
+      "production_entrypoint": "categorical::chase::verify_read_only_log",
+      "mutation": "log bytes that are not the document at the expected Ref",
+      "scenario": "log_not_at_ref",
+      "expect": {
+        "pointer": "/body/error/reason",
+        "equals": "artifact_digest"
+      }
+    },
+    {
+      "command": "verify-view",
+      "owner_lane": "F (mapping)",
+      "production_entrypoint": "categorical::morphism::verify_mapping",
+      "mutation": "view bytes that are not the document at the expected Ref",
+      "scenario": "view_artifact_not_at_ref",
+      "expect": {
+        "pointer": "/body/error/reason",
+        "equals": "artifact_digest"
+      }
+    },
+    {
+      "command": "morphism-check",
+      "owner_lane": "F (mapping)",
+      "production_entrypoint": "categorical::morphism::check_morphism",
+      "mutation": "a morphism bound to the wrong source catalogue",
+      "scenario": "morphism_wrong_catalogue",
+      "expect": {
+        "pointer": "/body/error/reason",
+        "equals": "invalid_input"
+      }
+    },
+    {
+      "command": "delta",
+      "owner_lane": "F (mapping)",
+      "production_entrypoint": "categorical::delta::delta_view",
+      "mutation": "a morphism bound to the wrong source catalogue",
+      "scenario": "mapping_wrong_catalogue",
+      "expect": {
+        "pointer": "/body/error/reason",
+        "equals": "invalid_input"
+      }
+    },
+    {
+      "command": "sigma",
+      "owner_lane": "F (mapping)",
+      "production_entrypoint": "categorical::sigma::sigma",
+      "mutation": "a morphism bound to the wrong source catalogue",
+      "scenario": "mapping_wrong_catalogue",
+      "expect": {
+        "pointer": "/body/error/reason",
+        "equals": "invalid_input"
+      }
+    },
+    {
+      "command": "pi",
+      "owner_lane": "F (mapping)",
+      "production_entrypoint": "categorical::pi::pi",
+      "mutation": "a morphism bound to the wrong source catalogue",
+      "scenario": "mapping_wrong_catalogue",
+      "expect": {
+        "pointer": "/body/error/reason",
+        "equals": "invalid_input"
+      }
+    },
+    {
+      "command": "impact",
+      "owner_lane": "I (impact)",
+      "production_entrypoint": "impact::transport::impact over impact::decision::world_delta",
+      "mutation": "no claim source declared, so the inventory is incomplete",
+      "scenario": "impact_incomplete_inventory",
+      "expect": {
+        "pointer": "/body/outcome/value/summary/all_stable",
+        "equals": false
+      }
+    },
+    {
+      "command": "recheck-claim",
+      "owner_lane": "I (impact)",
+      "production_entrypoint": "impact::transport::recheck_read_finish_at / v2::recheck_finish_gates",
+      "mutation": "a read_finish target whose exact intent document is not supplied",
+      "scenario": "gate_target_unsupported",
+      "expect": {
+        "pointer": "/body/error/reason",
+        "equals": "intent_not_supplied"
+      }
+    }
+  ]
+}

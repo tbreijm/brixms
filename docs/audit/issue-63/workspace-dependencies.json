@@ -17,8 +17,24 @@
       "brix-syntax",
       "indexmap",
       "libc",
+      "rustix",
       "serde",
       "serde_json",
+      "soc-core",
+      "soc-regimes",
+      "tempfile",
+      "unicode-normalization"
+    ],
+    "brix-csets-oracle": [
+      "blake3",
+      "brix-canon",
+      "brix-elaborate",
+      "brix-kernel",
+      "brix-lower",
+      "brix-semantic",
+      "brix-syntax",
+      "indexmap",
+      "libc",
       "soc-core",
       "soc-regimes",
       "unicode-normalization"
@@ -41,10 +57,12 @@
       "brix-syntax",
       "indexmap",
       "libc",
+      "rustix",
       "serde",
       "serde_json",
       "soc-core",
       "soc-regimes",
+      "tempfile",
       "unicode-normalization"
     ],
     "brix-kernel": [
@@ -130,6 +148,18 @@
       "to": "soc-regimes"
     },
     {
+      "from": "brix-csets-oracle",
+      "to": "brix-canon"
+    },
+    {
+      "from": "brix-csets-oracle",
+      "to": "brix-lower"
+    },
+    {
+      "from": "brix-csets-oracle",
+      "to": "brix-syntax"
+    },
+    {
       "from": "brix-elaborate",
       "to": "brix-kernel"
     },
@@ -140,6 +170,10 @@
     {
       "from": "brix-kb",
       "to": "brix-canon"
+    },
+    {
+      "from": "brix-kb",
+      "to": "brix-kernel"
     },
     {
       "from": "brix-kb",
@@ -231,6 +265,7 @@
   "workspace_crates": [
     "brix-canon",
     "brix-cli",
+    "brix-csets-oracle",
     "brix-elaborate",
     "brix-kb",
     "brix-kernel",

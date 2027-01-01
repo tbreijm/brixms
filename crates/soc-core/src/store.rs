@@ -1660,8 +1660,65 @@ pub fn decode_node_verified<K: CanonDecode + Canonical + Ord, V: CanonDecode + C
     Ok(node)
 }
 
+/// A stored trie node, read without knowing the types of its keys and values.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RawNode<'a> {
+    /// The canonical bytes of each value of a leaf or collision node.
+    Values(Vec<&'a [u8]>),
+    /// The digests of a branch node's children.
+    Children(Vec<Digest>),
+}
+
+/// Read a node of any trie and check its Merkle digest.
+pub fn decode_raw_node<'a>(
+    bytes: &'a [u8],
+    expected_digest: &Digest,
+) -> Result<RawNode<'a>, CanonError> {
+    let mut r = CanonReader::new(bytes);
+    let tag = r.read_uint()?;
+    if tag == 3 {
+        // A branch holds no keys or values, so any type will do.
+        let Node::Branch(branch) = decode_node_verified::<String, String>(bytes, expected_digest)?
+        else {
+            return Err(CanonError::BadLength);
+        };
+        let children = branch.children.iter().map(|c| c.digest()).collect();
+        return Ok(RawNode::Children(children));
+    }
+    let mut w = CanonWriter::new();
+    let (hash, count) = match tag {
+        1 => {
+            w.write_tag("brix:trie:leaf:v1");
+            (r.read_bytes()?, 1)
+        }
+        2 => {
+            w.write_tag("brix:trie:collision:v1");
+            (r.read_bytes()?, r.read_uint()?)
+        }
+        _ => return Err(CanonError::BadLength),
+    };
+    w.write_bytes(hash);
+    if tag == 2 {
+        w.write_uint(count);
+    }
+    let mut content = w.finish();
+    let mut values = Vec::new();
+    for _ in 0..count {
+        content.extend_from_slice(r.read_bytes()?);
+        let value = r.read_bytes()?;
+        content.extend_from_slice(value);
+        values.push(value);
+    }
+    if !r.is_empty() || Digest::of(Domain::Value, &content) != *expected_digest {
+        return Err(CanonError::BadLength);
+    }
+    Ok(RawNode::Values(values))
+}
+
 mod file;
-pub use file::{FileNodeStore, StoreIoStats, StoreVerifyReport};
+pub use file::{
+    FileNodeStore, MergePoint, PackMerge, StoreIoStats, StoreVerifyReport, MERGE_PACKS,
+};
 
 fn resolve_node<
     K: CanonDecode + Canonical + Ord + 'static + Send + Sync,
@@ -2534,7 +2591,7 @@ mod tests {
         let root_digest = m.root_digest();
         let written = m.persist_to_store(&mut store);
         assert!(written > 0);
-        assert_eq!(store.node_count(), written);
+        assert_eq!(store.node_count().unwrap(), written);
         assert!(store.total_bytes() > 0);
 
         // Deduplication: persisting again writes 0 new files

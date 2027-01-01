@@ -115,6 +115,14 @@ pub enum Ty {
     /// never reach an inferred type — `instantiate` is what guarantees that,
     /// and a `Param` surviving into a result is a bug, not a polymorphic type.
     Param(String),
+    /// The native validated calendar Date (append-only ordinal 9), a distinct
+    /// nullary constructor (contract F5, AR-8).
+    ///
+    /// **Not `Con("Date")`.** A raw `Ty::Con("Date")` keeps ordinal 0 and its
+    /// old meaning, and a user-declared nominal `Date` is a `Sum`/`Record`; this
+    /// constructor is the only type the native comparison relation
+    /// `TypingCmpV1` closes for dates. It encodes as `write_enum(9, empty)`.
+    NativeDate,
 }
 
 impl Ty {
@@ -138,7 +146,7 @@ impl Ty {
     fn subst_rec(&self, var: &str, replacement: &Ty) -> Ty {
         match self {
             Ty::RecVar(v) if v == var => replacement.clone(),
-            Ty::RecVar(_) | Ty::Con(_) | Ty::Var(_) | Ty::Param(_) => self.clone(),
+            Ty::RecVar(_) | Ty::Con(_) | Ty::Var(_) | Ty::Param(_) | Ty::NativeDate => self.clone(),
             Ty::Fn(a, b) => Ty::Fn(
                 Box::new(a.subst_rec(var, replacement)),
                 Box::new(b.subst_rec(var, replacement)),
@@ -216,6 +224,9 @@ impl Canonical for Ty {
                     a.canon_write(w);
                     b.canon_write(w);
                 });
+            }
+            Ty::NativeDate => {
+                w.write_enum(9, |_| {});
             }
             Ty::Sum(sum_name, variants) => {
                 w.write_enum(4, |w| {
@@ -1877,6 +1888,7 @@ pub fn resolve<'a>(ty: &'a Ty, subst: &'a BTreeMap<u32, Ty>) -> &'a Ty {
 pub fn zonk(ty: &Ty, subst: &BTreeMap<u32, Ty>) -> Ty {
     match resolve(ty, subst) {
         Ty::Con(name) => Ty::Con(name),
+        Ty::NativeDate => Ty::NativeDate,
         Ty::Var(v) => Ty::Var(*v),
         // Zonked under the binder, never unfolded: unfolding here would not
         // terminate, and a `Rec` body contains no unification variables that
@@ -1912,7 +1924,7 @@ pub fn zonk(ty: &Ty, subst: &BTreeMap<u32, Ty>) -> Ty {
 pub fn occurs(v: u32, ty: &Ty, subst: &BTreeMap<u32, Ty>) -> bool {
     match resolve(ty, subst) {
         Ty::Var(v2) => v == *v2,
-        Ty::Con(_) => false,
+        Ty::Con(_) | Ty::NativeDate => false,
         Ty::Fn(a, b) | Ty::Prod(a, b) => occurs(v, a, subst) || occurs(v, b, subst),
         Ty::Record(fields) => fields.iter().any(|(_, t)| occurs(v, t, subst)),
         Ty::Sum(_, variants) => variants
@@ -1951,7 +1963,7 @@ fn collect_params(ty: &Ty, mapping: &mut BTreeMap<String, Ty>, st: &mut Infer) {
                 mapping.insert(name.clone(), Ty::Var(v));
             }
         }
-        Ty::Con(_) | Ty::Var(_) | Ty::RecVar(_) => {}
+        Ty::Con(_) | Ty::Var(_) | Ty::RecVar(_) | Ty::NativeDate => {}
         Ty::Fn(a, b) | Ty::Prod(a, b) => {
             collect_params(a, mapping, st);
             collect_params(b, mapping, st);
@@ -1975,7 +1987,7 @@ fn collect_params(ty: &Ty, mapping: &mut BTreeMap<String, Ty>, st: &mut Infer) {
 fn apply_params(ty: &Ty, mapping: &BTreeMap<String, Ty>) -> Ty {
     match ty {
         Ty::Param(name) => mapping.get(name).cloned().unwrap_or_else(|| ty.clone()),
-        Ty::Con(_) | Ty::Var(_) | Ty::RecVar(_) => ty.clone(),
+        Ty::Con(_) | Ty::Var(_) | Ty::RecVar(_) | Ty::NativeDate => ty.clone(),
         Ty::Fn(a, b) => Ty::Fn(
             Box::new(apply_params(a, mapping)),
             Box::new(apply_params(b, mapping)),
@@ -2066,6 +2078,9 @@ fn unify_seen(
                 Err(TypeError::Mismatch)
             }
         }
+        // Nullary and distinct from every `Con`: `NativeDate` unifies only
+        // with itself, never with a raw `Con("Date")`.
+        (Ty::NativeDate, Ty::NativeDate) => Ok(subst.clone()),
         (Ty::Prod(a1, b1), Ty::Prod(a2, b2)) => {
             let s1 = unify_seen(a1, a2, subst, seen)?;
             unify_seen(b1, b2, &s1, seen)
