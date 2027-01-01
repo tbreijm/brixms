@@ -123,8 +123,22 @@ impl WorldPaths {
         self.objects_dir().join(".gc-epoch.tmp")
     }
 
+    /// What `GC_EPOCH` says once more. Older versions neither read nor write it.
+    pub fn given_up_copy_file(&self) -> PathBuf {
+        self.root.join("given-up.copy")
+    }
+
+    pub fn given_up_copy_tmp(&self) -> PathBuf {
+        self.root.join(".given-up.tmp")
+    }
+
     pub fn pins_file(&self) -> PathBuf {
         self.root.join("pins.json")
+    }
+
+    /// The pins once more, with a checksum. Older versions neither read nor write it.
+    pub fn pins_copy_file(&self) -> PathBuf {
+        self.root.join("pins.copy")
     }
 
     pub fn pins_tmp_file(&self) -> PathBuf {

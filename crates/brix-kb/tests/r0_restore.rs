@@ -1089,6 +1089,23 @@ fn an_unreadable_sidecar_is_a_cache_miss() {
     }
 }
 
+/// The state it names is gone, as after a collection that ran while the sidecar was lost.
+#[test]
+fn a_sidecar_whose_state_is_gone_is_a_cache_miss() {
+    let (dir, want) = legacy_world("sc_gone");
+    drop(WorldSession::open(dir.path()).unwrap());
+    let file = sidecar(dir.path());
+    let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    v["network_state_root"] = Digest::from_bytes([4; 32]).to_hex().into();
+    fs::write(&file, serde_json::to_vec(&v).unwrap()).unwrap();
+    let r = WorldSession::open(dir.path()).unwrap();
+    assert_eq!(r.open_mode, OpenMode::Replay);
+    assert_eq!(observe(&r), want);
+    // It was written anew.
+    let r = WorldSession::open(dir.path()).unwrap();
+    assert_eq!(r.state_source, Some("sidecar"));
+}
+
 #[test]
 fn damage_behind_a_valid_sidecar_is_a_hard_error() {
     let (dir, _) = legacy_world("sc_damage");

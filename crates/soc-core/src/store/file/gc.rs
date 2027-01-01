@@ -35,6 +35,22 @@ impl FileNodeStore {
         Ok(packs)
     }
 
+    /// Whether a new handle would still see every published pack, and every folder of legacy
+    /// loose objects, that this one saw since it was opened or last reloaded. If not, another
+    /// handle collected or merged them, or was cut off while it did.
+    pub fn nothing_removed(&self) -> io::Result<bool> {
+        let (packs, shards) = self.list_packs()?;
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| invalid("poisoned pack index"))?;
+        let mut known = (state.unopened_packs.iter()).chain(state.live_packs().map(|p| &*p.path));
+        let mut legacy = self.legacy_shards.iter().zip(0..=u8::MAX);
+        Ok(!state.packs_vanished
+            && known.all(|path| packs.binary_search(path).is_ok())
+            && legacy.all(|(had, n)| !had.load(Ordering::Relaxed) || shards.contains(&n)))
+    }
+
     /// Bytes buffered or written to the pending (unpublished) pack.
     pub fn pending_bytes(&self) -> u64 {
         self.state
@@ -145,6 +161,7 @@ impl FileNodeStore {
         }
         state.set_packs(fresh);
         state.unopened_packs.clear();
+        state.packs_vanished = false;
         state.merging_failed = false;
         state.pack_files.clear();
         state.known.clear();

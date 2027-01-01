@@ -8,6 +8,7 @@ use brix_kb::world::{
 };
 use soc_core::store::FileNodeStore;
 use std::{
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
 };
@@ -138,16 +139,29 @@ fn packs_of(bytes: u64) -> GcOptions {
     }
 }
 
-/// Lose every node in turn. After a collection all that is left is needed.
-fn every_lost_node_stops_gc(root: &Path) {
+/// Lose every node in turn. After a collection all that is left is needed, if only by a cache:
+/// `cached` nodes.
+fn every_lost_node_stops_gc(root: &Path, cached: usize) {
     let report = gc_world(root, &packs_of(1)).unwrap();
     assert_eq!(report.packs_after, report.live_nodes);
+    // What is left without the caches. Each pack holds one node, so its bytes tell which.
+    let bare = Dir(root.with_extension("bare"));
+    copy_all(root, &bare.0);
+    fs::remove_file(bare.0.join("idempotency.json")).unwrap();
+    let _ = fs::remove_file(bare.0.join("state-cache.json"));
+    gc_world(&bare.0, &packs_of(1)).unwrap();
+    let needed: BTreeSet<Vec<u8>> = packs(&bare.0)
+        .iter()
+        .map(|p| fs::read(p).unwrap())
+        .collect();
+    assert_eq!(packs(root).len(), needed.len() + cached);
     std::thread::scope(|threads| {
         for part in 0..4 {
+            let needed = &needed;
             threads.spawn(move || {
                 let copy = Dir(root.with_extension(part.to_string()));
                 copy_all(root, &copy.0);
-                lose_nodes(&copy.0, part);
+                lose_nodes(&copy.0, part, needed);
             });
         }
     });
@@ -167,13 +181,30 @@ fn copy_all(from: &Path, to: &Path) {
     }
 }
 
+fn packs(root: &Path) -> Vec<PathBuf> {
+    FileNodeStore::new(root).unwrap().published_packs().unwrap()
+}
+
 /// Lose every fourth node in turn, starting with `part`.
-fn lose_nodes(root: &Path, part: usize) {
+fn lose_nodes(root: &Path, part: usize, needed: &BTreeSet<Vec<u8>>) {
     let all = files(root);
-    let packs = FileNodeStore::new(root).unwrap().published_packs().unwrap();
+    let packs = packs(root);
     for (n, lost) in packs.iter().enumerate().skip(part).step_by(4) {
         let aside = root.join("aside");
+        let only_cached = !needed.contains(&fs::read(lost).unwrap());
         fs::rename(lost, &aside).unwrap();
+        if only_cached {
+            let copy = Dir(root.with_extension(format!("{part}-cached")));
+            copy_all(root, &copy.0);
+            gc_world(&copy.0, &GcOptions::default()).unwrap();
+            let w = WorldSession::open(&copy.0).unwrap();
+            w.verify_state().unwrap();
+            let known = |key| w.idempotency_lookup(key).unwrap().map(|found| found.seq);
+            let keys = [["first", "second"], ["k0", "k1"]].map(|keys| keys.map(known));
+            assert!(keys.contains(&[Some(1), Some(2)]), "{keys:?}");
+            fs::rename(&aside, lost).unwrap();
+            continue;
+        }
         let mut runs = vec![GcOptions {
             dry_run: true,
             ..Default::default()
@@ -195,7 +226,7 @@ fn lose_nodes(root: &Path, part: usize) {
 #[test]
 fn every_lost_node_of_a_program_stops_gc() {
     let dir = program("program");
-    every_lost_node_stops_gc(&dir.0);
+    every_lost_node_stops_gc(&dir.0, 3);
     assert_eq!(rows(&dir.0, 1, "root::orders").unwrap(), 6);
     assert_eq!(rows(&dir.0, 2, "root::orders").unwrap(), 8);
     WorldSession::open(&dir.0).unwrap().verify_state().unwrap();
@@ -204,7 +235,7 @@ fn every_lost_node_of_a_program_stops_gc() {
 #[test]
 fn every_lost_node_of_a_secondary_index_stops_gc() {
     let dir = indexed("indexed");
-    every_lost_node_stops_gc(&dir.0);
+    every_lost_node_stops_gc(&dir.0, 3);
     assert_eq!(rows(&dir.0, 1, "orders").unwrap(), 8);
     assert_eq!(rows(&dir.0, 2, "orders").unwrap(), 10);
 }

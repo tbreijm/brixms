@@ -279,6 +279,93 @@ fn removed_packs_are_read_when_the_merged_one_is_missing() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// A merge that was cut off leaves the list of packs it was removing, and whoever removes packs
+/// next finishes the job. A damaged list must not make that remove the merged pack.
+#[test]
+fn a_damaged_list_of_merged_packs_removes_nothing_else() {
+    let root = dir("damaged_list");
+    let mut store = FileNodeStore::new(&root).unwrap();
+    let mut model = BTreeMap::new();
+    for n in 0..MERGE_PACKS as u32 {
+        commit(&mut store, &mut model, 2 * n);
+    }
+    let stop = |at| match at {
+        MergePoint::Unlinked(30) => Err(io::Error::other("stopped")),
+        _ => Ok(()),
+    };
+    store.merge_small_packs(&mut { stop }).unwrap_err();
+    drop(store);
+    let list = root.join("objects/PACKS_RETIRED");
+    let good = fs::read_to_string(&list).unwrap();
+    let (removed, kept) = (good.matches("\n-").count(), good.matches("\n+").count());
+    assert_eq!((removed, kept), (MERGE_PACKS, 1));
+    let merged = good.lines().find_map(|l| l.strip_prefix('+')).unwrap();
+    let gone = good.lines().find_map(|l| l.strip_prefix('-')).unwrap();
+    let damaged = [
+        good.replace("\n+", "\n-"),
+        good.replace(&format!("+{merged}\n"), ""),
+        good.replace(gone, merged),
+        good.replacen("\n-", "\n+", 1),
+        good.replace(&format!("+{merged}"), &format!("-{merged}\n+{merged}")),
+        good[..good.find('+').unwrap()].to_string() + "end\n",
+        good[..good.len() - 1].to_string(),
+        String::new(),
+    ];
+    for text in std::iter::once(&good).chain(&damaged) {
+        let copy = dir("damaged_list_copy");
+        copy_dir(&root, &copy);
+        fs::write(copy.join("objects/PACKS_RETIRED"), text).unwrap();
+        let store = FileNodeStore::new(&copy).unwrap();
+        check(&store, &model, text);
+        store.retire_packs(&[], &mut |_| Ok(())).unwrap();
+        check(&store, &model, text);
+        check(&FileNodeStore::new(&copy).unwrap(), &model, text);
+        let _ = fs::remove_dir_all(&copy);
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// A list can be whole and still name no pack that took over. Then nothing may go for it.
+#[test]
+fn a_list_without_a_pack_that_took_over_removes_nothing() {
+    let root = dir("no_successor");
+    let mut store = FileNodeStore::new(&root).unwrap();
+    let mut model = BTreeMap::new();
+    for n in 0..3 {
+        commit(&mut store, &mut model, 2 * n);
+    }
+    drop(store);
+    let mut lines = "at 1 2 3\n".to_string();
+    for item in fs::read_dir(root.join("objects")).unwrap() {
+        let name = item.unwrap().file_name().into_string().unwrap();
+        if name.ends_with(".pack") {
+            lines += &format!("-{name}\n");
+        }
+    }
+    assert_eq!(lines.lines().count(), 4);
+    let sum = brix_canon::Digest::of(brix_canon::Domain::Value, lines.as_bytes()).to_hex();
+    let list = root.join("objects/PACKS_RETIRED");
+    fs::write(list, format!("{lines}end {sum}\n")).unwrap();
+    let store = FileNodeStore::new(&root).unwrap();
+    check(&store, &model, "listed");
+    store.retire_packs(&[], &mut |_| Ok(())).unwrap();
+    check(&store, &model, "next removal");
+    check(&FileNodeStore::new(&root).unwrap(), &model, "reopened");
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for f in fs::read_dir(from).unwrap() {
+        let (from, to) = (f.as_ref().unwrap().path(), to.join(f.unwrap().file_name()));
+        if from.is_dir() {
+            copy_dir(&from, &to);
+        } else {
+            fs::copy(from, to).unwrap();
+        }
+    }
+}
+
 /// A handle that has some of the merged packs open, and starts its shared table only after it
 /// noticed that they are gone, must not look for them again.
 #[test]

@@ -15,7 +15,7 @@ use brix_kb::world::session::{CommittedBatchInfo, WorldLockGuard};
 use brix_kb::world::settlement_checkpoint::SettlementCheckpoint;
 use brix_kb::world::types::WorldTuple;
 use brix_kb::world::{
-    OpenPolicy, TupleRecord, WorldBatch, WorldBatchOp, WorldError, WorldKey, WorldPaths,
+    OpenMode, OpenPolicy, TupleRecord, WorldBatch, WorldBatchOp, WorldError, WorldKey, WorldPaths,
     WorldRevision, WorldSession, REVISION_SCHEMA_V2,
 };
 use soc_core::store::{FileNodeStore, NodeStore, TrieMap};
@@ -275,6 +275,160 @@ fn stale_session_commit_after_gc_leaves_dangling_nodes() {
     s.verify_state().expect("verify_state");
     verify_store(dir.path()).unwrap();
     assert_eq!(settlements_of(&s), replayed_settlements(dir.path()));
+}
+
+/// The same when the marker that tells the session about the GC is lost, or replaced by the one
+/// it knows. From the independent review.
+fn check_epoch_loss(restore: bool) {
+    let dir = TempDir::new(if restore {
+        "review-restore"
+    } else {
+        "review-missing"
+    });
+    let mut s = create(&dir);
+    commit(
+        &mut s,
+        "a",
+        vec![order(1, 0, 3, true), stock(10, 0, 5), ship(20, 0, "Air", 2)],
+    );
+    let epoch = dir.path().join("objects/GC_EPOCH");
+    if restore {
+        gc_world(dir.path(), &GcOptions::default()).unwrap();
+    }
+    let old = fs::read(&epoch).ok();
+    assert_eq!(old.is_some(), restore);
+    commit(&mut s, "b", vec![order(2, 0, 1, false)]);
+    let _ = s.all_settlements().unwrap();
+    commit(&mut s, "c", vec![remove("orders", 2)]);
+    let _ = s.all_settlements().unwrap();
+    commit(&mut s, "d", vec![order(2, 0, 1, false)]);
+    commit(&mut s, "e", vec![remove("orders", 2)]);
+    gc_world(dir.path(), &GcOptions::default()).unwrap();
+    let actual = fs::read(&epoch).unwrap();
+    if let Some(old) = old {
+        fs::write(&epoch, old).unwrap();
+    } else {
+        fs::remove_file(&epoch).unwrap();
+    }
+    commit(&mut s, "f", vec![order(2, 0, 1, false)]);
+    assert_eq!(head_seq(dir.path()), 6);
+    drop(s);
+    fs::write(&epoch, actual).unwrap();
+    let s = WorldSession::open(dir.path()).expect("reopen after stale-session commit");
+    s.verify_state().expect("verify_state");
+    verify_store(dir.path()).unwrap();
+    assert_eq!(settlements_of(&s), replayed_settlements(dir.path()));
+}
+
+#[test]
+fn review_epoch_missing_after_gc() {
+    check_epoch_loss(false);
+}
+#[test]
+fn review_epoch_rolled_back_after_gc() {
+    check_epoch_loss(true);
+}
+
+/// The same when the session reads an old revision first. The read finds packs gone that the
+/// session had not opened yet and looks at the directory again, so by the next commit its list
+/// of packs is up to date, and what it remembers of them is not. From the second review.
+fn check_epoch_loss_after_a_read(earlier: bool) {
+    let dir = TempDir::new(&format!("review-read-{earlier}"));
+    let mut s = create(&dir);
+    if earlier {
+        gc_world(dir.path(), &GcOptions::default()).unwrap();
+    }
+    commit(
+        &mut s,
+        "a",
+        vec![order(1, 0, 3, true), stock(10, 0, 5), ship(20, 0, "Air", 2)],
+    );
+    let many = (100..400).map(|n| order(n, 0, 1, false)).collect();
+    commit(&mut s, "many", many);
+    for i in 0..45 {
+        commit(&mut s, &format!("s{i}"), vec![stock(11, 0, i)]);
+    }
+    commit(&mut s, "b", vec![order(2, 0, 1, false)]);
+    commit(&mut s, "c", vec![remove("orders", 2)]);
+    drop(s);
+    let mut s = WorldSession::open(dir.path()).unwrap();
+    commit(&mut s, "d", vec![order(2, 0, 1, false)]);
+    commit(&mut s, "e", vec![remove("orders", 2)]);
+    let epoch = dir.path().join("objects/GC_EPOCH");
+    let old = fs::read(&epoch).ok();
+    assert_eq!(old.is_some(), earlier);
+    gc_world(dir.path(), &GcOptions::default()).unwrap();
+    let actual = fs::read(&epoch).unwrap();
+    match old {
+        Some(old) => fs::write(&epoch, old).unwrap(),
+        None => fs::remove_file(&epoch).unwrap(),
+    }
+    for (seq, rows) in [(1, 1), (2, 301), (10, 301)] {
+        let pinned = s.pin_revision(seq).unwrap();
+        let page = pinned.query_page("root::orders", None, 1000).unwrap();
+        assert_eq!(page.entries.len(), rows);
+    }
+    commit(&mut s, "f", vec![order(2, 0, 1, false)]);
+    // HEAD names its state, so nothing had to be computed again.
+    assert_eq!(s.open_mode, OpenMode::Restored);
+    drop(s);
+    fs::write(&epoch, actual).unwrap();
+    let s = WorldSession::open(dir.path()).expect("reopen after stale-session commit");
+    s.verify_state().expect("verify_state");
+}
+
+#[test]
+fn an_old_revision_read_after_gc_does_not_hide_that_the_marker_is_missing() {
+    check_epoch_loss_after_a_read(false);
+}
+#[test]
+fn an_old_revision_read_after_gc_does_not_hide_that_the_marker_was_put_back() {
+    check_epoch_loss_after_a_read(true);
+}
+
+/// A session that rebuilt its state holds nodes that no revision names. GC may remove them.
+#[test]
+fn gc_does_not_poison_a_session_that_replayed() {
+    for cached in [false, true] {
+        let dir = TempDir::new(&format!("replayed-{cached}"));
+        let mut s = keyed_world(&dir, 40);
+        commit(&mut s, "x", vec![remove("orders", 100)]);
+        drop(s);
+        let digest = |dir: &Path| {
+            let head = fs::read_to_string(dir.join("HEAD")).unwrap();
+            head.split_whitespace().nth(1).unwrap().to_string()
+        };
+        let before = digest(dir.path());
+        forge_legacy_head(dir.path());
+        let receipt = WorldPaths::new(dir.path()).receipt_file(head_seq(dir.path()));
+        let text = fs::read_to_string(&receipt).unwrap();
+        assert!(text.contains(&before));
+        fs::write(&receipt, text.replace(&before, &digest(dir.path()))).unwrap();
+        let _ = fs::remove_file(dir.path().join("state-cache.json"));
+        // Without the record's state root the old state is garbage, and it goes now.
+        gc_world(dir.path(), &GcOptions::default()).unwrap();
+        let policy = OpenPolicy {
+            refresh_after_replay: cached,
+            ..no_refresh()
+        };
+        let mut s = WorldSession::open_with_policy(dir.path(), policy).unwrap();
+        if cached {
+            fs::remove_file(dir.path().join("state-cache.json")).unwrap();
+        }
+        // Its check at the end replays too, but that leaves nothing behind.
+        let dead = || {
+            gc_world(dir.path(), &GcOptions::default())
+                .unwrap()
+                .dead_nodes
+        };
+        assert!(dead() > 0);
+        assert_eq!(dead(), 0);
+        commit(&mut s, "y", vec![order(500, 0, 1, true)]);
+        drop(s);
+        let s = WorldSession::open(dir.path()).expect("reopen after stale-session commit");
+        s.verify_state().expect("verify_state");
+        gc_world(dir.path(), &GcOptions::default()).unwrap();
+    }
 }
 
 #[test]
@@ -625,7 +779,7 @@ fn a_commit_waits_briefly_for_a_short_lock_and_fails_typed_for_a_long_one() {
 // ---- L3: verify_after proves reachability ----
 
 #[test]
-fn verify_after_detects_an_unreachable_idempotency_trie() {
+fn gc_drops_an_idempotency_trie_with_unreadable_nodes() {
     let dir = TempDir::new("l3_verify");
     drop(keyed_world(&dir, 3));
     let paths = WorldPaths::new(dir.path());
@@ -666,11 +820,18 @@ fn verify_after_detects_an_unreachable_idempotency_trie() {
             continue;
         }
         drop(probe);
-        let r = gc_world(dir.path(), &GcOptions::default());
-        assert!(
-            r.is_err(),
-            "verify_after accepted an idempotency trie with unreadable nodes: {r:?}"
-        );
+        gc_world(dir.path(), &GcOptions::default()).unwrap();
+        let store = FileNodeStore::new(dir.path()).unwrap();
+        assert!(!store.try_contains(&fake.root).unwrap());
+        // The receipts say the same, and the next open writes them down again.
+        for source in ["scan", "sidecar"] {
+            let s = WorldSession::open(dir.path()).unwrap();
+            assert_eq!(s.idempotency.source.label(), source);
+            for i in 0..3 {
+                let found = s.idempotency_lookup(&format!("k{i}")).unwrap();
+                assert_eq!(found.unwrap().seq, i + 2);
+            }
+        }
         return;
     }
     panic!("could not build a usable damaged sidecar");

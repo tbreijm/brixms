@@ -192,3 +192,257 @@ fn releasing_a_pin_leaves_the_pins_of_other_handles() {
         Err(WorldError::RevisionCompacted(1))
     ));
 }
+
+/// Asking to compact through HEAD cannot delete HEAD. After another commit
+/// the former HEAD is still readable, and its journal record is still needed.
+#[test]
+fn a_missing_former_head_is_not_a_compacted_record() {
+    let dir = world_of("former-head", 1);
+    let root = &dir.0;
+    let mut w = WorldSession::open(root).unwrap();
+    let report = w.compact_history(1).unwrap();
+    assert_eq!(report.revisions_reclaimed, 0);
+    assert!(report.pinned_revisions.contains(&1));
+    let mut tuple = TupleRecord::new();
+    tuple.set_str("id", "replacement");
+    let op = WorldBatchOp::Upsert {
+        relation: "root::rows".into(),
+        key: WorldKey::from_u64(1),
+        tuple: tuple.to_tuple(),
+    };
+    w.apply_batch(WorldBatch::new(1, "k2", vec![op])).unwrap();
+    drop(w);
+    assert_eq!(read_first(root).unwrap(), 1);
+    let record = root.join("revisions/1.json");
+    let aside = root.join("aside");
+    fs::rename(&record, &aside).unwrap();
+    fs::rename(&aside, &record).unwrap();
+    assert_eq!(read_first(root).unwrap(), 1);
+    fs::rename(&record, &aside).unwrap();
+    let result = gc_world(root, &GcOptions::default());
+    fs::rename(&aside, &record).unwrap();
+    let after = read_first(root);
+    assert!(
+        matches!(after, Ok(1)),
+        "gc={result:?}, after restore={after:?}"
+    );
+    assert!(
+        matches!(result, Err(WorldError::RevisionNotFound(1))),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn a_record_skipped_for_a_pin_is_not_a_compacted_record() {
+    let dir = world("skipped-pin");
+    let root = &dir.0;
+    let mut w = WorldSession::open(root).unwrap();
+    w.pin_checkpoint(1).unwrap();
+    assert_eq!(w.compact_history(1).unwrap().revisions_reclaimed, 0);
+    assert!(w.unpin_checkpoint(1));
+    drop(w);
+    assert_eq!(read_first(root).unwrap(), 1);
+    let record = root.join("revisions/1.json");
+    let aside = root.join("aside");
+    fs::rename(&record, &aside).unwrap();
+    fs::rename(&aside, &record).unwrap();
+    assert_eq!(read_first(root).unwrap(), 1);
+    fs::rename(&record, &aside).unwrap();
+    let result = gc_world(root, &GcOptions::default());
+    fs::rename(&aside, &record).unwrap();
+    let after = read_first(root);
+    assert!(
+        matches!(after, Ok(1)),
+        "gc={result:?}, after restore={after:?}"
+    );
+    assert!(
+        matches!(result, Err(WorldError::RevisionNotFound(1))),
+        "{result:?}"
+    );
+}
+
+/// A single incorrect sequence digit conflicts with HEAD's unchanged digest.
+#[test]
+fn gc_checks_head_before_retiring_packs() {
+    let dir = world("head-digit");
+    let root = &dir.0;
+    WorldSession::open(root).unwrap().pin_checkpoint(2).unwrap();
+    let path = root.join("HEAD");
+    let good = fs::read(&path).unwrap();
+    assert_eq!(audit(root, 2).unwrap(), 1);
+    let mut broken = good.clone();
+    assert_eq!(broken[0], b'2');
+    broken[0] = b'1';
+    fs::write(&path, &broken).unwrap();
+    let before = audit(root, 2);
+    assert!(matches!(before, Err(WorldError::CorruptedHead(_))));
+    fs::write(&path, &good).unwrap();
+    assert_eq!(audit(root, 2).unwrap(), 1);
+    fs::write(&path, &broken).unwrap();
+    let result = gc_world(root, &GcOptions::default());
+    fs::write(&path, good).unwrap();
+    let after = audit(root, 2);
+    assert!(
+        matches!(after, Ok(1)),
+        "before={before:?}, gc={result:?}, after restore={after:?}"
+    );
+    assert!(result.is_err(), "{result:?}");
+}
+
+#[test]
+fn compaction_checks_all_pinned_records_before_deleting_any() {
+    let dir = world_of("missing-pin", 3);
+    let root = &dir.0;
+    let mut w = WorldSession::open(root).unwrap();
+    w.pin_checkpoint(2).unwrap();
+    let record = root.join("revisions/2.json");
+    let aside = root.join("aside");
+    fs::rename(&record, &aside).unwrap();
+    let result = w.compact_history(2);
+    fs::rename(&aside, &record).unwrap();
+    assert!(
+        matches!(result, Err(WorldError::RevisionNotFound(2))),
+        "{result:?}"
+    );
+    assert_eq!(read_first(root).unwrap(), 1);
+}
+
+#[test]
+fn a_damaged_history_floor_cannot_discard_rows() {
+    let dir = world("floor-digit");
+    let root = &dir.0;
+    gc_world(root, &GcOptions::default()).unwrap();
+    let files = ["objects/GC_EPOCH", "given-up.copy"].map(|file| root.join(file));
+    let good = fs::read_to_string(&files[0]).unwrap();
+    let broken = good.replace("floor 0", "floor 2");
+    assert_ne!(good, broken);
+    assert_eq!(read_first(root).unwrap(), 1);
+    // The copy says how it was. Without it there is nothing to go by.
+    for damaged in [&files[..1], &files[1..], &files[..]] {
+        for file in damaged {
+            fs::write(file, &broken).unwrap();
+        }
+        let result = gc_world(root, &GcOptions::default());
+        assert_eq!(result.is_err(), damaged.len() == 2, "{result:?}");
+        if result.is_err() {
+            for file in damaged {
+                fs::write(file, &good).unwrap();
+            }
+        }
+        assert_eq!(read_first(root).unwrap(), 1);
+    }
+}
+
+#[test]
+fn repeated_compaction_keeps_holes_and_the_older_suffix() {
+    let dir = world_of("range-suffix", 8);
+    let root = &dir.0;
+    let mut w = WorldSession::open(root).unwrap();
+    w.pin_checkpoint(2).unwrap();
+    w.pin_checkpoint(5).unwrap();
+    let reader = w.pin_reader(4).unwrap();
+    assert_eq!(w.compact_history(8).unwrap().revisions_reclaimed, 4);
+    assert!(w.unpin_checkpoint(2));
+    assert!(w.unpin_reader(reader));
+    assert_eq!(w.compact_history(3).unwrap().revisions_reclaimed, 1);
+    drop(w);
+    gc_world(root, &GcOptions::default()).unwrap();
+    for seq in [4, 5, 8] {
+        assert_eq!(audit(root, seq).unwrap(), seq as usize);
+    }
+    // Revision 4 survived both compactions. A missing record must still
+    // prevent GC even though the earlier compaction reached revision 8.
+    let record = root.join("revisions/4.json");
+    let aside = root.join("aside");
+    fs::rename(&record, &aside).unwrap();
+    let result = gc_world(root, &GcOptions::default());
+    fs::rename(&aside, &record).unwrap();
+    assert!(
+        matches!(result, Err(WorldError::RevisionNotFound(4))),
+        "{result:?}"
+    );
+    assert_eq!(audit(root, 4).unwrap(), 4);
+    let mut w = WorldSession::open(root).unwrap();
+    assert_eq!(w.compact_history(7).unwrap().revisions_reclaimed, 1);
+    drop(w);
+    gc_world(root, &GcOptions::default()).unwrap();
+    assert_eq!(audit(root, 5).unwrap(), 5);
+}
+
+#[test]
+fn legacy_compaction_limit_does_not_authorize_an_unexplained_gap() {
+    let dir = world("old-marker");
+    let root = &dir.0;
+    let path = root.join("objects/GC_EPOCH");
+    fs::write(&path, "epoch 1-2-3\nfloor 0\nrecords 1\n").unwrap();
+    let record = root.join("revisions/1.json");
+    let aside = root.join("aside");
+    fs::rename(&record, &aside).unwrap();
+    let result = gc_world(root, &GcOptions::default());
+    fs::rename(&aside, &record).unwrap();
+    assert!(
+        matches!(result, Err(WorldError::RevisionNotFound(1))),
+        "{result:?}"
+    );
+    gc_world(root, &GcOptions::default()).unwrap();
+    assert_eq!(read_first(root).unwrap(), 1);
+}
+
+#[test]
+fn failure_to_remove_a_record_never_counts_as_compaction() {
+    let dir = world("failed-delete");
+    let root = &dir.0;
+    let mut w = WorldSession::open(root).unwrap();
+    let record = root.join("revisions/1.json");
+    let aside = root.join("aside");
+    fs::rename(&record, &aside).unwrap();
+    fs::create_dir(&record).unwrap();
+    let result = w.compact_history(1);
+    fs::remove_dir(&record).unwrap();
+    assert!(result.is_err());
+    assert!(matches!(
+        gc_world(root, &GcOptions::default()),
+        Err(WorldError::RevisionNotFound(1))
+    ));
+    fs::rename(&aside, &record).unwrap();
+    assert_eq!(read_first(root).unwrap(), 1);
+}
+
+/// One digit of the pin list changes, and the history around the pin is given up.
+#[test]
+fn a_damaged_pin_list_cannot_release_a_pin() {
+    let dir = world("pin-digit");
+    let root = &dir.0;
+    WorldSession::open(root).unwrap().pin_checkpoint(1).unwrap();
+    let file = root.join("pins.json");
+    let good = fs::read_to_string(&file).unwrap();
+    for broken in [good.replace('1', "2"), "[]".into(), String::new()] {
+        fs::write(&file, broken).unwrap();
+        let _ = trim(root);
+        fs::write(&file, &good).unwrap();
+        assert_eq!(read_first(root).unwrap(), 1);
+    }
+    fs::remove_file(&file).unwrap();
+    let _ = trim(root);
+    fs::write(&file, &good).unwrap();
+    assert_eq!(read_first(root).unwrap(), 1);
+}
+
+/// HEAD comes back from a backup that is older than the rest of the world.
+#[test]
+fn an_older_head_does_not_discard_newer_revisions() {
+    for (behind, name) in [(1, "head-by-one"), (2, "head-by-two")] {
+        let dir = world_of(name, 4);
+        let root = &dir.0;
+        let head = root.join("HEAD");
+        let good = fs::read(&head).unwrap();
+        let old = 4 - behind;
+        let record = fs::read(root.join(format!("revisions/{old}.json"))).unwrap();
+        let record: serde_json::Value = serde_json::from_slice(&record).unwrap();
+        let digest = record["revision_digest"].as_str().unwrap();
+        fs::write(&head, format!("{old} {digest}\n")).unwrap();
+        let result = gc_world(root, &GcOptions::default());
+        fs::write(&head, good).unwrap();
+        assert_eq!(audit(root, 4).unwrap(), 4, "gc={result:?}");
+    }
+}

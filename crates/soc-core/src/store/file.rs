@@ -394,6 +394,9 @@ struct State {
     /// Which small packs may hold a digest; derived from their idx files.
     shared: shared_index::SharedIndex,
     unopened_packs: Vec<PathBuf>,
+    /// A pack in view was gone when the directory was listed again. Whatever was remembered of
+    /// its nodes outside this state may be wrong until the next `reload_from_disk`.
+    packs_vanished: bool,
     /// A merge failed on this handle, which then leaves the packs as they are.
     merging_failed: bool,
     /// Bounded LRU of open idx files, most recent last: (pack number, file).
@@ -651,6 +654,7 @@ impl Default for State {
             packs: Vec::new(),
             shared: Default::default(),
             unopened_packs: Vec::new(),
+            packs_vanished: false,
             merging_failed: false,
             idx_files: Vec::new(),
             pack_files: Vec::new(),

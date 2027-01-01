@@ -72,6 +72,52 @@ fn legacy_loose_objects_are_readable_and_retirable() {
     assert_eq!(reopened.get_node(&x).unwrap(), Some(xb));
 }
 
+/// A handle that was open while another one collected can tell from the packs alone.
+#[test]
+fn a_handle_sees_that_another_one_removed_something() {
+    let d = dir("removed");
+    let (old, new) = (node(1), node(2));
+    let mut other = FileNodeStore::new(&d).unwrap();
+    other.put_node(old.0, old.1.clone());
+    other.flush().unwrap();
+    let mut s = FileNodeStore::new(&d).unwrap();
+    assert!(s.nothing_removed().unwrap());
+    // More packs, its own or not, are no removal.
+    other.put_node(new.0, new.1);
+    other.flush().unwrap();
+    let own = node(3);
+    s.put_node(own.0, own.1);
+    s.flush().unwrap();
+    assert!(s.nothing_removed().unwrap());
+    // Cut off right after the first pack went.
+    let packs = FileNodeStore::new(&d).unwrap().published_packs().unwrap();
+    let first = fs::read(&packs[0]).unwrap();
+    let cut_off = &mut |_| Err(std::io::Error::other("cut off"));
+    other.retire_packs(&packs[..1], cut_off).unwrap_err();
+    assert!(!s.nothing_removed().unwrap());
+    // Nor does it count that the pack is there, if every new handle leaves it out.
+    fs::write(&packs[0], first).unwrap();
+    assert!(!FileNodeStore::new(&d).unwrap().contains(&old.0));
+    assert!(!s.nothing_removed().unwrap());
+    s.reload_from_disk().unwrap();
+    assert!(s.nothing_removed().unwrap());
+    assert!(!s.contains(&old.0) && s.contains(&own.0));
+
+    // Loose objects of an old store.
+    let hex = old.0.to_hex();
+    let shard = d.join("objects").join(&hex[..2]);
+    fs::create_dir_all(&shard).unwrap();
+    fs::write(shard.join(format!("{}.bin", &hex[2..])), &old.1).unwrap();
+    let s = FileNodeStore::new(&d).unwrap();
+    assert!(s.contains(&old.0) && s.nothing_removed().unwrap());
+    let other = FileNodeStore::new(&d).unwrap();
+    other.retire_legacy_objects().unwrap();
+    assert!(!s.nothing_removed().unwrap());
+    s.reload_from_disk().unwrap();
+    assert!(!s.contains(&old.0) && s.nothing_removed().unwrap());
+    let _ = fs::remove_dir_all(&d);
+}
+
 #[test]
 fn sweep_removes_unpublished_leftovers_and_orphan_idx() {
     let d = dir("sweep");

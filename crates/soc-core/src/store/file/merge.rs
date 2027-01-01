@@ -25,7 +25,8 @@ const MERGE_BYTES: u64 = 64 * 1024 * 1024;
 const MERGE_AT_LEAST: usize = 8;
 /// Written before the first pack of a batch is unlinked and again after the last. The first
 /// line makes it unique. Then one line a pack: `-` and the file name of a pack to remove, `+`
-/// and that of a pack holding what the removed ones held.
+/// and that of a pack holding what the removed ones held. The last line is a checksum: the next
+/// merge finishes a removal that was cut off, so it has to know that the list is as written.
 const RETIRED: &str = "PACKS_RETIRED";
 /// How often a search starts again because packs it had listed are gone.
 const RELISTS: usize = 64;
@@ -56,6 +57,12 @@ struct Retired {
     at: String,
     gone: std::collections::BTreeSet<PathBuf>,
     kept: std::collections::BTreeSet<PathBuf>,
+}
+
+/// The marker's text with its last line.
+fn end_retired(lines: &str) -> String {
+    let sum = Digest::of(Domain::Value, lines.as_bytes()).to_hex();
+    format!("{lines}end {sum}\n")
 }
 
 fn size_class(count: u64) -> u32 {
@@ -92,10 +99,10 @@ impl FileNodeStore {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(retired),
             Err(e) => return Err(e),
         };
-        // It is not flushed. Of a torn one, a line that names no pack matches nothing, and
-        // without the last line nothing is left out.
+        // It is not flushed. A torn or damaged one names no pack.
         let text = String::from_utf8_lossy(&text);
-        let Some(lines) = text.strip_suffix("end\n") else {
+        let lines = text.rsplit_once("end ").map(|(lines, _)| lines);
+        let Some(lines) = lines.filter(|lines| end_retired(lines) == text) else {
             retired.at = text.into_owned();
             return Ok(retired);
         };
@@ -108,6 +115,10 @@ impl FileNodeStore {
                 retired.at = line.to_string();
             }
         }
+        // Without a pack that took over, nothing shows that a pack may go.
+        if retired.kept.is_empty() {
+            retired.gone.clear();
+        }
         Ok(retired)
     }
 
@@ -118,9 +129,10 @@ impl FileNodeStore {
             let (mut packs, mut shards) = (Vec::new(), Vec::new());
             for item in fs::read_dir(&self.objects_dir)? {
                 let path = item?.path();
-                if path.extension().and_then(|s| s.to_str()) == Some("pack") {
+                let kind = path.extension().and_then(|s| s.to_str());
+                if kind == Some("pack") {
                     packs.push(path);
-                } else if path.is_dir() {
+                } else if kind.is_none() && path.is_dir() {
                     let name = path.file_name().and_then(|n| n.to_str());
                     let shard = name.filter(|n| n.len() == 2);
                     shards.extend(shard.and_then(|n| u8::from_str_radix(n, 16).ok()));
@@ -194,6 +206,8 @@ impl FileNodeStore {
                     Err(e) => return Err(e),
                 }
             }
+            let unopened = state.unopened_packs.iter();
+            state.packs_vanished |= known.iter().chain(unopened).any(|p| !listed.contains(p));
             state.retire(&known.difference(&listed).cloned().collect());
             // Whoever removed the packs may have dropped nodes, which nothing here may vouch for.
             state.known.clear();
@@ -259,7 +273,7 @@ impl FileNodeStore {
                 text.extend([sign, name, "\n"]);
             }
         }
-        text.push_str("end\n");
+        let text = end_retired(&text);
         let tmp = format!("{RETIRED}.{}.{nonce}.tmp", std::process::id());
         let tmp = self.objects_dir.join(tmp);
         fs::write(&tmp, text)?;
