@@ -2524,10 +2524,9 @@ use brix_kb::world::{WorldBatch, WorldBatchOp, WorldKey};
 use serde_json::{json, Value};
 
 fn studio_root() -> Option<PathBuf> {
-    let root = PathBuf::from(
-        std::env::var("BRIX_STUDIO_ROOT")
-            .unwrap_or_else(|_| "/Users/tonyreijm/Projects/sweet-tea-studio".into()),
-    );
+    let named = std::env::var_os("BRIX_STUDIO_ROOT").map(PathBuf::from);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let root = named.or_else(|| Some(home?.join("Projects/sweet-tea-studio")))?;
     root.join("crates/model/brix").is_dir().then_some(root)
 }
 

@@ -1236,6 +1236,31 @@ fn usage_and_io_errors_use_the_usage_exit_family() {
     assert_eq!(out.status.code(), Some(2));
 }
 
+#[test]
+fn a_world_without_a_policy_is_named_as_such() {
+    let mut w = world(permissive(), &[], &["draft"], false);
+    let schema = w.dir.join("structural.json");
+    let relations = json!({"motif": {"key_field":"id", "attributes":{}, "arrows":{}}});
+    let text = json!({"relations": relations, "equations": []}).to_string();
+    fs::write(&schema, text).unwrap();
+    w.root = w.dir.join("structural");
+    let root = w.root.clone();
+    // Init answers with the pin of the empty world.
+    let pin = transition(&["init", path(&root), "fixture", path(&schema)], 0);
+    let pattern = json!({"format": "brix.world.pattern@1", "body": {"vars": {}, "tests": [], "rows":
+        {"u": {"relation":"motif", "fields":{}, "key":{"kind":"const",
+               "value":{"sort":{"kind":"key","relation":"motif"},"text":"a"}}}}}});
+    let query = json!({"mode":"arbitrary","require":"all","seed":{}});
+    let before = tree(&root);
+    let request = json!({"pattern": pattern, "query": query, "pin": pin});
+    let out = run(&w, "match", &request, &[]);
+    assert_eq!(out.code, 2);
+    assert_eq!(out.body()["error"]["kind"], "usage");
+    let message = out.body()["error"].to_string();
+    assert!(message.contains("has no proof policy"), "{message}");
+    assert_eq!(tree(&root), before);
+}
+
 /// The integration manifest: each production command, the lane that owns its
 /// production API, and one semantic mutation that a scenario run through the
 /// CLI must reject. No fixture-only pass: every scenario drives the binary.

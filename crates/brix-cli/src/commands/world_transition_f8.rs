@@ -492,6 +492,15 @@ fn world_root(args: &F8Args) -> Result<&Path, Fail> {
 
 fn open_world(args: &F8Args) -> Result<(PathBuf, PinnedStore, WorldIds), Fail> {
     let root = world_root(args)?.to_path_buf();
+    // `brix world transition init` makes a managed world without a policy; these commands judge by one.
+    if root.join("world.json").is_file() && !root.join("transition-proof-policy.json").exists() {
+        return Err(Fail::usage(format!(
+            "{} has no proof policy, which this command needs. A world with a policy is created from Rust \
+             (`proof_publication::v2::init`). Without one, use init, status, preview, apply and verify \
+             in their positional form.",
+            root.display()
+        )));
+    }
     let (store, ids) = PinnedStore::open_proof_world(&root).map_err(Fail::preview)?;
     Ok((root, store, ids))
 }

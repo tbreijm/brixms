@@ -375,6 +375,31 @@ fn review2_oracle_same_key() {
     assert!(body(&answer).get("status").is_some());
 }
 
+#[test]
+fn the_reason_behind_a_refusal_is_told_and_matches_the_answer() {
+    use brix_csets_oracle::fixture::{answer_bytes, answer_explained};
+    let (rr, ro) = object("brix.oracle.rules@1", &j(SAME_KEY_RULES));
+    let (ir, io) = a_instance();
+    let clash = fixture("chase", vec![("rules", rr), ("instance", ir)], vec![ro, io]);
+    for (input, status, format, code) in [
+        (clash, "contradicted", "brix.oracle.clash@1", 0),
+        (b"{}".to_vec(), "invalid", "brix.oracle.invalid@1", 2),
+    ] {
+        let (bytes, exit, why) = answer_explained(&input);
+        assert_eq!((bytes.clone(), exit), answer_bytes(&input));
+        assert_eq!(exit, code);
+        let why = why.expect("a reason");
+        let told = why.strip_prefix(&format!("{status}: ")).unwrap();
+        // The answer holds the digest of exactly this text.
+        let answer = j(std::str::from_utf8(&bytes).unwrap());
+        let digest = body(&answer).get("witness").and_then(|w| w.get("digest"));
+        let J::Str(want) = digest.unwrap().clone() else {
+            panic!("a digest")
+        };
+        assert_eq!(hex(&doc_digest(format, &j(told))), want);
+    }
+}
+
 const SAME_KEY_RULES: &str = r#"{"rules":[{
     "body":{"vars":{"k":{"kind":"key","relation":"A"}},"rows":{"x":{"relation":"A","key":{"kind":"var","value":"k"},"fields":{}}},"tests":[]},
     "head":{"vars":{},"rows":{

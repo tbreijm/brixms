@@ -1816,60 +1816,37 @@ fn answer_doc(
 /// Answer one fixture. Returns the canonical answer bytes and the exit code
 /// (0 answered, 2 malformed fixture).
 pub fn answer_bytes(input: &[u8]) -> (Vec<u8>, i32) {
-    let fx = match decode_fixture(input) {
-        Ok(fx) => fx,
-        Err(e) => return invalid(&e),
-    };
-    match run(&fx) {
-        Answer::Done(body) => (
-            canon(&answer_doc(
-                "completed",
-                Some((RESULT_FORMAT, &body)),
-                None,
-                None,
-            )),
-            0,
-        ),
-        Answer::Refused(body) => (
-            canon(&answer_doc(
-                "refused",
-                None,
-                Some(("brix.oracle.refusal@1", &body)),
-                None,
-            )),
-            0,
-        ),
-        Answer::Unfinished(limit) => (
-            canon(&answer_doc(
-                "unfinished",
-                None,
-                None,
-                Some(J::obj(vec![("limit", J::s(&limit))])),
-            )),
-            0,
-        ),
-        Answer::Contradicted(body) => (
-            canon(&answer_doc(
-                "contradicted",
-                None,
-                Some(("brix.oracle.clash@1", &body)),
-                None,
-            )),
-            0,
-        ),
-        Answer::Invalid(e) => invalid(&e),
-    }
+    let (bytes, code, _) = answer_explained(input);
+    (bytes, code)
 }
 
-fn invalid(e: &OErr) -> (Vec<u8>, i32) {
-    let witness = J::obj(vec![("path", J::s(&e.path)), ("reason", J::s(&e.reason))]);
-    (
-        canon(&answer_doc(
-            "invalid",
-            None,
-            Some(("brix.oracle.invalid@1", &witness)),
-            None,
-        )),
-        2,
-    )
+/// As [`answer_bytes`], with the document that the answer only names by its
+/// digest when it refuses, contradicts or cannot read the fixture.
+pub fn answer_explained(input: &[u8]) -> (Vec<u8>, i32, Option<String>) {
+    let answer = match decode_fixture(input) {
+        Ok(fx) => run(&fx),
+        Err(e) => Answer::Invalid(e),
+    };
+    let witnessed = |status: &str, format: &str, body: &J, code: i32| {
+        let why = String::from_utf8_lossy(&canon(body)).into_owned();
+        let doc = answer_doc(status, None, Some((format, body)), None);
+        (canon(&doc), code, Some(format!("{status}: {why}")))
+    };
+    match answer {
+        Answer::Done(body) => {
+            let doc = answer_doc("completed", Some((RESULT_FORMAT, &body)), None, None);
+            (canon(&doc), 0, None)
+        }
+        Answer::Unfinished(limit) => {
+            let stop = J::obj(vec![("limit", J::s(&limit))]);
+            let doc = answer_doc("unfinished", None, None, Some(stop));
+            (canon(&doc), 0, None)
+        }
+        Answer::Refused(body) => witnessed("refused", "brix.oracle.refusal@1", &body, 0),
+        Answer::Contradicted(body) => witnessed("contradicted", "brix.oracle.clash@1", &body, 0),
+        Answer::Invalid(e) => {
+            let body = J::obj(vec![("path", J::s(&e.path)), ("reason", J::s(&e.reason))]);
+            witnessed("invalid", "brix.oracle.invalid@1", &body, 2)
+        }
+    }
 }

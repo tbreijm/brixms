@@ -1,17 +1,19 @@
-# BrixMS 0.1.0-beta.1 candidate
+# BrixMS 0.1.0-beta.1
 
-This candidate has passed qualification. It is not released until the owner approves that.
+Beta 1 is a prerelease. Before you use it on a world that alpha.12 has open, stop that process first; the reason is below. Back up a world as a whole.
 
 ## Changes for operators
 
 - A managed world binds the original schema and policy documents, including named grants, to its program. Requests previewed under a different grant cannot be reused even when the rows and world name match.
 - Gated legacy transition documents are refused at initialization, preview, publication and verification. Use a managed proof policy with explicit authorization and integrity roles. Issue credentials separately through the owner entry point. Ungated structural transitions remain available.
 - Protected grants resolve a digest-bound permits document. The writer checks subject scope, immutable values, and successor obligations before a unit advances the world. The Rust admission entry point for protected grants is `admit_schema2_with_permits`. Derived successor keys use the canonical `brix.world.policy-replacement@1` document and chase birth digest.
+- A permit is a standing grant. It allows its change each time the change is requested, not once.
+- An adoption document carries no signature. Whoever may call the writer may also write one, and may name another class of the same log as long as that class fired there. Restrict who can call the writer accordingly.
 - The writer checks each successor obligation against the row at that step and requires the replacement in the final result. Removing a newly added row later in the same unit can no longer erase that obligation. The net change is checked separately.
 - Authorization formulas respect nested variable bindings when identifying credential relations. Reusing a variable name inside a quantifier no longer marks the outer relation as a credential.
 - Plans retain gate obligations for individual steps, the net change and the final integrity check. An empty gate list is omitted to preserve the existing encoding. Enrolled sources with obligations have their own replayable chase logs.
 - Impact analysis charges the caller's work budget for each gate, guard and denial registered, as well as for evaluating standing claims. The Rust function `resolve_projection_inventory` now takes a mutable meter and returns `Result<Run<(Inventory, Inventory)>, DepError>`. Exhaustion returns an unfinished run. A state-only authorization claim reports whether a pin meets a parent precondition. A finish claim reports whether the pin meets that integrity requirement. Neither conveys authority to publish. Row-triggered gates and template guards require an edge.
-- A migration goal that declares its replacements out of order now replays. Earlier candidates published such a goal, then refused their own record. Production derives the finish requirement in canonical order.
+- A migration goal that declares its replacements out of order now replays. Earlier builds published such a goal, then refused their own record. Production derives the finish requirement in canonical order.
 - Production refuses an adoption document that no adoption names, including when the goal has no source rules.
 - A gate that refuses a change now outweighs one that cannot be decided, whatever the two are called. The writer and the planner used to stop at the first gate they could not decide, in the order of the gates' names. A plan could then stay unfinished although one exists, and a refused change could be reported as undecided. Nothing was accepted that should have been refused.
 - The planner also continues past a unit it cannot decide, to see whether the units after it can succeed at all. If they cannot, it tries the next schedule instead of giving up.
@@ -19,10 +21,16 @@ This candidate has passed qualification. It is not released until the owner appr
 - A goal that needs no change is still judged by the policy's finish gates. If one of them cannot be decided, the answer is now unfinished instead of blocked, and the same holds when a completed migration is checked. The independent verifier used to skip these gates in that case and called the goal satisfied.
 - Lowering a program now works out each operator's field types once. The time was quadratic in program size. A studio program with 3,436 operators lowers in about 18 ms instead of 3.3 s in a release build. The result is unchanged.
 - A world no longer slows down with its number of commits. Each commit still writes one pack, and the writer now merges 32 packs of similar size into one when that many have collected. Every node is kept, so history and old revisions read as before. `brix world gc` is still the way to remove what no revision needs. An existing world catches up by one merge for each commit. The pack format is unchanged.
-- `brix world gc` removes nothing until it has read every node that the kept revisions, the current state and the index of commit keys need, and has read the new packs back. It used to take whatever a damaged index or a missing pack hid for garbage, and could remove history that was still intact. It now stops, removes the copies it made and leaves every old pack in place. A damaged index is named in the message and is made again from its pack once it is deleted. A missing pack has to come back from a backup. The fault is older than Beta 1.
-- `brix world gc` also stops when the record of a revision is missing (`revisions/N.json`). It used to take that for history dropped on purpose. The Rust function `compact_history` now notes which records it dropped. After an older version used it, call it again with the same revision, or give up that history with `--keep-revisions`.
+- `brix world gc` removes nothing until it has read every node that the kept revisions and the current state need, and has read the new packs back. It used to take whatever a damaged index or a missing pack hid for garbage, and could remove history that was still intact. It now stops, removes the copies it made and leaves every old pack in place. A damaged index is named in the message and is made again from its pack once it is deleted. A missing pack has to come back from a backup. The fault is older than Beta 1.
+- `brix world gc` also stops when the record of a revision is missing (`revisions/N.json`). It used to take that for history dropped on purpose. The Rust function `compact_history` now notes exactly which records it removed. After an older version used it, or after it was cut off, `gc` can stop because of that. Then call it again with the same revision, or give up that history with `--keep-revisions`.
+- `gc` and `compact_history` check the files that say what has to be kept before they remove anything. `HEAD` must match its revision record. Each record must match the receipt of its commit and the record that comes after it. The list of pins and the marker of the last collection (`objects/GC_EPOCH`) now have a checksum, and the marker names a revision of its history. A damaged file, or one from a copy of the world that went on differently, used to pass for permission to remove more, and rows could be lost that the right file would still have needed. A second copy of the marker (`given-up.copy`) takes over when the marker is lost, damaged or rewritten by alpha.12, which leaves half of it out. Only if both are unusable does `gc` stop, and `gc --keep-revisions` then replaces them. It accepts no more revisions than are still there.
+- This holds for one wrong file at a time. If several of these files are replaced together, for example by part of a backup, `gc` cannot always tell. Restore a world as a whole.
+- A Beta 1 session that stays open while `gc` runs also notices it when the marker is lost or is put back to an older one, whatever it reads in between. It used to rely on the marker alone, and its next commit could then need data that was gone, so that the world did not open any more. The same could happen with the right marker in a session that had to compute its state again when it opened the world, because another version had written it. Such a session now computes it once more after a collection.
+- `gc` no longer stops when `state-cache.json` or `idempotency.json` names something that is not there, and a world opens in that case too. Both are caches that are made again when needed.
+- Without `--keep-revisions`, `gc` keeps every revision that can still be read in full. So the space of a revision that was pinned while older history was dropped, and then released, is only freed by the next `gc --keep-revisions`. Plain `gc` used to free it.
+- The next merge of packs finishes one that was cut off. The list of packs it removes then (`objects/PACKS_RETIRED`) has a checksum too. A damaged list, or one that names no pack that took over, removes nothing.
 - `brix world gc` works again on a world whose older history was dropped with `--keep-revisions`. It used to report a missing node there.
-- Checkpoint pins, which are set from Rust, now protect a revision in every case. Two open sessions no longer overwrite each other's pins. `gc` and `compact_history` read the list from disk and stop if it cannot be read, or if the record of a pinned revision is missing. A revision whose history was already dropped can no longer be pinned. These faults are older than Beta 1 too.
+- Checkpoint pins, which are set from Rust, now protect a revision in every case. Two open sessions no longer overwrite each other's pins. `gc` and `compact_history` read the list from disk and stop if it cannot be read, or if the record of a pinned revision is missing. A second copy of the list (`pins.copy`) protects a pin when `pins.json` is damaged. Older versions do not know that copy: a pin that alpha.12 releases stays until Beta 1 releases it, and a pin that alpha.12 set has no copy until Beta 1 changes the list. A revision whose history was already dropped can no longer be pinned. These faults are older than Beta 1 too.
 - The Rust functions that count nodes and list packs take into account that another process may have merged the packs. `FileNodeStore::node_count` now returns a `Result`, because a pack that cannot be read used to be left out of the count without a word.
 - Looking up a node in a world with many packs uses one table in memory instead of asking each pack.
 - Stop older programs before Beta 1 commits to a world they have open. An alpha.12 process does not notice that packs were merged and reports a missing file until it opens the world again. The same already applied to `brix world gc`. After that it can read and write the world as before.
@@ -30,6 +38,8 @@ This candidate has passed qualification. It is not released until the owner appr
 - A request for dispatch or decision evidence waits up to half a second for the writer lock, as a commit does. It used to be refused at once.
 - On a Mac, a commit empties the drive's cache 3 times instead of 11. A one-row commit to a small world took 15 ms instead of 51 ms on the test machine. The guarantee is unchanged: an acknowledged commit survives a power cut, and an unfinished one leaves the previous revision intact. The scratch worlds that the planner deletes afterwards are no longer flushed at all.
 - Use native dates for chronological comparisons. Finite decisions still lack string ordering. The compiler rejects `<` on strings, and `<=`, `>` and `>=` can fault at runtime.
+- The CLI's `brix world transition init` creates a managed world without a policy. One with a policy is created from Rust (`proof_publication::v2::init`). The commands that judge by a policy, such as `match`, `plot` and `execute-next`, say so when it is missing.
+- The verifier's program, `brix-csets-oracle`, is not in the archives. Build it with `cargo build --locked --release -p brix-csets-oracle`. It reads one fixture from stdin, writes the answer to stdout, and says on stderr why it refuses one. The answer itself names the reason only by its digest.
 - The Rust workspace uses `0.1.0-beta.1` and the Python package uses `0.1.0b1`. The current runtime retains support for alpha.12 execution profiles.
 
 ## Independent verification
@@ -74,27 +84,22 @@ Supported programs have one commit pool containing all proposals, distinct prior
 
 The oracle checks the profile and resolves fixed fields, subject fields, paths and incoming counts against the appropriate snapshot. Unsupported programs are refused. The same limits apply to decision evidence in records, where native date inputs are also refused.
 
-## Release decision
+## How this version was checked
 
-On hold. The go given on 2026-12-31 for commit `d1e1234` was withdrawn when the branch first ran on Linux.
+All workspace tests, the lints, the dependency checks and the packaged archive pass on macOS (Apple silicon) and on Linux. The tests with the Lean trace checker, the Studio cutover and a 5,000-row scale test ran on macOS only.
 
-- The supply-chain check refused `rustix` 1.1.4 because of advisory RUSTSEC-2026-0486. BrixMS uses that package only to flush files on a Mac and calls none of the affected functions. It now requires a patched version.
-- Three tests of the independent verifier failed because they looked for the program where it was built. They now look it up when they run.
-- One test with two competing writers accepted only one of the two valid refusals. A commit that waits too long for the lock is refused and publishes nothing.
+Independent reviewers attacked the storage code, the planner and the faster lowering before the release. They found faults that could lose intact history through `gc`, `compact_history` or a session left open during a collection, and two wrong answers about finish gates. All are fixed, and every fault has a test that fails on the code before its fix.
 
-An independent review of commit `ae85e27` then found three faults: the skipped finish gates, the undecided finish gate reported as blocked, and the loss of history in `brix world gc`. All three are fixed, and each has a test that fails without its fix. The review stopped before its end, twice, because a content filter of the service it runs on flagged it. The second part left tests that showed further faults in checkpoint pins, which are fixed too. It gave no verdict on the fixed code, and it did not reach altered records, the lowering change, the latest fixes or the branch as a whole.
+- Every storage node of two small worlds is lost in turn. `gc` notices each loss and removes nothing, except where only a cache needed the node.
+- Every byte of `HEAD`, both pin lists and the marker is damaged in turn, and samples of the revision records. Each file is also swapped for one from a copy of the world that went on differently. After the right file is put back, everything is still there that it would have kept.
+- A reviewer tried 2,051 swapped files, 453 sessions open across a collection and 120 long runs in turn with alpha.12. Nothing was lost.
+- Another reviewer attacked the release as a whole. The verifier and production refused the same 3,364 altered plans, and accepted only the 57 that decode to the original. They accepted none of 80 false completions, 111 altered projections and 15 attempts to use an adoption document from elsewhere. Programs were killed at random moments during batches, collections and imports, and no acknowledged commit was missing.
+- The planner was compared with a plain search on 6,000 random goals, production with the independent verifier on 186 random worlds, and the lowering with the one before it on every program in the repository and 7,812 variants. All agreed.
+- The verifier refuses two published records and a plan when any single field is changed or left out. The one exception is the caller's own name for a request in a record without gate reports.
+- Alpha.12 and Beta 1 produced the same digests for 45 commits to an example world, apart and taking turns, and verified each other's audits.
+- On copies of a world with 8,122 packs, all 145 relations read the same before and after merging, and no node was lost. This ran on an earlier commit (`c7af67c`) and was not repeated.
 
-Two of those gaps have since been tested by the author of the fixes, which does not replace the review. The verifier refuses two published records and a plan when any single field is changed or left out. The one exception is the caller's own name for a request in a record without gate reports. Alpha.12 and Beta 1 produced the same digests for 45 commits to an example world, apart and taking turns, and verified each other's audits.
-
-A later review of commit `f5ef11b` confirmed the fixes for the first three faults and found that `gc` could still destroy data. The new check only read the top of each tree, so a missing pack with a node further down went unnoticed until after the removal. `gc` now follows every reference that has to resolve before it removes anything. In tests, every single node of two worlds is lost in turn, and `gc` refuses each time and changes nothing.
-
-A new go needs a review of that fix, all required checks to pass on Linux and the full gate to pass on the final commit.
-
-These checks ran on commit `c7af67c` and were not repeated. Later commits change the node store only in how nodes are counted, how packs are listed and what `gc` checks.
-
-- On copies of a Studio world with 8,122 packs, all 145 relations read the same before and after merging, and no node was lost. Alpha.12 and Beta 1 produced the same revision digests for the same nine commits, and took turns on one merged copy. A full audit of state and storage passed afterwards.
-
-The four evidence gaps listed in the previous candidate are closed: retained migration intent, compound and quantified formulas, finite decision bundles, and fresh keys in later planned units.
+## Limits
 
 These limits remain. Each one produces a refusal or a blocked plan, never an unchecked acceptance.
 
@@ -104,6 +109,15 @@ These limits remain. Each one produces a refusal or a blocked plan, never an unc
 - The verifier needs the Schema2 document that a world was initialized with. It cannot verify records from a proof policy built without one.
 - A migration may have at most 64 steps. Replacing a motif takes two steps for each use, one for the motif and one for its directive, so 31 uses is the maximum. A larger migration is blocked with a named reason. With more than 10 steps, the planner stops as unfinished if 5,000 simulated units have not settled the answer.
 
-One more limit concerns damaged worlds. No command rebuilds a world whose pack is lost for good. `gc` refuses it and a backup is the only remedy.
+`brix world transition verify` and `preview` answer `refused` with the kind `replay_limit` when `--limit kernel_steps` or `kernel_depth` is used up. The other limits answer `unfinished`. Both exit with 1.
 
-The GPU changes and integration-test reorganization on the main checkout are outside this candidate.
+Two checks are left to the caller, as in alpha.12.
+
+- `brix world verify` binds the data of an audit bundle: its revision, program, roots and counts. It does not compare descriptive fields, such as the names of key fields or the profile, with the program. A bundle with only those changed still passes.
+- A batch may give a row a `key` that differs from the field which the relation declares as its key. The row is stored under the given `key`, and two rows can then hold the same value in that field.
+
+Three more limits concern damaged worlds and failed commits.
+
+- No command rebuilds a world whose pack is lost for good. `gc` refuses it and a backup is the only remedy.
+- If a commit fails while it writes its data and `gc` runs before that session tries again, the session can commit nothing more until the world is opened again. The world itself is fine.
+- If the marker or its copy is replaced by one from a copy of the world that dropped more history, `compact_history` can make revisions unreadable that are still there. The next `gc` makes them readable again.

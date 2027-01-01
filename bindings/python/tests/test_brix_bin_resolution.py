@@ -111,3 +111,14 @@ def test_source_archive_falls_back_to_repo_cargo_cache(monkeypatch, tmp_path):
     monkeypatch.setattr(conftest.subprocess, "check_output", git_missing)
 
     assert conftest.resolve_brix_bin() == tmp_path / "target/cargo/debug/brix"
+
+
+def test_version_is_the_one_of_the_package():
+    import re
+    from pathlib import Path
+
+    import brix
+
+    project = Path(__file__).parents[1] / "pyproject.toml"
+    declared = re.search(r'^version = "(.+)"$', project.read_text(), re.M)
+    assert brix.__version__ == declared.group(1)

@@ -1700,7 +1700,7 @@ fn parse_rev(raw: &str, cmd_name: &str, json: bool) -> Result<u64, CliUsageError
 pub fn parse_world_args(args: &[String], json: bool) -> Result<Command, CliUsageError> {
     if args.is_empty() {
         return Err(CliUsageError::usage(
-            "missing sub-command for 'brix world'\nUsage: brix world <init|batch|checks|check-batch|sync|upgrade|query|query-many|query-named|decide|show|explain|audit|verify|import-kb|open-check|gc|transition> ...".to_string(),
+            "missing sub-command for 'brix world'\nUsage: brix world <init|batch|checks|check-batch|sync|upgrade|query|query-many|query-named|decide|show|explain|audit|verify|evidence|verify-evidence|import-kb|open-check|gc|transition> ...".to_string(),
             json,
             Some("world".to_string()),
         ));
@@ -3441,7 +3441,7 @@ Commands:
       Verify the whole knowledge base: every revision's digest, parent chain,
       recomputed program/snapshot identities, and a fresh replay of its result.
 
-  world <init|batch|checks|check-batch|sync|upgrade|query|query-many|query-named|decide|show|explain|audit|verify|import-kb|open-check|gc> <dir> ... [--json]
+  world <init|batch|checks|check-batch|sync|upgrade|query|query-many|query-named|decide|show|explain|audit|verify|evidence|verify-evidence|import-kb|open-check|gc|transition> <dir> ... [--json]
       The persistent world runtime (ADR-0046): facts, operator state and decisions in a
       content-addressed store; opening restores state without replaying facts and a
       commit costs time proportional to the change. 'open-check' reports how a world
